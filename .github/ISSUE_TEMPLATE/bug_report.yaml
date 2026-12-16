@@ -43,7 +43,7 @@ body:
     id: version
     attributes:
       label: LumeDesk versions (local → remote)
-      description: Shown by `lumedesk --version` or in the About page.
+      description: Shown in the About page of the window (or the name of the setup file you installed).
       placeholder: 0.4.3 → 0.4.3
     validations:
       required: true
