@@ -1,0 +1,779 @@
+# viewer.src — the client side of a remote session, without I/O
+#
+#   viewer_new(cfg, now_ms) -> st
+#       cfg: {password, totp, view_only, clipboard, device_key (Ed25519 public), device_name, srp (protocol v2),
+#             srp_rnd (32 fresh bytes when srp),
+#             posture {os_family, os_major, os_minor, os_patch}, max_w, max_h}
+#   viewer_hello(st) -> frame                      first bytes on the control stream
+#   viewer_control(st, bytes, now_ms) -> out        bytes read from the control stream
+#   viewer_mfa(st, code) -> out                     the code typed after an "mfa" event
+#   viewer_tick(st, now_ms) -> out                  pings every 500 ms and the coalesced pointer move
+#   viewer_video(st, bytes, now_ms) -> out          bytes read from the video stream (decode queue of 3)
+#   viewer_decode(st, now_ms, clock_us) -> out      decodes the oldest queued frame; FrameAck / RequestKeyframe
+#   viewer_key / viewer_hook_key / viewer_move / viewer_button / viewer_wheel / viewer_focus -> out   window input
+#   viewer_clipboard_local(st, text) -> out
+# out = {st, send (frames for the control stream), ev (events for the window and the log)}.
+# Events: {type_tag: "connected", text: agent name}, {type_tag: "mfa", text: challenge, n: attempts left},
+#         {type_tag: "picture", frame: {w, h, y, u, v}}, {type_tag: "clipboard", text},
+#         {type_tag: "displays"}, {type_tag: "ended", text: reason, n: 1 when it is an error}
+#
+# Fixed against the Rust client (03 §9): the End -> Delete swap of Ctrl+Alt+End also applies to the release
+# (item 10); the full decode queue asks for a keyframe at most once per 250 ms (item 19); keys forwarded by
+# the keyboard hook are tracked, so focus loss releases them too (item 20); Pause is generated (item 21);
+# pointer moves are coalesced to one per tick or before a button or wheel event (item 24).
+
+use seq
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/session
+use ../codec/framing
+use ../codec/strings
+use ../media/h264
+use srp_flow
+use ../media/h264_reader
+use ../media/avc444
+use ../gateway/keyboard
+use loop
+use audio_link
+use qos
+use monitors
+
+# 16, not the Rust's 3 (11/12/2026): a burst of 4 frames from the network dropped one, which asked for a whole new
+# picture, the slowest to send and to decode, and the picture froze and jumped. Pictures decoded together are drawn once.
+fn decode_queue_max() = 16
+
+fn altgr_window_ms() = 50
+
+law decode_queue_bounded(x: int) = decode_queue_max() >= 3 and decode_queue_max() <= 64
+
+# HID usages of the modifier keys and of the SAS keys.
+fn hid_lctrl() = 224
+
+fn hid_ralt() = 230
+
+fn hid_delete() = 76
+
+fn hid_end() = 77
+
+fn mod_sas() = 64
+
+fn mod_locks_valid() = 128
+
+fn viewer_new(cfg, now_ms) = {cfg: cfg, phase: "hello", fr: fra_new(), vfr: fra_new(), totp_sent: false, challenge: "", peer: "", cl: loop.cl_new(cfg.clipboard, now_ms), dq: qos.decoder_queue(), dec: h264_reader.new_limited(cfg.max_w, cfg.max_h), c444: false, dec2: h264_reader.new_limited(cfg.max_w, cfg.max_h), last_main: h264_reader.no_relay_frame(), last_aux: h264_reader.no_relay_frame(), pending: Nil, keys: Nil, buttons: 0, chord: 0 - 1, swapped: Nil, altgr: {state: "free", t0: 0}, move: {has: false, x: 0, y: 0}, frame_w: 0, frame_h: 0, ended: false, srp_st: srp_flow.client_srp(if cfg.srp then cfg.password else "", srp_flow.binding_of(cfg.device_key), if cfg.srp then cfg.srp_rnd else oct_repeat(0, 32)), srp_ok: false, chat_n: 0}
+
+priv fn out(st, send, ev) = {st: st, send: send, ev: ev}
+
+priv fn frame(n, msg_body) = (fra_encode(ses_e_envelope(n, msg_body))).frame
+
+priv fn ev(type_tag, text, n) = {type_tag: type_tag, text: text, n: n, frame: {w: 0, h: 0, y: "", u: "", v: ""}}
+
+# Ends the session once; later input is ignored.
+priv fn ended(st, reason, is_error) = out({st with phase: "done", ended: true}, Nil, [ev("ended", reason, if is_error then 1 else 0)])
+
+priv fn active(st) = st.phase == "active"
+
+# ---- Handshake (02 §4.3)
+
+# Protocol v2 (16 §1, cfg.srp): Hello without the password, then SrpStart; v1: the password in Hello (Rust agents).
+# Item 53: --full-color offers the 4:4:4 mode (two pictures per frame, media/avc444.src) before plain H.264.
+fn viewer_with_444(st, on) = {st with c444: on}
+
+fn viewer_hello(st) =
+    let c = st.cfg in
+    let srp_start = if c.srp then frame(ses_srp_start(), ses_e_srp_bytes(srp_flow.client_a(st.srp_st))) else "" in
+    frame(ses_hello(), ses_e_hello_share({protocol_version: if c.srp then ses_version_srp() else ses_version_protocol(), device_public_key: c.device_key, device_name: c.device_name, has_capabilities: true, capabilities: {decoders: if st.c444 then [ses_codec_h264_444(), ses_codec_h264()] else [ses_codec_h264()], encoders: Nil}, access_password: if c.srp then "" else c.password, has_posture: true, posture: c.posture}, c.share)) + srp_start
+
+priv fn trim_code(t) = strings.trim(t)
+
+priv fn mfa_answer(st, code) = frame(ses_mfa_response(), ses_e_mfa_response({challenge_id: st.challenge, code: trim_code(code)}))
+
+priv fn handshake_frame(st, f) =
+    let m = pb_open(f.msg_body) in
+    if st.cfg.srp and f.n == ses_srp_challenge() then
+        let c = ses_d_srp_challenge(m) in
+        let r = srp_flow.client_challenge(st.srp_st, c.salt, c.b_pub, c.iterations) in
+        if not r.ok then ended(st, "invalid password exchange from the agent", true) else out({st with srp_st: r.st}, [frame(ses_srp_proof(), ses_e_srp_bytes(r.m1))], Nil)
+    else if st.cfg.srp and f.n == ses_srp_confirm() then
+        let k = srp_flow.client_confirm(st.srp_st, ses_d_srp_bytes(m)) in
+        if not k.ok then ended(st, k.err, true) else out({st with srp_ok: true}, Nil, Nil)
+    else if st.cfg.srp and not st.srp_ok and (f.n == ses_hello_ack() or f.n == ses_mfa_required()) then
+        ended(st, "the agent skipped the password exchange (protocol v2)", true)
+    else if f.n == ses_hello_ack() then
+        let a = ses_d_hello_ack(m) in
+        out({st with phase: "active", peer: a.device_name}, Nil, [ev("connected", a.device_name, 0)])
+    else if f.n == ses_mfa_required() then
+        let r = ses_d_mfa_required(m) in
+        let s1 = {st with phase: "mfa", challenge: r.challenge_id} in
+        if st.cfg.totp != "" and not st.totp_sent then
+            out({s1 with totp_sent: true}, [mfa_answer(s1, st.cfg.totp)], Nil)
+        else
+            out(s1, Nil, [ev("mfa", r.challenge_id, r.attempts_left)])
+    else if f.n == ses_error() then
+        ended(st, "agent rejected session: " + (ses_d_error(m)).message, true)
+    else
+        ended(st, "unexpected response from agent", true)
+
+priv fn active_frame(st, f, now_ms) =
+    let r = loop.cl_envelope(st.cl, ses_e_envelope(f.n, f.msg_body), now_ms) in
+    if r.end then
+        ended({st with cl: r.c}, "control stream error", true)
+    else
+        let clip = seq_map(seq_filter(r.action_list, fn(a) => a.type_tag == "escrever_clipboard" or a.type_tag == "escrever_imagem"), fn(a) => ev(if a.type_tag == "escrever_imagem" then "clipboard_image" else "clipboard", a.text, 0)) in
+        let disp = if f.n == ses_display_list() then [ev("displays", "", 0)] else Nil in
+        let chat = seq_map(seq_filter(r.action_list, fn(a) => a.type_tag == "chat"), fn(a) => ev("chat", (if a.msg_body == "" then "agent" else a.msg_body) + ": " + a.text, 0)) in
+        let share = seq_map(seq_filter(r.action_list, fn(a) => a.type_tag == "share_info"), fn(a) => ev("share", a.text + (if a.msg_body == "rw" then " (can control)" else " (view only)"), a.n)) in
+        let term = seq_map(seq_filter(r.action_list, fn(a) => a.type_tag == "terminal_data"), fn(a) => ev("terminal", a.text, a.n)) in
+        let spd = if f.n == ses_speed_test() then [ev("speed", f.msg_body, 0)] else Nil in
+        let sk = if f.n == ses_security_key() then [ev("seckey", f.msg_body, 0)] else Nil in
+        out({st with cl: r.c}, Nil, seq_concat(seq_concat(seq_concat(seq_concat(seq_concat(seq_concat(clip, disp), chat), share), term), spd), sk))
+
+priv fn one_frame(acc, f, now_ms) =
+    if acc.st.ended then
+        acc
+    else
+        let r = if active(acc.st) then active_frame(acc.st, f, now_ms) else handshake_frame(acc.st, f) in
+        out(r.st, seq_concat(acc.send, r.send), seq_concat(acc.ev, r.ev))
+
+fn viewer_control(st, bytes, now_ms) =
+    if st.ended then
+        out(st, Nil, Nil)
+    else
+        let fa = fra_all(fra_extend(st.fr, bytes)) in
+        let r = seq_fold(fa.frames, out({st with fr: fa.d}, Nil, Nil), fn(acc, f) => one_frame(acc, f, now_ms)) in
+        if fa.err != "" and not r.st.ended then
+            let e = ended(r.st, "control stream framing error: " + fa.err, true) in
+            out(e.st, r.send, seq_concat(r.ev, e.ev))
+        else
+            r
+
+# The control stream closed by the agent: normal end after the session started, error during the handshake.
+fn viewer_control_closed(st) =
+    if st.ended then
+        out(st, Nil, Nil)
+    else if active(st) then
+        ended(st, "the agent closed the session", false)
+    else
+        ended(st, "unexpected response from agent", true)
+
+# Request 22: the connection fell (idle timeout, network gone) without the agent closing the session: the client
+# reconnects on this reason only, never after an orderly close or a refusal.
+fn viewer_lost_reason() = "the connection was lost"
+
+fn viewer_connection_lost(st) =
+    if st.ended then
+        out(st, Nil, Nil)
+    else if active(st) then
+        ended(st, viewer_lost_reason(), false)
+    else
+        ended(st, "unexpected response from agent", true)
+
+fn viewer_mfa(st, code) = if st.phase != "mfa" then out(st, Nil, Nil) else out(st, [mfa_answer(st, code)], Nil)
+
+# ---- Video (02 §4.5; 03 §4.18)
+
+priv fn request_keyframe() = frame(ses_request_keyframe(), ses_e_request_keyframe(0))
+
+priv fn queue_one(acc, f, now_ms) =
+    if f.n == ses_audio_frame() then
+        out(acc.st, acc.send, seq_concat(acc.ev, [ev("audio", f.msg_body, 0)]))
+    else if f.n != ses_video_frame() then
+        acc
+    else
+        let v = ses_d_video_frame(pb_open(f.msg_body)) in
+        let q = qos.queue_frame(acc.st.dq, count(acc.st.pending) >= decode_queue_max(), now_ms) in
+        let s1 = {acc.st with dq: q.cl} in
+        let s2 = if q.was_accepted then {s1 with pending: seq_concat(s1.pending, [{sequence: v.sequence, captured_at_micros: v.captured_at_micros, keyframe: v.keyframe, data: v.data, aux: v.aux, codec: v.codec}])} else s1 in
+        out(s2, if q.request then seq_concat(acc.send, [request_keyframe()]) else acc.send, acc.ev)
+
+fn viewer_video(st, bytes, now_ms) =
+    if st.ended then
+        out(st, Nil, Nil)
+    else
+        let fa = fra_all(fra_extend(st.vfr, bytes)) in
+        let r = seq_fold(fa.frames, out({st with vfr: fa.d}, Nil, Nil), fn(acc, f) => queue_one(acc, f, now_ms)) in
+        if fa.err != "" then
+            let e = ended(r.st, "video stream framing error: " + fa.err, true) in
+            out(e.st, r.send, e.ev)
+        else
+            r
+
+fn viewer_pending(st) = count(st.pending)
+
+# The end of the video stream ends the session in the client (02 §4.5).
+fn viewer_video_closed(st) =
+    if st.ended then
+        out(st, Nil, Nil)
+    else
+        ended(st, "the agent closed the video stream", false)
+
+priv fn first_pending(xs) = match xs
+    Cons(h, t) => h
+    Nil        => {sequence: 0, captured_at_micros: 0, keyframe: false, data: "", aux: "", codec: 0}
+
+# Decodes the oldest queued frame. clock_us() reads the monotonic clock (decode time in the FrameAck).
+fn viewer_decode(st, now_ms, clock_us) =
+    if st.pending == Nil or st.ended then
+        out(st, Nil, Nil)
+    else
+        let q = first_pending(st.pending) in
+        let s0 = {st with pending: seq_drop(st.pending, 1)} in
+        let r = qos.qos_relay_frame(s0.dq, q, now_ms) in
+        if not r.decode_msg then
+            out({s0 with dq: r.cl}, if r.request then [request_keyframe()] else Nil, Nil)
+        else
+            let t0 = clock_us() in
+            let d = if q.codec == ses_codec_h264_444() then decode_444(s0, q) else (let x = h264_reader.decode_access_unit(s0.dec, q.data) in {ok: x.ok, st: {s0 with dec: x.st}, relay_frame: x.relay_frame}) in
+            let dt = clock_us() - t0 in
+            let k = qos.decoded(r.cl, d.ok, now_ms) in
+            let s1 = {d.st with dq: k.cl} in
+            let ack = if k.ack then [frame(ses_frame_ack(), ses_e_frame_ack(qos.frame_ack_of(q, dt, r.behind)))] else Nil in
+            let req = if k.request then [request_keyframe()] else Nil in
+            let pic = d.ok and d.relay_frame.w > 0 in
+            let s2 = if pic then {s1 with frame_w: d.relay_frame.w, frame_h: d.relay_frame.h} else s1 in
+            out(s2, seq_concat(ack, req), if pic then [{type_tag: "picture", text: "", n: 0, frame: d.relay_frame}] else Nil)
+
+# Item 53: both pictures of a 4:4:4 frame (an empty one did not change and the last one stands), joined into one
+# picture whose U and V planes are full size (media/avc444.src). The two must have the same size.
+priv fn decode_444(s0, q) =
+    let m = if q.data == "" then {ok: true, st: s0.dec, relay_frame: s0.last_main} else h264_reader.decode_access_unit(s0.dec, q.data) in
+    let a = if q.aux == "" then {ok: true, st: s0.dec2, relay_frame: s0.last_aux} else h264_reader.decode_access_unit(s0.dec2, q.aux) in
+    let lm = if m.ok and m.relay_frame.w > 0 then m.relay_frame else s0.last_main in
+    let la = if a.ok and a.relay_frame.w > 0 then a.relay_frame else s0.last_aux in
+    let s1 = {s0 with dec: m.st, dec2: a.st, last_main: lm, last_aux: la} in
+    let fresh = (q.data != "" and m.relay_frame.w > 0) or (q.aux != "" and a.relay_frame.w > 0) in
+    if not m.ok or not a.ok then {ok: false, st: s1, relay_frame: h264_reader.no_relay_frame()}
+    else if not fresh or lm.w <= 0 or lm.w != la.w or lm.h != la.h or lm.w % 2 != 0 or lm.h % 2 != 0 then {ok: true, st: s1, relay_frame: h264_reader.no_relay_frame()}
+    else
+        let j = avc444.a444_join({y: lm.y, u: lm.u, v: lm.v}, {y: la.y, u: la.u, v: la.v}, lm.w, lm.h) in
+        {ok: true, st: s1, relay_frame: {w: lm.w, h: lm.h, y: j.y, u: j.u, v: j.v}}
+
+# ---- Ticks: ping (500 ms) and the coalesced pointer move
+
+fn viewer_tick(st, now_ms) =
+    if not active(st) then
+        out(st, Nil, Nil)
+    else
+        let t = loop.cl_tick(st.cl, now_ms) in
+        let f = flush_move({st with cl: t.c}) in
+        out(f.st, seq_concat(seq_map(t.send, fn(e) => (fra_encode(e)).frame), f.send), Nil)
+
+# ---- Pointer (03 §4.17: Viewport::fit and cursor_to_remote)
+
+fn viewport(sw, sh, dw, dh) =
+    if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0 then
+        {x: 0, y: 0, w: dw, h: dh}
+    else if dw * sh <= dh * sw then
+        let h = smaller(larger(dw * sh / sw, 1), dh) in
+        {x: 0, y: (dh - h) / 2, w: dw, h: h}
+    else
+        let w = smaller(larger(dh * sw / sh, 1), dw) in
+        {x: (dw - w) / 2, y: 0, w: w, h: dh}
+
+priv fn smaller(a, b) = if a < b then a else b
+
+priv fn larger(a, b) = if a > b then a else b
+
+# Position on one axis inside the picture, rounded to 0..65535.
+fn axis(pos, start, extent) =
+    if extent <= 0 then
+        0
+    else
+        let p = pos - start in
+        if p <= 0 then
+            0
+        else if p >= extent then
+            65535
+        else
+            (p * 65535 * 2 + extent) / (2 * extent)
+
+# Window point -> normalized remote point, using the size of the last decoded picture (or the window).
+fn cursor_to_remote(cx, cy, dw, dh, sw, sh) =
+    let vp = viewport(sw, sh, dw, dh) in
+    {x: axis(cx, vp.x, vp.w), y: axis(cy, vp.y, vp.h)}
+
+priv fn pointer_frame(st, x, y, wx, wy) = frame(ses_pointer_event(), ses_e_pointer_event({display_index: st.cl.mon.active, x: x, y: y, buttons: st.buttons, wheel_x: keyboard.limit(wx, keyboard.max_runs()), wheel_y: keyboard.limit(wy, keyboard.max_runs())}))
+
+priv fn flush_move(st) =
+    if not st.move.has or st.cfg.view_only then
+        {st: {st with move: {has: false, x: 0, y: 0}}, send: Nil}
+    else
+        {st: {st with move: {has: false, x: 0, y: 0}}, send: [pointer_frame(st, st.move.x, st.move.y, 0, 0)]}
+
+priv fn remote_of(st, cx, cy, win_w, win_h) = cursor_to_remote(cx, cy, win_w, win_h, if st.frame_w > 0 then st.frame_w else win_w, if st.frame_h > 0 then st.frame_h else win_h)
+
+# Item 31: a stretch of a stroke drawn over the other computer's screen (window points), or clear everything.
+fn viewer_annotate(st, cx0, cy0, cx1, cy1, win_w, win_h, clear) =
+    if not active(st) or st.cfg.view_only then out(st, Nil, Nil)
+    else if clear then out(st, [frame(ses_annotation(), ses_e_annotation({points: "", color: 0, clear: true}))], Nil)
+    else
+        let p = remote_of(st, cx0, cy0, win_w, win_h) in
+        let q = remote_of(st, cx1, cy1, win_w, win_h) in
+        let enc = fn(v) => chr(v / 256 % 256) + chr(v % 256) in
+        out(st, [frame(ses_annotation(), ses_e_annotation({points: enc(p.x) + enc(p.y) + enc(q.x) + enc(q.y), color: 0, clear: false}))], Nil)
+
+# Item 34: a relative move (the window keeps the pointer in its middle and gives how far it went).
+fn viewer_move_rel(st, dx, dy) =
+    let lim = fn(v) => if v > ses_rel_max() then
+            ses_rel_max()
+        else if v < 0 - ses_rel_max() then
+            0 - ses_rel_max()
+        else
+            v in
+    if not active(st) or st.cfg.view_only or (dx == 0 and dy == 0) then out(st, Nil, Nil)
+    else out(st, [frame(ses_pointer_event(), ses_e_pointer_rel(st.cl.mon.active, lim(dx), lim(dy), st.buttons))], Nil)
+
+# A move only updates the pending position; it goes out at the next tick or before a button / wheel event.
+fn viewer_move(st, cx, cy, win_w, win_h) =
+    if not active(st) or st.cfg.view_only then
+        out(st, Nil, Nil)
+    else
+        let p = remote_of(st, cx, cy, win_w, win_h) in
+        out({st with move: {has: true, x: p.x, y: p.y}}, Nil, Nil)
+
+# Button 1 left, 2 right, 3 middle, 4 back, 5 forward (bits 1, 2, 4, 8, 16 in PointerEvent.buttons).
+fn button_bit(b) =
+    if b == 1 then
+        1
+    else if b == 2 then
+        2
+    else if b == 3 then
+        4
+    else if b == 4 then
+        8
+    else if b == 5 then
+        16
+    else
+        0
+
+fn viewer_button(st, b, down, cx, cy, win_w, win_h) =
+    if not active(st) or st.cfg.view_only or button_bit(b) == 0 then
+        out(st, Nil, Nil)
+    else
+        let f = flush_move(st) in
+        let bits = if down then bit_or(f.st.buttons, button_bit(b)) else bit_and(f.st.buttons, bit_xor(31, button_bit(b))) in
+        let s1 = {f.st with buttons: bits} in
+        let p = remote_of(s1, cx, cy, win_w, win_h) in
+        out(s1, seq_concat(f.send, [pointer_frame(s1, p.x, p.y, 0, 0)]), Nil)
+
+# Wheel deltas in 1/120 notches as Windows reports them (vertical: positive = away from the user;
+# horizontal: positive = right, the Win32 HWHEEL convention the agent injects).
+fn viewer_wheel(st, dx, dy, cx, cy, win_w, win_h) =
+    if not active(st) or st.cfg.view_only or (dx == 0 and dy == 0) then
+        out(st, Nil, Nil)
+    else
+        let f = flush_move(st) in
+        let p = remote_of(f.st, cx, cy, win_w, win_h) in
+        out(f.st, seq_concat(f.send, [pointer_frame(f.st, p.x, p.y, dx, dy)]), Nil)
+
+# ---- Keyboard (03 §4.17)
+
+priv fn has_key(st, hid) = seq_any(st.keys, fn(k) => k == hid) == 1
+
+priv fn mods_of(keys, locks) =
+    let has = fn(a, b) => seq_any(keys, fn(k) => k == a or k == b) == 1 in
+    bit_or(bit_or(bit_or(bit_or(if has(225, 229) then 1 else 0, if has(224, 228) then 2 else 0), if has(226, 230) then 4 else 0), if has(227, 231) then 8 else 0), locks)
+
+# Lock bits as GetKeyState reports them: LOCK_STATE_VALID with CAPS_LOCK / NUM_LOCK.
+fn lock_bits(caps, num) = bit_or(bit_or(mod_locks_valid(), if caps then 16 else 0), if num then 32 else 0)
+
+priv fn key_frame(hid, pressed, mods) = frame(ses_key_event(), ses_e_key_event({hid_usage: hid, keysym: 0, pressed: pressed, modifiers: mods}))
+
+priv fn with_key(st, hid, pressed) =
+    if pressed then
+        (if has_key(st, hid) then st else {st with keys: seq_concat(st.keys, [hid])})
+    else
+        {st with keys: seq_filter(st.keys, fn(k) => k != hid)}
+
+# AltGr on Windows arrives as a synthetic LCtrl press right before AltRight (within 50 ms): that LCtrl is
+# cancelled with a release and its auto-repeat is dropped until LCtrl is released (03 §4.17 step 2).
+priv fn altgr(st, hid, pressed, now_ms) =
+    let a = st.altgr in
+    if hid == hid_lctrl() and pressed and a.state == "free" then
+        {st: {st with altgr: {state: "seen", t0: now_ms}}, pass: true, cancel: false}
+    else if hid == hid_lctrl() and pressed and a.state == "suppress" then
+        {st: st, pass: false, cancel: false}
+    else if hid == hid_lctrl() and not pressed and a.state == "suppress" then
+        {st: {st with altgr: {state: "free", t0: 0}}, pass: false, cancel: false}
+    else if hid == hid_lctrl() and not pressed then
+        {st: {st with altgr: {state: "free", t0: 0}}, pass: true, cancel: false}
+    else if hid == hid_ralt() and pressed and a.state == "seen" and now_ms - a.t0 <= altgr_window_ms() then
+        {st: {st with altgr: {state: "suppress", t0: 0}}, pass: true, cancel: true}
+    else if hid == hid_ralt() and pressed and a.state == "seen" then
+        {st: {st with altgr: {state: "free", t0: 0}}, pass: true, cancel: false}
+    else
+        {st: st, pass: true, cancel: false}
+
+# One physical key from the window: vk and xt (scan code, + 256 when extended); caps/num from GetKeyState.
+fn viewer_key(st, vk, xt, pressed, caps, num, now_ms) =
+    let k = keyboard.by_xt(vk, xt) in
+    if not active(st) or not k.ok then
+        out(st, Nil, Nil)
+    else
+        let g = altgr(st, k.hid, pressed, now_ms) in
+        if not g.pass then
+            out(g.st, Nil, Nil)
+        else
+            let s0 = if g.cancel then with_key(g.st, hid_lctrl(), false) else g.st in
+            let cancel = if g.cancel and not s0.cfg.view_only then [key_frame(hid_lctrl(), false, mods_of(s0.keys, lock_bits(caps, num)))] else Nil in
+            let r = key_logic(s0, k.hid, pressed, lock_bits(caps, num)) in
+            out(r.st, seq_concat(cancel, r.send), Nil)
+
+# Keys the WH_KEYBOARD_LL hook forwards (LWin, RWin, Alt+Tab, Alt+Esc): tracked like any other key, so a
+# focus loss also releases them (03 §9 item 20).
+fn viewer_hook_key(st, hid, pressed, caps, num) =
+    if not active(st) then out(st, Nil, Nil) else let r = key_logic(st, hid, pressed, lock_bits(caps, num)) in out(r.st, r.send, Nil)
+
+priv fn key_logic(st, hid, pressed, locks) =
+    if not pressed and hid == st.chord then
+        {st: {st with chord: 0 - 1}, send: Nil}
+    else
+        let mods0 = mods_of(st.keys, locks) in
+        let ch = if pressed then loop.cl_key(st.cl, mods0, hid) else {consumed: false, c: st.cl, send: Nil} in
+        if ch.consumed then
+            {st: {st with cl: ch.c, chord: hid}, send: seq_map(ch.send, fn(e) => (fra_encode(e)).frame)}
+        else
+            let s1 = with_key(st, hid, pressed) in
+            let mods = mods_of(s1.keys, locks) in
+            let ctrl_alt = bit_and(mods, 6) == 6 in
+            let sas = pressed and ctrl_alt and (hid == hid_end() or hid == hid_delete()) in
+            let was_swapped = not pressed and seq_any(s1.swapped, fn(h) => h == hid) == 1 in
+            let s2 = if sas then {s1 with swapped: seq_concat(seq_filter(s1.swapped, fn(h) => h != hid), [hid])} else if was_swapped then {s1 with swapped: seq_filter(s1.swapped, fn(h) => h != hid)} else s1 in
+            let sent = if sas or was_swapped then hid_delete() else hid in
+            let m = if sas then bit_or(mods, mod_sas()) else mods in
+            {st: s2, send: if s2.cfg.view_only then Nil else [key_frame(sent, pressed, m)]}
+
+# The bar above the picture: another monitor, and Ctrl+Alt+Del (which Windows never gives to a program).
+fn viewer_select(st, index) =
+    if not active(st) or index == st.cl.mon.active then
+        out(st, Nil, Nil)
+    else
+        out(st, [frame(ses_select_display(), ses_e_select_display(monitors.select_display(index)))], Nil)
+
+# Item 50: the picture profile (session.ses_profile_*), for the monitor being shown.
+# Item 30: ask the agent to have the person there connect back to this computer (target = its ID or name).
+fn viewer_switch_sides(st, target) =
+    if not active(st) or target == "" then
+        out(st, Nil, Nil)
+    else
+        out(st, [frame(ses_switch_sides(), ses_e_switch(target))], Nil)
+
+fn viewer_profile(st, profile) =
+    if not active(st) then
+        out(st, Nil, Nil)
+    else
+        out(st, [frame(ses_select_display(), ses_e_select_profile(st.cl.mon.active, profile))], Nil)
+
+# Request 51: "1920x1080" or "restore" for the monitor being shown (the agent checks the size and the permission).
+fn viewer_resolution(st, what) =
+    let i = seq_fold(seq_range(0, count(what)), 0 - 1, fn(acc, k) => if acc < 0 and at(what, k) == "x" then k else acc) in
+    let w = if i > 0 then toint(slice(what, 0, i)) else 0 in
+    let h = if i > 0 then toint(slice(what, i + 1, count(what))) else 0 in
+    if not active(st) then out(st, Nil, Nil)
+    else if what == "restore" then out(st, [frame(ses_select_display(), ses_e_select_display(monitors.monitors_resize(st.cl.mon.active, 0, 0, true)))], Nil)
+    else if loop.loop_size_ok(w, h) then out(st, [frame(ses_select_display(), ses_e_select_display(monitors.monitors_resize(st.cl.mon.active, w, h, false)))], Nil)
+    else out(st, Nil, Nil)
+
+# A whole new picture, when what is shown looks wrong.
+# Items 16 and 56: the ceiling of this session's video (fps 0 = hidden tab, ses_budget_free() = no ceiling).
+fn viewer_budget(st, bps, fps) =
+    if not active(st) then
+        out(st, Nil, Nil)
+    else
+        out(st, [frame(ses_video_budget(), ses_e_budget({max_bitrate_bps: bps, max_fps: fps}))], Nil)
+
+fn viewer_refresh(st) = if active(st) then out(st, [request_keyframe()], Nil) else out(st, Nil, Nil)
+
+fn viewer_sas(st) =
+    if not active(st) or st.cfg.view_only then
+        out(st, Nil, Nil)
+    else
+        out(st, [key_frame(hid_delete(), true, bit_or(6, mod_sas())), key_frame(hid_delete(), false, 0)], Nil)
+
+# Item 43 (tools of the remote computer): a shortcut pressed and released as real key frames: the modifiers go down,
+# the key goes down and up, the modifiers go up (Task Manager = Ctrl+Shift+Esc, Run = Win+R, Explorer = Win+E,
+# Settings = Win+I, Lock = Win+L). Nothing in view-only sessions.
+fn viewer_combo(st, mod_hids, key_hid) =
+    if not active(st) or st.cfg.view_only then
+        out(st, Nil, Nil)
+    else
+        let bit = fn(h) => if h == 225 then
+                1
+            else if h == 224 then
+                2
+            else if h == 226 then
+                4
+            else if h == 227 then
+                8
+            else
+                0 in
+        let all = seq_fold(mod_hids, 0, fn(acc, h) => bit_or(acc, bit(h))) in
+        let downs = seq_fold(mod_hids, {m: 0, xs: Nil}, fn(acc, h) => let m = bit_or(acc.m, bit(h)) in {m: m, xs: seq_concat(acc.xs, [key_frame(h, true, m)])}) in
+        let ups = seq_fold(seq_rev(mod_hids), {m: all, xs: Nil}, fn(acc, h) => let m = bit_and(acc.m, 255 - bit(h)) in {m: m, xs: seq_concat(acc.xs, [key_frame(h, false, m)])}) in
+        out(st, seq_concat(seq_concat(downs.xs, [key_frame(key_hid, true, all), key_frame(key_hid, false, all)]), ups.xs), Nil)
+
+# [{id, mods, key}] of the Tools menu.
+fn viewer_tools() = [{id: "taskmgr", mods: [224, 225], key: 41}, {id: "run", mods: [227], key: 21}, {id: "explorer", mods: [227], key: 8}, {id: "settings", mods: [227], key: 12}, {id: "lock", mods: [227], key: 15}]
+
+# Focus lost: every pressed key goes up (modifiers 0) and pressed buttons are released (03 §4.17).
+fn viewer_focus_lost(st) =
+    if not active(st) then
+        out(st, Nil, Nil)
+    else
+        let keys = seq_map(st.keys, fn(h) => key_frame(if seq_any(st.swapped, fn(s) => s == h) == 1 then hid_delete() else h, false, 0)) in
+        let s1 = {st with keys: Nil, swapped: Nil, chord: 0 - 1, altgr: {state: "free", t0: 0}, move: {has: false, x: 0, y: 0}} in
+        let btn = if st.buttons != 0 then [pointer_frame({s1 with buttons: 0}, 0, 0, 0, 0)] else Nil in
+        out({s1 with buttons: 0}, if st.cfg.view_only then Nil else seq_concat(keys, btn), Nil)
+
+# One chat line typed by the technician (16 §3); allowed in view-only sessions, nothing before the session is active.
+# Asks the agent for a live-session share code (14 §3.9): the answer arrives as an event "share" with
+# "<share id>:<code>" for `lumedesk connect <target> --share <share id>:<code>`.
+# Items 57/58: ask for the sound of the agent (channels 2 or 6) and, optionally, silence its speakers meanwhile.
+# Item 83: one step of the speed test: up bytes sent, want bytes asked back.
+fn viewer_speed(st, seq, up, want) =
+    if not active(st) or up < 0 or want < 0 or up > ses_speed_max() or want > ses_speed_max() then out(st, Nil, Nil)
+    else out(st, [frame(ses_speed_test(), ses_e_speed({seq: seq, want: want, data: buf_to_str(buf_new(up), 0, up), got: 0}))], Nil)
+
+# Item 99: one SecurityKey message to the agent (the offer of this computer's key, or the key's answer).
+fn viewer_seckey(st, m) =
+    if not active(st) or not ses_seckey_ok(m) then out(st, Nil, Nil) else out(st, [frame(ses_security_key(), ses_e_seckey(m))], Nil)
+
+fn viewer_audio(st, on, channels, mute_host) =
+    if not active(st) then out(st, Nil, Nil)
+    else out(st, [frame(ses_audio_control(), ses_e_audio_control({on: on, channels: if channels == 6 then 6 else 2, mute_host: mute_host, opus: audio_link.alk_opus_available()}))], Nil)
+
+fn viewer_share(st, writable, ttl_secs) =
+    if not active(st) then out(st, Nil, Nil)
+    else out(st, [frame(ses_share_create(), ses_e_share_create({writable: writable, ttl_secs: ttl_secs}))], Nil)
+
+fn viewer_chat(st, text, now_ms) =
+    if not active(st) then
+        out(st, Nil, Nil)
+    else
+        let e = loop.chat_send(st.chat_n + 1, st.cfg.device_name, now_ms * 1000, text) in
+        out({st with chat_n: st.chat_n + 1}, seq_map(e, fn(x) => (fra_encode(x)).frame), Nil)
+
+# Remote terminal (16 §3): TerminalResize with a new id asks the agent for a shell (it needs the TERMINAL permission);
+# TerminalData carries what is typed into it, at most terminal_max_input() bytes per message. Nothing before the
+# session is active.
+fn terminal_max_input() = 65536
+
+fn viewer_terminal_open(st, id, cols, rows) =
+    if not active(st) then out(st, Nil, Nil) else out(st, [frame(ses_terminal_resize(), ses_e_terminal_resize({session_id: id, cols: cols, rows: rows}))], Nil)
+
+fn viewer_terminal_input(st, id, data) =
+    if not active(st) or data == "" then
+        out(st, Nil, Nil)
+    else
+        out(st, [frame(ses_terminal_data(), ses_e_terminal_data({session_id: id, data: if count(data) > terminal_max_input() then slice(data, 0, terminal_max_input()) else data}))], Nil)
+
+fn viewer_clipboard_local(st, text) =
+    if not active(st) then out(st, Nil, Nil) else let r = loop.cl_clipboard_local(st.cl, text) in out({st with cl: r.c}, seq_map(r.send, fn(e) => (fra_encode(e)).frame), Nil)
+
+# Request 41: an image copied on this computer (packed DIB) goes to the remote clipboard.
+fn viewer_clipboard_image(st, dib) =
+    if not active(st) or dib == "" then out(st, Nil, Nil) else let r = loop.cl_clipboard_image(st.cl, dib) in out({st with cl: r.c}, seq_map(r.send, fn(e) => (fra_encode(e)).frame), Nil)
+
+# The window title (03 §4.5): status, monitor block with 2 or more monitors, latency block.
+fn title(status, mon, stats) =
+    let n = count(mon.displays) in
+    let pos = seq_fold(seq_range(0, n), 0, fn(acc, i) => if (seq_nth(mon.displays, i)).index == mon.active then i + 1 else acc) in
+    let dname = seq_fold(mon.displays, "", fn(acc, d) => if d.index == mon.active then d.name else acc) in
+    let mblock = if n >= 2 then " — display " + str(pos) + "/" + str(n) + (if dname != "" then ": " + dname else "") else "" in
+    "LumeDesk — " + status + mblock + (if stats != "" then " — " + stats else "")
+
+# ---- Tests
+
+priv fn cfg_t(view_only, totp) = {password: "secret-pass", totp: totp, view_only: view_only, clipboard: true, device_key: oct_repeat(9, 32), device_name: "lumedesk-client", posture: {os_family: "windows", os_major: 10, os_minor: 0, os_patch: 26200}, max_w: 256, max_h: 256, srp: false, srp_rnd: "", share: ""}
+
+priv fn agent_frame(n, msg_body) = frame(n, msg_body)
+
+priv fn hello_ack() = agent_frame(ses_hello_ack(), ses_e_hello_ack({protocol_version: 1, device_public_key: oct_repeat(1, 32), device_name: "office-pc", has_capabilities: true, capabilities: {decoders: Nil, encoders: [ses_codec_h264()]}, selected_codec: ses_codec_h264()}))
+
+priv fn connected(cfg) = (viewer_control(viewer_new(cfg, 0), hello_ack(), 0)).st
+
+priv fn decoded_frames(fs) = seq_map((fra_all(fra_extend(fra_new(), seq_fold(fs, "", fn(acc, f) => acc + f)))).frames, fn(f) => f)
+
+priv fn kinds(fs) = seq_map(decoded_frames(fs), fn(f) => f.n)
+
+# Hello carries the password, the H.264 decoder and the posture (02 §4.3 step 1).
+fn test_viewer_hello() =
+    let fs = decoded_frames([viewer_hello(viewer_new(cfg_t(false, ""), 0))]) in
+    let h = ses_d_hello(pb_open((seq_nth(fs, 0)).msg_body)) in
+    (seq_nth(fs, 0)).n == ses_hello() and h.protocol_version == 1 and h.access_password == "secret-pass" and h.capabilities.decoders == [ses_codec_h264()] and h.posture.os_family == "windows" and h.posture.os_patch == 26200 and h.device_public_key == oct_repeat(9, 32)
+
+# HelloAck starts the session; Error and anything else end it with the Rust messages (02 §4.3 step 2).
+fn test_viewer_handshake_outcomes() =
+    let ok = viewer_control(viewer_new(cfg_t(false, ""), 0), hello_ack(), 0) in
+    let bad = viewer_control(viewer_new(cfg_t(false, ""), 0), agent_frame(ses_error(), ses_e_error({code: ses_error_unauthorized(), message: "invalid password"})), 0) in
+    let odd = viewer_control(viewer_new(cfg_t(false, ""), 0), agent_frame(ses_ping(), ses_e_ping({sequence: 1, sent_at_micros: 0})), 0) in
+    ok.st.phase == "active" and (seq_nth(ok.ev, 0)).type_tag == "connected" and (seq_nth(ok.ev, 0)).text == "office-pc" and bad.st.ended and (seq_nth(bad.ev, 0)).text == "agent rejected session: invalid password" and (seq_nth(bad.ev, 0)).n == 1 and (seq_nth(odd.ev, 0)).text == "unexpected response from agent"
+
+# MFA: --totp answers the first challenge (trimmed); later challenges ask the operator (02 §4.3, §4.4).
+fn test_viewer_mfa() =
+    let req = fn(n) => agent_frame(ses_mfa_required(), ses_e_mfa_required({challenge_id: "abc", method: "totp", attempts_left: n})) in
+    let a = viewer_control(viewer_new(cfg_t(false, " 123456 "), 0), req(3), 0) in
+    let r = ses_d_mfa_response(pb_open((seq_nth(decoded_frames(a.send), 0)).msg_body)) in
+    let b = viewer_control(a.st, req(2), 0) in
+    let c = viewer_mfa(b.st, "654321" + chr(10)) in
+    let r2 = ses_d_mfa_response(pb_open((seq_nth(decoded_frames(c.send), 0)).msg_body)) in
+    r.challenge_id == "abc" and r.code == "123456" and a.ev == Nil and b.send == Nil and (seq_nth(b.ev, 0)).type_tag == "mfa" and (seq_nth(b.ev, 0)).n == 2 and r2.code == "654321" and (viewer_mfa(connected(cfg_t(false, "")), "1")).send == Nil
+
+# Frames split at any byte still give one HelloAck.
+fn test_viewer_fragmented() =
+    let f = hello_ack() in
+    let r = seq_fold(seq_range(0, count(f)), out(viewer_new(cfg_t(false, ""), 0), Nil, Nil), fn(acc, i) => let x = viewer_control(acc.st, slice(f, i, i + 1), 0) in out(x.st, Nil, seq_concat(acc.ev, x.ev))) in
+    r.st.phase == "active" and count(r.ev) == 1
+
+priv fn video_of(seq, keyframe, data) = agent_frame(ses_video_frame(), ses_e_video_frame({sequence: seq, captured_at_micros: 1000 * seq, host_processing_micros: 10, codec: ses_codec_h264(), keyframe: keyframe, display_index: 0, width: 32, height: 32, data: data}))
+
+priv fn clock() = fn() => 0
+
+# Video: P-frame before the IDR is dropped and asks for a keyframe; the IDR decodes, sends FrameAck and a picture.
+fn test_viewer_video_decode() =
+    let enc = idr_32() in
+    let s0 = connected(cfg_t(false, "")) in
+    let a = viewer_video(s0, video_of(1, false, "x"), 0) in
+    let d1 = viewer_decode(a.st, 0, clock()) in
+    let b = viewer_video(d1.st, video_of(2, true, enc), 10) in
+    let d2 = viewer_decode(b.st, 10, clock()) in
+    let ack = ses_d_frame_ack(pb_open((seq_nth(decoded_frames(d2.send), 0)).msg_body)) in
+    kinds(d1.send) == [ses_request_keyframe()] and d1.ev == Nil and kinds(d2.send) == [ses_frame_ack()] and ack.frame_sequence == 2 and ack.captured_at_micros == 2000 and (seq_nth(d2.ev, 0)).type_tag == "picture" and (seq_nth(d2.ev, 0)).frame.w == 32 and d2.st.frame_w == 32
+
+# The decode queue holds decode_queue_max() frames; the next one is dropped and the keyframe requests are limited to 1 per 250 ms
+# (03 §9 item 19).
+fn test_viewer_queue_full() =
+    let s0 = connected(cfg_t(false, "")) in
+    let f = seq_fold(seq_range(1, 19), out(s0, Nil, Nil), fn(acc, i) => let r = viewer_video(acc.st, video_of(i, true, "x"), 100) in out(r.st, seq_concat(acc.send, r.send), Nil)) in
+    let later = viewer_video(f.st, video_of(9, true, "x"), 400) in
+    viewer_pending(f.st) == decode_queue_max() and kinds(f.send) == [ses_request_keyframe()] and kinds(later.send) == [ses_request_keyframe()]
+
+# Pointer: letterboxed picture, coalesced moves, buttons flush the pending move (03 §4.17, §9 item 24).
+fn test_viewer_pointer() =
+    let s0 = {connected(cfg_t(false, "")) with frame_w: 1920, frame_h: 1080} in
+    let m1 = viewer_move(s0, 10, 10, 1000, 1000) in
+    let m2 = viewer_move(m1.st, 500, 500, 1000, 1000) in
+    let b = viewer_button(m2.st, 1, true, 500, 500, 1000, 1000) in
+    let ps = seq_map(decoded_frames(b.send), fn(f) => ses_d_pointer_event(pb_open(f.msg_body))) in
+    let t = viewer_tick(b.st, 0) in
+    m1.send == Nil and m2.send == Nil and count(ps) == 2 and (seq_nth(ps, 0)).buttons == 0 and (seq_nth(ps, 1)).buttons == 1 and (seq_nth(ps, 1)).x == 32768 and (seq_nth(ps, 1)).y == 32768 and cursor_to_remote(0, 0, 1000, 1000, 1920, 1080) == {x: 0, y: 0} and cursor_to_remote(999, 999, 1000, 1000, 1920, 1080) == {x: 65469, y: 65535} and cursor_to_remote(1000, 781, 1000, 1000, 1920, 1080) == {x: 65535, y: 65535} and viewport(1920, 1080, 1000, 1000) == {x: 0, y: 219, w: 1000, h: 562} and kinds(t.send) == [ses_ping()]
+
+# Keys: modifiers from the pressed keys plus lock bits; Ctrl+Alt+End goes as Delete with the SAS bit and its
+# release is Delete too (03 §9 item 10); Pause is generated (item 21); view-only sends nothing.
+fn test_viewer_keys_sas() =
+    let s0 = connected(cfg_t(false, "")) in
+    let c = viewer_key(s0, 17, 29, true, false, true, 0) in
+    let a = viewer_key(c.st, 18, 56, true, false, true, 100) in
+    let e = viewer_key(a.st, 35, 335, true, false, true, 200) in
+    let u = viewer_key(e.st, 35, 335, false, false, true, 300) in
+    let ke = ses_d_key_event(pb_open((seq_nth(decoded_frames(e.send), 0)).msg_body)) in
+    let ku = ses_d_key_event(pb_open((seq_nth(decoded_frames(u.send), 0)).msg_body)) in
+    let kc = ses_d_key_event(pb_open((seq_nth(decoded_frames(c.send), 0)).msg_body)) in
+    let p = viewer_key(s0, 19, 69, true, false, false, 0) in
+    let kp = ses_d_key_event(pb_open((seq_nth(decoded_frames(p.send), 0)).msg_body)) in
+    let v = viewer_key(connected(cfg_t(true, "")), 65, 30, true, false, false, 0) in
+    kc.hid_usage == 224 and kc.modifiers == 2 + 128 + 32 and ke.hid_usage == 76 and ke.modifiers == 2 + 4 + 64 + 128 + 32 and ku.hid_usage == 76 and not ku.pressed and kp.hid_usage == 72 and v.send == Nil
+
+# AltGr: the synthetic LCtrl right before AltRight is cancelled and its repeats dropped (03 §4.17 step 2).
+fn test_viewer_altgr() =
+    let s0 = connected(cfg_t(false, "")) in
+    let c = viewer_key(s0, 17, 29, true, false, false, 0) in
+    let g = viewer_key(c.st, 18, 312, true, false, false, 10) in
+    let rep = viewer_key(g.st, 17, 29, true, false, false, 20) in
+    let ks = seq_map(decoded_frames(g.send), fn(f) => ses_d_key_event(pb_open(f.msg_body))) in
+    count(ks) == 2 and (seq_nth(ks, 0)).hid_usage == 224 and not (seq_nth(ks, 0)).pressed and (seq_nth(ks, 1)).hid_usage == 230 and (seq_nth(ks, 1)).modifiers == 4 + 128 and rep.send == Nil
+
+# The monitor chord is consumed locally (also its release) and works in view-only (03 §4.17 step 3).
+fn test_viewer_chord() =
+    let disp = agent_frame(ses_display_list(), ses_e_display_list({displays: [{index: 0, name: "a", width: 1920, height: 1080, origin_x: 0, origin_y: 0, scale_percent: 100, primary: true}, {index: 1, name: "b", width: 1920, height: 1080, origin_x: 1920, origin_y: 0, scale_percent: 100, primary: false}], active_display_index: 0})) in
+    let s0 = (viewer_control(connected(cfg_t(true, "")), disp, 0)).st in
+    let a = viewer_key(s0, 17, 29, true, false, false, 0) in
+    let b = viewer_key(a.st, 18, 56, true, false, false, 100) in
+    let c = viewer_key(b.st, 16, 42, true, false, false, 200) in
+    let two = viewer_key(c.st, 50, 3, true, false, false, 300) in
+    let up = viewer_key(two.st, 50, 3, false, false, false, 400) in
+    kinds(two.send) == [ses_select_display()] and up.send == Nil and up.st.chord < 0 and title("connected to office-pc", s0.cl.mon, "") == "LumeDesk — connected to office-pc — display 1/2: a"
+
+# Focus loss releases every key, hook-forwarded ones too (03 §9 item 20), and the pressed buttons.
+fn test_viewer_focus_lost() =
+    let s0 = connected(cfg_t(false, "")) in
+    let a = viewer_key(s0, 65, 30, true, false, false, 0) in
+    let w = viewer_hook_key(a.st, 227, true, false, false) in
+    let b = viewer_button(w.st, 2, true, 0, 0, 100, 100) in
+    let f = viewer_focus_lost(b.st) in
+    let fs = decoded_frames(f.send) in
+    let ks = seq_map(seq_filter(fs, fn(x) => x.n == ses_key_event()), fn(x) => ses_d_key_event(pb_open(x.msg_body))) in
+    let ps = seq_map(seq_filter(fs, fn(x) => x.n == ses_pointer_event()), fn(x) => ses_d_pointer_event(pb_open(x.msg_body))) in
+    seq_map(ks, fn(k) => k.hid_usage) == [4, 227] and seq_all(ks, fn(k) => not k.pressed and k.modifiers == 0) == 1 and count(ps) == 1 and (seq_nth(ps, 0)).buttons == 0 and f.st.keys == Nil
+
+# Clipboard both ways and the end of the control stream.
+fn test_viewer_clipboard_and_close() =
+    let s0 = connected(cfg_t(false, "")) in
+    let l = viewer_clipboard_local(s0, "from the client") in
+    let closed = viewer_control_closed(l.st) in
+    kinds(l.send) == [ses_clipboard_event()] and (seq_nth(closed.ev, 0)).type_tag == "ended" and (seq_nth(closed.ev, 0)).n == 0 and (viewer_control_closed(viewer_new(cfg_t(false, ""), 0))).ev != Nil
+
+# A real 32x32 IDR from the Lume encoder (lossless, so the picture is known).
+priv fn idr_32() = (h264.encode_planes(h264.with_qp((h264.new(32, 32, 30)).st, 0), h264_reader.gradient(1024, 0), h264_reader.gradient(256, 3), h264_reader.gradient(256, 5))).data_bytes
+
+# Chat (16 §3): a typed line becomes one ChatMessage with the device name, nothing before the session is active;
+# a ChatMessage from the agent becomes a "chat" event "name: text" with control bytes replaced.
+fn test_viewer_chat() =
+    let s0 = connected(cfg_t(true, "")) in
+    let c = viewer_chat(s0, "need help?", 0) in
+    let pre = viewer_chat(viewer_new(cfg_t(false, ""), 0), "x", 0) in
+    let msg = (seq_nth(decoded_frames(c.send), 0)) in
+    let d = ses_d_chat(pb_open(msg.msg_body)) in
+    let r = viewer_control(c.st, agent_frame(ses_chat_message(), ses_e_chat({message_id: 1, sender_name: "Ana", sent_at_micros: 0, body: "ok\x1b"})), 0) in
+    kinds(c.send) == [ses_chat_message()] and d.body == "need help?" and d.sender_name == "lumedesk-client" and c.st.chat_n == 1 and pre.send == Nil and seq_any(r.ev, fn(e) => e.type_tag == "chat" and e.text == "Ana: ok?") == 1
+
+# Terminal (16 §3): /terminal sends TerminalResize, typed text goes as TerminalData (cut to 64 KiB), nothing before the
+# session is active; TerminalData from the agent becomes a "terminal" event with the bytes untouched and the id.
+fn test_viewer_terminal() =
+    let s0 = connected(cfg_t(true, "")) in
+    let o = viewer_terminal_open(s0, 1, 120, 30) in
+    let i = viewer_terminal_input(s0, 1, oct_repeat(97, 70000)) in
+    let pre = viewer_terminal_open(viewer_new(cfg_t(false, ""), 0), 1, 80, 24) in
+    let rz = ses_d_terminal_resize(pb_open((seq_nth(decoded_frames(o.send), 0)).msg_body)) in
+    let td = ses_d_terminal_data(pb_open((seq_nth(decoded_frames(i.send), 0)).msg_body)) in
+    let r = viewer_control(s0, agent_frame(ses_terminal_data(), ses_e_terminal_data({session_id: 1, data: "C:\\>\x1b[0m"})), 0) in
+    kinds(o.send) == [ses_terminal_resize()] and rz.cols == 120 and rz.rows == 30 and rz.session_id == 1 and count(td.data) == terminal_max_input() and pre.send == Nil and viewer_terminal_input(s0, 1, "").send == Nil and seq_any(r.ev, fn(e) => e.type_tag == "terminal" and e.text == "C:\\>\x1b[0m" and e.n == 1) == 1
+
+fn test_viewer_bar() =
+    let s = connected(cfg_t(false, "")) in
+    let w = connected(cfg_t(true, "")) in
+    kinds((viewer_select(s, 7)).send) == [ses_select_display()] and (viewer_select(s, s.cl.mon.active)).send == Nil and kinds((viewer_sas(s)).send) == [ses_key_event(), ses_key_event()] and (viewer_sas(w)).send == Nil and (viewer_sas(viewer_new(cfg_t(false, ""), 0))).send == Nil
+
+# ---- Request 25: paste as typing. The text (the local clipboard) goes as key events with no HID usage and the X11
+# Unicode keysym 0x01000000 + code point, which the agent types with SendInput's Unicode mode, so the remote keyboard
+# layout does not matter (logins, BIOS-like screens and consoles that refuse a paste). Line breaks go as Enter, tabs
+# as Tab; other control characters are skipped. At most viewer_type_max() characters per paste.
+fn viewer_type_max() = 4000
+
+fn viewer_unicode_base() = 16777216
+
+# UTF-8 to code points; a broken sequence becomes U+FFFD and decoding goes on at the next byte.
+fn viewer_code_points(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, need: 0, cp: 0}, fn(acc, i) => let b = ord(at(t, i)) in
+        if acc.need > 0 and b >= 128 and b < 192 then (let cp = acc.cp * 64 + (b - 128) in if acc.need == 1 then {xs: Cons(cp, acc.xs), need: 0, cp: 0} else {acc with need: acc.need - 1, cp: cp})
+        else (let xs0 = if acc.need > 0 then Cons(65533, acc.xs) else acc.xs in
+            if b < 128 then {xs: Cons(b, xs0), need: 0, cp: 0}
+            else if b >= 194 and b < 224 then {xs: xs0, need: 1, cp: b - 192}
+            else if b >= 224 and b < 240 then {xs: xs0, need: 2, cp: b - 224}
+            else if b >= 240 and b < 245 then {xs: xs0, need: 3, cp: b - 240}
+            else {xs: Cons(65533, xs0), need: 0, cp: 0})) in
+    seq_rev(if r.need > 0 then Cons(65533, r.xs) else r.xs)
+
+priv fn type_frames(cp) =
+    if cp == 10 then [key_frame(40, true, 0), key_frame(40, false, 0)]
+    else if cp == 9 then [key_frame(43, true, 0), key_frame(43, false, 0)]
+    else if cp < 32 or cp == 127 or (cp >= 55296 and cp <= 57343) or cp > 1114111 then Nil
+    else [frame(ses_key_event(), ses_e_key_event({hid_usage: 0, keysym: viewer_unicode_base() + cp, pressed: true, modifiers: 0})), frame(ses_key_event(), ses_e_key_event({hid_usage: 0, keysym: viewer_unicode_base() + cp, pressed: false, modifiers: 0}))]
+
+fn viewer_type_text(st, text) =
+    if not active(st) or st.cfg.view_only then
+        out(st, Nil, Nil)
+    else
+        let cps = seq_take(seq_filter(viewer_code_points(text), fn(c) => c != 13), viewer_type_max()) in
+        out(st, seq_rev(seq_fold(cps, Nil, fn(acc, c) => seq_fold(type_frames(c), acc, fn(a2, fr) => Cons(fr, a2)))), Nil)
+
+fn test_viewer_code_points() = viewer_code_points("aé€😀") == [97, 233, 8364, 128512] and viewer_code_points("a\xffb") == [97, 65533, 98] and viewer_code_points("\xc3") == [65533]

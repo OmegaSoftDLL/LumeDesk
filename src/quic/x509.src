@@ -1,0 +1,265 @@
+# x509.src — o certificado X.509 Ed25519 ligado à identidade
+#
+# certificado(id) -> DER: autoassinado com a chave Ed25519 da identidade,
+# SAN DNS "lumedesk" (fio.nome_servidor_tls), como o rcgen do Rust:
+#   Certificate ::= SEQUENCE { tbsCertificate, AlgorithmIdentifier(Ed25519), BIT STRING(assinatura) }
+#   tbs: versão v3, serial positivo de 16 bytes, emissor e sujeito CN=lumedesk,
+#        validade 1975-01-01 .. 4096-01-01, SPKI Ed25519, extensão subjectAltName.
+# chave_do_certificado(der) -> {ok, chave}: o parser mínimo e defensivo do Rust
+#   (ed25519_key_from_certificate): SEQUENCE / SEQUENCE / [0] opcional / pula 5
+#   TLVs / SPKI que começa exatamente com 30 05 06 03 2B 65 70 / BIT STRING de
+#   33 bytes com o primeiro 0. Comprimento DER: forma curta ou longa de 1 a 4
+#   bytes; 0x80 e mais de 4 bytes são recusados. Nunca aborta.
+# fingerprint(der) e ler_fingerprint(t): SHA-256 do DER em hex minúsculo com ":".
+# certificado_p256(privada) e chave_p256_do_certificado(der): o certificado ECDSA
+# P-256 do modo LAN, como o rcgen do agente Rust (01 §4.6).
+
+use seq
+use ../codec/octets
+use ../codec/wire
+use ../crypto/crypto
+use ../identity/identity
+
+fn alg_ed25519() = "\x30\x05\x06\x03\x2b\x65\x70"
+
+fn oid_cn() = "\x06\x03\x55\x04\x03"
+
+fn oid_san() = "\x06\x03\x55\x1d\x11"
+
+# ---- Contratos
+
+fn length_bytes(n)
+  requires n >= 0 and n <= 4294967295
+  ensures result >= 1 and result <= 5
+= if n < 128 then 1 else if n < 256 then 2 else if n < 65536 then 3 else if n < 16777216 then 4 else 5
+
+law spki_has_44(k: int) = if k == 32 then 2 + 7 + 2 + 1 + k == 44 else 1 == 1
+
+# ---- DER
+
+priv fn length(n) =
+    if n < 128 then
+        chr(n)
+    else if n < 256 then
+        "\x81" + chr(n)
+    else if n < 65536 then
+        "\x82" + oct_u16be(n)
+    else if n < 16777216 then
+        "\x83" + oct_be(n, 3)
+    else
+        "\x84" + oct_u32be(n)
+
+fn tlv(tag, c) = chr(tag) + length(count(c)) + c
+
+fn seq_der(c) = tlv(48, c)
+
+priv fn display_name() = seq_der(tlv(49, seq_der(oid_cn() + tlv(12, wire.name_server_tls()))))
+
+fn spki(pub) = seq_der(alg_ed25519() + tlv(3, "\x00" + pub))
+
+fn san() = tlv(163, seq_der(seq_der(oid_san() + tlv(4, seq_der(tlv(130, wire.name_server_tls()))))))
+
+fn validity() = seq_der(tlv(23, "750101000000Z") + tlv(24, "40960101000000Z"))
+
+# serial: 16 bytes com o bit alto zerado e o primeiro não nulo (INTEGER positivo mínimo).
+fn serial(r) = tlv(2, chr(bit_or(bit_and(oct_on(r, 0), 127), 1)) + oct_drop(r, 1))
+
+fn tbs(id, r) = seq_der(tlv(160, "\x02\x01\x02") + serial(r) + alg_ed25519() + display_name() + validity() + display_name() + spki(id.pub_sig) + san())
+
+fn certificate_with(id, r) =
+    let t = tbs(id, r) in
+    seq_der(t + alg_ed25519() + tlv(3, "\x00" + identity.sign(id, t)))
+
+# The serial number comes from the identity (SHA-256 of a domain and the Ed25519 public key, first 16 bytes), not from
+# chance: with Ed25519's deterministic signature the certificate, and so its fingerprint, stays the same across
+# restarts, and a client that trusted the agent once (known_agents, --fingerprint) keeps trusting it. A random serial
+# (as the Rust rcgen did) changed the fingerprint at every start, so the second connection looked like an attack.
+fn x509_serial_of(id) = oct_take(crypto.sha256_end(crypto.sha256_add(crypto.sha256_add(crypto.sha256_new(), wire.domain_x509_serial()), id.pub_sig)), 16)
+
+fn x509_certificate(id) = {ok: true, der: certificate_with(id, x509_serial_of(id))}
+
+# ---- Leitura (parser mínimo do Rust)
+
+priv fn fail() = {ok: false, tag: 0, ini: 0, end: 0}
+
+# Um TLV a partir de i, dentro de [i, lim). {ok, tag, ini (conteúdo), fim}
+fn read_tlv(b, i, lim) =
+    if i + 2 > lim then
+        fail()
+    else
+        let tag = oct_on(b, i) in
+        let l0 = oct_on(b, i + 1) in
+        if l0 < 128 then
+            (if i + 2 + l0 > lim then fail() else {ok: true, tag: tag, ini: i + 2, end: i + 2 + l0})
+        else
+            let nb = l0 - 128 in
+            if nb == 0 or nb > 4 or i + 2 + nb > lim then
+                fail()
+            else
+                let n = oct_read_be(b, i + 2, nb) in
+                if n > lim - (i + 2 + nb) then
+                    fail()
+                else
+                    {ok: true, tag: tag, ini: i + 2 + nb, end: i + 2 + nb + n}
+
+fn skip(b, i, lim, k) =
+    if k == 0 then
+        {ok: true, i: i}
+    else
+        let t = read_tlv(b, i, lim) in
+        if not t.ok then
+            {ok: false, i: i}
+        else
+            skip(b, t.end, lim, k - 1)
+
+priv fn no_key() = {ok: false, key: ""}
+
+fn key_of_certificate(der) =
+    let c = read_tlv(der, 0, count(der)) in
+    if not c.ok or c.tag != 48 then
+        no_key()
+    else
+        let t = read_tlv(der, c.ini, c.end) in
+        if not t.ok or t.tag != 48 then
+            no_key()
+        else
+            let i0 = if t.ini < t.end and oct_on(der, t.ini) == 160 then (let v = read_tlv(der, t.ini, t.end) in if v.ok then v.end else 0 - 1) else t.ini in
+            if i0 < 0 then
+                no_key()
+            else
+                let p = skip(der, i0, t.end, 5) in
+                if not p.ok then
+                    no_key()
+                else
+                    let s = read_tlv(der, p.i, t.end) in
+                    if not s.ok or s.tag != 48 then
+                        no_key()
+                    else
+                        let a = read_tlv(der, s.ini, s.end) in
+                        if not a.ok or a.tag != 48 or oct_slice_part(der, s.ini, s.ini + 7) != alg_ed25519() then
+                            no_key()
+                        else
+                            let o = read_tlv(der, a.ini, a.end) in
+                            if not o.ok or o.end != a.end then
+                                no_key()
+                            else
+                                let k = read_tlv(der, a.end, s.end) in
+                                if not k.ok or k.tag != 3 or k.end - k.ini != 33 or oct_on(der, k.ini) != 0 then
+                                    no_key()
+                                else
+                                    {ok: true, key: oct_slice_part(der, k.ini + 1, k.end)}
+
+# ---- Certificado ECDSA P-256 (modo LAN)
+
+fn alg_ecdsa_sha256() = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
+
+fn alg_ec_p256() = "\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+
+fn tbs_p256(pub, r) = seq_der(tlv(160, "\x02\x01\x02") + serial(r) + alg_ecdsa_sha256() + display_name() + validity() + display_name() + seq_der(alg_ec_p256() + tlv(3, "\x00" + pub)) + san())
+
+fn certificate_p256_with(private, r) =
+    let t = tbs_p256(crypto.p256_public(private), r) in
+    seq_der(t + alg_ecdsa_sha256() + tlv(3, "\x00" + crypto.p256_sign(private, t)))
+
+# Mesmo caminho do parser Ed25519, com a SPKI de chave EC P-256 (65 bytes, 04 || X || Y).
+fn key_p256_of_certificate(der) =
+    let c = read_tlv(der, 0, count(der)) in
+    if not c.ok or c.tag != 48 then
+        no_key()
+    else
+        let t = read_tlv(der, c.ini, c.end) in
+        if not t.ok or t.tag != 48 then
+            no_key()
+        else
+            let i0 = if t.ini < t.end and oct_on(der, t.ini) == 160 then (let v = read_tlv(der, t.ini, t.end) in if v.ok then v.end else 0 - 1) else t.ini in
+            if i0 < 0 then
+                no_key()
+            else
+                let p = skip(der, i0, t.end, 5) in
+                if not p.ok then
+                    no_key()
+                else
+                    let s = read_tlv(der, p.i, t.end) in
+                    if not s.ok or s.tag != 48 or oct_slice_part(der, s.ini, s.ini + 21) != alg_ec_p256() then
+                        no_key()
+                    else
+                        let k = read_tlv(der, s.ini + 21, s.end) in
+                        if not k.ok or k.tag != 3 or k.end - k.ini != 66 or oct_on(der, k.ini) != 0 or oct_on(der, k.ini + 1) != 4 then
+                            no_key()
+                        else
+                            {ok: true, key: oct_slice_part(der, k.ini + 1, k.end)}
+
+# ---- Fingerprint (modo LAN)
+
+fn fingerprint(der) =
+    let h = crypto.crypto_sha256(der) in
+    seq_loop(0, 32, "", fn(i, acc) => (if i == 0 then "" else acc + ":") + oct_hex_byte(oct_on(h, i)))
+
+fn only_hex_lowercase(t) = seq_fold(seq_bytes(t), "", fn(acc, c) => if c >= 48 and c <= 57 or c >= 97 and c <= 102 then acc + chr(c) else if c >= 65 and c <= 70 then acc + chr(c + 32) else acc)
+
+fn read_fingerprint(t) =
+    let h = only_hex_lowercase(t) in
+    if count(h) != 64 then
+        {ok: false, fp: ""}
+    else
+        {ok: true, fp: oct_hex(h)}
+
+# ---- Testes
+
+priv fn ide(b) = (identity.of_keys(oct_repeat(b, 32), oct_repeat(b + 1, 32))).id
+
+priv fn cert_test() = certificate_with(ide(1), oct_repeat(170, 16))
+
+fn tbs_of(der) =
+    let c = read_tlv(der, 0, count(der)) in
+    let t = read_tlv(der, c.ini, c.end) in
+    oct_slice_part(der, c.ini, t.end)
+
+fn signature_of(der) = oct_drop(der, count(der) - 64)
+
+fn test_x509_key_e_signature() =
+    let d = cert_test() in
+    let k = key_of_certificate(d) in
+    k.ok and k.key == (ide(1)).pub_sig and identity.identity_verify(identity.public(ide(1)), tbs_of(d), signature_of(d)) and oct_take(d, 1) == "\x30"
+
+fn test_x509_san_e_name() =
+    let d = cert_test() in
+    count(d) > 200 and count(d) < 300 and seq_any(seq_range(0, count(d) - 10), fn(i) => oct_slice_part(d, i, i + 10) == "\x82\x08lumedesk") == 1
+
+# The same identity always gives the same certificate (stable fingerprint across restarts); another identity gives
+# another serial and another certificate; the serial is a positive 16-byte INTEGER.
+fn test_x509_stable() =
+    let a = x509_certificate(ide(1)) in
+    let b = x509_certificate(ide(1)) in
+    let c = x509_certificate(ide(2)) in
+    let s = serial(x509_serial_of(ide(1))) in
+    a.ok and b.ok and a.der == b.der and fingerprint(a.der) == fingerprint(b.der) and c.der != a.der and x509_serial_of(ide(1)) != x509_serial_of(ide(2)) and count(x509_serial_of(ide(1))) == 16 and count(s) == 18 and ord(at(s, 2)) < 128 and ord(at(s, 2)) > 0 and (key_of_certificate(a.der)).key == (ide(1)).pub_sig
+
+# Todo truncamento é recusado (01 §4.5, como os testes do Rust).
+fn test_x509_truncations() =
+    let d = cert_test() in
+    seq_all(seq_range(0, count(d)), fn(n) => not (key_of_certificate(oct_take(d, n))).ok) == 1
+
+# Corromper qualquer byte nunca aborta (devolve chave ou recusa).
+priv fn swap(s, i) = oct_take(s, i) + chr(bit_xor(oct_on(s, i), 255)) + oct_drop(s, i + 1)
+
+fn test_x509_corruptions_non_abort() =
+    let d = cert_test() in
+    seq_all(seq_range(0, count(d)), fn(i) => let r = key_of_certificate(swap(d, i)) in r.ok or not r.ok) == 1
+
+fn spki_test(alg, bits) = seq_der(seq_der(tlv(160, "\x02\x01\x02") + serial(oct_repeat(1, 16)) + alg_ed25519() + display_name() + validity() + display_name() + seq_der(alg + bits)))
+
+fn test_x509_rejections() = not (key_of_certificate(spki_test("\x30\x07\x06\x03\x2b\x65\x70\x05\x00", tlv(3, "\x00" + oct_repeat(1, 32))))).ok and not (key_of_certificate(spki_test("\x30\x05\x06\x03\x2b\x65\x71", tlv(3, "\x00" + oct_repeat(1, 32))))).ok and not (key_of_certificate(spki_test(alg_ed25519(), tlv(3, "\x01" + oct_repeat(1, 32))))).ok and not (key_of_certificate(spki_test(alg_ed25519(), tlv(3, "\x00" + oct_repeat(1, 31))))).ok and (key_of_certificate(spki_test(alg_ed25519(), tlv(3, "\x00" + oct_repeat(1, 32))))).ok and not (read_tlv("\x30\x80", 0, 2)).ok and not (read_tlv("\x30\x85\x00\x00\x00\x00\x01", 0, 7)).ok
+
+fn test_x509_fingerprint() =
+    let f = fingerprint(cert_test()) in
+    count(f) == 95 and (read_fingerprint(f)).fp == crypto.crypto_sha256(cert_test()) and (read_fingerprint(text_uppercase(f))).ok and not (read_fingerprint(slice(f, 0, 93))).ok
+
+fn text_uppercase(s) = seq_fold(seq_bytes(s), "", fn(acc, c) => acc + chr(if c >= 97 and c <= 122 then c - 32 else c))
+
+fn p256_test() = oct_repeat(5, 32)
+
+fn test_x509_p256() =
+    let d = certificate_p256_with(p256_test(), oct_repeat(170, 16)) in
+    let k = key_p256_of_certificate(d) in
+    k.ok and k.key == crypto.p256_public(p256_test()) and not (key_of_certificate(d)).ok and not (key_p256_of_certificate(cert_test())).ok and crypto.p256_verify(k.key, tbs_of(d), oct_drop(d, count(tbs_of(d)) + 4 + count(alg_ecdsa_sha256()) + 3))

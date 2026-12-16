@@ -1,0 +1,227 @@
+# quadro.src — frames do relay DERP-like
+#
+# Cabeçalho de 5 bytes: tipo(1) ‖ comprimento do corpo u32 BE. O comprimento é
+# recusado antes de alocar quando passa de 65792 (65536 + 256) ou do limite do
+# contexto: o cliente lê ServerKey com 64 e ServerInfo com 16; o relay lê
+# ClientInfo com 181 (regras de segurança do CONTRIBUTING.md).
+#
+#   0x01 ServerKey     MAGIC "DERP🔑"(8) ‖ chave X25519(32) ‖ desafio(16); ≥ 56, excesso ignorado
+#   0x02 ClientInfo    chave X25519(32) ‖ selo(149); exatamente 181
+#   0x03 ServerInfo    versão(1); ≥ 1, lê o primeiro byte
+#   0x04 SendPacket    chave destino(32) ‖ pacote(0..65536)
+#   0x05 RecvPacket    chave origem(32) ‖ pacote(0..65536)
+#   0x06 KeepAlive     corpo qualquer
+#   0x07 NotePreferred 1 byte exato
+#   0x08 PeerGone      chave(32) ‖ motivo(1): 0 Disconnected, outro NotHere; ≥ 33
+#   0x12 Ping, 0x13 Pong  8 bytes exatos
+# Tipo desconhecido é erro, e quem lê encerra a conexão.
+#
+# Frame: registro {tipo, chave, desafio, selado, versao, pacote, preferido,
+# motivo, dados}; use server_key(), client_info()... para montar.
+# Erros: "quadro_truncado", "tipo_desconhecido", "pacote_grande_demais",
+# "magic_invalido", "quadro_malformado".
+
+use ../codec/octets
+
+priv fn magic() = "\x44\x45\x52\x50\xf0\x9f\x94\x91"
+
+fn version_protocol() = 3
+
+fn max_packet() = 65536
+
+fn max_body() = 65792
+
+priv fn size_header() = 5
+
+fn size_client_info() = 181
+
+fn limit_server_key() = 64
+
+fn limit_server_info() = 16
+
+fn t_server_key() = 1
+
+fn t_client_info() = 2
+
+fn t_server_info() = 3
+
+fn t_send_packet() = 4
+
+fn t_recv_packet() = 5
+
+fn t_keep_alive() = 6
+
+fn t_note_preferred() = 7
+
+fn t_peer_gone() = 8
+
+fn t_ping() = 18
+
+fn t_pong() = 19
+
+fn reason_disconnected() = 0
+
+fn reason_non_is_here_here() = 1
+
+# ---- Contratos
+
+fn limit_effective(context)
+  requires context >= 0
+  ensures result <= 65792 and result >= 0
+= if context < 65792 then context else 65792
+
+law body_fits(n: int) = if n >= 0 and n <= 65536 then 32 + n <= 65792 else 1 == 1
+
+law client_info_181(n: int) = if n == 120 then 32 + 12 + n + 1 + 16 == 181 else 1 == 1
+
+# ---- Frames
+
+priv fn q(type_tag) = {type_tag: type_tag, key: "", challenge: "", sealed: "", version: 0, packet: "", preferred: false, cause: 0, data_bytes: ""}
+
+fn server_key(key, challenge) = let f = q(t_server_key()) in {f with key: key, challenge: challenge}
+
+fn client_info(key, sealed) = let f = q(t_client_info()) in {f with key: key, sealed: sealed}
+
+fn server_info(v) = let f = q(t_server_info()) in {f with version: v}
+
+fn send_packet(key, packet) = let f = q(t_send_packet()) in {f with key: key, packet: packet}
+
+fn recv_packet(key, packet) = let f = q(t_recv_packet()) in {f with key: key, packet: packet}
+
+fn keep_alive() = q(t_keep_alive())
+
+fn note_preferred(b) = let f = q(t_note_preferred()) in {f with preferred: b}
+
+fn peer_gone(key, cause) = let f = q(t_peer_gone()) in {f with key: key, cause: cause}
+
+fn ping(d) = let f = q(t_ping()) in {f with data_bytes: d}
+
+fn pong(d) = let f = q(t_pong()) in {f with data_bytes: d}
+
+# ---- Codificação
+
+priv fn body_of(f) =
+    let t = f.type_tag in
+    if t == t_server_key() then
+        magic() + f.key + f.challenge
+    else if t == t_client_info() then
+        f.key + f.sealed
+    else if t == t_server_info() then
+        chr(f.version)
+    else if t == t_send_packet() or t == t_recv_packet() then
+        f.key + f.packet
+    else if t == t_keep_alive() then
+        ""
+    else if t == t_note_preferred() then
+        (if f.preferred then "\x01" else "\x00")
+    else if t == t_peer_gone() then
+        f.key + chr(f.cause)
+    else
+        f.data_bytes
+
+# {ok, err, bytes}
+fn encode(f) =
+    if (f.type_tag == t_send_packet() or f.type_tag == t_recv_packet()) and count(f.packet) > max_packet() then
+        {ok: false, err: "pacote_grande_demais", bytes: ""}
+    else
+        let c = body_of(f) in
+        {ok: true, err: "", bytes: chr(f.type_tag) + oct_u32be(count(c)) + c}
+
+# ---- Decodificação
+
+priv fn fail(e) = {ok: false, err: e, q: q(0)}
+
+priv fn correct(f) = {ok: true, err: "", q: f}
+
+fn keyed(type_tag, msg_body) =
+    if count(msg_body) < 32 then
+        fail("quadro_malformado")
+    else if count(msg_body) - 32 > max_packet() then
+        fail("pacote_grande_demais")
+    else
+        let f = q(type_tag) in
+        correct({f with key: oct_take(msg_body, 32), packet: oct_drop(msg_body, 32)})
+
+priv fn eight(type_tag, msg_body) =
+    if count(msg_body) != 8 then
+        fail("quadro_malformado")
+    else
+        let f = q(type_tag) in
+        correct({f with data_bytes: msg_body})
+
+fn decode_body(t, c) =
+    let n = count(c) in
+    if t == t_server_key() then
+        (if n < 56 then fail("quadro_malformado") else if oct_take(c, 8) != magic() then fail("magic_invalido") else correct(server_key(oct_slice_part(c, 8, 40), oct_slice_part(c, 40, 56))))
+    else if t == t_client_info() then
+        (if n != size_client_info() then fail("quadro_malformado") else correct(client_info(oct_take(c, 32), oct_drop(c, 32))))
+    else if t == t_server_info() then
+        (if n < 1 then fail("quadro_malformado") else correct(server_info(oct_on(c, 0))))
+    else if t == t_send_packet() or t == t_recv_packet() then
+        keyed(t, c)
+    else if t == t_keep_alive() then
+        correct(keep_alive())
+    else if t == t_note_preferred() then
+        (if n != 1 then fail("quadro_malformado") else correct(note_preferred(oct_on(c, 0) != 0)))
+    else if t == t_peer_gone() then
+        (if n < 33 then fail("quadro_malformado") else correct(peer_gone(oct_take(c, 32), if oct_on(c, 32) == 0 then 0 else 1)))
+    else if t == t_ping() or t == t_pong() then
+        eight(t, c)
+    else
+        fail("tipo_desconhecido")
+
+# Um frame completo (cabeçalho + corpo exato).
+priv fn decode_msg(b) =
+    if count(b) < size_header() then
+        fail("quadro_truncado")
+    else
+        let n = oct_read_be(b, 1, 4) in
+        if n > max_body() then
+            fail("pacote_grande_demais")
+        else if count(b) - size_header() != n then
+            fail("quadro_truncado")
+        else
+            decode_body(oct_on(b, 0), oct_drop(b, size_header()))
+
+# Leitura de fluxo com limite do contexto.
+# {st: 0 faltam bytes | 1 frame | 2 erro, q, resto, err}
+fn extract(buf, max_allowed) =
+    if count(buf) < size_header() then
+        {st: 0, q: q(0), resto: buf, err: ""}
+    else
+        let n = oct_read_be(buf, 1, 4) in
+        if n > limit_effective(max_allowed) then
+            {st: 2, q: q(0), resto: "", err: "pacote_grande_demais"}
+        else if count(buf) < size_header() + n then
+            {st: 0, q: q(0), resto: buf, err: ""}
+        else
+            let d = decode_body(oct_on(buf, 0), oct_slice_part(buf, size_header(), size_header() + n)) in
+            if d.ok then
+                {st: 1, q: d.q, resto: oct_drop(buf, size_header() + n), err: ""}
+            else
+                {st: 2, q: q(0), resto: "", err: d.err}
+
+# ---- Testes (05 §8: relay/src/lib.rs)
+
+fn k(b) = oct_repeat(b, 32)
+
+priv fn forth(f) = decode_msg((encode(f)).bytes)
+
+fn test_qua_forth_back_of_all() = (forth(server_key(k(1), oct_repeat(2, 16)))).q == server_key(k(1), oct_repeat(2, 16)) and (forth(client_info(k(3), oct_repeat(4, 149)))).q == client_info(k(3), oct_repeat(4, 149)) and (forth(server_info(3))).q == server_info(3) and (forth(send_packet(k(5), "abc"))).q == send_packet(k(5), "abc") and (forth(recv_packet(k(6), ""))).q == recv_packet(k(6), "") and (forth(keep_alive())).q == keep_alive() and (forth(note_preferred(true))).q == note_preferred(true) and (forth(peer_gone(k(7), 0))).q == peer_gone(k(7), 0) and (forth(peer_gone(k(7), 1))).q == peer_gone(k(7), 1) and (forth(ping("12345678"))).q == ping("12345678") and (forth(pong("87654321"))).q == pong("87654321")
+
+fn test_qua_bytes_fixed() = (encode(server_info(3))).bytes == "\x03\x00\x00\x00\x01\x03" and count((encode(server_key(k(1), oct_repeat(2, 16)))).bytes) == 61 and count((encode(client_info(k(3), oct_repeat(4, 149)))).bytes) == 186 and (encode(ping("12345678"))).bytes == "\x12\x00\x00\x00\x0812345678"
+
+# Cabeçalho com u32::MAX é recusado antes de alocar; 65792 é aceito.
+fn test_qua_limit_before_of_allocate() = (extract("\x04\xff\xff\xff\xff", 65792)).err == "pacote_grande_demais" and (extract("\x04" + oct_u32be(65792), 65792)).st == 0 and (extract("\x04" + oct_u32be(65793), 65792)).st == 2 and (extract("\x02" + oct_u32be(182), size_client_info())).st == 2 and (extract("\x02" + oct_u32be(181), size_client_info())).st == 0 and (decode_msg("\x04\xff\xff\xff\xff")).err == "pacote_grande_demais"
+
+fn test_qua_packet_large() = (encode(send_packet(k(1), oct_repeat(0, 65537)))).err == "pacote_grande_demais" and (encode(send_packet(k(1), oct_repeat(0, 65536)))).ok and (decode_body(t_send_packet(), k(1) + oct_repeat(0, 65537))).err == "pacote_grande_demais"
+
+fn test_qua_rejections() = (decode_body(t_server_key(), oct_repeat(0, 56))).err == "magic_invalido" and (decode_body(t_server_key(), magic() + k(1) + oct_repeat(2, 15))).err == "quadro_malformado" and (decode_body(t_server_key(), magic() + k(1) + oct_repeat(2, 20))).ok and (decode_body(t_client_info(), oct_repeat(0, 180))).err == "quadro_malformado" and (decode_body(t_server_info(), "")).err == "quadro_malformado" and (decode_body(t_note_preferred(), "\x01\x01")).err == "quadro_malformado" and (decode_body(t_peer_gone(), k(1))).err == "quadro_malformado" and (decode_body(t_peer_gone(), k(1) + "\x09")).q.cause == 1 and (decode_body(t_ping(), "1234567")).err == "quadro_malformado" and (decode_body(9, "")).err == "tipo_desconhecido" and (decode_body(t_keep_alive(), "qualquer")).ok and (decode_msg("\x06\x00\x00")).err == "quadro_truncado" and (decode_msg("\x06\x00\x00\x00\x02x")).err == "quadro_truncado"
+
+fn test_qua_fluxo() =
+    let a = (encode(ping("aaaaaaaa"))).bytes in
+    let b = (encode(send_packet(k(2), "xyz"))).bytes in
+    let r1 = extract(oct_take(a, 3), 65792) in
+    let r2 = extract(a + b, 65792) in
+    let r3 = extract(r2.resto, 65792) in
+    r1.st == 0 and r2.st == 1 and r2.q == ping("aaaaaaaa") and r3.st == 1 and r3.q.packet == "xyz" and r3.resto == "" and (extract("\x09\x00\x00\x00\x00", 65792)).err == "tipo_desconhecido"

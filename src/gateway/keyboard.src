@@ -1,0 +1,135 @@
+# teclado.src — tradução de teclado e ponteiro do navegador
+#
+#   fisica(code) -> {ok, hid, xt}            KeyboardEvent.code -> HID (página 0x07) e scancode XT (0x100 = estendido)
+#   keysym(code, key)                        nomeado, senão do caractere; 0 se não há
+#   tecla(code, key, pressed, modifiers) -> {ok, hid, keysym, pressed, modifiers}   (ok false: code desconhecido)
+#   ponteiro(x, y, buttons, wx, wy) -> {display_index 0, x, y, buttons & 0x1F, wheel limitado a ±6000}
+
+use seq
+
+fn mods_known() = 191
+
+fn max_runs() = 6000
+
+# code, HID, XT (hex na spec, aqui em decimal)
+priv fn table_data() = [["KeyA", 4, 30], ["KeyB", 5, 48], ["KeyC", 6, 46], ["KeyD", 7, 32], ["KeyE", 8, 18], ["KeyF", 9, 33], ["KeyG", 10, 34], ["KeyH", 11, 35], ["KeyI", 12, 23], ["KeyJ", 13, 36], ["KeyK", 14, 37], ["KeyL", 15, 38], ["KeyM", 16, 50], ["KeyN", 17, 49], ["KeyO", 18, 24], ["KeyP", 19, 25], ["KeyQ", 20, 16], ["KeyR", 21, 19], ["KeyS", 22, 31], ["KeyT", 23, 20], ["KeyU", 24, 22], ["KeyV", 25, 47], ["KeyW", 26, 17], ["KeyX", 27, 45], ["KeyY", 28, 21], ["KeyZ", 29, 44], ["Digit1", 30, 2], ["Digit2", 31, 3], ["Digit3", 32, 4], ["Digit4", 33, 5], ["Digit5", 34, 6], ["Digit6", 35, 7], ["Digit7", 36, 8], ["Digit8", 37, 9], ["Digit9", 38, 10], ["Digit0", 39, 11], ["Enter", 40, 28], ["Escape", 41, 1], ["Backspace", 42, 14], ["Tab", 43, 15], ["Space", 44, 57], ["Minus", 45, 12], ["Equal", 46, 13], ["BracketLeft", 47, 26], ["BracketRight", 48, 27], ["Backslash", 49, 43], ["Semicolon", 51, 39], ["Quote", 52, 40], ["Backquote", 53, 41], ["Comma", 54, 51], ["Period", 55, 52], ["Slash", 56, 53], ["CapsLock", 57, 58], ["F1", 58, 59], ["F2", 59, 60], ["F3", 60, 61], ["F4", 61, 62], ["F5", 62, 63], ["F6", 63, 64], ["F7", 64, 65], ["F8", 65, 66], ["F9", 66, 67], ["F10", 67, 68], ["F11", 68, 87], ["F12", 69, 88], ["PrintScreen", 70, 311], ["ScrollLock", 71, 70], ["Insert", 73, 338], ["Home", 74, 327], ["PageUp", 75, 329], ["Delete", 76, 339], ["End", 77, 335], ["PageDown", 78, 337], ["ArrowRight", 79, 333], ["ArrowLeft", 80, 331], ["ArrowDown", 81, 336], ["ArrowUp", 82, 328], ["NumLock", 83, 69], ["NumpadDivide", 84, 309], ["NumpadMultiply", 85, 55], ["NumpadSubtract", 86, 74], ["NumpadAdd", 87, 78], ["NumpadEnter", 88, 284], ["Numpad1", 89, 79], ["Numpad2", 90, 80], ["Numpad3", 91, 81], ["Numpad4", 92, 75], ["Numpad5", 93, 76], ["Numpad6", 94, 77], ["Numpad7", 95, 71], ["Numpad8", 96, 72], ["Numpad9", 97, 73], ["Numpad0", 98, 82], ["NumpadDecimal", 99, 83], ["IntlBackslash", 100, 86], ["ContextMenu", 101, 349], ["NumpadComma", 133, 126], ["IntlRo", 135, 115], ["KanaMode", 136, 112], ["IntlYen", 137, 125], ["ControlLeft", 224, 29], ["ShiftLeft", 225, 42], ["AltLeft", 226, 56], ["MetaLeft", 227, 347], ["ControlRight", 228, 285], ["ShiftRight", 229, 54], ["AltRight", 230, 312], ["MetaRight", 231, 348]]
+
+fn physical(code) = seq_fold(table_data(), {ok: false, hid: 0, xt: 0}, fn(acc, l) => if not acc.ok and seq_nth(l, 0) == code then {ok: true, hid: seq_nth(l, 1), xt: seq_nth(l, 2)} else acc)
+
+# Pause (HID 0x48): Windows reports it with the E1 prefix, so it has no XT code in the table; the native
+# client maps it by its virtual key (VK_PAUSE = 0x13). The Rust client never generated it (03 §9 item 21).
+fn pause_hid() = 72
+
+fn vk_pause() = 19
+
+# Native client: the key from the Windows scan code (+ 256 when the key is extended) or VK_PAUSE.
+fn by_xt(vk, xt) =
+    if vk == vk_pause() then
+        {ok: true, hid: pause_hid()}
+    else
+        seq_fold(table_data(), {ok: false, hid: 0}, fn(acc, l) => if not acc.ok and seq_nth(l, 2) == xt then {ok: true, hid: seq_nth(l, 1)} else acc)
+
+fn test_tcl_by_xt() = (by_xt(65, 30)).hid == 4 and (by_xt(0, 285)).hid == 228 and (by_xt(0, 29)).hid == 224 and (by_xt(19, 69)).hid == 72 and (by_xt(144, 69)).hid == 83 and not (by_xt(0, 999)).ok
+
+priv fn ends(s, x) = count(s) >= count(x) and slice(s, count(s) - count(x), count(s)) == x
+
+priv fn starts(s, x) = count(s) >= count(x) and slice(s, 0, count(x)) == x
+
+# Tabela simples de nome -> keysym (fora do numpad).
+fn named_simple() = [["Escape", 65307], ["Backspace", 65288], ["Tab", 65289], ["Pause", 65299], ["ScrollLock", 65300], ["CapsLock", 65509], ["NumLock", 65407], ["PrintScreen", 65377], ["ContextMenu", 65383], ["KanaMode", 65326]]
+
+# Navegação: [nome, numpad, normal]; Clear fora do numpad cai no caractere (0).
+fn navigation() = [["Enter", 65421, 65293], ["Home", 65429, 65360], ["ArrowLeft", 65430, 65361], ["ArrowUp", 65431, 65362], ["ArrowRight", 65432, 65363], ["ArrowDown", 65433, 65364], ["PageUp", 65434, 65365], ["PageDown", 65435, 65366], ["End", 65436, 65367], ["Clear", 65437, 0 - 1], ["Insert", 65438, 65379], ["Delete", 65439, 65535]]
+
+fn symbols_numpad() = ["*", "+", ",", "-", ".", "/"]
+
+priv fn find(xs, k) = seq_fold(xs, {ok: false, l: Nil}, fn(acc, l) => if not acc.ok and seq_nth(l, 0) == k then {ok: true, l: l} else acc)
+
+priv fn index(xs, x) = seq_fold(seq_range(0, count(xs)), 0 - 1, fn(acc, i) => if acc < 0 and seq_nth(xs, i) == x then i else acc)
+
+fn dig1(k) = count(k) == 1 and ord(at(k, 0)) >= 48 and ord(at(k, 0)) <= 57
+
+# -1 = sem keysym nomeado (vai para o caractere).
+fn named(code, key_name) =
+    let right = ends(code, "Right") in
+    let numpad = starts(code, "Numpad") in
+    let s = find(named_simple(), key_name) in
+    let nv = find(navigation(), key_name) in
+    let fk = if starts(key_name, "F") and count(key_name) >= 2 and count(key_name) <= 3 and seq_all(seq_range(1, count(key_name)), fn(i) => ord(at(key_name, i)) >= 48 and ord(at(key_name, i)) <= 57) == 1 then toint(slice(key_name, 1, count(key_name))) else 0 in
+    if nv.ok then
+        (if numpad then seq_nth(nv.l, 1) else seq_nth(nv.l, 2))
+    else if s.ok then
+        seq_nth(s.l, 1)
+    else if fk >= 1 and fk <= 12 then
+        65470 + fk - 1
+    else if key_name == "Shift" then
+        (if right then 65506 else 65505)
+    else if key_name == "Control" then
+        (if right then 65508 else 65507)
+    else if key_name == "Alt" then
+        (if right then 65514 else 65513)
+    else if key_name == "AltGraph" then
+        65027
+    else if key_name == "Meta" then
+        (if right then 65516 else 65515)
+    else if numpad and dig1(key_name) then
+        65456 + ord(at(key_name, 0)) - 48
+    else if numpad and index(symbols_numpad(), key_name) >= 0 then
+        65450 + index(symbols_numpad(), key_name)
+    else
+        0 - 1
+
+# Um único codepoint UTF-8: 0x20..0xFF direto; resto 0x01000000 | cp; zero ou vários -> 0.
+fn one_codepoint(k) =
+    let n = count(k) in
+    let b0 = if n > 0 then ord(at(k, 0)) else 0 in
+    let nbytes = if b0 < 128 then 1 else if b0 >= 194 and b0 <= 223 then 2 else if b0 >= 224 and b0 <= 239 then 3 else if b0 >= 240 and b0 <= 244 then 4 else 0 in
+    if n == 0 or nbytes == 0 or n != nbytes then
+        0 - 1
+    else if nbytes == 1 then
+        b0
+    else if nbytes == 2 then
+        (b0 - 192) * 64 + (ord(at(k, 1)) - 128)
+    else if nbytes == 3 then
+        (b0 - 224) * 4096 + (ord(at(k, 1)) - 128) * 64 + (ord(at(k, 2)) - 128)
+    else
+        (b0 - 240) * 262144 + (ord(at(k, 1)) - 128) * 4096 + (ord(at(k, 2)) - 128) * 64 + (ord(at(k, 3)) - 128)
+
+fn character(key_name) =
+    let cp = one_codepoint(key_name) in
+    if cp < 0 then
+        0
+    else if cp >= 32 and cp <= 255 then
+        cp
+    else
+        bit_or(16777216, cp)
+
+fn keysym(code, key_name) = let n = named(code, key_name) in if n >= 0 then n else character(key_name)
+
+fn keypress(code, key_name, pressed, mods) =
+    let f = physical(code) in
+    {ok: f.ok, hid: f.hid, keysym: if f.ok then keysym(code, key_name) else 0, pressed: pressed, modifiers: bit_and(mods, mods_known())}
+
+fn limit(v, m)
+  requires m >= 0
+  ensures result >= 0 - m and result <= m
+= if v > m then m else if v < 0 - m then 0 - m else v
+
+law runs_limited(v: int) = limit(v, 6000) <= 6000
+
+fn pointer(x, y, b, wx, wy) = {display_index: 0, x: if x > 65535 then 65535 else x, y: if y > 65535 then 65535 else y, buttons: bit_and(b, 31), wheel_x: limit(wx, max_runs()), wheel_y: limit(wy, max_runs())}
+
+# ---- Testes
+
+fn trio(code, key_name) = let f = physical(code) in [f.hid, f.xt, keysym(code, key_name)]
+
+# 11: ABNT2 (IntlRo + "/", Semicolon + "ç"), tecla morta, AltGraph, modificadores da direita, numpad e F-keys.
+fn test_tcl_abnt2_e_special() = trio("IntlRo", "/") == [135, 115, 47] and trio("Semicolon", "ç") == [51, 39, 231] and keysym("Quote", "Dead") == 0 and keysym("AltRight", "AltGraph") == 65027 and keysym("ShiftRight", "Shift") == 65506 and keysym("ShiftLeft", "Shift") == 65505 and keysym("ControlRight", "Control") == 65508 and keysym("MetaRight", "Meta") == 65516 and keysym("AltLeft", "Alt") == 65513
+
+fn test_tcl_navigation_numpad_f() = keysym("NumpadEnter", "Enter") == 65421 and keysym("Enter", "Enter") == 65293 and keysym("Numpad7", "Home") == 65429 and keysym("Home", "Home") == 65360 and keysym("Numpad5", "Clear") == 65437 and keysym("Numpad4", "4") == 65460 and keysym("NumpadAdd", "+") == 65451 and keysym("NumpadDivide", "/") == 65455 and keysym("F1", "F1") == 65470 and keysym("F12", "F12") == 65481 and keysym("Delete", "Delete") == 65535 and keysym("Escape", "Escape") == 65307 and keysym("CapsLock", "CapsLock") == 65509 and keysym("Minus", "-") == 45 and keysym("KeyA", "a") == 97 and keysym("KeyA", "€") == bit_or(16777216, 8364)
+
+fn test_tcl_event_e_bits() =
+    let k = keypress("KeyA", "a", true, 1 + 256 + 64) in
+    k.ok and k.hid == 4 and k.keysym == 97 and k.modifiers == 1 and not (keypress("Pause", "Pause", true, 0)).ok and not (keypress("F13", "F13", true, 0)).ok and not (keypress("Unidentified", "", true, 0)).ok and (physical("PrintScreen")).xt == 311 and count(table_data()) == 108
+
+fn test_tcl_pointer() = pointer(32768, 100, 1 + 32 + 64, 0, 0 - 120) == {display_index: 0, x: 32768, y: 100, buttons: 1, wheel_x: 0, wheel_y: 0 - 120} and (pointer(70000, 0, 0, 99999, 0 - 99999)).wheel_x == 6000 and (pointer(0, 0, 0, 0, 0 - 99999)).wheel_y == 0 - 6000 and (pointer(70000, 0, 0, 0, 0)).x == 65535

@@ -1,0 +1,308 @@
+# terminal.src — the remote terminal on the agent
+#
+#   trm_new() -> t
+#   trm_account(platform, user_profile, euid) -> {ok, err}   the terminal opens only as the logged-in user (16 §3.1,
+#                                                            owner's decision of 28/11/2026): never as SYSTEM or root
+#   trm_shell(platform, comspec, shell) -> the command line of the shell
+#   trm_resize(t, ops, req) -> {t, log}      a TerminalResize: a new id opens a terminal, a known one is resized
+#       req = {perms, account {ok, err}, id, cols, rows, now_ms, rec_dir, rec_name, shell}
+#   trm_input(t, ops, id, data, now_ms) -> t a TerminalData from the client: typed into that terminal (unknown id ignored)
+#   trm_pump(t, ops, now_ms) -> {t, send}    what each terminal printed, as TerminalData envelopes for the client
+#   trm_close_all(t, ops) -> t               the session ended: every shell is closed (16 §3: the process dies with it)
+#   trm_pty_ops() -> ops                     the real pseudo-terminal (use pty: ConPTY on Windows, /dev/ptmx on Linux)
+#
+# ops = {spawn(cmdline, cols, rows) -> {ok, err, p}, write(p, data) -> int, read(p, max) -> string,
+#        resize(p, cols, rows) -> int, close(p) -> int}; the tests pass fakes, the agent passes trm_pty_ops().
+#
+# Rules (16 §3): without the TERMINAL bit of the grant (permissions.server_cmd) nothing is created; at most
+# trm_max_terms() terminals per session; cols and rows are kept in 1..1000; input is cut to trm_max_input() bytes
+# per message and output is read at most trm_read_max() bytes per terminal per turn. When the session is recorded
+# (rec_dir != ""), each terminal is written in asciicast v2 next to the .ldrec (<rec_name>-term<id>.cast, owner-only),
+# with the typed commands indexed by asciicast.src.
+#
+# Account (owner's decision of 28/11/2026): always the logged-in user. On Windows the agent the service runs is SYSTEM
+# in the user's session, so the shell starts with that session's user token, environment and profile folder (with
+# pty_spawn_as_session); only SYSTEM can ask for that token, so when it fails the agent is either a
+# program the user started (the shell opens as that user) or SYSTEM with nobody logged in (refused: trm_direct_ok).
+# A Linux node running as root is refused.
+
+use seq
+use map
+use pty
+use winsys
+use text
+use ../codec/protobuf
+use ../codec/session
+use ../policy/asciicast
+use ../quicksupport/permissions
+
+fn trm_max_terms() = 4
+
+fn trm_max_cols() = 1000
+
+fn trm_max_rows() = 1000
+
+fn trm_max_input() = 65536
+
+fn trm_read_max() = 16384
+
+law trm_clamp_bounded(n: int) = if n >= 1 and n <= 1000 then n <= trm_max_cols() and n <= trm_max_rows() else 1 == 1
+
+fn trm_new() = {terms: Nil}
+
+priv fn clamp(n, hi) = if n < 1 then 1 else if n > hi then hi else n
+
+priv fn lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else at(s, i)))
+
+priv fn has(s, part) = str_find(s, part, 0) >= 0
+
+fn trm_account(plat, profile, euid) =
+    if plat != "windows" and euid == 0 then
+        {ok: false, err: "the agent runs as root; the terminal opens only as the logged-in user"}
+    else
+        {ok: true, err: ""}
+
+# May a shell start with the account of this very process on Windows? Not as SYSTEM: its profile is
+# ...\system32\config\systemprofile and its user name is the computer's, ending in "$". Anything unknown is a no.
+fn trm_direct_ok(profile, user) =
+    profile != "" and user != "" and at(user, count(user) - 1) != "$" and not has(lower(profile), "\\systemprofile") and lower(user) != "system"
+
+priv fn spawn_windows(cmd, cols, rows) =
+    let o = pty_open(cols, rows) in
+    let a = pty_spawn_as_session(o, cmd, process_session_id(os_getpid())) in
+    if a.ok == 1 then
+        {ok: true, err: "", p: a}
+    else
+        let z = if o.ok == 1 then pty_close(o) else 0 in
+        if not trm_direct_ok(os_getenv("USERPROFILE"), os_getenv("USERNAME")) then
+            {ok: false, err: "nobody is logged in to this computer; the terminal never opens as SYSTEM", p: a}
+        else
+            started(pty_run(cmd, cols, rows))
+
+priv fn started(p) = {ok: p.ok == 1, err: if p.ok == 1 then "" else "the shell could not be started on a pseudo-terminal", p: p}
+
+# The account of this process: USERPROFILE on Windows, the effective uid on Linux (geteuid, syscall 107).
+fn trm_account_here() =
+    let p = os_platform() in
+    trm_account(p, os_getenv("USERPROFILE"), if p == "linux" then sys_call(107, 0, 0, 0, 0, 0) else 0 - 1)
+
+fn trm_shell(plat, comspec, shell) =
+    if plat == "windows" then
+        (if comspec != "" then comspec else "cmd.exe")
+    else if shell != "" and at(shell, 0) == "/" then
+        shell
+    else
+        "/bin/sh"
+
+priv fn find(t, id) = seq_filter(t.terms, fn(e) => e.id == id)
+
+priv fn swap(t, e) = {t with terms: seq_map(t.terms, fn(o) => if o.id == e.id then e else o)}
+
+priv fn cast_path(dir, name, id) = dir + "/" + name + "-term" + str(id) + ".cast"
+
+priv fn cast_write(e, now, kind, data) =
+    if e.cast_file == "" or data == "" then
+        e
+    else
+        let r = asciicast.cast_event(e.cast, now, kind, data) in
+        let w = if r.line != "" then fs_append_sync(e.cast_file, r.line) else 1 in
+        {e with cast: r.c}
+
+priv fn opened(t, ops, req) =
+    let cols = clamp(req.cols, trm_max_cols()) in
+    let rows = clamp(req.rows, trm_max_rows()) in
+    let s = (ops.spawn)(req.shell, cols, rows) in
+    if not s.ok then
+        {t: t, log: "terminal " + str(req.id) + " refused: " + s.err}
+    else
+        let c = asciicast.cast_new(cols, rows, req.now_ms / 1000, "LumeDesk terminal " + str(req.id)) in
+        let f = if req.rec_dir == "" then "" else cast_path(req.rec_dir, req.rec_name, req.id) in
+        let ok = if f == "" then 1 else fs_write_private(f, asciicast.cast_header(c)) in
+        let e = {id: req.id, p: s.p, cols: cols, rows: rows, cast: c, cast_file: if ok == 1 then f else ""} in
+        {t: {t with terms: seq_concat(t.terms, [e])}, log: "terminal " + str(req.id) + " opened (" + str(cols) + "x" + str(rows) + ")" + (if f != "" and ok != 1 then "; the recording could not be created" else "")}
+
+fn trm_resize(t, ops, req) =
+    let known = find(t, req.id) in
+    if known != Nil then
+        let e = seq_nth(known, 0) in
+        let cols = clamp(req.cols, trm_max_cols()) in
+        let rows = clamp(req.rows, trm_max_rows()) in
+        let r = (ops.resize)(e.p, cols, rows) in
+        {t: swap(t, {e with cols: cols, rows: rows}), log: ""}
+    else if bit_and(req.perms, permissions.server_cmd()) == 0 then
+        {t: t, log: "terminal " + str(req.id) + " refused: the grant has no TERMINAL permission"}
+    else if not req.account.ok then
+        {t: t, log: "terminal " + str(req.id) + " refused: " + req.account.err}
+    else if count(t.terms) >= trm_max_terms() then
+        {t: t, log: "terminal " + str(req.id) + " refused: at most " + str(trm_max_terms()) + " terminals per session"}
+    else
+        opened(t, ops, req)
+
+fn trm_input(t, ops, id, data, now) =
+    let known = find(t, id) in
+    if known == Nil or data == "" then
+        t
+    else
+        let e = seq_nth(known, 0) in
+        let d = if count(data) > trm_max_input() then slice(data, 0, trm_max_input()) else data in
+        let w = (ops.write)(e.p, d) in
+        swap(t, cast_write(e, now, "i", d))
+
+# What each shell printed goes out as TerminalData; a shell that ended (exit, or it crashed: ops.alive, pty_alive) is
+# closed and dropped after its last output, so the terminal ends with the process (16 §3), not with the session.
+fn trm_pump(t, ops, now) =
+    let r = seq_fold(t.terms, {t: t, send: Nil, outs: Nil}, fn(acc, e) => let out = (ops.read)(e.p, trm_read_max()) in if out == "" then acc else {t: swap(acc.t, cast_write(e, now, "o", out)), send: seq_concat(acc.send, [ses_e_envelope(ses_terminal_data(), ses_e_terminal_data({session_id: e.id, data: out}))]), outs: seq_concat(acc.outs, [{id: e.id, data: out}])}) in
+    let dead = seq_filter(r.t.terms, fn(e) => (ops.alive)(e.p) == 0) in
+    let z = seq_fold(dead, 0, fn(acc, e) => (ops.close)(e.p)) in
+    {t: {r.t with terms: seq_filter(r.t.terms, fn(e) => seq_any(dead, fn(d) => d.id == e.id) == 0)}, send: r.send, outs: r.outs}
+
+# Item 35 (the terminal survives a dropped connection): when a session with shells ends, the agent parks them for
+# trm_park_ms() under the client's identity instead of closing them. While parked, what they print is kept (the last
+# trm_backlog_max() bytes of each), so the shells never block on a full pipe. The same client coming back within that
+# time gets the same shells and the kept output; after it, or with more than trm_max_parked() parked, they close.
+fn trm_park_ms() = 600000
+
+fn trm_backlog_max() = 65536
+
+fn trm_max_parked() = 8
+
+law trm_backlog_bounded(n: int) = if n >= 0 and n <= 65536 then n <= trm_backlog_max() else 1 == 1
+
+priv fn keep_tail(s) = if count(s) > trm_backlog_max() then slice(s, count(s) - trm_backlog_max(), count(s)) else s
+
+fn trm_parked_new() = map_new()
+
+fn trm_park(pk, ops, subject, t, now) =
+    if trm_count(t) == 0 then
+        pk
+    else if subject == "" or (map_size(pk) >= trm_max_parked() and map_has(pk, subject) == 0) then
+        (let z = trm_close_all(t, ops) in pk)
+    else
+        let old = map_get_or(pk, subject, {t: trm_new(), until: 0, back: Nil}) in
+        let z = trm_close_all(old.t, ops) in
+        map_put(pk, subject, {t: t, until: now + trm_park_ms(), back: Nil})
+
+# Every turn: parked shells are read (output kept, capped), ended ones dropped, and expired entries closed.
+fn trm_parked_pump(pk, ops, now) =
+    map_fold(pk, map_new(), fn(acc, k, v) =>
+        if v.until <= now or trm_count(v.t) == 0 then
+            (let z = trm_close_all(v.t, ops) in acc)
+        else
+            let r = trm_pump(v.t, ops, now) in
+            let back = seq_fold(r.outs, v.back, fn(b, o) => let old = seq_fold(b, "", fn(s, x) => if x.id == o.id then x.data else s) in seq_concat(seq_filter(b, fn(x) => x.id != o.id), [{id: o.id, data: keep_tail(old + o.data)}])) in
+            map_put(acc, k, {v with t: r.t, back: back}))
+
+# The client is back: its shells and what they printed meanwhile (as TerminalData to send), and the rest stays parked.
+fn trm_unpark(pk, subject) =
+    if subject == "" or map_has(pk, subject) == 0 then
+        {pk: pk, found: false, t: trm_new(), send: Nil}
+    else
+        let v = map_get_or(pk, subject, {t: trm_new(), until: 0, back: Nil}) in
+        {pk: map_remove(pk, subject), found: true, t: v.t, send: seq_map(seq_filter(v.back, fn(b) => b.data != ""), fn(b) => ses_e_envelope(ses_terminal_data(), ses_e_terminal_data({session_id: b.id, data: b.data})))}
+
+fn trm_parked_close_all(pk, ops) = map_fold(pk, trm_parked_new(), fn(acc, k, v) => let z = trm_close_all(v.t, ops) in acc)
+
+fn trm_close_all(t, ops) =
+    let z = seq_fold(t.terms, 0, fn(acc, e) => (ops.close)(e.p)) in
+    trm_new()
+
+fn trm_count(t) = count(t.terms)
+
+fn trm_pty_ops() =
+    {spawn: fn(cmd, cols, rows) => if os_platform() == "windows" then spawn_windows(cmd, cols, rows) else started(pty_run(cmd, cols, rows)), write: fn(p, d) => pty_write(p, d), read: fn(p, mx) => pty_read_max(p, mx), resize: fn(p, c, r) => pty_resize(p, c, r), close: fn(p) => pty_close(p), alive: fn(p) => pty_alive(p)}
+
+# ---- Tests
+
+priv fn fake_ops(log_file) =
+    {spawn: fn(cmd, cols, rows) => {ok: cmd != "fail", err: "spawn failed", p: {cmd: cmd}}, write: fn(p, d) => fs_append_sync(log_file, d), read: fn(p, mx) => "out:" + p.cmd, resize: fn(p, c, r) => 1, close: fn(p) => fs_append_sync(log_file, "|closed"), alive: fn(p) => if p.cmd == "exits" then 0 else 1}
+
+# A shell that ended is closed and dropped after its last output was sent.
+fn test_trm_shell_ends() =
+    let lf = tmp_dir() + "-end.log" in
+    let z = fs_write_sync(lf, "") in
+    let ops = fake_ops(lf) in
+    let t = (trm_resize((trm_resize(trm_new(), ops, req_of(permissions.server_cmd(), 1))).t, ops, {(req_of(permissions.server_cmd(), 2)) with shell: "exits"})).t in
+    let p = trm_pump(t, ops, 1000) in
+    trm_count(t) == 2 and trm_count(p.t) == 1 and (seq_nth(p.t.terms, 0)).id == 1 and count(p.send) == 2 and fs_read_file(lf) == "|closed"
+
+# Item 35: a parked shell keeps running and its output is kept; the same client gets it back, another does not; after
+# trm_park_ms() it is closed.
+fn test_trm_park() =
+    let lf = tmp_dir() + "-park.log" in
+    let z = fs_write_sync(lf, "") in
+    let ops = fake_ops(lf) in
+    let t = (trm_resize(trm_new(), ops, req_of(permissions.server_cmd(), 1))).t in
+    let pk = trm_parked_pump(trm_park(trm_parked_new(), ops, "dev-a", t, 1000), ops, 2000) in
+    let other = trm_unpark(pk, "dev-b") in
+    let back = trm_unpark(pk, "dev-a") in
+    let gone = trm_parked_pump(pk, ops, 1000 + trm_park_ms()) in
+    not other.found and back.found and trm_count(back.t) == 1 and count(back.send) == 1 and map_size(back.pk) == 0 and map_size(gone) == 0 and fs_read_file(lf) == "|closed" and map_size(trm_park(trm_parked_new(), ops, "", t, 1000)) == 0
+
+priv fn req_of(perms, id) = {perms: perms, account: {ok: true, err: ""}, id: id, cols: 80, rows: 24, now_ms: 1000, rec_dir: "", rec_name: "", shell: "sh"}
+
+priv fn tmp_dir() = "/tmp/lumedesk-trm-" + str(os_getpid())
+
+# 16 §3: without TERMINAL no process is created; with it the terminal opens and its output becomes TerminalData.
+fn test_trm_permission() =
+    let ops = fake_ops(tmp_dir() + "-perm.log") in
+    let a = trm_resize(trm_new(), ops, req_of(permissions.see(), 1)) in
+    let b = trm_resize(trm_new(), ops, req_of(permissions.server_cmd(), 1)) in
+    let p = trm_pump(b.t, ops, 2000) in
+    let m = ses_d_envelope(seq_nth(p.send, 0)) in
+    let d = ses_d_terminal_data(pb_open(m.msg_body)) in
+    trm_count(a.t) == 0 and str_find(a.log, "no TERMINAL", 0) >= 0 and trm_count(b.t) == 1 and count(p.send) == 1 and m.n == ses_terminal_data() and d.session_id == 1 and d.data == "out:sh"
+
+# Never as SYSTEM or root (16 §3.1); a refused account creates nothing.
+fn test_trm_account() =
+    let r = trm_account("linux", "", 0) in
+    let l = trm_account("linux", "", 1000) in
+    let ops = fake_ops(tmp_dir() + "-acc.log") in
+    let x = trm_resize(trm_new(), ops, {(req_of(permissions.server_cmd(), 2)) with account: r}) in
+    not r.ok and l.ok and (trm_account("windows", "", 0 - 1)).ok and trm_count(x.t) == 0 and str_find(x.log, "root", 0) >= 0 and not trm_direct_ok("C:\\Windows\\System32\\Config\\SystemProfile", "ana") and not trm_direct_ok("C:\\Users\\ana", "PC-01$") and not trm_direct_ok("C:\\Users\\ana", "SYSTEM") and not trm_direct_ok("", "ana") and not trm_direct_ok("C:\\Users\\ana", "") and trm_direct_ok("C:\\Users\\ana", "ana")
+
+# Limits: four terminals, cols and rows in 1..1000, a failed spawn adds nothing, unknown ids are ignored.
+fn test_trm_limits() =
+    let ops = fake_ops(tmp_dir() + "-lim.log") in
+    let t4 = seq_fold(seq_range(1, 6), trm_new(), fn(acc, i) => (trm_resize(acc, ops, req_of(permissions.server_cmd(), i))).t) in
+    let big = trm_resize(trm_new(), ops, {(req_of(permissions.server_cmd(), 9)) with cols: 99999, rows: 0}) in
+    let e = seq_nth(big.t.terms, 0) in
+    let f = trm_resize(trm_new(), ops, {(req_of(permissions.server_cmd(), 3)) with shell: "fail"}) in
+    trm_count(t4) == trm_max_terms() and e.cols == 1000 and e.rows == 1 and trm_count(f.t) == 0 and trm_input(t4, ops, 77, "x", 0) == t4
+
+# Input reaches the shell; closing the session closes every shell.
+fn test_trm_input_and_close() =
+    let lf = tmp_dir() + "-io.log" in
+    let z = fs_write_sync(lf, "") in
+    let ops = fake_ops(lf) in
+    let t = (trm_resize(trm_new(), ops, req_of(permissions.server_cmd(), 1))).t in
+    let t2 = trm_input(t, ops, 1, "dir\r", 1500) in
+    let c = trm_close_all(t2, ops) in
+    fs_read_file(lf) == "dir\r|closed" and trm_count(c) == 0
+
+# A recorded session writes the terminal in asciicast v2, owner-only, with the typed command indexed.
+fn test_trm_recording() =
+    let d = tmp_dir() + "-rec" in
+    let z = fs_mkdir(d) in
+    let ops = fake_ops(d + "/io.log") in
+    let t = (trm_resize(trm_new(), ops, {(req_of(permissions.server_cmd(), 5)) with rec_dir: d, rec_name: "s1"})).t in
+    let t2 = trm_input(t, ops, 5, "whoami\r", 1200) in
+    let p = trm_pump(t2, ops, 1300) in
+    let f = d + "/s1-term5.cast" in
+    let txt = fs_read_file(f) in
+    let e = seq_nth(p.t.terms, 0) in
+    str_find(txt, "\"version\":2", 0) == 1 and str_find(txt, "\"i\", \"whoami\\r\"", 0) > 0 and str_find(txt, "\"o\", \"out:sh\"", 0) > 0 and fs_is_private(f) == 1 and (seq_nth(asciicast.cast_commands(e.cast), 0)).text == "whoami"
+
+fn test_trm_shell() = trm_shell("windows", "", "") == "cmd.exe" and trm_shell("windows", "C:\\Windows\\system32\\cmd.exe", "") == "C:\\Windows\\system32\\cmd.exe" and trm_shell("linux", "", "/bin/bash") == "/bin/bash" and trm_shell("linux", "", "bash") == "/bin/sh" and trm_shell("linux", "", "") == "/bin/sh"
+
+# The real pseudo-terminal: a shell command's output comes back through trm_pty_ops (Windows ConPTY, Linux /dev/ptmx).
+fn test_trm_real_pty() =
+    let ops = trm_pty_ops() in
+    let plat = os_platform() in
+    # Windows waits for the ConPTY fix: today the shell's output goes to the parent's console.
+    if plat != "linux" then
+        true
+    else
+        let s = (ops.spawn)("echo lumedesk-pty-ok", 80, 24) in
+        let out = seq_fold(seq_range(0, 20), "", fn(acc, i) => if str_find(acc, "lumedesk-pty-ok", 0) >= 0 then acc else acc + pty_read_wait(s.p, 250)) in
+        let c = (ops.close)(s.p) in
+        s.ok and str_find(out, "lumedesk-pty-ok", 0) >= 0

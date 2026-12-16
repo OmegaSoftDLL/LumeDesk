@@ -1,0 +1,1042 @@
+# gui_app.src — the LumeDesk window on Windows: the graphical installer and the main window.
+#
+#   gui_installer_main(args) -> exit code          the double-clicked download: Install / Just run
+#   gui_main_window(password) -> exit code        the main window (this computer, Connect, Network)
+#   gui_tray_main() -> exit code                  the same, starting as only the icon next to the clock (at logon)
+#
+# Screens come from ui_model.src and are drawn by ui_render.src with winsys.win_text_render (the system font at the
+# monitor's DPI); mouse and keyboard come from win_window_events. Installing needs administrator rights: the window
+# asks for them with the UAC prompt (win_run_elevated, the same program with `install-gui --elevated`) and that
+# elevated copy runs the steps with a progress bar. Connect starts this program as a client (`connect <target>
+# --password <p> --gui`), which asks its trust question in a Yes/No box; when the client fails, its error text (stderr)
+# is shown in a message box.
+
+use seq
+use process
+use winsys
+use sysinfo
+use ui_model
+use ui_render
+use installer
+use netsetup
+use account_app
+use tray
+use node_names
+use known_pcs
+use lang
+use ../vpn/vpn_io
+use ../crypto/crypto
+use ../codec/octets
+use ../quicksupport/password
+use ../service/commands
+use ../service/selfexe
+use ../codec/invite
+use ../codec/version
+use ../codec/strings
+use text
+use ../session/connections
+use datetime
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn render(text, font, pt, color) = win_text_render(text, font, pt, color)
+
+# The primary monitor's scale in percent (96 dpi = 100 %).
+fn gui_scale() = seq_fold(win_displays(), 100, fn(acc, d) => if d.primary == 1 or d.primary == true then (if d.dpi > 0 then d.dpi * 100 / 96 else acc) else acc)
+
+priv fn sc(v, s) = (v * s + 50) / 100
+
+# The window may be maximized or resized: the screen is drawn again at the scale that fits it, texts included, and what
+# is left at the right and at the bottom gets the background (and the sidebar) instead of the black Windows paints.
+priv fn fit_scale(win, screen, base) = let c = win_window_client_size(win) in uir_fit(screen, base, c.width, c.height)
+
+priv fn size_key(win) = let c = win_window_client_size(win) in uir_fit_key(c.width, c.height)
+
+priv fn strip(win, color, x, y, w, h) =
+    if w <= 0 or h <= 0 then
+        0
+    else
+        let p = uir_canvas(2, 2, color) in
+        win_window_draw_rect(win, p.buf, 2, 2, 8, x, y, w, h)
+
+priv fn draw(win, screen0, ui0, base) =
+    let screen = lang.lng_screen(screen0) in
+    let c = win_window_client_size(win) in
+    if c.width <= 0 or c.height <= 0 then
+        ui0
+    else
+        let key = uir_fit_key(c.width, c.height) in
+        let s = uir_fit(screen, base, c.width, c.height) in
+        let ui = if ui0.fit == key then ui0 else {ui0 with cache: Nil, fit: key} in
+        let r = uir_draw(screen, ui, s, fn(text, font, pt, color) => render(text, font, (pt * s + base / 2) / base, color)) in
+        let z = win_window_draw_rect(win, r.buf, r.w, r.h, 4 * r.w, 0, 0, r.w, r.h) in
+        let side = seq_fold(screen.controls, 0, fn(acc, k) => if k.kind == "sidebar" then sc(k.w, s) else acc) in
+        let a = strip(win, uir_bg(), r.w, 0, c.width - r.w, c.height) in
+        let b = strip(win, uir_sidebar(), 0, r.h, side, c.height - r.h) in
+        let d = strip(win, uir_bg(), side, r.h, r.w - side, c.height - r.h) in
+        r.ui
+
+# The window has to be drawn again: its size changed or Windows asked for a repaint (WM_PAINT).
+priv fn stale(win, ui, evs) = ui.fit != size_key(win) or seq_any(evs, fn(e) => e.kind == "other" and e.msg == 15) == 1
+
+priv fn info(win, text) = win_message_box(win, "LumeDesk", lang.lng_t(text), 64)
+
+priv fn not_invite() = "That is not an invite code. It starts with ldi_ and is copied on the Network page of the computer that runs the network; the 9-digit ID is for connecting."
+
+fn gui_invite_ok(t) = (invite.invite_decode(t)).ok
+
+fn test_gui_invite_ok() = not gui_invite_ok("118 909 734") and not gui_invite_ok("") and not gui_invite_ok("ldi_x") and gui_invite_ok(invite.invite_encode("10.0.0.1:8080", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "ldk_x"))
+
+priv fn strong_password() =
+    let r = crypto.random(64) in
+    let s = password.password_fresh(16, r.data_bytes) in
+    if r.ok and s.ok then
+        s.g.password
+    else
+        ""
+
+priv fn host() = str(os_uname_field(1))
+
+# Every elevated command carries this window's folder (installer.ins_user_dir_arg): the UAC prompt may run it as another
+# account, and what it saves for the window (password, invite, settings) must land where this user reads it.
+priv fn elevate(args) = win_run_elevated(selfexe.sxe_path(), args + installer.ins_user_dir_arg())
+
+priv fn words(xs) = seq_fold(xs, "", fn(acc, w) => if acc == "" then w else acc + " " + w)
+
+# The language chosen on the Settings page, else the language of Windows.
+priv fn gui_lang() = lang.lng_start(installer.ins_user_read("language.txt"))
+
+# ---- Installer
+
+# Runs the plan one step at a time, redrawing the progress bar between steps.
+priv fn run_steps(win, st, ui, s, steps, i, acc) =
+    if i >= count(steps) or not acc.ok then
+        {st: st, ui: ui, r: acc}
+    else
+        let step = seq_nth(steps, i) in
+        let st1 = uim_installer_progress(st, i, count(steps), lang.lng_t(installer.ins_step_label(step.kind, st.update)) + " (" + str(i + 1) + "/" + str(count(steps)) + ")") in
+        let ui1 = draw(win, uim_installer(st1), ui, s) in
+        let ev = win_window_events(win) in
+        let r1 = installer.ins_run([step], installer.ins_real_ops()) in
+        let acc1 = {ok: r1.ok, err: if r1.ok then acc.err else r1.err, done: seq_concat(acc.done, r1.done), pending: seq_concat(acc.pending, r1.pending), warn: seq_concat(acc.warn, r1.warn)} in
+        run_steps(win, st1, ui1, s, steps, i + 1, acc1)
+
+priv fn do_install(win, st, ui, s) =
+    let pw = (let k = installer.ins_access_keep(installer.ins_load_access()) in if k != "" then k else strong_password()) in
+    let p = installer.ins_paths(installer.ins_env_here()) in
+    let src = selfexe.sxe_path() in
+    let o = {autostart: st.autostart, desktop: st.desktop, firewall_public: false, source: src, version: version.ver_text(), size_kib: fs_size(src) / 1024, node_args: netsetup.net_node_args(pw, host(), if st.invite != "" then {joined: true, coordinator: false, invite: st.invite, host: ""} else netsetup.net_info_load(), netsetup.net_settings_load())} in
+    let leave = tray.tray_ask("quit") in
+    let r = run_steps(win, st, ui, s, installer.ins_plan(p, o), 0, {ok: pw != "", err: if pw == "" then "no entropy for the access password" else "", done: Nil, pending: Nil, warn: Nil}) in
+    let a = if r.r.ok then installer.ins_save_access(pw) else false in
+    let joined = if r.r.ok and st.invite != "" then netsetup.net_info_save(false, st.invite, "") else false in
+    let net = if r.r.ok then own_network(win, r.st, r.ui, s, pw) else {ui: r.ui, ok: true} in
+    let w = if net.ok then 0 else info(win, lang.lng_t("LumeDesk is installed, but the network of this computer could not be created:") + chr(10) + netsetup.net_error_take() + chr(10) + chr(10) + lang.lng_t("You can try again on the Network page.")) in
+    {st: uim_installer_finished(r.st, r.r.ok, "Installation failed: " + r.r.err, pw), ui: net.ui, password: if r.r.ok then pw else ""}
+
+# Like Tailscale, but with no account or outside server: a computer that is not in a network yet creates its own at
+# installation (netsetup: coordinator + relay inside its service, its virtual network adapter on), so it has a nine-digit
+# ID at once; the other computers join it with the invite shown on the Network page. A reinstall keeps the network the
+# computer already has (network.txt exists).
+priv fn own_network(win, st, ui, s, pw) =
+    if fs_path_exists(netsetup.net_info_path()) == 1 then
+        {ui: ui, ok: true}
+    else
+        let st1 = uim_installer_progress(st, 9, 10, "Creating this computer's network (up to a minute)") in
+        let ui1 = draw(win, uim_installer(st1), ui, s) in
+        let ev = win_window_events(win) in
+        {ui: ui1, ok: netsetup.net_create_main(["--password", pw]) == 0}
+
+# The window that asked for administrator rights waits, hidden, for the elevated copy to leave its answer, and then
+# opens LumeDesk as the person at the computer (the elevated copy may run as another account).
+priv fn done_file() = "install-done.txt"
+
+priv fn wait_done(n) =
+    let p = installer.ins_user_path(done_file()) in
+    if fs_path_exists(p) == 1 then
+        (let t = installer.ins_user_read(done_file()) in let z = fs_remove(p) in t)
+    else if n <= 0 then
+        ""
+    else
+        let z = os_sleep_ms(250) in
+        wait_done(n - 1)
+
+# The installed copy through its Start menu shortcut, so the downloaded file is not kept open.
+priv fn open_installed() =
+    let p = installer.ins_paths(installer.ins_env_here()) in
+    let w = os_getenv("WINDIR") in
+    os_run((if w != "" then w else "C:\\Windows") + "\\explorer.exe", [p.start_lnk])
+
+priv fn after_elevated(win) =
+    let h = win_window_show(win, 0) in
+    let t = wait_done(7200) in
+    let o = if t == "open" then open_installed() else 0 in
+    {code: 0, run: false, password: ""}
+
+priv fn installer_loop(win, st, ui, s, password, dirty) =
+    let ui1 = if dirty then draw(win, uim_installer(st), ui, s) else ui in
+    if win_window_alive(win) == 0 then
+        {code: 0, run: false, password: password}
+    else
+        let evs = win_window_events(win) in
+        let r = uir_input(uim_installer(st), ui1, evs, fit_scale(win, uim_installer(st), s), fn() => clipboard_get_text()) in
+        let step = seq_fold(r.out, {st: st, act: ""}, fn(acc, e) => let x = uim_installer_event(acc.st, e) in {st: x.st, act: if x.action != "" then x.action else acc.act}) in
+        if step.act == "quit" then
+            {code: 0, run: false, password: password}
+        else if step.act == "run" then
+            {code: 0, run: true, password: password}
+        else if step.act == "install" and step.st.invite != "" and not gui_invite_ok(step.st.invite) then
+            (let z = info(win, not_invite()) in installer_loop(win, {step.st with phase: "ask"}, r.ui, s, password, true))
+        else if step.act == "install" and win_is_elevated() == 0 then
+            (let z = fs_remove(installer.ins_user_path(done_file())) in let e = elevate("install-gui --elevated" + (if step.st.autostart then "" else " --no-autostart") + (if step.st.desktop then "" else " --no-desktop") + (if step.st.invite != "" then " --invite " + step.st.invite else "")) in if e.declined == 1 then installer_loop(win, uim_installer_finished(step.st, false, "Administrator rights were not granted: nothing was changed.", ""), r.ui, s, password, true) else if e.ok == 1 then after_elevated(win) else installer_loop(win, uim_installer_finished(step.st, false, "Could not ask for administrator rights.", ""), r.ui, s, password, true))
+        else if step.act == "install" then
+            (let d = do_install(win, step.st, r.ui, s) in installer_loop(win, d.st, d.ui, s, d.password, true))
+        else
+            let z = if evs == Nil then os_sleep_ms(15) else 0 in
+            installer_loop(win, step.st, r.ui, s, password, step.st != st or r.ui.hover != ui1.hover or r.ui.focus != ui1.focus or stale(win, ui1, evs))
+
+# The invite the person typed before the UAC prompt; anything that is not an invite is ignored.
+priv fn invite_arg(args) =
+    let v = seq_fold(args, {next: false, v: ""}, fn(acc, a) => if acc.next then {next: false, v: a} else {acc with next: a == "--invite"}) in
+    if gui_invite_ok(v.v) then v.v else ""
+
+fn test_gui_invite_arg() = invite_arg(["--elevated", "--invite", "118909734"]) == "" and invite_arg(["--invite"]) == "" and invite_arg(Nil) == ""
+
+# --elevated: started by the UAC prompt; it begins installing at once (the person already chose Install).
+fn gui_installer_main(args) =
+    let has = fn(w) => seq_any(args, fn(a) => a == w) == 1 in
+    let elevated = has("--elevated") in
+    let who = installer.ins_adopt_session_user() in
+    let l = gui_lang() in
+    let shared = installer.ins_share_dir() in
+    let s = gui_scale() in
+    let sc0 = uim_installer(uim_installer_new()) in
+    let win = win_window_open(lang.lng_t("LumeDesk Setup"), sc(sc0.w, s), sc(sc0.h, s)) in
+    if win == 0 then
+        1
+    else
+        let st0 = {(uim_installer_new()) with update: installer.ins_installed(), autostart: not has("--no-autostart"), desktop: not has("--no-desktop"), invite: if elevated then invite_arg(args) else kit_invite()} in
+        let first = if elevated then do_install(win, {st0 with phase: "working"}, uir_new(), s) else {st: st0, ui: uir_new(), password: ""} in
+        let r = installer_loop(win, first.st, first.ui, s, first.password, true) in
+        let z = win_window_destroy(win) in
+        if elevated then (let d = installer.ins_user_write(done_file(), if r.run or r.password != "" then "open" else "quit") in r.code)
+        else if r.run and r.password != "" then (let o = open_installed() in 0)
+        else if r.run then gui_main_window(r.password)
+        else r.code
+
+# ---- The ready installer for another computer: a folder in Downloads with the program and the invite, so there the
+# person only opens lumedesk-setup and clicks Install. The invite is the key to the network, so the message says so.
+
+priv fn kit_file() = "lumedesk.invite"
+
+# Folder of a Windows path ("" when there is none).
+fn gui_folder(p) =
+    let i = seq_fold(seq_range(0, count(p)), 0 - 1, fn(acc, k) => if at(p, k) == "\\" then k else acc) in
+    if i < 0 then
+        ""
+    else
+        slice(p, 0, i)
+
+fn test_gui_folder() = gui_folder("C:\\a b\\l.exe") == "C:\\a b" and gui_folder("l.exe") == "" and gui_folder("") == ""
+
+# An invite file beside the program is read only up to 4 KiB, and anything that is not an invite is ignored.
+priv fn kit_invite() =
+    let d = gui_folder(selfexe.sxe_path()) in
+    let f = d + "\\" + kit_file() in
+    if d == "" or fs_path_exists(f) != 1 or fs_size(f) > 4096 then
+        ""
+    else
+        let t = trim(fs_read_file(f)) in
+        if gui_invite_ok(t) then t else ""
+
+priv fn make_kit(code) =
+    let home = os_getenv("USERPROFILE") in
+    let base = home + "\\Downloads" in
+    let dir = base + "\\LumeDesk-Instalador" in
+    let src = selfexe.sxe_path() in
+    if home == "" or src == "" or not gui_invite_ok(code) then
+        false
+    else
+        let a = if fs_path_exists(base) == 1 then 1 else fs_mkdir(base) in
+        let b = if fs_path_exists(dir) == 1 then 1 else fs_mkdir(dir) in
+        let c = src == dir + "\\" + version.ver_setup_name() or fs_copy(src, dir + "\\" + version.ver_setup_name()) == 1 in
+        let d = c and fs_write_sync(dir + "\\" + kit_file(), code) == 1 in
+        let e = if d then (let w = os_getenv("WINDIR") in os_run((if w != "" then w else "C:\\Windows") + "\\explorer.exe", [dir])) else 0 in
+        d
+
+# ---- Main window
+
+# The IPv4 addresses of the interfaces that are up (net_interfaces: [{name, up, addresses: [{ip, prefix, family}]}]),
+# without loopback and link-local (169.254).
+fn gui_ipv4s(ifaces) = seq_fold(seq_filter(ifaces, fn(i) => i.up == 1 or i.up == true), Nil, fn(acc, i) => seq_concat(acc, seq_map(seq_filter(i.addresses, fn(a) => a.family == 4 and slice(a.ip, 0, 4) != "127." and slice(a.ip, 0, 8) != "169.254."), fn(a) => a.ip)))
+
+priv fn first_ip() = let ip = netsetup.net_lan_ipv4() in if ip == "" then "127.0.0.1" else ip
+
+fn test_gui_ipv4s() = gui_ipv4s([{name: "eth", up: 1, addresses: [{ip: "fe80::1", prefix: 64, family: 6}, {ip: "169.254.1.2", prefix: 16, family: 4}, {ip: "192.168.0.7", prefix: 24, family: 4}]}, {name: "off", up: 0, addresses: [{ip: "10.0.0.1", prefix: 8, family: 4}]}]) == ["192.168.0.7"]
+
+# Every 3 s: the service state, the password file, the network this computer created or joined, and the node's state
+# (its mesh name becomes "Your ID", the peers fill the list).
+priv fn refresh(m) =
+    let pw = installer.ins_load_access() in
+    let ni = netsetup.net_info_load() in
+    let ns = net_status() in
+    let joined = ni.joined or ns.me != "" in
+    let vpn_up = seq_any(net_interfaces(), fn(i) => (i.up == 1 or i.up == true) and i.name == vpn_io.tun_name()) == 1 in
+    let net = if joined then {m.net with vpn: vpn_up, joined: true, coordinator: ni.coordinator, invite: ni.invite, name: if ns.me != "" then ns.me else host(), ip: if ns.ip != "" then ns.ip else ni.host} else m.net in
+    let from = if m.log_from < 0 then os_unix_time() else m.log_from in
+    let events = seq_map(seq_filter(ns.events, fn(e) => e.at >= from), fn(e) => {at: e.at, text: event_text(e)}) in
+    let here = seq_map(ns.people, fn(x) => x + " " + lang.lng_t("is connected to this computer")) in
+    let st = service_status() in
+    let m1 = {m with log_from: from, events: events, people: here} in
+    let m2 = if st != m.status then log_add(m1, lang.lng_t("State: " + st)) else if events != m.events or m.rows == Nil then with_rows(m1) else m1 in
+    {(uim_main_peers(uim_main_status(m2, st), ns.peers)) with resources: ns.resources, nets: gui_nets_others(), brand: netsetup.net_brand_name(), managed: netsetup.net_managed_keys(netsetup.net_managed_text()), password: if pw != "" then pw else m.password, net: net, id: if ns.qs != "" then ns.qs else if ns.me != "" then ns.me else m.id, key_warn: lang.lng_t(gui_warn(gui_key_warn(ns.key_expires, os_unix_time()), ns.health)), viewers: ns.people}
+
+# A nine-digit ID as RustDesk shows it: "123 456 789" ("" when the field is not nine digits).
+fn gui_id_show(d) =
+    if count(d) == 9 and seq_all(seq_range(0, 9), fn(i) => ord(at(d, i)) >= 48 and ord(at(d, i)) <= 57) == 1 then slice(d, 0, 3) + " " + slice(d, 3, 6) + " " + slice(d, 6, 9) else ""
+
+priv fn field(f, i) = if count(f) > i then seq_nth(f, i) else ""
+
+# The network state the node writes (node_app.node_status_text): "me|<fqdn>|<ip>|<id>" and
+# "peer|<fqdn>|<ip>|<1 direct>|<id>"; the older lines without the nine-digit ID are read too.
+# Request 67: this computer's network key renews on its own at 2/3 of its life; this only warns when the renewal is
+# late and the key is within three days of expiring, or already expired. Empty while there is nothing to say.
+fn gui_key_warn(expires, now) =
+    if expires <= 0 then
+        ""
+    else if now >= expires then
+        "Network key expired — it renews when the network is reachable."
+    else if now >= expires - 3 * 86400 then
+        "Network key expires soon — it renews on its own."
+    else
+        ""
+
+# Request 2: the health codes of the node (node_app.node_health) in plain words, with what to do; the most serious
+# first. The key warning comes before them.
+fn gui_health_text(codes) =
+    let has = fn(c) => seq_any(gui_split(codes, ","), fn(x) => x == c) == 1 in
+    if has("internet") then "No network connection — check the cable or the Wi-Fi."
+    else if has("captive") then "This Wi-Fi asks for a login — open the browser and accept its terms."
+    else if has("clock") then "The clock of this computer is wrong — set the date and time in Windows."
+    else if has("coordinator") then "The network server does not answer — computers already known still connect."
+    else if has("relay") then "No relay reachable — only direct connections work."
+    else if has("update") then "A new version is ready — it is installed when nobody is connected."
+    else ""
+
+fn gui_warn(key_text, codes) = if key_text != "" then key_text else gui_health_text(codes)
+
+fn test_gui_health_text() = gui_health_text("") == "" and gui_health_text("coordinator,relay") == "The network server does not answer — computers already known still connect." and gui_warn("k", "internet") == "k" and gui_warn("", "update") != ""
+
+fn test_gui_key_warn() = gui_key_warn(0, 100) == "" and gui_key_warn(1000000, 100) == "" and gui_key_warn(100 + 2 * 86400, 100) != "" and gui_key_warn(100, 110) != "" and gui_key_warn(100 + 10 * 86400, 100) == ""
+
+fn gui_status_parse(t) =
+    let lines = seq_filter(gui_split(t, chr(10)), fn(l) => l != "") in
+    seq_fold(lines, {me: "", ip: "", qs: "", key_expires: 0, health: "", peers: Nil, people: Nil, events: Nil, resources: Nil}, fn(acc, l) => let f = gui_split(l, "|") in if count(f) == 4 and seq_nth(f, 0) == "res" and count(acc.resources) < 256 then {acc with resources: seq_concat(acc.resources, [{name: seq_nth(f, 1), address: seq_nth(f, 2), ports: seq_nth(f, 3)}])} else if count(f) == 2 and seq_nth(f, 0) == "key" then {acc with key_expires: toint(seq_nth(f, 1))} else if count(f) == 2 and seq_nth(f, 0) == "health" then {acc with health: seq_nth(f, 1)} else if count(f) == 2 and seq_nth(f, 0) == "session" then {acc with people: seq_concat(acc.people, [seq_nth(f, 1)])} else if count(f) == 4 and seq_nth(f, 0) == "event" then {acc with events: Cons({at: toint(seq_nth(f, 1)), kind: seq_nth(f, 2), name: seq_nth(f, 3)}, acc.events)} else if (count(f) == 3 or count(f) == 4) and seq_nth(f, 0) == "me" then {acc with me: seq_nth(f, 1), ip: seq_nth(f, 2), qs: gui_id_show(field(f, 3))} else if (count(f) >= 4 and count(f) <= 7) and seq_nth(f, 0) == "peer" then (if nnm_is_client(seq_nth(f, 1)) then acc else {acc with peers: seq_concat(acc.peers, [{name: seq_nth(f, 1), ip: seq_nth(f, 2), online: field(f, 5) != "0", direct: seq_nth(f, 3) == "1", rtt_ms: if field(f, 6) != "" and field(f, 6) != "-1" then toint(field(f, 6)) else 0 - 1, id: gui_id_show(field(f, 4))}])}) else acc)
+
+fn gui_split(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {cur: "", xs: Nil}, fn(acc, i) => if at(t, i) == sep then {cur: "", xs: seq_concat(acc.xs, [acc.cur])} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
+
+priv fn status_file() = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDeskStatus\\status.txt"
+
+# Request 24: the End button. The service (SYSTEM) cannot be told anything by a program of the person's, so the window
+# leaves an empty end.req next to status.txt (ordinary users may create files there); the node sees it within 3 s,
+# ends every remote session on this computer and removes it. Only that one action can be asked this way.
+fn gui_end_file() = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDeskStatus\\end.req"
+
+fn gui_end_sessions() = fs_write_sync(gui_end_file(), "") == 1
+
+# Request 5: "Ask for help" leaves help.req next to end.req; the service sends it to the coordinator, where the
+# technicians see it (panel) and are told (audit, webhooks).
+fn gui_help_file() = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDeskStatus\\help.req"
+
+fn gui_ask_help(text) = fs_write_sync(gui_help_file(), text) == 1
+
+# Item 37: the call another machine sent (node_app.node_call_note), taken once: {has, who, target, text}.
+fn gui_call_file() = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDeskStatus\\call.txt"
+
+fn gui_call_of(t) =
+    let f = gui_split(t, "|") in
+    if count(f) < 4 or seq_nth(f, 0) != "LDCALL" or seq_nth(f, 2) == "" or count(seq_nth(f, 2)) > 255 then
+        {has: false, who: "", target: "", text: ""}
+    else
+        {has: true, who: seq_nth(f, 1), target: seq_nth(f, 2), text: seq_nth(f, 3)}
+
+priv fn gui_call_take() =
+    let p = gui_call_file() in
+    if fs_path_exists(p) != 1 then
+        {has: false, who: "", target: "", text: ""}
+    else
+        let t = if fs_size(p) <= 4096 then fs_read_file(p) else "" in
+        let z = fs_remove(p) in
+        gui_call_of(t)
+
+fn test_gui_call_of() = gui_call_of("LDCALL|DELL|123456789|printer") == {has: true, who: "DELL", target: "123456789", text: "printer"} and not (gui_call_of("hello")).has and not (gui_call_of("LDCALL|x||y")).has
+
+priv fn net_status() =
+    if fs_path_exists(status_file()) == 0 then
+        {me: "", ip: "", qs: "", key_expires: 0, health: "", peers: Nil, people: Nil, events: Nil}
+    else
+        gui_status_parse(fs_read_file(status_file()))
+
+fn test_gui_status_parse() =
+    let s = gui_status_parse("me|pc.lume|100.64.0.1\npeer|acer.lume|100.64.0.2|1\npeer|dell.lume|100.64.0.3|0\njunk\n") in
+    let n = gui_status_parse("me|pc.lume|100.64.0.1|123456789\npeer|acer.lume|100.64.0.2|1|000000007\npeer|dell.lume|100.64.0.3|0|\n") in
+    s.me == "pc.lume" and s.ip == "100.64.0.1" and s.qs == "" and count(s.peers) == 2 and (seq_nth(s.peers, 0)).direct and not (seq_nth(s.peers, 1)).direct and (gui_status_parse("")).me == "" and n.qs == "123 456 789" and (seq_nth(n.peers, 0)).id == "000 000 007" and (seq_nth(n.peers, 1)).id == "" and gui_id_show("12345678") == "" and gui_id_show("12345678a") == ""
+
+# The agent is answering when its UDP port is taken: if this window can bind 0.0.0.0:7070 itself, nobody listens there.
+priv fn agent_listening() =
+    let fd = net_udp_bind_addr("0.0.0.0", 7070) in
+    if fd >= 0 then
+        let z = net_close(fd) in
+        false
+    else
+        true
+
+fn gui_status_text(service_state, listening) =
+    if service_state == "running" and listening then
+        "Ready: remote access is on"
+    else if service_state == "running" then
+        "Service running, but the agent is not answering yet (log: C:\\ProgramData\\LumeDesk\\agent.log)"
+    else if service_state == "" then
+        "Not installed: remote access only while this window is open"
+    else
+        "Service " + service_state
+
+fn test_gui_status_text() = gui_status_text("running", true) == "Ready: remote access is on" and gui_status_text("running", false) != gui_status_text("running", true) and gui_status_text("", false) == "Not installed: remote access only while this window is open" and gui_status_text("stopped", false) == "Service stopped"
+
+priv fn service_status() =
+    let e = svc_state(commands.display_name()) in
+    if e != "" then
+        gui_status_text(e, agent_listening())
+    else if e == "" then
+        "Not installed: remote access only while this window is open"
+    else
+        "Service " + e
+
+# ---- The log of the window (the Log page): what this window did, kept in log.txt of the user's folder (the newest
+# 300 entries, newest first), and what the agent tells in status.txt. Passwords and invites never go into it.
+
+priv fn log_name() = "log.txt"
+
+priv fn log_max() = 300
+
+fn gui_log_parse(t) =
+    let es = seq_fold(gui_split(t, chr(10)), Nil, fn(acc, l) => let i = seq_fold(seq_range(0, count(l)), 0 - 1, fn(a, k) => if a < 0 and at(l, k) == "|" then k else a) in let n = if i > 0 and i < 12 then toint(slice(l, 0, i)) else 0 in if n > 0 then seq_concat(acc, [{at: n, text: slice(l, i + 1, count(l))}]) else acc) in
+    seq_take(es, log_max())
+
+fn gui_log_text(es) = seq_fold(es, "", fn(acc, e) => acc + str(e.at) + "|" + e.text + chr(10))
+
+priv fn one_line(t) = seq_fold(seq_range(0, if count(t) > 300 then 300 else count(t)), "", fn(acc, i) => let c = at(t, i) in acc + (if ord(c) < 32 then " " else c))
+
+# The difference to UTC in seconds, from Windows' own time zone value (minutes, as an unsigned 32-bit number).
+fn gui_utc_offset(bias) = if bias < 0 then 0 else if bias > 2147483647 then (4294967296 - bias) * 60 else 0 - bias * 60
+
+priv fn offset() =
+    if os_platform() == "windows" then
+        gui_utc_offset(reg_get_dword("HKLM", "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation", "ActiveTimeBias"))
+    else
+        0
+
+priv fn two(n) = if n < 10 then "0" + str(n) else str(n)
+
+fn gui_log_line(e, off) =
+    let d = dt_from_unix(e.at + off) in
+    two(d.d) + "/" + two(d.mo) + " " + two(d.h) + ":" + two(d.mi) + ":" + two(d.s) + "   " + e.text
+
+priv fn with_rows(m) =
+    let off = offset() in
+    {m with rows: seq_map(seq_take(uim_log_merge(m.log, m.events), log_max()), fn(e) => gui_log_line(e, off))}
+
+priv fn log_add(m, text) =
+    if text == "" then
+        m
+    else
+        let log = seq_take(Cons({at: os_unix_time(), text: one_line(text)}, m.log), log_max()) in
+        let z = installer.ins_user_write(log_name(), gui_log_text(log)) in
+        with_rows({m with log: log})
+
+priv fn event_text(e) =
+    if e.kind == "start" then
+        lang.lng_t("The service of this computer started")
+    else if e.kind == "direct" then
+        e.name + ": " + lang.lng_t("direct connection (fastest)")
+    else if e.kind == "relay" then
+        e.name + ": " + lang.lng_t("connection through the relay (slower)")
+    else if e.kind == "health" then
+        gui_health_event(e.name)
+    else
+        e.name + " " + lang.lng_t(if e.kind == "in" then "connected to this computer" else if e.kind == "out" then "left this computer" else if e.kind == "online" then "is on the network" else "left the network")
+
+# A change of the health codes (node_app.node_health), in plain words; several codes come separated by commas.
+fn gui_health_event(codes) =
+    if codes == "ok" then lang.lng_t("The network is working normally again")
+    else seq_fold(gui_split(codes, ","), "", fn(acc, c) => let t = lang.lng_t(if c == "coordinator" then "The network server is not answering" else if c == "relay" then "No relay can be reached (only direct connections work)" else if c == "internet" then "This computer has no network connection" else if c == "captive" then "This Wi-Fi asks for a login (open the browser and accept its terms)" else if c == "clock" then "The clock of this computer is wrong" else if c == "update" then "A new version is ready to be installed" else "Network problem: " + c) in if acc == "" then t else acc + "; " + t)
+
+fn test_gui_health_event() = gui_health_event("coordinator,relay") == lang.lng_t("The network server is not answering") + "; " + lang.lng_t("No relay can be reached (only direct connections work)") and gui_health_event("ok") == lang.lng_t("The network is working normally again")
+
+# What one line the client printed means for the log and for the list of connections ({text, name}).
+fn gui_client_line(l) =
+    let p = " lumedesk_client: " in
+    let i = seq_fold(seq_range(0, count(l)), 0 - 1, fn(acc, k) => if acc < 0 and slice(l, k, k + count(p)) == p then k + count(p) else acc) in
+    let t = if i < 0 then "" else seq_fold(seq_range(i, count(l)), "", fn(acc, k) => if ord(at(l, k)) < 32 then acc else acc + at(l, k)) in
+    let starts = fn(h) => count(t) >= count(h) and slice(t, 0, count(h)) == h in
+    if starts("connected to \"") then
+        (let n = slice(t, 14, if count(t) - 1 < 94 then count(t) - 1 else 94) in {text: "Connected to " + n, name: n})
+    else if starts("mesh peer: ") then
+        {text: "Found on the network: " + slice(t, 11, count(t)), name: ""}
+    else if starts("device ID") or t == "" then
+        {text: "", name: ""}
+    else
+        {text: "Session with the other computer: " + t, name: ""}
+
+fn test_gui_log() =
+    let a = gui_client_line("INFO lumedesk_client: connected to \"DELL-G3\"") in
+    let p = gui_log_parse("100|a|b\njunk\n|x\n90|c\n") in
+    a.name == "DELL-G3" and a.text == "Connected to DELL-G3" and (gui_client_line("INFO lumedesk_client: mesh peer: d.lume")).text == "Found on the network: d.lume" and (gui_client_line("junk")).text == "" and (gui_client_line("INFO lumedesk_client: device ID: x")).text == "" and gui_log_text(p) == "100|a|b\n90|c\n" and gui_utc_offset(180) == 0 - 10800 and gui_utc_offset(4294967236) == 3600 and gui_utc_offset(0 - 1) == 0 and gui_log_line({at: 86400, text: "x"}, 0 - 10800) == "01/01 21:00:00   x"
+
+# ---- The computers already used (known_pcs.src): names in the person's folder, passwords in the Credential Manager.
+
+priv fn pcs_name() = "computers.txt"
+
+# Item 10: the keys of the pinned computers, one per line, next to computers.txt.
+fn gui_pins_name() = "pinned.txt"
+
+# Item 10: "<key>|<group>" per line.
+fn gui_groups_name() = "groups.txt"
+
+# Item 68: opening a resource: 3389 = Remote Desktop, 80 = http, anything else = https in the browser (an SSH
+# resource is listed so the person knows the address, and opened with their SSH program). The address was checked by the policy on the server; here only its characters are checked
+# again, so it can never become another argument.
+fn gui_resource_target(arg) =
+    let k = str_find(arg, "|", 0) in
+    let addr = if k < 0 then "" else slice(arg, 0, k) in
+    let ports = if k < 0 then "" else slice(arg, k + 1, count(arg)) in
+    let host = let s = str_find(addr, "/", 0) in if s >= 0 then "" else addr in
+    let ok = host != "" and count(host) <= 253 and seq_all(seq_range(0, count(host)), fn(i) => let o = ord(at(host, i)) in (o >= 48 and o <= 58) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 45 or o == 46) == 1 in
+    if not ok then {kind: "", target: ""}
+    else if ports == "3389" then {kind: "rdp", target: "/v:" + host}
+    else if ports == "22" then {kind: "", target: ""}
+    else if ports == "80" then {kind: "url", target: "http://" + host}
+    else if ports == "443" or ports == "*" then {kind: "url", target: "https://" + host}
+    else if seq_all(seq_range(0, count(ports)), fn(i) => ord(at(ports, i)) >= 48 and ord(at(ports, i)) <= 57) == 1 and count(ports) <= 5 then {kind: "url", target: "https://" + host + ":" + ports}
+    else {kind: "url", target: "https://" + host}
+
+fn gui_resource_open(arg) =
+    let t = gui_resource_target(arg) in
+    let w = os_getenv("WINDIR") in
+    let win = if w != "" then w else "C:\\Windows" in
+    if t.kind == "rdp" then
+        # A .rdp file opened by Explorer starts Remote Desktop without this window waiting for it.
+        let f = os_getenv("TEMP") + "\\lumedesk-resource.rdp" in
+        os_getenv("TEMP") != "" and fs_write_sync(f, "full address:s:" + slice(t.target, 3, count(t.target)) + "\r\n") == 1 and os_run(win + "\\explorer.exe", [f]) >= 0
+    else if t.kind == "url" then os_run(win + "\\explorer.exe", [t.target]) >= 0
+    else false
+
+fn test_gui_resource_target() = gui_resource_target("10.0.0.5|3389") == {kind: "rdp", target: "/v:10.0.0.5"} and gui_resource_target("erp.lume|443") == {kind: "url", target: "https://erp.lume"} and (gui_resource_target("10.0.0.0/24|443")).kind == "" and (gui_resource_target("a b|80")).kind == "" and (gui_resource_target("10.0.0.5|8443")).target == "https://10.0.0.5:8443"
+
+# Item 11: the PIN (or master password) that opens the window: "pbkdf2:<iterations>:<salt hex>:<hash hex>" in the
+# person's folder; empty or missing = no PIN. 4 to 64 characters; 5 wrong tries wait gui_pin_wait_s().
+fn gui_pin_name() = "app-pin.txt"
+
+fn gui_pin_iterations() = 200000
+
+fn gui_pin_wait_s() = 60
+
+fn gui_pin_line(pin, salt) =
+    let k = crypto.crypto_pbkdf2_sha256(pin, salt, gui_pin_iterations(), 32) in
+    if not k.ok or count(salt) < 16 then "" else "pbkdf2:" + str(gui_pin_iterations()) + ":" + oct_to_hex(salt) + ":" + oct_to_hex(k.key)
+
+priv fn colon_parts(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == ":" then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs
+
+fn gui_pin_check(line, pin) =
+    let f = colon_parts(strings.trim(line)) in
+    if count(f) != 4 or seq_nth(f, 0) != "pbkdf2" or toint(seq_nth(f, 1)) != gui_pin_iterations() then false
+    else
+        let salt = (oct_of_hex(seq_nth(f, 2))).v in
+        let want = (oct_of_hex(seq_nth(f, 3))).v in
+        let k = crypto.crypto_pbkdf2_sha256(pin, salt, gui_pin_iterations(), 32) in
+        k.ok and count(want) == 32 and count(salt) >= 16 and oct_equal_ct(k.key, want)
+
+fn gui_pin_set() = strings.trim(installer.ins_user_read(gui_pin_name())) != ""
+
+priv fn gui_set_pin(pin) =
+    if pin == "" then
+        (let z = installer.ins_user_write(gui_pin_name(), "") in "The PIN was removed.")
+    else if count(pin) < 4 or count(pin) > 64 then
+        "The PIN must have 4 to 64 characters."
+    else
+        let r = crypto.random(16) in
+        let l = if r.ok then gui_pin_line(pin, r.data_bytes) else "" in
+        if l == "" or not installer.ins_user_write(gui_pin_name(), l + chr(10)) then "The PIN could not be saved." else "The PIN was saved. LumeDesk asks for it when the window opens."
+
+# Item 11 with: Windows Hello (face, fingerprint or the Windows PIN) opens LumeDesk as well as its own PIN.
+# The prompt blocks this window while it is open, as Windows' own dialogs do; nothing is stored.
+priv fn gui_unlock_hello(m) =
+    let r = win_hello_verify(lang.lng_t("Open LumeDesk")) in
+    if r.verified == 1 then {m with lock: uim_lock_none()}
+    else {m with lock: {m.lock with err: lang.lng_t(gui_hello_message(r.result))}}
+
+fn gui_hello_message(result) =
+    if result == "no_device" or result == "absent" then
+        "Windows Hello is not available on this computer."
+    else if result == "not_configured" then
+        "Windows Hello is not set up for this account."
+    else if result == "disabled_by_policy" then
+        "Windows Hello is turned off by your administrator."
+    else if result == "canceled" then
+        "Windows Hello was canceled."
+    else
+        "Windows Hello did not confirm it is you."
+
+fn test_gui_hello_message() = gui_hello_message("canceled") == "Windows Hello was canceled." and gui_hello_message("retries_exhausted") == "Windows Hello did not confirm it is you."
+
+priv fn gui_unlock(m, pin) =
+    let now = os_unix_time() in
+    if m.lock.until > now then
+        {m with lock: {m.lock with err: lang.lng_t("Too many wrong PINs. Wait a minute and try again.")}}
+    else if gui_pin_check(installer.ins_user_read(gui_pin_name()), pin) then
+        {m with lock: uim_lock_none()}
+    else
+        let f = m.lock.fails + 1 in
+        {m with lock: {m.lock with fails: if f >= 5 then 0 else f, until: if f >= 5 then now + gui_pin_wait_s() else 0, err: lang.lng_t("Wrong PIN.")}}
+
+fn test_gui_pin() =
+    let l = gui_pin_line("2468", oct_repeat(3, 16)) in
+    gui_pin_check(l, "2468") and not gui_pin_check(l, "2469") and not gui_pin_check("", "2468") and not gui_pin_check("pbkdf2:1:00:00", "2468") and gui_pin_line("2468", "short") == ""
+
+priv fn pc_password(target, peers) =
+    let r = os_keychain_get(kpc_secret_name(kpc_key(target, peers))) in
+    if count(r) > 1 and at(r, 0) == "+" then
+        slice(r, 1, count(r))
+    else
+        ""
+
+# Item 8 (rotating copy of the catalogue): before computers.txt is written again, the last three versions are kept
+# as computers.txt.1 (newest) .. .3, so a bad write or a mistaken "forget" can be undone by hand. Passwords are
+# never in that file (they live in the credential store).
+fn gui_rotate(name) =
+    let p = installer.ins_user_path(name) in
+    let a = fs_remove(p + ".3") in
+    let b = if fs_path_exists(p + ".2") == 1 then fs_rename(p + ".2", p + ".3") else 0 in
+    let c = if fs_path_exists(p + ".1") == 1 then fs_rename(p + ".1", p + ".2") else 0 in
+    if fs_path_exists(p) == 1 then installer.ins_user_write(name + ".1", installer.ins_user_read(name)) else true
+
+# Only after a connection worked: a wrong password is never kept.
+priv fn pc_remember(m, k, name) =
+    let key = kpc_key(k.target, m.peers) in
+    let had = seq_any(m.saved, fn(e) => e.key == key and e.has_pw) == 1 in
+    let put = if k.pw != "" and os_keychain_put(kpc_secret_name(key), k.pw) == 1 then true else had and k.pw == "" in
+    let saved = kpc_add(m.saved, {key: key, name: name, target: k.target, has_pw: put, last: os_unix_time()}) in
+    let rt = gui_rotate(pcs_name()) in let z = installer.ins_user_write(pcs_name(), kpc_text(saved)) in
+    {m with saved: saved}
+
+# Item 9: import computers from files copied in Explorer (Ctrl+C on them, then Import): Remote Desktop (.rdp),
+# RDCMan (.rdg), PuTTY sessions exported as XML (.xml), LDIF (.ldif), and lists of "name,target" (.csv/.txt).
+# Each file at most gui_import_max() bytes; passwords in them are never read.
+fn gui_import_max() = 1048576
+
+fn gui_import_items(name, text) =
+    let low = strings.lowercase(name) in
+    let ends = fn(x) => count(low) >= count(x) and slice(low, count(low) - count(x), count(low)) == x in
+    let of_inputs = fn(xs) => seq_map(xs, fn(e) => {name: e.display_name, target: e.host}) in
+    if ends(".rdp") then
+        (let r = connections.import_rdp(text, "rdp") in if r.ok then [{name: r.input.display_name, target: r.input.host}] else Nil)
+    else if ends(".rdg") then
+        (let r = connections.import_rdg(text) in if r.ok then of_inputs(r.inputs) else Nil)
+    else if ends(".xml") then
+        (let r = connections.import_putty(text) in if r.ok then of_inputs(r.inputs) else Nil)
+    else if ends(".ldif") then
+        (let r = connections.import_ldif(text) in if r.ok then of_inputs(r.inputs) else Nil)
+    else if ends(".csv") or ends(".txt") then
+        seq_fold(gui_split(text, chr(10)), Nil, fn(acc, l0) => let l = strings.trim(l0) in if l == "" or slice(l, 0, 1) == "#" then acc else (let k = seq_fold(seq_range(0, count(l)), 0 - 1, fn(a, i) => if a < 0 and (at(l, i) == "," or at(l, i) == ";") then i else a) in seq_concat(acc, [if k < 0 then {name: l, target: l} else {name: strings.trim(slice(l, 0, k)), target: strings.trim(slice(l, k + 1, count(l)))}])))
+    else
+        Nil
+
+fn test_gui_import_items() =
+    let c = gui_import_items("pcs.CSV", "# list\nDELL, 123 456 789\nacer.lume\n\n") in
+    count(c) == 2 and (seq_nth(c, 0)).target == "123 456 789" and (seq_nth(c, 0)).name == "DELL" and (seq_nth(c, 1)).target == "acer.lume" and gui_import_items("a.exe", "x") == Nil
+
+priv fn gui_import_pcs(m) =
+    let fs = seq_filter(clipboard_get_files(), fn(p) => fs_is_dir(p) != 1 and fs_path_exists(p) == 1 and fs_size(p) <= gui_import_max()) in
+    if fs == Nil then
+        "Copy the files to import in File Explorer first (.rdp, .rdg, PuTTY .xml, .ldif, .csv), then click Import."
+    else
+        let items = seq_fold(fs, Nil, fn(acc, p) => seq_concat(acc, gui_import_items(p, fs_read_file(p)))) in
+        let r = kpc_import(m.saved, items, os_unix_time()) in
+        let rt = gui_rotate(pcs_name()) in
+        let z = installer.ins_user_write(pcs_name(), kpc_text(r.pcs)) in
+        "Imported: " + str(r.added) + " / " + str(r.added + r.skipped)
+
+# arg = key TAB name (ui_model): the name names the saved Windows password of, forgotten with it.
+fn gui_forget_parts(arg) =
+    let k = seq_fold(seq_range(0, count(arg)), 0 - 1, fn(acc, i) => if acc < 0 and at(arg, i) == chr(9) then i else acc) in
+    if k < 0 then {key: arg, name: ""} else {key: slice(arg, 0, k), name: slice(arg, k + 1, count(arg))}
+
+fn test_gui_forget_parts() = gui_forget_parts("123" + chr(9) + "DELL") == {key: "123", name: "DELL"} and gui_forget_parts("abc") == {key: "abc", name: ""}
+
+priv fn pc_forget(m, arg) =
+    let f = gui_forget_parts(arg) in
+    let key = f.key in
+    let d = os_keychain_delete(kpc_secret_name(key)) in
+    let dl = if f.name == "" then 0 else os_keychain_delete("LumeDesk/login/" + strings.lowercase(strings.trim(f.name))) in
+    let rt = gui_rotate(pcs_name()) in let z = installer.ins_user_write(pcs_name(), kpc_text(m.saved)) in
+    0
+
+# A client started from the window; its stderr is read when it ends, to show why it failed.
+priv fn start_client(target, pw, extra) =
+    let k = os_spawn_pipes(selfexe.sxe_path(), seq_concat(["connect", target, "--password", pw, "--gui"], extra), true) in
+    {ok: k.ok, pid: k.pid, out_fd: k.out_fd, err_fd: k.err_fd, target: target, name: "", part: "", pw: pw}
+
+# An ID, a name or a mesh address goes through the network (the client joins it with the saved invite); an "ip:port"
+# goes straight to that computer on the LAN.
+fn gui_mesh_args(target, invite) =
+    if invite == "" or seq_any(seq_range(0, count(target)), fn(i) => at(target, i) == ":") == 1 then
+        Nil
+    else
+        ["--join", invite]
+
+fn test_gui_mesh_args() = gui_mesh_args("123 456 789", "ldi_x") == ["--join", "ldi_x"] and gui_mesh_args("acer.lume", "ldi_x") == ["--join", "ldi_x"] and gui_mesh_args("192.168.0.7:7070", "ldi_x") == Nil and gui_mesh_args("123 456 789", "") == Nil
+
+# The clients this window started: what they print goes to the log and says whom this computer is connected to; one
+# that ends leaves the list, and a failure is shown. acc = {kids, m}.
+priv fn client_lines(win, m, k) =
+    let r = os_fd_read_some(k.out_fd, 4096) in
+    let ls = gui_split(k.part + (if r.n > 0 then r.data else ""), chr(10)) in
+    let n = count(ls) in
+    seq_fold(seq_range(0, n), {k: k, m: m}, fn(acc, i) => if i == n - 1 then {acc with k: {acc.k with part: let t = seq_nth(ls, i) in if count(t) > 4096 then "" else t}} else (let x = gui_client_line(seq_nth(ls, i)) in let b = if x.name != "" then win_tray_balloon(win, "LumeDesk", lang.lng_t("Connected to " + x.name)) else 0 in {k: if x.name != "" then {acc.k with name: x.name} else acc.k, m: let m1 = log_add(acc.m, lang.lng_t(x.text)) in if x.name != "" then pc_remember(m1, acc.k, x.name) else m1}))
+
+fn gui_wrong_password(t) = seq_any(seq_range(0, count(t)), fn(i) => slice(t, i, i + 16) == "invalid password") == 1
+
+fn test_gui_wrong_password() = gui_wrong_password("Error: error: agent rejected session: invalid password (x)") and not gui_wrong_password("connection refused") and not gui_wrong_password("")
+
+priv fn client_end(win, m, k, status) =
+    let err = os_fd_read_some(k.err_fd, 4096) in
+    let z = os_fd_close(k.out_fd) + os_fd_close(k.err_fd) in
+    if status != 0 and err.n > 0 and gui_wrong_password(err.data) then
+        # The other computer changed its password: the one saved here is not tried again, and the Connect page opens
+        # with the computer filled in to type the new one, which is then saved over it.
+        (let key = kpc_key(k.target, m.peers) in let m1 = {(log_add(m, lang.lng_t("Could not connect to " + k.target) + ": " + lang.lng_t("wrong password"))) with saved: seq_map(m.saved, fn(e) => if e.key == key then {e with has_pw: false} else e), page: "connect", target: k.target, remote_pw: "", info: 0 - 1} in let b = info(win, lang.lng_t("Wrong password. Type the password shown now on the other computer.")) in m1)
+    else if status != 0 and err.n > 0 then
+        (let l = log_add(m, lang.lng_t("Could not connect to " + k.target) + ": " + err.data) in let b = info(win, lang.lng_t("Could not connect:") + chr(10) + err.data) in l)
+    else
+        log_add(m, lang.lng_t("Disconnected from " + (if k.name != "" then k.name else k.target)))
+
+priv fn reap(win, kids, m) =
+    let r = seq_fold(kids, {kids: Nil, m: m}, fn(acc, k) => let w = os_wait_nohang(k.pid) in let x = client_lines(win, acc.m, k) in if w.done == 1 or w.done == true then {acc with m: client_end(win, x.m, x.k, w.status)} else {kids: seq_concat(acc.kids, [x.k]), m: x.m}) in
+    let out = seq_map(seq_filter(r.kids, fn(k) => k.name != ""), fn(k) => lang.lng_t("Connected to " + k.name)) in
+    {kids: r.kids, m: {r.m with now: seq_concat(out, r.m.people)}}
+
+# ---- Diagnostic export: a support file in Downloads, with no passwords.
+# version, system, this computer, the network, the paths and the whole log; netsetup.net_redact masks every
+# ldk_/ldl_/ldi_, and the access password is never read here.
+fn gui_has(t, p) = seq_any(seq_range(0, count(t)), fn(i) => slice(t, i, i + count(p)) == p) == 1
+
+fn gui_diag_text(m, osname) =
+    let nl = chr(13) + chr(10) in
+    let role = if m.net.coordinator then "runs the network" else "member" in
+    let net = if m.net.joined then m.net.name + " (" + role + ")" + ", address " + m.net.ip + ", invite " + m.net.invite else "no network" in
+    let head = "LumeDesk " + m.version + nl + "System: " + osname + nl + "This computer: " + m.name + nl + "ID: " + m.id + nl + "Device: " + m.device + nl + "Network: " + net + nl + "Service: " + m.status + nl + "Log: " + installer.ins_user_path(log_name()) + nl + nl + "--- Log ---" + nl in
+    netsetup.net_redact(head + seq_fold(m.rows, "", fn(acc, r) => acc + r + nl))
+
+# Item 13 (switch networks without leaving): every network this computer joined from the window is kept under the
+# name of its server; the invite itself goes to the Windows credential store, never to a file. At most 20.
+priv fn gui_nets_file() = "networks.txt"
+
+fn gui_net_label(inv) = let d = invite.invite_decode(inv) in if d.ok then d.server else ""
+
+fn gui_nets_list() = seq_filter(gui_split(installer.ins_user_read(gui_nets_file()), chr(10)), fn(l) => l != "")
+
+priv fn gui_nets_keep(inv) =
+    let l = gui_net_label(inv) in
+    if l == "" or os_keychain_put("LumeDesk/network/" + l, inv) != 1 then 0
+    else (let xs = seq_take(Cons(l, seq_filter(gui_nets_list(), fn(x) => x != l)), 20) in installer.ins_user_write(gui_nets_file(), seq_fold(xs, "", fn(acc, x) => acc + x + chr(10))))
+
+priv fn gui_nets_invite(label) =
+    let r = os_keychain_get("LumeDesk/network/" + label) in
+    if count(r) > 1 and at(r, 0) == "+" then
+        slice(r, 1, count(r))
+    else
+        ""
+
+# The saved networks but the current one, for the Network page.
+fn gui_nets_others() =
+    let cur = netsetup.net_info_load() in
+    let l = if cur.joined then gui_net_label(cur.invite) else "" in
+    seq_filter(gui_nets_list(), fn(x) => x != l)
+
+# What an action leaves in the log. A new password is shown once, in its own box, and is never written.
+priv fn act_log(a, msg) =
+    if a.kind == "connect" or a.kind == "files" or a.kind == "terminal" or a.kind == "chat" then
+        lang.lng_t("Connecting to " + a.arg)
+    else if a.kind == "new_password" then
+        ""
+    else
+        lang.lng_t(msg)
+
+# Item 100 with: with "Ask for Windows Hello before connecting" on (hello-connect.txt in the person's
+# folder), every connection waits for face, fingerprint or the Windows PIN first.
+fn gui_hello_name() = "hello-connect.txt"
+
+priv fn act(win, m, a) =
+    let wants = a.kind == "connect" or a.kind == "files" or a.kind == "terminal" or a.kind == "chat" in
+    let hello = if wants and m.hello_connect then win_hello_verify(lang.lng_t("Confirm it is you to connect to ") + a.arg) else {ok: 1, verified: 1, result: "verified"} in
+    if wants and hello.verified != 1 then {msg: gui_hello_message(hello.result), kid: Nil}
+    else if a.kind == "hello_connect" then
+        (let z = installer.ins_user_write(gui_hello_name(), a.arg) in {msg: "", kid: Nil})
+    else if a.kind == "connect" or a.kind == "files" or a.kind == "terminal" or a.kind == "chat" then
+        (let pw = if m.remote_pw != "" then m.remote_pw else pc_password(a.arg, m.peers) in if pw == "" then {msg: "Type the password of the other computer.", kid: Nil} else (let k = start_client(a.arg, pw, seq_concat(gui_mesh_args(a.arg, m.net.invite), if a.kind == "terminal" then ["--terminal"] else if a.kind == "files" then ["--files"] else if a.kind == "chat" then ["--chat"] else Nil)) in {msg: if k.ok == 1 then "" else "Could not start the connection.", kid: if k.ok == 1 then [k] else Nil}))
+    else if a.kind == "import_pcs" then
+        {msg: gui_import_pcs(m), kid: Nil}
+    else if a.kind == "dedupe_pcs" then
+        (let d = kpc_dedupe(m.saved) in let rt = gui_rotate(pcs_name()) in let z = installer.ins_user_write(pcs_name(), kpc_text(d.pcs)) in {msg: if d.removed == 0 then "No repeated computer." else "Repeated computers removed: " + str(d.removed), kid: Nil})
+    else if a.kind == "forget" then
+        (let z = pc_forget(m, a.arg) in {msg: "", kid: Nil})
+    else if a.kind == "call_tech" then
+        (if seq_any(seq_range(0, count(a.arg)), fn(i) => at(a.arg, i) == "|") == 1 then {msg: "Type the ID or name of the technician's computer in the field below first.", kid: Nil} else if a.arg == "" then {msg: "Type the ID or name of the technician's computer in the field below first.", kid: Nil} else if gui_ask_help("call:" + a.arg + "|The person at this computer asks for help.") then {msg: "Your call was sent to " + a.arg + ". Keep LumeDesk open: the technician connects with your password.", kid: Nil} else {msg: "The call could not be sent: the LumeDesk service is not answering.", kid: Nil})
+    else if a.kind == "open_resource" then
+        (let o = gui_resource_open(a.arg) in {msg: if o then "" else "Open this resource with its own program (for example an SSH client).", kid: Nil})
+    else if a.kind == "set_pin" then
+        {msg: gui_set_pin(a.arg), kid: Nil}
+    else if a.kind == "groups" then
+        (let z = installer.ins_user_write(gui_groups_name(), a.arg) in {msg: "", kid: Nil})
+    else if a.kind == "pins" then
+        (let z = installer.ins_user_write(gui_pins_name(), a.arg) in {msg: "", kid: Nil})
+    else if a.kind == "export_diag" then
+        (let home = os_getenv("USERPROFILE") in let base = home + "\\Downloads" in if home == "" then {msg: "Could not find your Downloads folder.", kid: Nil} else (let mk = if fs_path_exists(base) == 1 then 1 else fs_mkdir(base) in let w = fs_write_sync(base + "\\lumedesk-diagnostico.txt", gui_diag_text(m, os_platform())) in {msg: if w == 1 then "Diagnostic saved in Downloads as lumedesk-diagnostico.txt, without passwords. Send this file for support." else "The diagnostic could not be saved.", kid: Nil}))
+    else if a.kind == "ask_help" then
+        (if gui_ask_help(a.arg) then {msg: "Your request for help was sent. A technician will contact you.", kid: Nil} else {msg: "The request for help could not be sent: the LumeDesk service is not answering.", kid: Nil})
+    else if a.kind == "end_sessions" then
+        (if gui_end_sessions() then {msg: "", kid: Nil} else {msg: "The remote sessions could not be ended: the LumeDesk service is not answering.", kid: Nil})
+    else if a.kind == "copy_all" then
+        (let z = clipboard_set_text(lang.lng_t("Connect to my computer with LumeDesk.") + chr(13) + chr(10) + "ID: " + m.id + chr(13) + chr(10) + lang.lng_t("Password") + ": " + m.password) in {msg: "", kid: Nil})
+    else if a.kind == "copy_password" then
+        (let z = clipboard_set_text(a.arg) in {msg: "", kid: Nil})
+    else if a.kind == "clear_log" then
+        (let z = installer.ins_user_write(log_name(), "") in {msg: "", kid: Nil})
+    else if a.kind == "language" then
+        (let z = lang.lng_set(a.arg) in let w = installer.ins_user_write("language.txt", a.arg) in {msg: "", kid: Nil})
+    else if a.kind == "test_invite" then
+        {msg: netsetup.net_test_invite(a.arg), kid: Nil}
+    else if a.kind == "restore_backup" then
+        (let e = elevate("network restore latest") in {msg: if e.ok == 1 then "Restoring the last daily backup of this network; the service restarts in a few seconds." else "The backup was not restored (administrator rights were refused).", kid: Nil})
+    else if a.kind == "make_kit" then
+        {msg: if make_kit(a.arg) then "The installer is ready in the folder LumeDesk-Instalador, inside Downloads. Take the folder to the other computer, open lumedesk-setup and click Install. Delete the folder afterwards: the invite in it lets a computer into your network." else "The installer could not be created.", kid: Nil}
+    else if a.kind == "new_password" then
+        (let pw = strong_password() in let e = elevate("install " + (if m.opts.autostart then "" else "--no-autostart ") + words(netsetup.net_node_args(pw, host(), netsetup.net_info_load(), m.opts))) in {msg: if e.ok == 1 then "New access password (write it down): " + pw else "The password was not changed (administrator rights are needed).", kid: Nil})
+    else if a.kind == "switch_net" then
+        (let inv = gui_nets_invite(a.arg) in if inv == "" then {msg: "That network is no longer saved; paste its invite again.", kid: Nil} else act(win, m, {kind: "join", arg: inv}))
+    else if a.kind == "join" and not gui_invite_ok(a.arg) then
+        {msg: not_invite(), kid: Nil}
+    else if a.kind == "join" then
+        (let e = elevate("install " + installer.ins_leave_flag() + " " + (if m.opts.autostart then "" else "--no-autostart ") + words(netsetup.net_node_args(if m.password != "" then m.password else strong_password(), host(), {joined: true, coordinator: false, invite: a.arg, host: ""}, m.opts))) in let before = netsetup.net_info_load() in let s = if e.ok == 1 then (let k1 = if before.joined and before.invite != "" then gui_nets_keep(before.invite) else 0 in let k2 = gui_nets_keep(a.arg) in netsetup.net_info_save(false, a.arg, "")) else false in {msg: if e.ok == 1 then "Joining the network; this computer appears in the list in a moment." else "Not joined (administrator rights are needed).", kid: Nil})
+    else if a.kind == "create_network" then
+        (let e = elevate("network create" + (if m.password != "" then " --password " + m.password else "")) in {msg: if e.ok == 1 then "Creating the network on this computer. In about a minute the invite code for the other computers appears on this page." else "The network was not created (administrator rights are needed).", kid: Nil})
+    else if a.kind == "vpn" then
+        (let e = elevate("network vpn " + a.arg) in {msg: if e.ok == 1 then (if a.arg == "on" then "Turning the VPN on: the other computers become reachable by name and mesh IP in a few seconds." else "Turning the VPN off.") else "The VPN was not changed (administrator rights are needed).", kid: Nil})
+    else if a.kind == "options" then
+        (let e = elevate("network settings " + seq_fold(netsetup.net_settings_words(m.opts), "", fn(acc, w) => if acc == "" then w else acc + " " + w)) in {msg: if e.ok == 1 then "Settings saved. The service restarts with them in a few seconds." else "The settings were not saved (administrator rights are needed).", kid: Nil})
+    else
+        {msg: "", kid: Nil}
+
+# ---- Items 82/97: the Account page (account_app.src does the work; ui_model.src draws it). The window waits for the
+# answer (a login runs 100 000 SRP iterations here: about a second). The password is cleared after every use.
+priv fn acct_server_of(a) = if a.invite != "" then ["--invite", a.invite] else Nil
+
+fn gui_acct_do(m, kind) =
+    let a = m.acct in
+    let xs = acct_server_of(a) in
+    let r = if kind == "acct_login" then account_app.acct_login(xs, a.email, a.pw, a.code)
+        else if kind == "acct_register" then account_app.acct_register(xs, a.email, a.pw)
+        else if kind == "acct_verify" then account_app.acct_verify(xs, a.email, a.code)
+        else if kind == "acct_recover" then account_app.acct_recover(xs, a.email)
+        else if kind == "acct_reset" then account_app.acct_reset(xs, a.email, a.code, a.pw)
+        else if kind == "acct_join" then account_app.acct_join(a.remote_only)
+        else if kind == "acct_logout" then account_app.acct_logout()
+        else if kind == "acct_find" then account_app.acct_find(a.code)
+        else if kind == "acct_approve" then account_app.acct_approve(account_app.acct_digits(a.code))
+        else if kind == "acct_totp_on" then account_app.acct_totp("totp_on", "")
+        else if kind == "acct_totp_confirm" then account_app.acct_totp("totp_confirm", account_app.acct_digits(a.otp_code))
+        else if kind == "acct_totp_off" then account_app.acct_totp("totp_off", account_app.acct_digits(a.otp_code))
+        else if kind == "acct_totp_cancel" then {ok: true, err: "", address: ""}
+        else {ok: false, err: "", address: ""} in
+    let good = if kind == "acct_login" then "Logged in." else if kind == "acct_register" then "A 6-digit code was sent to the e-mail: type it in Code and click Confirm code."
+        else if kind == "acct_verify" then "The account is ready: click Log in." else if kind == "acct_recover" then "If the account exists, a code was sent to the e-mail: type it in Code, a new password in Password, and click Change the password with the code."
+        else if kind == "acct_reset" then "Password changed; log in again." else if kind == "acct_join" then "Adding this computer to the account (accept the Windows prompt)."
+        else if kind == "acct_logout" then "Logged out." else if kind == "acct_find" then "Found. Connect within 10 minutes; its own password is still asked." else if kind == "acct_approve" then "Approved: the other computer is now logged in to this account." else "" in
+    let good2 = if kind == "acct_totp_on" then "Scan the QR code with the authenticator app, then type its code and click Confirm."
+        else if kind == "acct_totp_confirm" then "Two-step login is on: every login now asks the code of the app."
+        else if kind == "acct_totp_off" then "Two-step login is off." else if kind == "acct_totp_cancel" then "" else good in
+    let totp = kind == "acct_totp_on" or kind == "acct_totp_confirm" or kind == "acct_totp_off" or kind == "acct_totp_cancel" in
+    # The otpauth:// address (it carries the secret) stays only while it is being turned on; any other result drops it.
+    let otp = if kind == "acct_totp_on" and r.ok then r.address else if kind == "acct_totp_confirm" and not r.ok then a.otp else "" in
+    let a1 = {a with pw: "", who: account_app.acct_who(), msg: if r.ok then lang.lng_t(good2) else if r.err != "" then lang.lng_t("Error:") + " " + r.err else "", code: if r.ok and kind != "acct_find" and not totp then "" else a.code, otp: otp, otp_code: if totp and r.ok then "" else a.otp_code} in
+    if kind == "acct_find" and r.ok then {m with acct: a1, target: r.address, page: "connect"} else {m with acct: a1}
+
+# ---- The icon next to the clock (tray.src): closing the window hides it there; the menu brings it back.
+
+priv fn tray_start(win) =
+    let icon = win_icon_load("", 16) in
+    {icon: icon, on: icon != 0 and win_tray_add(win, netsetup.net_brand_name(), icon, tray.tray_msg()) == 1, hidden: false, told: false, tip: netsetup.net_brand_name(), seen: Nil}
+
+# A new text is a new icon: the Lume's win_tray_update also clears the message the icon reports with, which made the icon
+# deaf to every click three seconds after it appeared. Adding an icon that is there fails
+# and changes nothing; when Explorer restarted and forgot it, adding brings it back.
+priv fn tray_refresh(win, tr, m) =
+    if tr.icon == 0 then
+        tr
+    else
+        let tip = tray.tray_tip(lang.lng_t(if m.opts.paused then "Remote access paused" else m.status), m.id) in
+        let gone = if tr.on and tip != tr.tip then win_tray_remove(win) else 0 in
+        let added = win_tray_add(win, tip, tr.icon, tray.tray_msg()) == 1 in
+        # Request 24: someone new in a session on this computer is told next to the clock, even with the window closed.
+        let fresh = seq_filter(m.viewers, fn(v) => seq_any(tr.seen, fn(s) => s == v) == 0) in
+        let b = if fresh != Nil and (added or tr.on) then win_tray_balloon(win, lang.lng_t("Remote session"), seq_fold(fresh, "", fn(acc, v) => if acc == "" then v else acc + ", " + v) + " " + lang.lng_t("is connected to this computer") + ". " + lang.lng_t("To end it, right-click the LumeDesk icon or open LumeDesk.")) else 0 in
+        {tr with on: added or tr.on, tip: tip, seen: m.viewers}
+
+priv fn hide(win, tr) =
+    let z = win_window_show(win, 0) in
+    let b = if tr.told then 0 else win_tray_balloon(win, lang.lng_t("LumeDesk keeps running"), lang.lng_t("It stays here, next to the clock. Click the icon to open it again.")) in
+    {tr with hidden: true, told: true}
+
+priv fn show(win, tr) =
+    let z = win_window_show(win, 1) in
+    {tr with hidden: false}
+
+priv fn tray_pick(rc, n) =
+    if n >= 100 and tray.tray_recent_target(rc, n) != "" then
+        "recent:" + tray.tray_recent_target(rc, n)
+    else
+        tray.tray_choice(n)
+
+priv fn tray_menu(win, m) =
+    let p = win_cursor_pos() in
+    let rc = tray.tray_recent(m.saved) in
+    let recent = if rc == Nil then Nil else seq_concat(seq_map(rc, fn(r) => {id: r.id, text: r.text}), [{id: 0, text: ""}]) in
+    tray_pick(rc, win_menu_popup(seq_concat(recent, seq_map(seq_concat(if m.viewers != Nil then [{id: 7, text: "End remote sessions"}, {id: 0, text: ""}] else Nil, tray.tray_items(m.opts.paused, m.id)), fn(x) => {x with text: lang.lng_t(x.text)})), p.x, p.y, win))
+
+# What the icon, its menu or another start of LumeDesk asked for, in the order it came.
+priv fn tray_wants(win, m, evs) =
+    let w = seq_fold(evs, "", fn(acc, e) => let t = tray.tray_event(e) in if t == "menu" then tray_menu(win, m) else if t != "" then t else acc) in
+    let r = tray.tray_request() in
+    if w != "" then w else if r == "show" then "open" else if r == "quit" then "quit" else ""
+
+# One turn of the icon: {m, tr, quit, acts}.
+priv fn tray_turn(win, m, tr, want) =
+    let same = {m: m, tr: tr, quit: false, acts: Nil} in
+    if want == "open" then
+        {same with tr: show(win, tr)}
+    else if want == "connect" then
+        {same with m: {m with page: "connect"}, tr: show(win, tr)}
+    else if count(want) > 7 and slice(want, 0, 7) == "recent:" then
+        {same with acts: [{kind: "connect", arg: slice(want, 7, count(want))}]}
+    else if want == "settings" then
+        {same with m: {m with page: "settings"}, tr: show(win, tr)}
+    else if want == "copy_id" then
+        (let z = clipboard_set_text(m.id) in same)
+    else if want == "end_sessions" then
+        {same with acts: [{kind: "end_sessions", arg: ""}]}
+    else if want == "pause" then
+        {same with m: {m with opts: {m.opts with paused: not m.opts.paused}}, acts: [{kind: "options", arg: ""}]}
+    else if want == "quit" then
+        {same with quit: true}
+    else
+        same
+
+priv fn main_loop(win, m, ui, s, kids, dirty, next_status, tr) =
+    let ui1 = if dirty and not tr.hidden then draw(win, uim_main(m), ui, s) else ui in
+    if win_window_alive(win) == 0 then
+        0
+    else
+        let now = now_ms() in
+        let m0 = if now >= next_status then refresh(m) else m in
+        let tr0 = if now >= next_status then tray_refresh(win, tr, m0) else tr in
+        let evs = win_window_events(win) in
+        let r = uir_input(uim_main(m0), ui1, evs, fit_scale(win, uim_main(m0), s), fn() => clipboard_get_text()) in
+        let held = seq_any(evs, fn(e) => e.kind == "close_request") == 1 in
+        let step = seq_fold(r.out, {m: m0, acts: Nil, close: held}, fn(acc, e) => if e.kind == "close" then {acc with close: true} else (let x = uim_main_event(acc.m, e) in {acc with m: x.m, acts: if x.action.kind != "" then seq_concat(acc.acts, [x.action]) else acc.acts})) in
+        let t = tray_turn(win, step.m, tr0, tray_wants(win, step.m, evs)) in
+        if t.quit or (step.close and not tr0.on) then
+            0
+        else
+            let tr1 = if step.close and not t.tr.hidden then hide(win, t.tr) else t.tr in
+            let acts = seq_concat(step.acts, t.acts) in
+            let done = seq_fold(acts, {kids: kids, m: t.m}, fn(acc, a) => let x = act(win, t.m, a) in let z = if x.msg != "" then info(win, x.msg) else 0 in let m1 = if a.kind == "import_pcs" or a.kind == "dedupe_pcs" then {acc.m with saved: kpc_parse(installer.ins_user_read(pcs_name()))} else if a.kind == "unlock" then gui_unlock(acc.m, a.arg) else if a.kind == "unlock_hello" then gui_unlock_hello(acc.m) else if count(a.kind) > 5 and slice(a.kind, 0, 5) == "acct_" then gui_acct_do(acc.m, a.kind) else acc.m in {kids: seq_concat(acc.kids, x.kid), m: log_add(m1, act_log(a, x.msg))}) in
+            let k1 = reap(win, done.kids, done.m) in
+            let cl = if now >= next_status then gui_call_take() else {has: false, who: "", target: "", text: ""} in
+            let k2 = if cl.has and win_message_box(win, "LumeDesk", (if cl.text == "switch" then cl.who + " " + lang.lng_t("asks to switch sides: you connect to their computer and control it.") else cl.who + " " + lang.lng_t("is calling you for help.") + (if cl.text != "" then chr(10) + cl.text else "")) + chr(10) + chr(10) + lang.lng_t("Connect now?"), 36) == 6 then (let x = act(win, {k1.m with remote_pw: ""}, {kind: "connect", arg: cl.target}) in let z2 = if x.msg != "" then info(win, x.msg) else 0 in {m: k1.m, kids: seq_concat(k1.kids, x.kid)}) else k1 in
+            let z = if evs == Nil then os_sleep_ms(if tr1.hidden then 100 else 15) else 0 in
+            let ne = if now >= next_status then netsetup.net_error_take() else "" in
+            let y = if ne != "" then info(win, lang.lng_t("The network of this computer could not be created:") + chr(10) + ne) else 0 in
+            main_loop(win, k2.m, r.ui, s, k2.kids, k2.m != m or stale(win, ui1, evs) or r.ui.hover != ui1.hover or r.ui.focus != ui1.focus or acts != Nil or (tr.hidden and not tr1.hidden), if now >= next_status then now + 3000 else next_status, tr1)
+
+priv fn open_window(password, target, as_icon) =
+    let l = gui_lang() in
+    let s = gui_scale() in
+    let m = {(uim_main_new(host(), first_ip() + ":7070", if password != "" then password else installer.ins_load_access(), service_status())) with acct: {(uim_acct_none()) with who: account_app.acct_who()}, opts: netsetup.net_settings_load(), hello_connect: installer.ins_user_read(gui_hello_name()) == "1", lang: lang.lng_now(), log: gui_log_parse(installer.ins_user_read(log_name())), saved: kpc_parse(installer.ins_user_read(pcs_name())), pinned: uim_pins_parse(installer.ins_user_read(gui_pins_name())), groups: uim_groups_parse(installer.ins_user_read(gui_groups_name())), lock: if gui_pin_set() then uim_lock_on() else uim_lock_none(), target: target, page: if target != "" then "connect" else "home"} in
+    let sc0 = uim_main(m) in
+    let win = win_window_open(netsetup.net_brand_name(), sc(sc0.w, s), sc(sc0.h, s)) in
+    if win == 0 then
+        1
+    else
+        let tr = tray_start(win) in
+        let h = if tr.on then win_window_hold_close(1) else 0 in
+        let tr1 = if as_icon and tr.on then (let z = win_window_show(win, 0) in {tr with hidden: true, told: true}) else tr in
+        let r = main_loop(win, log_add(m, lang.lng_t("LumeDesk started") + " (" + version.ver_text() + ")"), uir_new(), s, Nil, true, 0, tr1) in
+        let t = if tr.on then win_tray_remove(win) else 0 in
+        let z = win_window_destroy(win) in
+        r
+
+fn gui_main_window(password) =
+    let shared = installer.ins_share_dir() in
+    let brand = netsetup.net_brand_apply() in
+    if tray.tray_claim("show") then
+        open_window(password, "", false)
+    else
+        0
+
+fn gui_tray_main() =
+    let shared = installer.ins_share_dir() in
+    let brand = netsetup.net_brand_apply() in
+    if tray.tray_claim("tray") then
+        open_window("", "", true)
+    else
+        0
+
+# Request 4: a lumedesk:// link ("lumedesk://123456789", "lumedesk://connect/acer.lume") opens the window on the Connect
+# page with that computer filled in. Only the name or ID is taken; nothing in the link is ever run or trusted as a
+# password, and anything after a "/" or "?" is dropped.
+fn gui_url_target(url) =
+    let p = "lumedesk://" in
+    let rest = if count(url) > count(p) and slice(url, 0, count(p)) == p then slice(url, count(p), count(url)) else "" in
+    let after = if count(rest) >= 8 and slice(rest, 0, 8) == "connect/" then slice(rest, 8, count(rest)) else rest in
+    let t = seq_fold(seq_range(0, if count(after) > 100 then 100 else count(after)), {s: "", stop: false}, fn(acc, i) => let c = at(after, i) in if acc.stop or c == "/" or c == "?" or c == "#" then {acc with stop: true} else if ord(c) < 32 or c == chr(34) or c == "%" then acc else {acc with s: acc.s + c}) in
+    t.s
+
+fn gui_url_main(url) =
+    let shared = installer.ins_share_dir() in
+    if tray.tray_claim("show") then
+        open_window("", gui_url_target(url), false)
+    else
+        0
+
+fn test_gui_url_target() = gui_url_target("lumedesk://123456789") == "123456789" and gui_url_target("lumedesk://connect/acer.lume") == "acer.lume" and gui_url_target("lumedesk://connect/acer.lume/x?y") == "acer.lume" and gui_url_target("http://x") == "" and gui_url_target("lumedesk://a\"b") == "ab" and gui_url_target("lumedesk://") == ""
+
+fn test_gui_sc() = sc(480, 150) == 720 and sc(290, 100) == 290 and sc(10, 125) == 13
+
+# A computer that is away is listed as offline; the name of a viewer ("pc-client") is not a computer to connect to.
+fn test_gui_status_presence() =
+    let s = gui_status_parse("me|pc.lume|100.64.0.1|1\npeer|a.lume|100.64.0.2|1|000000007|1\npeer|b.lume|100.64.0.3|0||0\npeer|pc-client.lume|100.64.0.4|0||1\npeer|old.lume|100.64.0.5|0|\n") in
+    seq_map(s.peers, fn(p) => p.name) == ["a.lume", "b.lume", "old.lume"] and seq_map(s.peers, fn(p) => p.online) == [true, false, true]
+
+# The diagnostic carries the version, the network and the ID, and never a password or an invite/key secret.
+fn test_gui_diag() =
+    let m = {(uim_main_new("PC-1", "123456789", "secret", "online")) with device: "dev1", net: {joined: true, name: "net.lume", ip: "100.64.0.1", vpn: true, coordinator: true, invite: "ldi_SECRET123"}, rows: ["01/01 00:00:00   started", "01/01 00:00:01   key ldk_abcdef here"]} in
+    let t = gui_diag_text(m, "windows") in
+    gui_has(t, "LumeDesk " + version.ver_text()) and gui_has(t, "net.lume") and gui_has(t, "123456789") and gui_has(t, "100.64.0.1") and not gui_has(t, "ldi_SECRET123") and not gui_has(t, "ldk_abcdef") and not gui_has(t, "secret")
+
+# The owner saw "0 computers" while connected (10/12/2026): the node writes peer lines with 7 fields (the latency was
+# added) and the window only took 4 to 6. The line below is exactly what node_app.node_status_text writes.
+fn test_gui_status_seven_fields() =
+    let s = gui_status_parse("me|950nbk.lume|198.19.0.1|118909734\npeer|dell-g3.lume|198.19.0.2|1|537476692|1|15\npeer|950nbk-client.lume|198.19.0.3|1||1|1\nhealth|\n") in
+    count(s.peers) == 1 and (seq_nth(s.peers, 0)).name == "dell-g3.lume" and (seq_nth(s.peers, 0)).online and (seq_nth(s.peers, 0)).direct and (seq_nth(s.peers, 0)).rtt_ms == 15 and (seq_nth(s.peers, 0)).id == "537 476 692"

@@ -1,0 +1,491 @@
+# roteador.src — roteador do relay e sessão do lado do servidor, sans-IO
+#
+# Roteador (RelayRouter do Rust):
+#   registrar(r, chave, desafio, selo, agora_unix) -> {ok, err, r, ger}
+#        abre o login, resgata o ticket, dá uma geração crescente (a partir de 1)
+#        e substitui um registro anterior da mesma chave;
+#   encaminhar(r, de, para, pacote) -> {ok, err, r}
+#        pacote > 65536 é erro (encerra a sessão de quem mandou); destino
+#        conectado recebe RecvPacket; senão quem mandou recebe PeerGone NotHere;
+#   desregistrar(r, chave, ger) -> r     (geração velha é ignorada)
+#   tirar_saida(r, chave) -> {bytes, r}  frames prontos para um cliente
+# Filas por cliente: dados com teto de 256 frames (o frame novo é descartado
+# com a fila cheia, como o try_send do Rust); KeepAlive e Pong numa fila de
+# controle própria, com teto de 4.
+#
+# Sessão (handle_client do Rust), uma por conexão TCP:
+#   sessao_nova(desafio, agora) -> s com ServerKey na saída e prazo de login de 10 s;
+#   sessao_receber(r, s, bytes, agora, agora_unix) -> {r, s};
+#   sessao_tick(r, s, agora) -> {r, s}: login 10 s, ociosidade 150 s, KeepAlive a cada 60 s;
+#   sessao_fechar(r, s) -> r.
+# s.fechada e s.motivo dizem quando o laço de E/S deve derrubar a conexão.
+#
+# Defeitos de 05 §9.3 corrigidos sem mudar o fio:
+# - item 7: ao sair, o cliente é anunciado (PeerGone Disconnected) a quem ele
+#   mandou e também a quem mandou para ele, e some dos conjuntos dos outros;
+# - item 8: teto de clientes ("relay_cheio"), KeepAlive/Pong fora da fila de
+#   dados e limite de taxa por cliente (balde de tokens em bytes/s com
+#   rajada; o pacote acima do saldo é descartado e contado). com_limite(r,
+#   taxa, rajada) liga; taxa 0 desliga.
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+use relay_frame
+use ticketing
+use map
+
+priv fn max_queue() = 256
+
+fn max_control() = 4
+
+fn deadline_login_ms() = 10000
+
+priv fn idleness_ms() = 150000
+
+priv fn interval_keepalive_ms() = 60000
+
+fn max_clients_default() = 10000
+
+# ---- Contratos
+
+fn fits_queue(n, ceiling)
+  requires n >= 0 and ceiling >= 1
+  ensures result == 1 or result == 0
+= if n < ceiling then 1 else 0
+
+law queue_limited(n: int) = if n >= 0 and n < 256 then n + 1 <= 256 else 1 == 1
+
+law generation_grows(g: int) = if g >= 1 and g < 9223372036854775807 then g + 1 > g else 1 == 1
+
+# ---- Listas
+
+priv fn snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc(t, v))
+
+priv fn contains(xs, v) = match xs
+    Nil        => false
+    Cons(h, t) => h == v or contains(t, v)
+
+fn unite_txt(xs) = seq_fold(xs, "", fn(acc, x) => acc + x)
+
+# ---- Roteador
+
+# Clientes e "quem mandou para quem" ficam em mapas (map do Lume, hash com chave secreta por mapa e
+# baldes que crescem): até 10 mil clientes, e cada pacote fazia duas varreduras de lista (auditoria de
+# 16/11/2026). enviados: remetente -> conjunto de destinos (mapa destino -> 1).
+fn router_new(sec, pub, key_material, max_clients) = {sec: sec, pub: pub, val: ticketing.validator(key_material, pub), next_gen: 1, clients: map_new(), sent_list: map_new(), dirty: map_new(), max_clients: max_clients, rate: 0, burst: 0, blocked: map_new(), hold: false}
+
+# Tetos do balde (os mesmos das flags do binário): taxa até 10 GB/s, rajada até 100 GB.
+priv fn max_rate() = 10000000000
+
+priv fn max_burst() = 100000000000
+
+fn between(x, lo, hi) = if x < lo then lo else if x > hi then hi else x
+
+fn with_limit(r, rate, burst) = {r with rate: between(rate, 0, max_rate()), burst: between(burst, 0, max_burst())}
+
+fn client_empty() = {key: "", gen: 0, queue: Nil, control: Nil, tokens: 0, t: 0 - 1, discarded: 0, bytes: 0, since: 0}
+
+priv fn find(r, k) =
+    if map_has(r.clients, k) == 1 then
+        {found: true, c: map_get_or(r.clients, k, client_empty())}
+    else
+        {found: false, c: client_empty()}
+
+fn is_connected(r, k) = (find(r, k)).found
+
+fn n_clients(r) = map_size(r.clients)
+
+# Chaves com algo novo na fila: o servidor escoa só as conexões delas, não todas (auditoria 16/11/2026).
+priv fn mark_as(r, k) = if map_has(r.dirty, k) == 1 then r else {r with dirty: map_put(r.dirty, k, 1)}
+
+fn pop_dirty(r) =
+    let ks = map_keys(r.dirty) in
+    {ks: ks, r: {r with dirty: seq_fold(ks, r.dirty, fn(m, k) => map_remove(m, k))}}
+
+fn has_out(r, k) = let a = find(r, k) in a.found and (a.c.queue != Nil or a.c.control != Nil)
+
+fn swap_client(r, c) = {r with clients: map_put(r.clients, c.key, c)}
+
+priv fn enqueue(r, k, f) =
+    let a = find(r, k) in
+    if not a.found then
+        r
+    else
+        let c = a.c in
+        if fits_queue(seq_len(c.queue), max_queue()) == 0 then
+            r
+        else
+            mark_as(swap_client(r, {c with queue: snoc(c.queue, (relay_frame.encode(f)).bytes)}), k)
+
+fn steer(r, k, f) =
+    let a = find(r, k) in
+    if not a.found then
+        r
+    else
+        let c = a.c in
+        if fits_queue(seq_len(c.control), max_control()) == 0 then
+            r
+        else
+            mark_as(swap_client(r, {c with control: snoc(c.control, (relay_frame.encode(f)).bytes)}), k)
+
+# Controle sai antes dos dados.
+# Lote máximo que sai da fila do roteador por vez: o resto espera na fila (que tem teto e descarta),
+# em vez de ir todo para a conexão e derrubar o receptor lento como cliente_lento (auditoria 16/11/2026).
+priv fn max_batch() = 1048576
+
+priv fn batch(xs, acc, n) = match xs
+    Nil        => {bytes: acc, resto: Nil}
+    Cons(h, t) => if n > 0 and n + count(h) > max_batch() then
+            {bytes: acc, resto: xs}
+        else
+            batch(t, acc + h, n + count(h))
+
+fn pop_out(r, k) =
+    let a = find(r, k) in
+    if not a.found then
+        {bytes: "", r: r}
+    else
+        let c = a.c in
+        let l = batch(c.queue, unite_txt(c.control), 0) in
+        {bytes: l.bytes, r: swap_client(r, {c with queue: l.resto, control: Nil})}
+
+priv fn register(r, k, challenge, seal_tag, now_unix) =
+    let l = ticketing.open_login(r.sec, r.pub, k, challenge, seal_tag) in
+    if not l.ok then
+        {ok: false, err: l.err, r: r, gen: 0}
+    else if r.hold then
+        # --blocks-file: nobody logs in before the list of blocked devices has been read once.
+        {ok: false, err: "blocks_not_loaded", r: r, gen: 0}
+    else if map_has(r.blocked, k) == 1 then
+        {ok: false, err: "blocked", r: r, gen: 0}
+    else if not is_connected(r, k) and n_clients(r) >= r.max_clients then
+        {ok: false, err: "relay_cheio", r: r, gen: 0}
+    else
+        let v = ticketing.ticketing_redeem(r.val, l.t, k, now_unix) in
+        if not v.ok then
+            {ok: false, err: v.err, r: {r with val: v.v}, gen: 0}
+        else
+            let g = r.next_gen in
+            {ok: true, err: "", r: {r with val: v.v, next_gen: g + 1, clients: map_put(r.clients, k, {key: k, gen: g, queue: Nil, control: Nil, tokens: 0, t: 0 - 1, discarded: 0, bytes: 0, since: now_unix})}, gen: g}
+
+fn set_of(m, k) = if map_has(m, k) == 1 then map_get_or(m, k, m) else map_new()
+
+fn dests(r, k) = if map_has(r.sent_list, k) == 1 then map_keys(set_of(r.sent_list, k)) else Nil
+
+fn note_send(r, from, to) =
+    let has = map_has(r.sent_list, from) == 1 in
+    if has and map_has(map_get_or(r.sent_list, from, r.sent_list), to) == 1 then
+        r
+    else
+        let conj = if has then map_get_or(r.sent_list, from, r.sent_list) else map_new() in
+        {r with sent_list: map_put(r.sent_list, from, map_put(conj, to, 1))}
+
+priv fn forward(r, from, to, packet) =
+    if count(packet) > relay_frame.max_packet() then
+        {ok: false, err: "pacote_grande_demais", r: r}
+    else if is_connected(r, to) then
+        {ok: true, err: "", r: enqueue(note_send(r, from, to), to, relay_frame.recv_packet(from, packet))}
+    else if is_connected(r, from) then
+        {ok: true, err: "", r: enqueue(r, from, relay_frame.peer_gone(to, relay_frame.reason_non_is_here_here()))}
+    else
+        {ok: true, err: "", r: r}
+
+# ---- Limite de taxa (balde de tokens por cliente)
+
+# Bytes ganhos em dt ms. Fica fora de contrato: o produto de duas variáveis
+# sai da aritmética linear que o provador cobre.
+# Ganho do balde em dt ms à taxa de bytes/s. Provado sem overflow com os dois fatores limitados
+# (provador do Lume com produtos limitados, 17/11/2026): dt <= 60 s e taxa <= 10 GB/s.
+fn gain(dt, rate)
+  requires dt >= 0 and dt <= 60000 and rate >= 0 and rate <= 10000000000
+  ensures result >= 0 and result <= 600000000000
+= dt * rate / 1000
+
+# O saldo fica sempre entre 0 e a rajada.
+priv fn limit(t, burst)
+  requires burst >= 0
+  ensures result >= 0 and result <= burst
+= if t > burst then burst else if t < 0 then 0 else t
+
+priv fn router_reload(tokens, dt, rate, burst) = limit(tokens + gain(dt, rate), burst)
+
+# {passa, r}. O primeiro pacote encontra o balde cheio.
+fn consume(r0, k, n, now) =
+    # Request 137: every client counts the bytes it sent (shown in the usage list), rate limit or not.
+    let r = let u = find(r0, k) in if u.found then swap_client(r0, {u.c with bytes: u.c.bytes +% n}) else r0 in
+    if r.rate <= 0 then
+        {passes: true, r: r}
+    else
+        let a = find(r, k) in
+        if not a.found then
+            {passes: true, r: r}
+        else
+            let c = a.c in
+            let dt = if c.t < 0 then 60000 else if now - c.t > 60000 then 60000 else if now < c.t then 0 else now - c.t in
+            let base = if c.t < 0 then r.burst else c.tokens in
+            let tk = router_reload(if base < 0 then 0 else base, dt, r.rate, r.burst) in
+            if n <= tk then
+                {passes: true, r: swap_client(r, {c with tokens: tk - n, t: now})}
+            else
+                {passes: false, r: swap_client(r, {c with tokens: tk, t: now, discarded: c.discarded + 1})}
+
+# Quem recebeu do cliente que sai e quem mandou para ele, ainda conectados.
+# Quem precisa saber que k saiu: para quem k mandou e quem mandou para k (cada um uma vez).
+fn affected(r, k) =
+    let a = dests(r, k) in
+    map_fold(r.sent_list, a, fn(acc, d, conj) => if d != k and map_has(conj, k) == 1 and not contains(acc, d) then Cons(d, acc) else acc)
+
+fn unregister(r, k, gen) =
+    let a = find(r, k) in
+    if not a.found or a.c.gen != gen then
+        r
+    else
+        let warn = affected(r, k) in
+        let env = map_remove(r.sent_list, k) in
+        let env2 = map_fold(env, env, fn(acc, d, conj) => if map_has(conj, k) == 1 then map_put(acc, d, map_remove(conj, k)) else acc) in
+        let r1 = {r with clients: map_remove(r.clients, k), sent_list: env2} in
+        seq_fold(warn, r1, fn(acc, p) => enqueue(acc, p, relay_frame.peer_gone(k, relay_frame.reason_disconnected())))
+
+# ---- Sessão do servidor
+
+fn session_new(challenge, now) = {phase: 0, challenge: challenge, key: "", gen: 0, buf: "", deadline_login: now + deadline_login_ms(), last_rx: now, next_ka: now + interval_keepalive_ms(), output: "", closed: false, cause: ""}
+
+priv fn server_key(r, challenge) = (relay_frame.encode(relay_frame.server_key(r.pub, challenge))).bytes
+
+fn open_session(r, challenge, now) = let s = session_new(challenge, now) in {s with output: server_key(r, challenge)}
+
+fn close_session(s, cause) = {s with closed: true, cause: cause, buf: ""}
+
+fn login(r, s, f, resto, now, now_unix) =
+    if f.type_tag != relay_frame.t_client_info() then
+        {r: r, s: close_session(s, "esperava_client_info")}
+    else
+        let g = register(r, f.key, s.challenge, f.sealed, now_unix) in
+        if not g.ok then
+            {r: g.r, s: close_session(s, g.err)}
+        else
+            {r: g.r, s: {s with phase: 1, key: f.key, gen: g.gen, buf: resto, last_rx: now, output: s.output + (relay_frame.encode(relay_frame.server_info(relay_frame.version_protocol()))).bytes}}
+
+fn active(r, s, f, now) =
+    if f.type_tag == relay_frame.t_send_packet() then
+        (let l = consume(r, s.key, count(f.packet), now) in if not l.passes then {r: l.r, s: s} else let e = forward(l.r, s.key, f.key, f.packet) in if e.ok then {r: e.r, s: s} else {r: e.r, s: close_session(s, e.err)})
+    else if f.type_tag == relay_frame.t_ping() then
+        {r: steer(r, s.key, relay_frame.pong(f.data_bytes)), s: s}
+    else
+        {r: r, s: s}
+
+priv fn process_input(r, s, now, now_unix) =
+    if s.closed then
+        {r: r, s: s}
+    else
+        let lim = if s.phase == 0 then relay_frame.size_client_info() else relay_frame.max_body() in
+        let x = relay_frame.extract(s.buf, lim) in
+        if x.st == 0 then
+            {r: r, s: s}
+        else if x.st == 2 then
+            {r: r, s: close_session(s, x.err)}
+        else if s.phase == 0 then
+            (let l = login(r, s, x.q, x.resto, now, now_unix) in process_input(l.r, l.s, now, now_unix))
+        else
+            let a = active(r, {s with buf: x.resto, last_rx: now}, x.q, now) in
+            process_input(a.r, a.s, now, now_unix)
+
+fn session_recv(r, s, data_bytes, now, now_unix) =
+    if s.closed then
+        {r: r, s: s}
+    else
+        process_input(r, {s with buf: s.buf + data_bytes}, now, now_unix)
+
+fn session_tick(r, s, now) =
+    if s.closed then
+        {r: r, s: s}
+    else if s.phase == 0 and now >= s.deadline_login then
+        {r: r, s: close_session(s, "login_expirou")}
+    else if s.phase == 1 and now - s.last_rx >= idleness_ms() then
+        {r: r, s: close_session(s, "ocioso")}
+    else if s.phase == 1 and now >= s.next_ka then
+        {r: steer(r, s.key, relay_frame.keep_alive()), s: {s with next_ka: now + interval_keepalive_ms()}}
+    else
+        {r: r, s: s}
+
+# O que a conexão deve escrever agora: saída da própria sessão + filas do roteador.
+# A sessão é a vigente da chave? Uma conexão antiga da mesma chave (substituída por um login novo)
+# não pode tirar a fila da nova nem mandar em nome dela; o servidor a fecha.
+fn prevailing(r, s) = s.phase != 1 or (let a = find(r, s.key) in a.found and a.c.gen == s.gen)
+
+fn session_out(r, s) =
+    let t = if s.phase == 1 and prevailing(r, s) then pop_out(r, s.key) else {bytes: "", r: r} in
+    {bytes: s.output + t.bytes, r: t.r, s: {s with output: ""}}
+
+fn session_close(r, s) = if s.phase == 1 then unregister(r, s.key, s.gen) else r
+
+# ---- Testes (05 §8: roteador e serviço)
+
+priv fn kp(b) = let s = oct_repeat(b, 32) in {sec: s, pub: (crypto.x25519_public(s)).key}
+
+fn router_key_material() = oct_repeat(7, 32)
+
+priv fn rel() = kp(9)
+
+fn rot() = router_new((rel()).sec, (rel()).pub, router_key_material(), max_clients_default())
+
+priv fn tk(c, id) = ticketing.do_emit(router_key_material(), oct_repeat(id, 16), c.pub, rel().pub, 1000000)
+
+fn seal_tag(c, id, challenge) = (ticketing.seal_login(c.sec, c.pub, rel().pub, challenge, tk(c, id))).seal_tag
+
+priv fn reg(r, c, id) = register(r, c.pub, oct_repeat(id, 16), seal_tag(c, id, oct_repeat(id, 16)), 10)
+
+fn router_frames(b) =
+    let x = relay_frame.extract(b, relay_frame.max_body()) in
+    if x.st != 1 then
+        Nil
+    else
+        Cons(x.q, router_frames(x.resto))
+
+priv fn a() = kp(1)
+
+fn router_b() = kp(2)
+
+fn c3() = kp(3)
+
+fn test_rot_delivery_e_peer_gone() =
+    let r1 = (reg(rot(), a(), 1)).r in
+    let r2 = (reg(r1, router_b(), 2)).r in
+    let e = forward(r2, a().pub, router_b().pub, "oi") in
+    let sb = pop_out(e.r, router_b().pub) in
+    let f = forward(sb.r, a().pub, c3().pub, "x") in
+    let sa = pop_out(f.r, a().pub) in
+    router_frames(sb.bytes) == [relay_frame.recv_packet(a().pub, "oi")] and router_frames(sa.bytes) == [relay_frame.peer_gone(c3().pub, 1)] and (forward(r2, a().pub, router_b().pub, oct_repeat(0, 65537))).err == "pacote_grande_demais"
+
+fn test_rot_generation_stale_ignored() =
+    let g1 = reg(rot(), a(), 1) in
+    let g2 = reg(g1.r, a(), 2) in
+    let r3 = unregister(g2.r, a().pub, g1.gen) in
+    g1.gen == 1 and g2.gen == 2 and n_clients(g2.r) == 1 and is_connected(r3, a().pub) and not is_connected(unregister(g2.r, a().pub, g2.gen), a().pub)
+
+# PeerGone Disconnected para quem recebeu do cliente que saiu e (correção) para quem mandou a ele.
+fn test_rot_peer_gone_to_exit() =
+    let r1 = (reg(rot(), a(), 1)).r in
+    let r2 = (reg(r1, router_b(), 2)).r in
+    let g3 = reg(r2, c3(), 3) in
+    let e1 = forward(g3.r, a().pub, c3().pub, "1") in
+    let e2 = forward(e1.r, c3().pub, router_b().pub, "2") in
+    let lim = pop_out(pop_out(e2.r, c3().pub).r, router_b().pub).r in
+    let r4 = unregister(lim, c3().pub, g3.gen) in
+    router_frames((pop_out(r4, a().pub)).bytes) == [relay_frame.peer_gone(c3().pub, 0)] and router_frames((pop_out(r4, router_b().pub)).bytes) == [relay_frame.peer_gone(c3().pub, 0)] and map_has(r4.sent_list, c3().pub) == 0 and map_fold(r4.sent_list, true, fn(acc, d, conj) => acc and map_has(conj, c3().pub) == 0)
+
+fn test_rot_registration_rejected() =
+    let r = rot() in
+    (register(r, (a()).pub, oct_repeat(1, 16), seal_tag(a(), 1, oct_repeat(2, 16)), 10)).err == "prova_de_login_falhou" and (reg((reg(r, a(), 1)).r, a(), 1)).err == "ticket_reutilizado" and (register(r, (a()).pub, oct_repeat(1, 16), seal_tag(a(), 1, oct_repeat(1, 16)), 1000000)).err == "ticket_expirado" and (reg((reg(router_new((rel()).sec, (rel()).pub, router_key_material(), 1), a(), 1)).r, router_b(), 2)).err == "relay_cheio" and (reg((reg(router_new((rel()).sec, (rel()).pub, router_key_material(), 1), a(), 1)).r, a(), 2)).ok
+
+priv fn fill(r, n) = if n == 0 then r else fill((forward(r, (a()).pub, (router_b()).pub, str(n))).r, n - 1)
+
+fn test_rot_queue_limited() =
+    let r2 = (reg((reg(rot(), a(), 1)).r, router_b(), 2)).r in
+    let r3 = fill(r2, 260) in
+    let k = steer(steer(steer(steer(steer(r3, router_b().pub, relay_frame.pong("pong0001")), router_b().pub, relay_frame.pong("pong0002")), router_b().pub, relay_frame.pong("pong0003")), router_b().pub, relay_frame.pong("pong0004")), router_b().pub, relay_frame.pong("pong0005")) in
+    let s = pop_out(k, router_b().pub) in
+    let qs = router_frames(s.bytes) in
+    seq_len(qs) == 4 + 256 and seq_len(seq_filter(qs, fn(f) => f.type_tag == relay_frame.t_pong())) == 4
+
+# Sessão completa sobre frames: ServerKey, ClientInfo, ServerInfo, SendPacket, Ping/Pong.
+fn ci(c, id, challenge) = (relay_frame.encode(relay_frame.client_info(c.pub, seal_tag(c, id, challenge)))).bytes
+
+fn test_rot_session_login_e_traffic() =
+    let s0 = open_session(rot(), oct_repeat(4, 16), 0) in
+    let o0 = session_out(rot(), s0) in
+    let x = session_recv(o0.r, o0.s, ci(a(), 1, oct_repeat(4, 16)), 5, 10) in
+    let o1 = session_out(x.r, x.s) in
+    let p = session_recv(o1.r, o1.s, (relay_frame.encode(relay_frame.ping("abcdefgh"))).bytes, 6, 10) in
+    let o2 = session_out(p.r, p.s) in
+    router_frames(o0.bytes) == [relay_frame.server_key(rel().pub, oct_repeat(4, 16))] and x.s.phase == 1 and not x.s.closed and router_frames(o1.bytes) == [relay_frame.server_info(3)] and router_frames(o2.bytes) == [relay_frame.pong("abcdefgh")] and is_connected(x.r, a().pub) and not is_connected(session_close(p.r, p.s), a().pub)
+
+fn test_rot_session_rejections() =
+    let s0 = open_session(rot(), oct_repeat(4, 16), 0) in
+    (session_recv(rot(), s0, (relay_frame.encode(relay_frame.ping("12345678"))).bytes, 1, 10)).s.cause == "esperava_client_info" and (session_recv(rot(), s0, "\x02" + oct_u32be(182), 1, 10)).s.cause == "pacote_grande_demais" and (session_recv(rot(), s0, ci(a(), 1, oct_repeat(5, 16)), 1, 10)).s.cause == "prova_de_login_falhou" and (session_tick(rot(), s0, 9999)).s.closed == false and (session_tick(rot(), s0, 10000)).s.cause == "login_expirou"
+
+fn test_rot_session_active() =
+    let s0 = open_session(rot(), oct_repeat(4, 16), 0) in
+    let x = session_recv(rot(), s0, ci(a(), 1, oct_repeat(4, 16)), 0, 10) in
+    let k = session_tick(x.r, x.s, 60000) in
+    let o = session_out(k.r, k.s) in
+    let d = session_recv(x.r, x.s, "\x09\x00\x00\x00\x00", 1, 10) in
+    seq_any(router_frames(o.bytes), fn(f) => f.type_tag == relay_frame.t_keep_alive()) == 1 and (session_tick(x.r, x.s, 149999)).s.closed == false and (session_tick(x.r, x.s, 150000)).s.cause == "ocioso" and d.s.cause == "tipo_desconhecido" and (session_recv(x.r, x.s, (relay_frame.encode(relay_frame.send_packet(router_b().pub, "x"))).bytes, 2, 10)).s.closed == false
+
+# Limite de taxa: 1000 B/s com rajada de 2500 B. Três pacotes de 1000 passam
+# dois; meio segundo depois entram mais 500 bytes de saldo.
+fn test_rot_limit_of_rate() =
+    let r0 = with_limit(rot(), 1000, 2500) in
+    let r1 = (reg((reg(r0, a(), 1)).r, router_b(), 2)).r in
+    let ka = a().pub in
+    let c1 = consume(r1, ka, 1000, 0) in
+    let c2 = consume(c1.r, ka, 1000, 0) in
+    let c3 = consume(c2.r, ka, 1000, 0) in
+    let c4 = consume(c3.r, ka, 1000, 500) in
+    let c5 = consume(c4.r, ka, 1000, 1500) in
+    c1.passes and c2.passes and not c3.passes and c4.passes and (find(c3.r, ka)).c.discarded == 1 and c5.passes and (consume(rot(), ka, 999999, 0)).passes and router_reload(0, 60000, 1000, 2500) == 2500
+
+# Pela sessão: o SendPacket acima do saldo é descartado sem derrubar a conexão.
+fn test_rot_limit_on_session() =
+    let r0 = (reg(with_limit(rot(), 1000, 1500), router_b(), 2)).r in
+    let s0 = open_session(r0, oct_repeat(4, 16), 0) in
+    let x = session_recv(r0, s0, ci(a(), 1, oct_repeat(4, 16)), 0, 10) in
+    let f = (relay_frame.encode(relay_frame.send_packet(router_b().pub, oct_repeat(1, 1000)))).bytes in
+    let y = session_recv(x.r, x.s, f + f, 1, 10) in
+    let o = pop_out(y.r, router_b().pub) in
+    not y.s.closed and seq_len(router_frames(o.bytes)) == 1
+
+# ---- Auditoria do relay (16/11/2026)
+
+# A fila sai em lotes de até 1 MiB; o resto continua na fila.
+fn test_rot_out_on_batches() =
+    let r2 = (reg((reg(rot(), a(), 1)).r, router_b(), 2)).r in
+    let r3 = seq_fold(seq_range(0, 40), r2, fn(acc, i) => enqueue(acc, router_b().pub, relay_frame.recv_packet(a().pub, oct_repeat(i, 60000)))) in
+    let t = pop_out(r3, router_b().pub) in
+    count(t.bytes) <= max_batch() and count(t.bytes) > 900000 and seq_len((find(t.r, router_b().pub)).c.queue) > 0
+
+# Relay cheio recusa o login sem queimar o ticket: o mesmo ticket funciona quando houver vaga.
+fn test_rot_full_non_burns_ticket() =
+    let r0 = router_new((rel()).sec, (rel()).pub, router_key_material(), 1) in
+    let r1 = (reg(r0, a(), 1)).r in
+    let x = reg(r1, router_b(), 2) in
+    let y = reg(unregister(x.r, (a()).pub, 1), router_b(), 2) in
+    x.err == "relay_cheio" and y.ok
+
+# Login novo da mesma chave: a sessão antiga deixa de ser vigente e não tira a fila da nova.
+fn test_rot_session_replaced() =
+    let g1 = reg(rot(), a(), 1) in
+    let g2 = reg(g1.r, a(), 2) in
+    let stale = {phase: 1, key: a().pub, gen: g1.gen, output: ""} in
+    let r3 = enqueue(g2.r, a().pub, relay_frame.recv_packet(router_b().pub, "para a nova")) in
+    let o = session_out(r3, stale) in
+    not prevailing(g2.r, stale) and prevailing(g2.r, {stale with gen: g2.gen}) and o.bytes == "" and seq_len((find(o.r, a().pub)).c.queue) == 1
+
+# Taxa e rajada acima do teto são limitadas ao configurar o balde (a pré-condição de ganho sempre vale).
+fn test_rot_limits_of_bucket() =
+    let r = with_limit(rot(), 99999999999999, 999999999999999) in
+    r.rate == max_rate() and r.burst == max_burst() and gain(60000, max_rate()) == 600000000000 and (with_limit(rot(), 0 - 5, 0 - 5)).rate == 0
+
+# Muitos clientes: procurar e trocar não percorrem a tabela (mapa), e a saída de um cliente avisa só
+# quem trocou pacotes com ele.
+fn test_rot_many_clients() =
+    let r0 = rot() in
+    let r1 = seq_fold(seq_range(10, 410), r0, fn(acc, i) => swap_client(acc, {key: oct_repeat(i % 256, 31) + chr(i / 256), gen: i, queue: Nil, control: Nil, tokens: 0, t: 0 - 1, discarded: 0, bytes: 0, since: 0})) in
+    let goal = oct_repeat(200, 31) + chr(0) in
+    n_clients(r1) == 400 and (find(r1, goal)).found and (find(r1, goal)).c.gen == 200 and not (find(r1, oct_repeat(7, 32))).found
+
+# ---- Request 137: blocking and usage without a restart.
+# router_block: the keys (64 hex, as in the usage list) that may not log in; the server closes their open sessions.
+fn router_block(r, keys_hex) = {r with blocked: seq_fold(keys_hex, map_new(), fn(m, h) => let b = oct_of_hex(h) in if b.ok and count(b.v) == 32 then map_put(m, b.v, 1) else m)}
+
+fn router_is_blocked(r, k) = map_has(r.blocked, k) == 1
+
+# One line per client: key in hex, unix time it logged in, bytes sent, packets dropped by the rate limit.
+fn router_usage(r) = map_fold(r.clients, "", fn(acc, k, c) => acc + oct_to_hex(k) + " since=" + str(c.since) + " bytes=" + str(c.bytes) + " dropped=" + str(c.discarded) + "\n")
+
+fn test_router_block() =
+    let r = router_block(router_new("", "", "", 10), [oct_to_hex(oct_repeat(5, 32)), "zz"]) in
+    router_is_blocked(r, oct_repeat(5, 32)) and not router_is_blocked(r, oct_repeat(6, 32)) and map_size(r.blocked) == 1 and router_usage(r) == ""

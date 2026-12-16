@@ -1,0 +1,285 @@
+# mcp_server.src — Model Context Protocol server for AI agents, without I/O
+#
+#   mcp_new(trust) -> s        trust = [{machine, level: "view" | "control" | "confirm"}]; a machine not listed gets nothing
+#   mcp_handle(s, line) -> {s, reply, action}
+#       line = one JSON-RPC 2.0 message (MCP stdio transport: one message per line)
+#       reply = the JSON-RPC response text ("" for a notification, and for a screenshot, answered later with
+#       mcp_image(action.id, png_base64)); action = {kind: "" | "screenshot" | "click" |
+#       "type_text" | "key", machine, x, y, button, text, key} for the I/O layer, which runs it on the remote session
+#       and records it in the audit log and the .ldrec recording
+#
+# Tools: screenshot(machine), click(machine, x, y, button), type_text(machine, text), key(machine, key),
+# list_machines(), run_command(machine, command) (item 149). A "view"
+# machine accepts only screenshot; anything else is refused with a tool error the model can read. Limits: a line of
+# at most max_line() bytes, text of at most max_text() characters, coordinates 0..65535, buttons left/right/middle,
+# keys from a fixed list. Requests before "initialize" are refused.
+
+use seq
+use ../codec/json
+
+fn max_line() = 1048576
+
+fn max_text() = 4096
+
+fn protocol_version() = "2025-06-18"
+
+law text_limited(n: int) = if n > 4096 then n > max_text() else 1 == 1
+
+fn mcp_new(trust) = {trust: trust, ready: false, stopped: false, can_ask: false, pending: Nil, next_ask: 1}
+
+priv fn no_action() = {kind: "", machine: "", x: 0, y: 0, button: "", text: "", key: "", id: "null"}
+
+priv fn q(t) = jsn_quotes(t)
+
+priv fn id_text(v) =
+    if jsn_kind(v) == "str" then
+        q((jsn_into_text(v)).v)
+    else if jsn_kind(v) == "num" then
+        str((jsn_into_u64(v)).v)
+    else
+        "null"
+
+priv fn result(id, body) = "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + body + "}"
+
+priv fn rpc_error(id, code, msg) = "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + str(code) + ",\"message\":" + q(msg) + "}" + "}"
+
+fn mcp_tool_text(id, t, is_error) = result(id, "{\"content\":[{\"type\":\"text\",\"text\":" + q(t) + "}],\"isError\":" + (if is_error then "true" else "false") + "}")
+
+# The answer to a screenshot: one PNG image in base64 (MCP image content).
+fn mcp_image(id, png_b64) = result(id, "{\"content\":[{\"type\":\"image\",\"data\":" + q(png_b64) + ",\"mimeType\":\"image/png\"}],\"isError\":false}")
+
+priv fn schema(props, req) = "{\"type\":\"object\",\"properties\":{" + props + "},\"required\":[" + req + "],\"additionalProperties\":false}"
+
+fn tools_json() =
+    let m = "\"machine\":{\"type\":\"string\",\"description\":\"mesh name of the computer\"}" in
+    "{\"tools\":[" + "{\"name\":\"screenshot\",\"description\":\"Capture the remote screen as a PNG image\",\"inputSchema\":" + schema(m, "\"machine\"") + "}," + "{\"name\":\"click\",\"description\":\"Click at a position of the remote screen\",\"inputSchema\":" + schema(m + ",\"x\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535},\"y\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":65535},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]}", "\"machine\",\"x\",\"y\"") + "}," + "{\"name\":\"type_text\",\"description\":\"Type text on the remote computer\",\"inputSchema\":" + schema(m + ",\"text\":{\"type\":\"string\",\"maxLength\":4096}", "\"machine\",\"text\"") + "}," + "{\"name\":\"key\",\"description\":\"Press one key on the remote computer\",\"inputSchema\":" + schema(m + ",\"key\":{\"type\":\"string\",\"enum\":[\"enter\",\"tab\",\"escape\",\"backspace\",\"delete\",\"up\",\"down\",\"left\",\"right\",\"home\",\"end\",\"pageup\",\"pagedown\"]}", "\"machine\",\"key\"") + "}," + "{\"name\":\"send_file\",\"description\":\"Send a file of the operator's MCP files folder (--files-dir) to the remote machine; a person always confirms it\",\"inputSchema\":" + schema(m + ",\"name\":{\"type\":\"string\",\"maxLength\":200}", "\"machine\",\"name\"") + "}," + "{\"name\":\"click_text\",\"description\":\"Find a text on the remote screen (Windows OCR on the operator's computer) and click on its middle\",\"inputSchema\":" + schema(m + ",\"text\":{\"type\":\"string\",\"maxLength\":200},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]}", "\"machine\",\"text\"") + "}," + "{\"name\":\"wait_for_change\",\"description\":\"Wait until the remote screen changes (at most the given seconds, 1 to 30) and return the new picture\",\"inputSchema\":" + schema(m + ",\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30}", "\"machine\"") + "}," + "{\"name\":\"record_start\",\"description\":\"Start recording the clicks, typing, keys and commands that follow as a named procedure\",\"inputSchema\":" + schema("\"name\":{\"type\":\"string\",\"pattern\":\"^[a-z0-9-]\{1,40}$\"}", "\"name\"") + "}," + "{\"name\":\"record_stop\",\"description\":\"Stop recording and save the procedure\",\"inputSchema\":" + schema("", "") + "}," + "{\"name\":\"replay\",\"description\":\"Repeat a saved procedure on one or more computers (comma separated); a person confirms it first\",\"inputSchema\":" + schema("\"name\":{\"type\":\"string\"},\"machines\":{\"type\":\"string\"}", "\"name\",\"machines\"") + "}," + "{\"name\":\"list_machines\",\"description\":\"List the computers this agent may use and what it may do on each (view, control, confirm)\",\"inputSchema\":" + schema("", "") + "}," + "{\"name\":\"run_command\",\"description\":\"Run one command in a terminal of the remote computer, as the logged-in user, and return what it printed (a person always confirms it first)\",\"inputSchema\":" + schema(m + ",\"command\":{\"type\":\"string\",\"maxLength\":1024}", "\"machine\",\"command\"") + "}]}"
+
+priv fn mcp_server_keys() = ["enter", "tab", "escape", "backspace", "delete", "up", "down", "left", "right", "home", "end", "pageup", "pagedown"]
+
+priv fn level_of(s, machine) = seq_fold(s.trust, "", fn(acc, t) => if acc == "" and t.machine == machine then t.level else acc)
+
+priv fn txt(args, k) = (jsn_into_text((jsn_field(args, k)).v)).v
+
+priv fn num(args, k) =
+    let f = jsn_field(args, k) in
+    let n = jsn_into_u64(f.v) in
+    {ok: f.found and n.ok and n.v <= 65535, v: n.v}
+
+priv fn call(s, id, params) =
+    let name = (jsn_into_text((jsn_field(params, "name")).v)).v in
+    let args = (jsn_field(params, "arguments")).v in
+    let machine = txt(args, "machine") in
+    let lvl = level_of(s, machine) in
+    let refuse = fn(t) => {s: s, reply: mcp_tool_text(id, t, true), action: no_action()} in
+    # The I/O layer answers the call once it ran the action (one reply per id); a risky one asks a person first.
+    let act = fn(a, t) => if not needs_confirm(lvl, a) then {s: s, reply: "", action: {a with id: id}} else if not s.can_ask then refuse("this action needs a person to confirm it, and the MCP client cannot ask (no elicitation support)") else ask_first(s, id, {a with id: id}, t) in
+    if s.stopped then refuse("emergency stop: every AI action is stopped (lumedesk mcp resume lifts it)")
+    else if name == "record_start" or name == "record_stop" or name == "replay" then
+        procedure_call(s, id, name, args, refuse, lvl)
+    else if name == "list_machines" then {s: s, reply: mcp_tool_text(id, if s.trust == Nil then "no computer is trusted for AI agents" else seq_fold(s.trust, "", fn(acc, t) => acc + t.machine + ": " + t.level + "\n"), false), action: no_action()}
+    else if jsn_kind(args) != "obj" then refuse("arguments must be an object")
+    else if machine == "" then refuse("machine is required")
+    else if lvl == "" then refuse("machine " + machine + " is not trusted for AI agents")
+    else if name == "screenshot" then {s: s, reply: "", action: {(no_action()) with kind: "screenshot", machine: machine, id: id}}
+    else if name == "wait_for_change" then
+        (let sec = if (jsn_field(args, "seconds")).found then num(args, "seconds") else {ok: true, v: 10} in if not sec.ok or sec.v < 1 or sec.v > 30 then refuse("seconds must be 1 to 30") else {s: s, reply: "", action: {(no_action()) with kind: "wait_change", machine: machine, x: sec.v, id: id}})
+    else if lvl != "control" and lvl != "confirm" then refuse("machine " + machine + " allows only screenshots")
+    else if name == "click" then
+        let x = num(args, "x") in
+        let y = num(args, "y") in
+        let b = if (jsn_field(args, "button")).found then txt(args, "button") else "left" in
+        if not x.ok or not y.ok then refuse("x and y must be integers from 0 to 65535")
+        else if b != "left" and b != "right" and b != "middle" then refuse("button must be left, right or middle")
+        else act({(no_action()) with kind: "click", machine: machine, x: x.v, y: y.v, button: b}, "click at " + str(x.v) + "," + str(y.v))
+    else if name == "send_file" then
+        let f = txt(args, "name") in
+        if not mcp_file_name_ok(f) then refuse("name must be a file name of the operator's MCP files folder (no folders, no \"..\", at most 200 characters)")
+        else act({(no_action()) with kind: "send_file", machine: machine, text: f}, "sending the file " + f + " to " + machine)
+    else if name == "click_text" then
+        let t = txt(args, "text") in
+        let b = if (jsn_field(args, "button")).found then txt(args, "button") else "left" in
+        if t == "" or count(t) > 200 then refuse("text must have 1 to 200 characters")
+        else if b != "left" and b != "right" and b != "middle" then refuse("button must be left, right or middle")
+        else act({(no_action()) with kind: "click_text", machine: machine, text: t, button: b}, "click on the text \"" + t + "\"")
+    else if name == "type_text" then
+        let t = txt(args, "text") in
+        if t == "" or count(t) > max_text() then refuse("text must have 1 to 4096 characters") else act({(no_action()) with kind: "type_text", machine: machine, text: t}, "typing " + str(count(t)) + " characters")
+    else if name == "run_command" then
+        let cmd = txt(args, "command") in
+        if cmd == "" or count(cmd) > mcp_max_command() then refuse("command must have 1 to " + str(mcp_max_command()) + " characters")
+        else if seq_any(seq_range(0, count(cmd)), fn(i) => ord(at(cmd, i)) < 32) == 1 then refuse("command must be one line without control characters")
+        else act({(no_action()) with kind: "run_command", machine: machine, text: cmd}, "running the command: " + cmd)
+    else if name == "key" then
+        let k = txt(args, "key") in
+        if seq_any(mcp_server_keys(), fn(x) => x == k) == 0 then refuse("unknown key " + k) else act({(no_action()) with kind: "key", machine: machine, key: k}, "pressing " + k)
+    else
+        {s: s, reply: rpc_error(id, 0 - 32602, "unknown tool " + name), action: no_action()}
+
+# ---- Request 147: emergency stop and confirmation of risky actions.
+# mcp_stop(s, on): with the stop on, every tool call is refused (mcp_app turns it on while the stop file exists:
+# `lumedesk mcp stop` / `lumedesk mcp resume`), and the I/O layer closes the open session.
+# A machine trusted as "confirm" asks a person before every click, typing and key; on "control" only the risky ones
+# ask: Enter, Delete, and text with a line break (they submit forms and run commands). The question goes to the
+# MCP client as an elicitation/create request (MCP 2025-06-18); only an "accept" answer releases the action, and at
+# most max_pending() questions wait at a time.
+fn mcp_stop(s, on) = {s with stopped: on, pending: if on then Nil else s.pending}
+
+fn max_pending() = 8
+
+# Item 149 (catalog tools): list_machines answers at once; run_command opens a terminal on the session (the grant must
+# allow the terminal) and is always confirmed by a person, on "control" machines too (mcp_risky).
+fn mcp_max_command() = 1024
+
+# Item 150 (record and repeat a procedure): record_start(name) / record_stop() are carried out by mcp_app, which keeps
+# the actions done meanwhile in a file of the configuration folder; replay(name, machines) runs them on each machine
+# (at most mcp_max_replay() machines, each trusted for "control" or "confirm") and always asks a person first.
+fn mcp_max_replay() = 20
+
+fn mcp_proc_name_ok(n) = count(n) >= 1 and count(n) <= 40 and seq_all(seq_range(0, count(n)), fn(i) => let o = ord(at(n, i)) in (o >= 97 and o <= 122) or (o >= 48 and o <= 57) or o == 45) == 1
+
+fn mcp_machines_of(t) = seq_filter(seq_map((seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == "," then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs, fn(x) => seq_fold(seq_range(0, count(x)), "", fn(a, i) => if at(x, i) == " " then a else a + at(x, i))), fn(x) => x != "")
+
+priv fn procedure_call(s, id, name, args, refuse, lvl0) =
+    let n = txt(args, "name") in
+    if name == "record_stop" then {s: s, reply: "", action: {(no_action()) with kind: "rec_stop", id: id}}
+    else if not mcp_proc_name_ok(n) then refuse("name must have 1 to 40 characters: a-z, 0-9 and -")
+    else if name == "record_start" then {s: s, reply: "", action: {(no_action()) with kind: "rec_start", text: n, id: id}}
+    else
+        let ms = mcp_machines_of(txt(args, "machines")) in
+        let bad = seq_fold(ms, "", fn(acc, m) => let l = level_of(s, m) in if acc == "" and l != "control" and l != "confirm" then m else acc) in
+        if ms == Nil or count(ms) > mcp_max_replay() then refuse("machines must name 1 to " + str(mcp_max_replay()) + " computers")
+        else if bad != "" then refuse("machine " + bad + " is not trusted for control")
+        else if not s.can_ask then refuse("this action needs a person to confirm it, and the MCP client cannot ask (no elicitation support)")
+        else ask_first(s, id, {(no_action()) with kind: "replay", text: n, machine: seq_fold(ms, "", fn(acc, m) => if acc == "" then m else acc + "," + m), id: id}, "repeating the procedure " + n + " on " + str(count(ms)) + " computer(s)")
+
+fn mcp_risky(a) = a.kind == "run_command" or a.kind == "send_file" or (a.kind == "key" and (a.key == "enter" or a.key == "delete")) or (a.kind == "type_text" and seq_any(seq_range(0, count(a.text)), fn(i) => at(a.text, i) == "\n" or at(a.text, i) == "\r") == 1)
+
+priv fn needs_confirm(lvl, a) = lvl == "confirm" or mcp_risky(a)
+
+priv fn ask_first(s, call_id, a, t) =
+    if count(s.pending) >= max_pending() then
+        {s: s, reply: mcp_tool_text(call_id, "too many actions waiting for confirmation", true), action: no_action()}
+    else
+        let qid = q("confirm-" + str(s.next_ask)) in
+        let msg = "Allow the AI agent to do this on " + a.machine + ": " + t + "?" in
+        {s: {s with next_ask: s.next_ask + 1, pending: seq_concat(s.pending, [{qid: qid, a: a}])}, reply: "{\"jsonrpc\":\"2.0\",\"id\":" + qid + ",\"method\":\"elicitation/create\",\"params\":{\"message\":" + q(msg) + ",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}" + "}" + "}" + "}", action: no_action()}
+
+priv fn answered(s, qid, v) =
+    let p = seq_fold(s.pending, {found: false, a: no_action()}, fn(acc, x) => if not acc.found and x.qid == qid then {found: true, a: x.a} else acc) in
+    let rest = seq_filter(s.pending, fn(x) => x.qid != qid) in
+    let ok = (jsn_into_text((jsn_field((jsn_field(v, "result")).v, "action")).v)).v == "accept" in
+    if not p.found then
+        {s: s, reply: "", action: no_action()}
+    else if s.stopped then
+        {s: {s with pending: rest}, reply: mcp_tool_text(p.a.id, "emergency stop: the action was not run", true), action: no_action()}
+    else if not ok then
+        {s: {s with pending: rest}, reply: mcp_tool_text(p.a.id, "the person declined this action", true), action: no_action()}
+    else
+        {s: {s with pending: rest}, reply: "", action: p.a}
+
+fn mcp_handle(s, line) =
+    if count(line) > max_line() then
+        {s: s, reply: rpc_error("null", 0 - 32600, "message too large"), action: no_action()}
+    else
+        let j = jsn_read(line) in
+        let v = j.v in
+        let m = (jsn_into_text((jsn_field(v, "method")).v)).v in
+        let has_id = (jsn_field(v, "id")).found in
+        let id = id_text((jsn_field(v, "id")).v) in
+        if not j.ok or jsn_kind(v) != "obj" then
+            {s: s, reply: rpc_error("null", 0 - 32700, "parse error"), action: no_action()}
+        else if m == "" and has_id and ((jsn_field(v, "result")).found or (jsn_field(v, "error")).found) then
+            answered(s, id, v)
+        else if (jsn_into_text((jsn_field(v, "jsonrpc")).v)).v != "2.0" or m == "" then
+            {s: s, reply: if has_id then rpc_error(id, 0 - 32600, "invalid request") else "", action: no_action()}
+        else if not has_id then
+            {s: s, reply: "", action: no_action()}
+        else if m == "initialize" then
+            {s: {s with ready: true, can_ask: (jsn_field((jsn_field((jsn_field(v, "params")).v, "capabilities")).v, "elicitation")).found}, reply: result(id, "{\"protocolVersion\":" + q(protocol_version()) + ",\"capabilities\":{\"tools\":{}" + "},\"serverInfo\":{\"name\":\"lumedesk-mcp\",\"version\":\"1.0.0\"}" + "}"), action: no_action()}
+        else if not s.ready then
+            {s: s, reply: rpc_error(id, 0 - 32002, "server not initialized"), action: no_action()}
+        else if m == "ping" then
+            {s: s, reply: result(id, "{}"), action: no_action()}
+        else if m == "tools/list" then
+            {s: s, reply: result(id, tools_json()), action: no_action()}
+        else if m == "tools/call" then
+            call(s, id, (jsn_field(v, "params")).v)
+        else
+            {s: s, reply: rpc_error(id, 0 - 32601, "method not found"), action: no_action()}
+
+# ---- Tests
+
+priv fn has(s, x) = seq_any(seq_range(0, count(s) - count(x) + 1), fn(i) => slice(s, i, i + count(x)) == x) == 1
+
+priv fn s0() = (mcp_handle(mcp_new([{machine: "lab-pc", level: "control"}, {machine: "kiosk", level: "view"}]), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")).s
+
+fn test_mcp_initialize_and_list() =
+    let early = mcp_handle(mcp_new(Nil), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") in
+    let l = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}") in
+    let note = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") in
+    has(early.reply, "-32002") and has(l.reply, "\"id\":\"a\"") and has(l.reply, "\"name\":\"type_text\"") and note.reply == "" and has((mcp_handle(s0(), "nope")).reply, "-32700")
+
+fn test_mcp_trust() =
+    let c = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"click\",\"arguments\":{\"machine\":\"lab-pc\",\"x\":10,\"y\":20}}}") in
+    let v = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"click\",\"arguments\":{\"machine\":\"kiosk\",\"x\":10,\"y\":20}}}") in
+    let shot = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"machine\":\"kiosk\"}}}") in
+    let ghost = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"machine\":\"other\"}}}") in
+    c.action.kind == "click" and c.action.x == 10 and c.action.button == "left" and v.action.kind == "" and has(v.reply, "allows only screenshots") and shot.action.kind == "screenshot" and shot.action.id == "4" and shot.reply == "" and has(mcp_image(shot.action.id, "QUJD"), "\"type\":\"image\",\"data\":\"QUJD\"") and ghost.action.kind == "" and has(ghost.reply, "not trusted")
+
+fn test_mcp_validation() =
+    let big = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"click\",\"arguments\":{\"machine\":\"lab-pc\",\"x\":70000,\"y\":1}}}") in
+    let key = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"machine\":\"lab-pc\",\"key\":\"f13\"}}}") in
+    let tool = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"format_disk\",\"arguments\":{\"machine\":\"lab-pc\"}}}") in
+    big.action.kind == "" and has(big.reply, "0 to 65535") and key.action.kind == "" and has(tool.reply, "-32602")
+
+# Request 147: Enter on a "control" machine waits for the person; "accept" releases it, "decline" refuses it; a client
+# without elicitation gets a refusal; the emergency stop refuses everything, screenshots included.
+fn test_mcp_catalog() =
+    let l = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"list_machines\",\"arguments\":{}}}") in
+    let run = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"run_command\",\"arguments\":{\"machine\":\"lab-pc\",\"command\":\"ipconfig\"}}}") in
+    let view = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"run_command\",\"arguments\":{\"machine\":\"kiosk\",\"command\":\"dir\"}}}") in
+    let two = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"run_command\",\"arguments\":{\"machine\":\"lab-pc\",\"command\":\"dir\\ndel x\"}}}") in
+    has(l.reply, "lab-pc: control") and has(l.reply, "kiosk: view") and l.action.kind == "" and run.action.kind == "" and has(run.reply, "cannot ask") and has(view.reply, "allows only screenshots") and has(two.reply, "one line") and has((mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/list\"}")).reply, "\"name\":\"run_command\"")
+
+fn test_mcp_wait() =
+    let w = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for_change\",\"arguments\":{\"machine\":\"kiosk\",\"seconds\":5}}}") in
+    let bad = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"wait_for_change\",\"arguments\":{\"machine\":\"kiosk\",\"seconds\":99}}}") in
+    w.action.kind == "wait_change" and w.action.x == 5 and w.reply == "" and bad.action.kind == "" and has(bad.reply, "1 to 30")
+
+fn test_mcp_procedure() =
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"elicitation\":{}}}}" in
+    let s1 = (mcp_handle(mcp_new([{machine: "lab-pc", level: "control"}, {machine: "kiosk", level: "view"}]), init)).s in
+    let st = mcp_handle(s1, "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"record_start\",\"arguments\":{\"name\":\"fix-printer\"}}}") in
+    let badn = mcp_handle(s1, "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"record_start\",\"arguments\":{\"name\":\"../x\"}}}") in
+    let rp = mcp_handle(s1, "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"replay\",\"arguments\":{\"name\":\"fix-printer\",\"machines\":\"lab-pc\"}}}") in
+    let view = mcp_handle(s1, "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"replay\",\"arguments\":{\"name\":\"fix-printer\",\"machines\":\"lab-pc, kiosk\"}}}") in
+    let yes = mcp_handle(rp.s, "{\"jsonrpc\":\"2.0\",\"id\":\"confirm-1\",\"result\":{\"action\":\"accept\"}}") in
+    st.action.kind == "rec_start" and st.action.text == "fix-printer" and has(badn.reply, "a-z") and rp.action.kind == "" and has(rp.reply, "elicitation/create") and yes.action.kind == "replay" and yes.action.machine == "lab-pc" and has(view.reply, "kiosk is not trusted") and mcp_machines_of(" a, b ,,c") == ["a", "b", "c"]
+
+fn test_mcp_confirm() =
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"elicitation\":{}}}}" in
+    let s1 = (mcp_handle(mcp_new([{machine: "lab-pc", level: "control"}]), init)).s in
+    let enter = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"machine\":\"lab-pc\",\"key\":\"enter\"}}}" in
+    let a = mcp_handle(s1, enter) in
+    let yes = mcp_handle(a.s, "{\"jsonrpc\":\"2.0\",\"id\":\"confirm-1\",\"result\":{\"action\":\"accept\",\"content\":{}}}") in
+    let no = mcp_handle(a.s, "{\"jsonrpc\":\"2.0\",\"id\":\"confirm-1\",\"result\":{\"action\":\"decline\"}}") in
+    let plain = mcp_handle(s0(), enter) in
+    let tab = mcp_handle(s1, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"key\",\"arguments\":{\"machine\":\"lab-pc\",\"key\":\"tab\"}}}") in
+    let stopped = mcp_handle(mcp_stop(s1, true), "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"machine\":\"lab-pc\"}}}") in
+    a.action.kind == "" and has(a.reply, "elicitation/create") and yes.action.kind == "key" and yes.action.id == "9" and no.action.kind == "" and has(no.reply, "declined") and plain.action.kind == "" and has(plain.reply, "cannot ask") and tab.action.kind == "key" and tab.reply == "" and stopped.action.kind == "" and has(stopped.reply, "emergency stop")
+
+# Item 148: click_text on a "control" machine becomes the action (OCR runs in the app); on "view" it is refused.
+fn test_mcp_click_text() =
+    let c = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"click_text\",\"arguments\":{\"machine\":\"lab-pc\",\"text\":\"Save\"}}}") in
+    let v = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"click_text\",\"arguments\":{\"machine\":\"kiosk\",\"text\":\"Save\"}}}") in
+    let e = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"click_text\",\"arguments\":{\"machine\":\"lab-pc\",\"text\":\"\"}}}") in
+    c.action.kind == "click_text" and c.action.text == "Save" and c.action.button == "left" and has(v.reply, "allows only screenshots") and has(e.reply, "1 to 200")
+
+# Item 149: only a plain file name of the folder the operator gave (--files-dir); never a path, so the AI cannot send
+# other files of the operator's computer.
+fn mcp_file_name_ok(f) = f != "" and count(f) <= 200 and f != "." and f != ".." and seq_all(seq_range(0, count(f)), fn(i) => let c = ord(at(f, i)) in c >= 32 and c != 47 and c != 92 and c != 58) == 1 and not (count(f) >= 2 and slice(f, 0, 2) == "..")
+
+fn test_mcp_send_file() =
+    let s = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"send_file\",\"arguments\":{\"machine\":\"lab-pc\",\"name\":\"report.pdf\"}}}") in
+    let bad = mcp_handle(s0(), "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"send_file\",\"arguments\":{\"machine\":\"lab-pc\",\"name\":\"../secret.txt\"}}}") in
+    s.action.kind == "" and has(s.reply, "cannot ask") and has(bad.reply, "file name") and mcp_file_name_ok("a.txt") and not mcp_file_name_ok("C:x") and not mcp_file_name_ok("d/e") and not mcp_file_name_ok("..")

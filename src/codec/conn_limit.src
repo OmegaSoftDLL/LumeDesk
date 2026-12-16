@@ -1,0 +1,46 @@
+# conn_limit.src — connections per source IP before any expensive work
+#
+#   clim_new() -> m ; clim_allow(m, ip, now_ms) -> {ok, m}
+#
+# A flood of connections must never reach the Noise handshake or the relay login (the expensive DH work). TCP
+# already proves the source address (the reason WireGuard needs a cookie on UDP), so a token bucket per source IP
+# is checked when the connection is accepted: clim_burst() at once, then one every clim_refill_ms(). At most
+# clim_ips() addresses are remembered; when the table is full it starts again, so an attacker cannot grow it.
+
+use seq
+use map
+
+fn clim_new() = map_new()
+
+fn clim_burst() = 20
+
+fn clim_refill_ms() = 250
+
+fn clim_ips() = 4096
+
+fn clim_tokens(had: int, dt: int) -> int
+  requires had >= 0 and had <= 20 and dt >= 0
+  ensures result >= 0 and result <= 20
+= if dt / 250 >= 20 - had then 20 else had + dt / 250
+
+law clim_bounded(had: int, dt: int) = if had >= 0 and had <= 20 and dt >= 0 then clim_tokens(had, dt) <= 20 else 1 == 1
+
+# Loopback is not limited: whoever is already on this computer gains nothing from the flood.
+fn clim_allow(m0, ip, now) = if ip == "127.0.0.1" or ip == "::1" then {ok: true, m: m0} else allow_at(m0, ip, now)
+
+priv fn allow_at(m0, ip, now) =
+    let m = if map_has(m0, ip) == 0 and map_size(m0) >= clim_ips() then map_new() else m0 in
+    let b = map_get_or(m, ip, {tokens: clim_burst(), t: now}) in
+    let dt = if now < b.t then 0 else now - b.t in
+    let tk = clim_tokens(if b.tokens < 0 then 0 else if b.tokens > 20 then 20 else b.tokens, dt) in
+    let used = if dt / clim_refill_ms() > 0 then now else b.t in
+    if tk <= 0 then
+        {ok: false, m: map_put(m, ip, {tokens: 0, t: used})}
+    else
+        {ok: true, m: map_put(m, ip, {tokens: tk - 1, t: used})}
+
+fn test_clim_allow() =
+    let r = seq_fold(seq_range(0, 25), {m: clim_new(), oks: 0}, fn(acc, i) => let a = clim_allow(acc.m, "203.0.113.9", 1000) in {m: a.m, oks: acc.oks + (if a.ok then 1 else 0)}) in
+    let later = clim_allow(r.m, "203.0.113.9", 1250) in
+    let other = clim_allow(r.m, "198.51.100.1", 1000) in
+    r.oks == 20 and later.ok and other.ok and not (clim_allow(later.m, "203.0.113.9", 1250)).ok and (clim_allow(r.m, "127.0.0.1", 1000)).ok

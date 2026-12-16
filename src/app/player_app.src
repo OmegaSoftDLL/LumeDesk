@@ -1,0 +1,144 @@
+# lumedesk-player — plays a session recording (.ldrec, and the legacy .odrec) in a window
+#
+#   lumedesk-player <file.ldrec> [--mp4 <out.mp4>]
+#
+# Keys: Space pauses and resumes, Right / Left jump 10 s forward / back, 1 / 2 / 4 set the speed, Esc closes. The
+# title shows the position, the length and the speed. Files above max_file() bytes are refused before anything is
+# read; a file that is not a recording, or has no keyframe, exits with code 1 and the reason; bad arguments exit 2.
+
+use seq
+use ../session/disk
+use ../media/viewer_window
+use ../policy/player
+use ../policy/asciicast
+use ../media/mp4
+
+priv fn max_file() = 1073741824
+
+priv fn jump_ms() = 10000
+
+law jump_ten_s(x: int) = jump_ms() == 10000
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn clock(ms) = let s = ms / 1000 in str(s / 60) + ":" + (if s % 60 < 10 then "0" else "") + str(s % 60)
+
+# Request 127: the bottom player_bar_px() of the window is the time bar: a click there goes to that point, and the
+# title shows the position as a bar of player_bar_cells() cells.
+fn player_bar_px() = 40
+
+fn player_bar_cells() = 20
+
+fn player_on_bar(y, height) = height > player_bar_px() and y >= height - player_bar_px() and y < height
+
+fn player_bar_target(x, width, len) = if width <= 0 or x <= 0 then 0 else if x >= width then len else len * x / width
+
+fn player_bar_text(t, len) =
+    let full = if len <= 0 then 0 else (if t >= len then player_bar_cells() else t * player_bar_cells() / len) in
+    "[" + seq_fold(seq_range(0, player_bar_cells()), "", fn(acc, i) => acc + (if i < full then "#" else "-")) + "] "
+
+priv fn title_of(p, now) = "LumeDesk player — " + player_bar_text(player.player_time(p, now), player.player_length(p)) + clock(player.player_time(p, now)) + " / " + clock(player.player_length(p)) + (if p.paused then " (paused)" else if p.speed != 1 then " (" + str(p.speed) + "x)" else "")
+
+# Virtual keys: Space 32, Left 37, Right 39, Esc 27, digits 49 / 50 / 52: Home 36 / End 35 go to the start
+# / end, Page Up 33 / Page Down 34 jump 1 min, keypad 0..9 (96..105) go to 0 %..90 %.
+priv fn player_key(p, vk, now) =
+    if vk == 32 then {p: player.player_pause(p, now), close: false}
+    else if vk == 39 then {p: player.player_seek(p, player.player_time(p, now) + jump_ms(), now), close: false}
+    else if vk == 37 then {p: player.player_seek(p, player.player_time(p, now) - jump_ms(), now), close: false}
+    else if vk == 49 then {p: player.player_speed(p, 1, now), close: false}
+    else if vk == 50 then {p: player.player_speed(p, 2, now), close: false}
+    else if vk == 52 then {p: player.player_speed(p, 4, now), close: false}
+    else if vk == 36 then {p: player.player_seek(p, 0, now), close: false}
+    else if vk == 35 then {p: player.player_seek(p, player.player_length(p), now), close: false}
+    else if vk == 33 then {p: player.player_seek(p, player.player_time(p, now) - 60000, now), close: false}
+    else if vk == 34 then {p: player.player_seek(p, player.player_time(p, now) + 60000, now), close: false}
+    else if vk >= 96 and vk <= 105 then {p: player.player_seek(p, player.player_length(p) * (vk - 96) / 10, now), close: false}
+    else if vk == 27 then {p: p, close: true}
+    else {p: p, close: false}
+
+priv fn events(st, now) =
+    let evs = win_window_events(st.win.hwnd) in
+    let size = win_window_client_size(st.win.hwnd) in
+    seq_fold(evs, st, fn(acc, e) => if e.kind == "quit" then {acc with close: true} else if e.kind == "button_down" and player_on_bar(e.y, size.height) then {acc with p: player.player_seek(acc.p, player_bar_target(e.x, size.width, player.player_length(acc.p)), now)} else if e.kind == "key_down" then (let a = player_key(acc.p, e.key, now) in {acc with p: a.p, close: acc.close or a.close}) else acc)
+
+priv fn play(st, last_title) =
+    let now = now_ms() in
+    let e = events(st, now) in
+    if e.close or win_window_alive(e.win.hwnd) == 0 then
+        0
+    else
+        let s = player.player_step(e.p, now) in
+        let w = seq_fold(s.pictures, e.win, fn(acc, f) => viewer_window.vw_draw(acc, f)) in
+        let t = title_of(s.p, now) in
+        let w2 = if t != last_title then viewer_window.vw_title(w, t) else w in
+        let z = if s.pictures == Nil then os_sleep_ms(5) else 0 in
+        play({e with p: s.p, win: w2}, t)
+
+# A terminal recording (.cast, asciicast v2, 16 §3) plays in this console: each output event after its pause, every
+# pause cut to cast_idle_ms() (as asciinema's idle limit).
+fn cast_idle_ms() = 2000
+
+fn player_is_cast(path) = count(path) > 5 and slice(path, count(path) - 5, count(path)) == ".cast"
+
+priv fn play_cast(text) =
+    let p = asciicast.cast_parse(text) in
+    if not p.ok then
+        (let e = emit("error: " + p.err + chr(10)) in 1)
+    else
+        seq_fold(asciicast.cast_plan(p.events, cast_idle_ms()), 0, fn(acc, s) => let z = if s.wait_ms > 0 then os_sleep_ms(s.wait_ms) else 0 in let w = emit(s.data) in acc)
+
+fn player_app_main(xs) =
+    if count(xs) == 3 and seq_nth(xs, 1) == "--mp4" then
+        player_export(seq_nth(xs, 0), seq_nth(xs, 2))
+    else if count(xs) != 1 or seq_nth(xs, 0) == "--help" then
+        (let e = emit("usage: lumedesk play <file.ldrec | file.cast> [--mp4 <out.mp4>]" + chr(10)) in if count(xs) == 1 then 0 else 2)
+    else
+        let path = seq_nth(xs, 0) in
+        let size = disk.disk_size(path) in
+        if size <= 0 then
+            (let e = emit("error: cannot read " + path + chr(10)) in 1)
+        else if size > max_file() then
+            (let e = emit("error: " + path + " is larger than " + str(max_file()) + " bytes" + chr(10)) in 1)
+        else if player_is_cast(path) then
+            play_cast(fs_read_file(path))
+        else
+            let o = player.player_open(fs_read_file(path), 16384, 16384) in
+            if not o.ok then
+                (let e = emit("error: " + o.err + chr(10)) in 1)
+            else
+                let v = viewer_window.vw_open("LumeDesk player", 1280, 720) in
+                if not v.ok then
+                    (let e = emit("error: " + v.err + chr(10)) in 1)
+                else
+                    let r = play({p: o.p, win: v.win, close: false}, "") in
+                    let c = viewer_window.vw_close(v.win) in
+                    r
+
+# Request 127: lumedesk play <file.ldrec> --mp4 <out.mp4> writes the video as MP4 (mp4.src); an existing file is never
+# overwritten. Exit 0 written, 1 error (with the reason).
+priv fn player_export(path, out) =
+    let size = disk.disk_size(path) in
+    if size <= 0 or size > max_file() then
+        (let e = emit("error: cannot read " + path + " (or larger than " + str(max_file()) + " bytes)" + chr(10)) in 1)
+    else if fs_path_exists(out) == 1 then
+        (let e = emit("error: " + out + " already exists (never overwritten)" + chr(10)) in 1)
+    else
+        let m = mp4.mp4_from_recording(fs_read_file(path)) in
+        if not m.ok then
+            (let e = emit("error: " + m.err + chr(10)) in 1)
+        else if fs_write_sync(out, m.data_bytes) != 1 then
+            (let e = emit("error: cannot write " + out + chr(10)) in 1)
+        else
+            (let o = emit("written " + out + " (" + str(count(m.data_bytes)) + " bytes)" + chr(10)) in 0)
+
+# .cast files go to the console player; a bad .cast exits 1 with the reason, a good one plays to the end (exit 0).
+fn test_player_cast() =
+    let ok = "{\"version\":2,\"width\":80,\"height\":24}\n[0.0, \"o\", \"\"]\n" in
+    player_is_cast("a/s1-term1.cast") and not player_is_cast("x.ldrec") and not player_is_cast(".cast") and play_cast("{\"version\":1}\n") == 1 and play_cast(ok) == 0
+
+fn test_player_title_and_keys() =
+    let p = {(player.player_seek((player.player_open("", 64, 64)).p, 0, 0)) with len: 125000} in
+    let a = player_key(p, 32, 0) in
+    let b = player_key(a.p, 39, 0) in
+    let c = player_key(b.p, 50, 0) in
+    title_of(p, 0) == "LumeDesk player — [--------------------] 0:00 / 2:05" and player_bar_text(62500, 125000) == "[##########----------] " and player_bar_target(320, 640, 125000) == 62500 and player_on_bar(700, 720) and not player_on_bar(100, 720) and player.player_time((player_key(p, 101, 0)).p, 0) == 62500 and a.p.paused and player.player_time(b.p, 0) == 10000 and c.p.speed == 2 and (player_key(p, 27, 0)).close and not (player_key(p, 65, 0)).close

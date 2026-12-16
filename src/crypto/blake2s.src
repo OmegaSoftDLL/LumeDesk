@@ -1,0 +1,78 @@
+# blake2s.src — BLAKE2s (RFC 7693), the hash of WireGuard (vpn/wireguard.src)
+#
+#   b2s_hash(data, out_len, key) -> out_len bytes (1..32); key "" (unkeyed) or 1..32 bytes
+#   b2s_hmac(key, data)         -> HMAC-BLAKE2s-256 (RFC 2104 over BLAKE2s, block 64), as WireGuard's HKDF uses
+#
+# Words are 32-bit little-endian kept in 0..2^32-1; additions are masked to 32 bits, rotations use bit_shr on those
+# non-negative words. Ten rounds, block 64 bytes, the 64-bit byte counter as two words.
+
+use seq
+use ../codec/octets
+
+priv fn b2s_iv() = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+
+priv fn b2s_sigma() = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3], [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4], [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8], [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13], [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9], [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11], [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10], [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5], [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]]
+
+priv fn m32(x) = bit_and(x, 4294967295)
+
+priv fn r32(x, n) = m32(bit_or(bit_shr(x, n), bit_shl(x, 32 - n)))
+
+priv fn vget(v, i) = seq_nth(v, i)
+
+priv fn vset(v, i, x) = seq_map(seq_range(0, 16), fn(k) => if k == i then x else seq_nth(v, k))
+
+priv fn g(v0, a, b, c, d, x, y) =
+    let va = m32(vget(v0, a) + vget(v0, b) + x) in
+    let vd = r32(bit_xor(vget(v0, d), va), 16) in
+    let vc = m32(vget(v0, c) + vd) in
+    let vb = r32(bit_xor(vget(v0, b), vc), 12) in
+    let va2 = m32(va + vb + y) in
+    let vd2 = r32(bit_xor(vd, va2), 8) in
+    let vc2 = m32(vc + vd2) in
+    let vb2 = r32(bit_xor(vb, vc2), 7) in
+    vset(vset(vset(vset(v0, a, va2), b, vb2), c, vc2), d, vd2)
+
+priv fn round(v, m, s) =
+    let x = fn(k) => seq_nth(m, seq_nth(s, k)) in
+    let v1 = g(v, 0, 4, 8, 12, x(0), x(1)) in
+    let v2 = g(v1, 1, 5, 9, 13, x(2), x(3)) in
+    let v3 = g(v2, 2, 6, 10, 14, x(4), x(5)) in
+    let v4 = g(v3, 3, 7, 11, 15, x(6), x(7)) in
+    let v5 = g(v4, 0, 5, 10, 15, x(8), x(9)) in
+    let v6 = g(v5, 1, 6, 11, 12, x(10), x(11)) in
+    let v7 = g(v6, 2, 7, 8, 13, x(12), x(13)) in
+    g(v7, 3, 4, 9, 14, x(14), x(15))
+
+priv fn compress(h, blk, t, last) =
+    let m = seq_map(seq_range(0, 16), fn(i) => oct_read_le(blk, 4 * i, 4)) in
+    let iv = b2s_iv() in
+    let v0 = seq_concat(h, [seq_nth(iv, 0), seq_nth(iv, 1), seq_nth(iv, 2), seq_nth(iv, 3), bit_xor(seq_nth(iv, 4), m32(t)), bit_xor(seq_nth(iv, 5), m32(t / 4294967296)), if last then bit_xor(seq_nth(iv, 6), 4294967295) else seq_nth(iv, 6), seq_nth(iv, 7)]) in
+    let v = seq_fold(b2s_sigma(), v0, fn(acc, s) => round(acc, m, s)) in
+    seq_map(seq_range(0, 8), fn(i) => bit_xor(bit_xor(seq_nth(h, i), seq_nth(v, i)), seq_nth(v, i + 8)))
+
+# Full blocks while more than 64 bytes are left; the last block (padded with zeros) has the final flag.
+priv fn blocks(h, data, off) =
+    if count(data) - off > 64 then blocks(compress(h, slice(data, off, off + 64), off + 64, false), data, off + 64)
+    else (let rest = slice(data, off, count(data)) in compress(h, rest + oct_repeat(0, 64 - count(rest)), count(data), true))
+
+fn b2s_hash(data, out_len, key) =
+    if out_len < 1 or out_len > 32 or count(key) > 32 then ""
+    else
+        let iv = b2s_iv() in
+        let h0 = Cons(bit_xor(seq_nth(iv, 0), bit_xor(16842752, bit_or(bit_shl(count(key), 8), out_len))), seq_drop(iv, 1)) in
+        let msg = if count(key) > 0 then key + oct_repeat(0, 64 - count(key)) + data else data in
+        let h = blocks(h0, msg, 0) in
+        slice(oct_unite(seq_map(h, fn(w) => oct_u32le(w))), 0, out_len)
+
+fn b2s_hmac(key, data) =
+    let k = if count(key) > 64 then b2s_hash(key, 32, "") else key in
+    let k0 = k + oct_repeat(0, 64 - count(k)) in
+    let ipad = oct_unite(seq_map(seq_range(0, 64), fn(i) => chr(bit_xor(ord(at(k0, i)), 54)))) in
+    let opad = oct_unite(seq_map(seq_range(0, 64), fn(i) => chr(bit_xor(ord(at(k0, i)), 92)))) in
+    b2s_hash(opad + b2s_hash(ipad + data, 32, ""), 32, "")
+
+law b2s_out_bounded(n: int) = if n > 32 then count(b2s_hash("", n, "")) == 0 else 1 == 1
+
+fn test_b2s_rfc7693() = oct_to_hex(b2s_hash("abc", 32, "")) == "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982" and oct_to_hex(b2s_hash("", 32, "")) == "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
+
+fn test_b2s_keyed_and_blocks() = count(b2s_hash(oct_repeat(97, 64), 32, "")) == 32 and b2s_hash(oct_repeat(97, 64), 32, "") != b2s_hash(oct_repeat(97, 65), 32, "") and count(b2s_hash("abc", 16, oct_repeat(107, 32))) == 16 and b2s_hash("abc", 33, "") == "" and count(b2s_hmac("key", "msg")) == 32

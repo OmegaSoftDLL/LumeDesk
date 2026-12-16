@@ -1,0 +1,70 @@
+# extras.src — chat, terminal e perfis de áudio Opus, sem I/O
+#
+# Só tipos e estado (no Rust nenhum binário os usa). O fluxo de chat e terminal (stream, PTY, permissão
+# SERVER_CMD) e em qual stream o áudio trafega estão "Em aberto" na spec.
+#
+#   chat() -> c; chat_enviar(c, nome, quando_us, texto) -> {c, msg}; chat_receber(c, msg) -> c
+#   terminal(id, cols, linhas); term_redimensionar(t, r) -> t; term_dados(t, bytes) -> TerminalData
+#   perfil_opus(nome) -> {canais, bitrate}; quadro_audio(perfil, seq, quando_us, opus) -> AudioFrame
+
+use seq
+
+fn max_history() = 1000
+
+fn rate_opus() = 48000
+
+fn chat() = {upcoming: 0, history: Nil}
+
+# O histórico fica limitado aos últimos 1000 (o Rust guardava tudo: memória sem teto).
+priv fn store(h, m) = let h2 = Cons(m, h) in if count(h2) > max_history() then seq_take(h2, max_history()) else h2
+
+priv fn chat_send(c, display_name, when, text) =
+    let id = c.upcoming + 1 in
+    let m = {message_id: id, sender_name: display_name, sent_at_micros: when, body: text} in
+    {c: {upcoming: id, history: store(c.history, m)}, msg: m}
+
+fn chat_recv(c, m) = {upcoming: if m.message_id > c.upcoming then m.message_id else c.upcoming, history: store(c.history, m)}
+
+fn terminal(id, cols, lines) = {session_id: id, cols: if cols < 1 then 1 else cols, rows: if lines < 1 then 1 else lines}
+
+fn term_resize(t, r) = if r.session_id != t.session_id then t else terminal(t.session_id, r.cols, r.rows)
+
+fn term_data(t, data_bytes) = {session_id: t.session_id, data: data_bytes}
+
+fn profile_opus(display_name) =
+    if display_name == "estereo" then
+        {chan_list: 2, bitrate: 96000}
+    else if display_name == "estereo_alta" then
+        {chan_list: 2, bitrate: 512000}
+    else if display_name == "surround51" then
+        {chan_list: 6, bitrate: 256000}
+    else if display_name == "surround71" then
+        {chan_list: 8, bitrate: 450000}
+    else
+        {chan_list: 0, bitrate: 0}
+
+fn relay_frame_audio(p, s, when, opus) = {sequence: s, captured_at_micros: when, sample_rate: rate_opus(), channels: p.chan_list, opus_data: opus}
+
+law terminal_never_zero(c: int, l: int) = (terminal(1, c, l)).cols >= 1
+
+fn test_ext_chat() =
+    let a = chat_send(chat(), "ana", 1, "oi") in
+    let b = chat_send(a.c, "ana", 2, "tudo?") in
+    let r = chat_recv(b.c, {message_id: 10, sender_name: "bia", sent_at_micros: 3, body: "sim"}) in
+    let c = chat_send(r, "ana", 4, "ok") in
+    a.msg.message_id == 1 and b.msg.message_id == 2 and c.msg.message_id == 11 and count(c.c.history) == 4
+
+fn test_ext_history_limited() =
+    let c = seq_fold(seq_range(0, 1005), chat(), fn(acc, i) => (chat_send(acc, "x", i, "m")).c) in
+    count(c.history) == 1000 and c.upcoming == 1005
+
+fn test_ext_terminal() =
+    let t = terminal(3, 80, 24) in
+    let other = term_resize(t, {session_id: 4, cols: 100, rows: 50}) in
+    let zero = term_resize(t, {session_id: 3, cols: 0, rows: 0}) in
+    other.cols == 80 and zero.cols == 1 and zero.rows == 1 and (term_data(t, "ls\n")).session_id == 3
+
+# 7: StereoStandard tem 48000 Hz e 2 canais.
+fn test_ext_opus() =
+    let q = relay_frame_audio(profile_opus("estereo"), 1, 0, "pkt") in
+    q.sample_rate == 48000 and q.channels == 2 and (profile_opus("surround71")).chan_list == 8 and (profile_opus("surround51")).bitrate == 256000

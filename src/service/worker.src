@@ -1,0 +1,101 @@
+# worker.src — lado worker do serviço Windows, sem I/O
+#
+#   comando(n, corpo) -> {k, ...}     ServiceEnvelope do supervisor -> comando interno:
+#       "sair" | "privacidade"{enable, conn_id} | "injetar"{inj} | "seguir_desktop"{nome} | "ignorar"
+#   privacidade(st, enable, conn_id) -> {st, ok, err}     posse do modo privacidade por conexão
+#   welcome_ok(n, corpo) -> {ok, err}                      1ª resposta do serviço
+#   backend_proto(nome) ; status(desktop, backend, privacidade, quadros)
+#
+# Melhorias sobre o Rust:
+#   - PrivacyCommand.conn_id é respeitado: quem ligou o modo privacidade é o dono; outra conexão não liga por cima
+#     ("Privacy occupied by another one.") nem desliga ("Failed to turn off privacy mode that belongs to someone
+#     else."); conn_id 0 é o reset do próprio serviço (desliga sempre).
+#   - DesktopDirective.desktop_name chega ao laço de captura (o Rust descartava o nome).
+
+use ../codec/protobuf
+use ../codec/service
+
+fn no_owner() = 0
+
+fn busy() = "Privacy occupied by another one."
+
+fn of_other() = "Failed to turn off privacy mode that belongs to someone else."
+
+fn ignore() = {k: "ignorar", enable: false, conn_id: 0, inj: svc_inject_keypress(svc_keypress_empty()), display_name: ""}
+
+fn command(n, msg_body) =
+    let m = pb_open(msg_body) in
+    if n == svc_shutdown() then
+        {(ignore()) with k: "sair"}
+    else if n == svc_privacy_command() then
+        let p = svc_d_privacy(m) in
+        {(ignore()) with k: "privacidade", enable: p.enable, conn_id: p.conn_id}
+    else if n == svc_inject_input() then
+        let i = svc_d_inject(m) in
+        if i.event == 0 then ignore() else {(ignore()) with k: "injetar", inj: i}
+    else if n == svc_desktop_directive() then
+        {(ignore()) with k: "seguir_desktop", display_name: (svc_d_desktop(m)).desktop_name}
+    else
+        ignore()
+
+fn privacy_new() = {active: false, owner: 0}
+
+fn privacy(st, enable, conn) =
+    if conn == no_owner() then
+        {st: privacy_new(), ok: true, err: ""}
+    else if enable then
+        (if st.active and st.owner != conn then {st: st, ok: false, err: busy()} else {st: {active: true, owner: conn}, ok: true, err: ""})
+    else if st.active and st.owner != conn then
+        {st: st, ok: false, err: of_other()}
+    else
+        {st: privacy_new(), ok: true, err: ""}
+
+law no_owner_zero(x: int) = no_owner() == 0
+
+fn welcome_ok(n, msg_body) =
+    if n != svc_service_welcome() then
+        {ok: false, err: "expected ServiceWelcome from the service"}
+    else if not (svc_d_welcome(pb_open(msg_body))).accepted then
+        {ok: false, err: "service rejected the worker (wrong session or protocol)"}
+    else
+        {ok: true, err: ""}
+
+fn backend_proto(display_name) =
+    if display_name == "dxgi" then
+        svc_backend_dxgi()
+    else if display_name == "wgc" then
+        svc_backend_wgc()
+    else if display_name == "gdi" then
+        svc_backend_gdi()
+    else
+        svc_backend_unspecified()
+
+priv fn status(desktop, backend, priv, frames) = svc_e_envelope(svc_worker_status(), svc_e_status({current_desktop: desktop, backend: backend_proto(backend), privacy_active: priv, frames_captured: frames}))
+
+# ---- Testes
+
+priv fn env(n, msg_body) = svc_d_envelope(svc_e_envelope(n, msg_body))
+
+fn cmd(n, msg_body) = let e = env(n, msg_body) in command(e.n, e.msg_body)
+
+# §4.7 passo 6: Shutdown sai; PrivacyCommand e DesktopDirective levam os campos; InjectInput vazio e outros ignorados.
+fn test_wrk_commands() =
+    let p = cmd(svc_privacy_command(), svc_e_privacy({enable: true, conn_id: 9})) in
+    let d = cmd(svc_desktop_directive(), svc_e_desktop({desktop_name: "winsta0\\winlogon"})) in
+    let i = cmd(svc_inject_input(), svc_e_inject(svc_inject_keypress(svc_keypress_vec()))) in
+    (cmd(svc_shutdown(), "")).k == "sair" and p.k == "privacidade" and p.enable and p.conn_id == 9 and d.k == "seguir_desktop" and d.display_name == "winsta0\\winlogon" and i.k == "injetar" and i.inj.keypress == svc_keypress_vec() and (cmd(svc_heartbeat(), svc_e_heartbeat({monotonic_ms: 5}))).k == "ignorar" and (cmd(svc_worker_hello(), svc_e_worker_hello({protocol_version: 1, session_id: 1, pid: 1}))).k == "ignorar"
+
+# §9 item 9: posse do modo privacidade.
+fn test_wrk_privacy_owner() =
+    let a = privacy(privacy_new(), true, 7) in
+    let b = privacy(a.st, true, 8) in
+    let c = privacy(a.st, false, 8) in
+    let d = privacy(a.st, false, 7) in
+    let r = privacy(a.st, false, 0) in
+    a.ok and a.st == {active: true, owner: 7} and not b.ok and b.err == busy() and not c.ok and c.err == of_other() and c.st.active and d.ok and not d.st.active and r.ok and not r.st.active and (privacy(a.st, true, 7)).ok
+
+fn test_wrk_welcome_e_status() =
+    let ok = env(svc_service_welcome(), svc_e_welcome({protocol_version: 1, accepted: true})) in
+    let non = env(svc_service_welcome(), svc_e_welcome({protocol_version: 1, accepted: false})) in
+    let s = svc_d_envelope(status("Winlogon", "wgc", true, 30)) in
+    (welcome_ok(ok.n, ok.msg_body)).ok and (welcome_ok(non.n, non.msg_body)).err == "service rejected the worker (wrong session or protocol)" and (welcome_ok(svc_heartbeat(), "")).err == "expected ServiceWelcome from the service" and s.n == svc_worker_status() and svc_d_status(pb_open(s.msg_body)) == {current_desktop: "Winlogon", backend: 2, privacy_active: true, frames_captured: 30}

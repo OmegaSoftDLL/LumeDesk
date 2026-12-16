@@ -1,0 +1,160 @@
+# recuperacao.src — RTT, perda, PTO e congestionamento do QUIC (RFC 9002 §5, §6, §7; Apêndices A e B)
+#
+# Tempos em ms (relógio monotônico do chamador); bytes em bytes.
+#   rtt_novo(); rtt_amostra(r, ultimo, ack_delay, max_ack_delay, confirmado) -> r     (§5.3)
+#   limite_tempo(r) = max(9/8 * max(srtt, ultimo), 1 ms)                               (§6.1.2)
+#   perdas(enviados, maior_ack, agora, r) -> {perdidos, restantes, prox}               (§6.1)
+#        enviados = [{pn, t, bytes, ...}] ainda não confirmados de um espaço
+#   pto(r, max_ack_delay, n) = (srtt + max(4*rttvar, 1) + max_ack_delay) * 2^n          (§6.2.1)
+#   cc_novo(mds), cc_enviado, cc_confirmado, cc_perda, cc_pode_enviar                   (§7, B)
+
+use seq
+
+fn rtt_initial() = 333
+
+fn granularity() = 1
+
+fn limit_packets() = 3
+
+fn window_initial(mds) =
+    let a = 10 * mds in
+    let b = if 14720 > 2 * mds then 14720 else 2 * mds in
+    if a < b then
+        a
+    else
+        b
+
+fn window_minimum(mds) = 2 * mds
+
+# ---- Contratos
+
+fn pto_base(srtt, rttvar, max_ack)
+  requires srtt >= 0 and rttvar >= 0 and max_ack >= 0
+  ensures result >= srtt + 1
+= srtt + (if 4 * rttvar > 1 then 4 * rttvar else 1) + max_ack
+
+fn half_window(cwnd, minimum)
+  requires cwnd >= 0 and minimum >= 1
+  ensures result >= minimum
+= if cwnd / 2 > minimum then cwnd / 2 else minimum
+
+law window_never_below_of_minimum(c: int, m: int) = if c >= 0 and m >= 1 then (if c / 2 > m then c / 2 else m) >= m else 1 == 1
+
+# ---- RTT (§5)
+
+fn rtt_new() = {has: false, latest: 0, minimum: 0, srtt: rtt_initial(), rttvar: rtt_initial() / 2}
+
+fn absd(x) = if x < 0 then 0 - x else x
+
+fn rtt_sample(r, latest, ack_delay, max_ack, confirmed) =
+    if not r.has then
+        {has: true, latest: latest, minimum: latest, srtt: latest, rttvar: latest / 2}
+    else
+        let minimum = if latest < r.minimum then latest else r.minimum in
+        let delay = if confirmed and ack_delay > max_ack then max_ack else ack_delay in
+        let adjusted = if latest >= minimum + delay then latest - delay else latest in
+        {has: true, latest: latest, minimum: minimum, srtt: (7 * r.srtt + adjusted) / 8, rttvar: (3 * r.rttvar + absd(r.srtt - adjusted)) / 4}
+
+fn limit_time(r) =
+    let base = if r.srtt > r.latest then r.srtt else r.latest in
+    let t = 9 * base / 8 in
+    if t > granularity() then
+        t
+    else
+        granularity()
+
+fn pto(r, max_ack, n) = pto_base(r.srtt, r.rttvar, max_ack) * (if n <= 0 then 1 else if n >= 16 then 65536 else seq_fold(seq_range(0, n), 1, fn(acc, i) => acc * 2))
+
+# ---- Detecção de perda (§6.1)
+
+# Perdido: pn ≤ maior_ack - 3, ou enviado há mais que o limite de tempo (e pn < maior_ack).
+fn losses(sent_list, larger, now, r) =
+    let lt = limit_time(r) in
+    seq_fold(sent_list, {lost: Nil, remaining: Nil, next: 0 - 1}, fn(acc, p) => if p.pn > larger then {acc with remaining: snoc(acc.remaining, p)} else if p.pn + limit_packets() <= larger or now - p.t >= lt then {acc with lost: snoc(acc.lost, p)} else {acc with remaining: snoc(acc.remaining, p), next: smaller(acc.next, p.t + lt)})
+
+priv fn snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc(t, v))
+
+priv fn smaller(a, b) = if a < 0 then b else if b < 0 then a else if a < b then a else b
+
+# ---- NewReno (§7, Apêndice B)
+
+fn cc_new(mds) = {mds: mds, cwnd: window_initial(mds), ssthresh: 0 - 1, on_in_flight: 0, recovery_since: 0 - 1, accumulated: 0}
+
+fn cc_sent(c, bytes) = {c with on_in_flight: c.on_in_flight + bytes}
+
+fn cc_can_send(c, bytes) = c.on_in_flight + bytes <= c.cwnd
+
+fn on_recovery(c, t_sending) = c.recovery_since >= 0 and t_sending <= c.recovery_since
+
+# Pacote confirmado: sai do voo; a janela só cresce fora da recuperação.
+fn cc_acked(c, bytes, t_sending) =
+    let c1 = {c with on_in_flight: if c.on_in_flight > bytes then c.on_in_flight - bytes else 0} in
+    if on_recovery(c1, t_sending) then
+        c1
+    else if c1.ssthresh < 0 or c1.cwnd < c1.ssthresh then
+        {c1 with cwnd: c1.cwnd + bytes}
+    else
+        let ac = c1.accumulated + bytes in
+        if ac >= c1.cwnd then
+            {c1 with cwnd: c1.cwnd + c1.mds, accumulated: ac - c1.cwnd}
+        else
+            {c1 with accumulated: ac}
+
+# Perda: entra em recuperação uma vez por janela e corta a janela pela metade.
+fn cc_loss(c, bytes, t_sending, now) =
+    let c1 = {c with on_in_flight: if c.on_in_flight > bytes then c.on_in_flight - bytes else 0} in
+    if on_recovery(c1, t_sending) then
+        c1
+    else
+        let fresh = half_window(c1.cwnd, window_minimum(c1.mds)) in
+        {c1 with cwnd: fresh, ssthresh: fresh, recovery_since: now, accumulated: 0}
+
+# Congestionamento persistente (§7.6): janela no mínimo.
+fn cc_persistent(c) = {c with cwnd: window_minimum(c.mds), recovery_since: 0 - 1, accumulated: 0}
+
+# Pacote descartado (chaves jogadas fora): só sai do voo.
+fn cc_discarded(c, bytes) = {c with on_in_flight: if c.on_in_flight > bytes then c.on_in_flight - bytes else 0}
+
+# ---- Testes (fórmulas do RFC 9002)
+
+fn test_rec_rtt_first_sample() =
+    let r = rtt_sample(rtt_new(), 100, 0, 25, true) in
+    r.srtt == 100 and r.rttvar == 50 and r.minimum == 100 and (rtt_new()).srtt == 333 and (rtt_new()).rttvar == 166
+
+fn test_rec_rtt_smoothed() =
+    let r1 = rtt_sample(rtt_new(), 100, 0, 25, true) in
+    let r2 = rtt_sample(r1, 140, 20, 25, true) in
+    r2.srtt == (7 * 100 + 120) / 8 and r2.rttvar == (3 * 50 + 20) / 4 and r2.minimum == 100
+
+# ack_delay só é descontado se não deixar a amostra abaixo do mínimo, e é limitado por max_ack_delay depois de confirmado.
+fn test_rec_ack_delay() =
+    let r1 = rtt_sample(rtt_new(), 100, 0, 25, true) in
+    (rtt_sample(r1, 105, 20, 25, true)).srtt == (700 + 105) / 8 and (rtt_sample(r1, 200, 50, 25, true)).srtt == (700 + 175) / 8 and (rtt_sample(r1, 200, 50, 25, false)).srtt == (700 + 150) / 8
+
+fn test_rec_limits_e_pto() =
+    let r = rtt_sample(rtt_new(), 80, 0, 25, true) in
+    limit_time(r) == 90 and pto(r, 25, 0) == 80 + 160 + 25 and pto(r, 0, 2) == 4 * (80 + 160) and limit_time(rtt_sample(rtt_new(), 0, 0, 0, true)) == 1
+
+priv fn packet(pn, t) = {pn: pn, t: t, bytes: 1200}
+
+fn test_rec_losses() =
+    let r = rtt_sample(rtt_new(), 80, 0, 25, true) in
+    let p = losses([packet(1, 0), packet(2, 100), packet(3, 150), packet(6, 160), packet(9, 170)], 6, 200, r) in
+    seq_map(p.lost, fn(x) => x.pn) == [1, 2, 3] and seq_map(p.remaining, fn(x) => x.pn) == [6, 9] and (losses([packet(5, 150)], 6, 200, r)).next == 240 and seq_len((losses([packet(5, 100)], 6, 200, r)).lost) == 1
+
+fn test_rec_newreno() =
+    let c0 = cc_new(1200) in
+    let c1 = cc_sent(c0, 12000) in
+    let c2 = cc_acked(c1, 1200, 10) in
+    let c3 = cc_loss(c2, 1200, 20, 30) in
+    let c4 = cc_loss(c3, 1200, 25, 40) in
+    let c5 = cc_acked(c4, 1200, 28) in
+    c0.cwnd == 12000 and not cc_can_send(c1, 1) and c2.cwnd == 13200 and c3.cwnd == 6600 and c3.ssthresh == 6600 and c4.cwnd == 6600 and c5.cwnd == 6600 and (cc_persistent(c5)).cwnd == 2400 and window_initial(1500) == 14720
+
+fn test_rec_congestion_avoidance() =
+    let cn = cc_new(1200) in
+    let c0 = {cn with cwnd: 6000, ssthresh: 6000, on_in_flight: 6000} in
+    let c1 = seq_fold(seq_range(0, 5), c0, fn(acc, i) => cc_acked(acc, 1200, 100)) in
+    c1.cwnd == 7200

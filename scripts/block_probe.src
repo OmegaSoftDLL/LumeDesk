@@ -1,0 +1,60 @@
+# block_probe.src — a mesh node for the block test: the real node code against a real
+# coordinator and relay, without a desktop. It joins, answers echoes, and when given a peer it pings it every 250 ms.
+#
+#   block_probe <name> <server ip:port> <server key hex> <invitation> <key file> <direct|relay> <seconds> [peer]
+#
+# Each line starts with the monotonic time in milliseconds. Transitions only: joined, refused, echo on (direct or relay),
+# echo lost, control down, control up.
+use seq
+use ../src/codec/octets
+use ../src/codec/address
+use ../src/identity/identity
+use ../src/identity/storage
+use ../src/control/client
+use ../src/mesh/socket
+use ../src/mesh/node
+
+fn probe_now() = probe_mono()
+
+fn probe_mono() = os_monotonic_ns() / 1000000
+
+fn probe_say(name, text) = emit(str(probe_now()) + " " + name + " " + text + "\n")
+
+# st: {node, echo: last echo heard (mono ms), on, way, ctl, sent}
+fn probe_turn(st, a) =
+    let n1 = node.step(st.node, 20) in
+    let r = node.node_recv(n1) in
+    let now = probe_mono() in
+    let heard = seq_any(r.xs, fn(d) => d.data_bytes == "eco:" + a.name) == 1 in
+    let n2 = seq_fold(r.xs, r.node, fn(acc, d) => if count(d.data_bytes) < 64 and (count(d.data_bytes) < 4 or slice(d.data_bytes, 0, 4) != "eco:") then (node.node_send(acc, d.origin, "eco:" + d.data_bytes)).node else acc) in
+    let p = if a.peer == "" then {found: false, mesh_peer: n2.ms.me} else socket.resolve_peer(n2.ms, a.peer) in
+    let due = p.found and now >= st.sent + 250 in
+    let n3 = if due then (node.node_send(n2, address.address_socket(p.mesh_peer.ipv4, 7070), a.name)).node else n2 in
+    let echo = if heard then now else st.echo in
+    let on = echo > 0 and now - echo < 1500 in
+    let way = if p.found and (socket.path(n3.ms, p.mesh_peer.id)).direct then "direct" else "relay" in
+    let z1 = if a.peer != "" and on and (not st.on or way != st.way) then probe_say(a.name, "echo on " + way) else 0 in
+    let z2 = if st.on and not on then probe_say(a.name, "echo lost (last " + str(now - echo) + " ms ago) peer known: " + (if p.found then "yes" else "no")) else 0 in
+    let ctl = n3.ctl.phase == "ativo" in
+    let z3 = if ctl != st.ctl then probe_say(a.name, if ctl then "control up" else "control down: " + n3.ctl.message) else 0 in
+    {st with node: {n3 with app: Nil}, echo: echo, on: on, way: if on then way else "", ctl: ctl, sent: if due then now else st.sent}
+
+fn probe_loop(st, a) = if probe_mono() >= a.stop then st else probe_loop(probe_turn(st, a), a)
+
+fn probe_join(a) =
+    let r = storage.resolve_store("agent", a.key) in
+    let id = storage.load_or_create(r) in
+    let k = identity.read_key_server(a.server_key) in
+    if not id.ok or not k.ok then probe_say(a.name, "bad key")
+    else
+        let m = node.open_mesh_cached(id.id, k.pub, a.server, client.config(a.invite, a.name, Nil), node.node_sk("0.0.0.0:0"), a.relay_only, a.key + ".netmap") in
+        if not m.ok then probe_say(a.name, "refused: " + m.err + " " + m.message)
+        else
+            let z = probe_say(a.name, (if m.cached then "joined from cache " else "joined ") + m.node.ms.me.fqdn + " " + identity.id_text(identity.id_of(id.id))) in
+            let st = probe_loop({node: m.node, echo: 0, on: false, way: "", ctl: true, sent: 0}, a) in
+            let z2 = node.node_shut(st.node) in
+            probe_say(a.name, "end")
+
+fn probe_arg(i) = if i < os_arg_count() then os_arg_at(i) else ""
+
+print str(probe_join({name: probe_arg(1), server: probe_arg(2), server_key: probe_arg(3), invite: probe_arg(4), key: probe_arg(5), relay_only: probe_arg(6) == "relay", stop: probe_mono() + toint(probe_arg(7)) * 1000, peer: probe_arg(8)}))

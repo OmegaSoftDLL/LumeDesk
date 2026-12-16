@@ -1,0 +1,172 @@
+# descoberta.src — modo LAN sem servidor, sem I/O
+#
+# Biblioteca (no Rust nada anuncia, descobre nem conecta). O formato de fio de LanClientHello e
+# LanServerHello e a persistência do TOFU estão "Em aberto" na spec; aqui ficam as regras.
+#
+#   anuncio(nome, plataforma, pub_ass, porta) -> {ok, err, a}   a: {nome, plataforma, id, short_id, rotulo,
+#       hostname, porta, txt}   err "nome_invalido"
+#   rotulo_dns(nome, short_id) -> texto de até 63 bytes
+#   transcricao(versao, nonce_cliente, nonce_servidor, troca_pub) -> 110 bytes
+#   server_hello(id, versao, nonce_cliente, nonce_servidor) -> hello
+#   verificar_hello(hello, versao_local, nonce_cliente) -> {ok, err}
+#       err "versao_diferente" | "assinatura_invalida"
+#   tofu() -> t; fixar(t, host, pub_ass) -> {estado, t}; estado "primeiro_uso" | "fixado" | "conflito"
+
+use seq
+use map
+use ../codec/octets
+use ../codec/strings
+use ../codec/wire
+use ../codec/session
+use ../identity/identity
+
+priv fn port_default() = 7070
+
+fn max_name() = 64
+
+priv fn max_label() = 63
+
+fn size_nonce() = 24
+
+fn port_effective(p) = if p == 0 then port_default() else p
+
+# ---- Rótulo DNS (≤ 63 bytes; issue #27 do Rust gerava 69)
+
+fn size_slug(n_short)
+  requires n_short >= 0 and n_short <= 62
+  ensures result >= 0 and result + n_short + 1 <= 63
+= 63 - (n_short + 1)
+
+law label_fits(n: int) = if n >= 0 and n <= 62 then size_slug(n) + n + 1 <= 63 else 1 == 1
+
+priv fn alnum(c) = c >= 48 and c <= 57 or c >= 97 and c <= 122 or c >= 65 and c <= 90
+
+priv fn lower(c) = if c >= 65 and c <= 90 then c + 32 else c
+
+# Troca cada byte não alfanumérico por '-', colapsando sequências.
+fn slug_go(s, i, n, acc, hyphen) =
+    if i >= n then
+        acc
+    else
+        let c = ord(at(s, i)) in
+        if alnum(c) then
+            slug_go(s, i + 1, n, acc + chr(lower(c)), false)
+        else if hyphen then
+            slug_go(s, i + 1, n, acc, true)
+        else
+            slug_go(s, i + 1, n, acc + "-", true)
+
+fn pop_hyphens_start(s) = if count(s) > 0 and at(s, 0) == "-" then pop_hyphens_start(slice(s, 1, count(s))) else s
+
+fn pop_hyphens_end(s) =
+    if count(s) > 0 and at(s, count(s) - 1) == "-" then
+        pop_hyphens_end(slice(s, 0, count(s) - 1))
+    else
+        s
+
+fn label_dns(display_name, short_id) =
+    let s0 = pop_hyphens_end(pop_hyphens_start(slug_go(display_name, 0, count(display_name), "", false))) in
+    let lim = size_slug(if count(short_id) > 62 then 62 else count(short_id)) in
+    let s1 = pop_hyphens_end(if count(s0) > lim then slice(s0, 0, lim) else s0) in
+    let s2 = if s1 == "" then "lumedesk" else s1 in
+    s2 + "-" + short_id
+
+fn before_hyphen(t, i) = if i >= count(t) or at(t, i) == "-" then slice(t, 0, i) else before_hyphen(t, i + 1)
+
+fn has_control(s, i, n) =
+    if i >= n then
+        false
+    else
+        let c = ord(at(s, i)) in
+        if c < 32 or c == 127 then
+            true
+        else
+            has_control(s, i + 1, n)
+
+fn announcement(display_name, platform, pub_sig, port) =
+    let n = strings.trim(display_name) in
+    if count(n) == 0 or count(n) > max_name() or has_control(n, 0, count(n)) then
+        {ok: false, err: "nome_invalido", a: {display_name: "", platform: "", id: "", short_id: "", label: "", hostname: "", port: 0, txt: Nil}}
+    else
+        let id = identity.id_text(identity.device_id(pub_sig)) in
+        let short = before_hyphen(id, 0) in
+        let r = label_dns(n, short) in
+        {ok: true, err: "", a: {display_name: n, platform: platform, id: id, short_id: short, label: r, hostname: r + ".local.", port: port_effective(port), txt: [{k: "name", v: n}, {k: "platform", v: platform}, {k: "id", v: id}, {k: "ver", v: str(session.ses_version_protocol())}]}}
+
+# ---- Handshake assinado
+
+# "lumedesk-lan-handshake-v1\0" (wire.src keeps it without the \0) ‖ be32(version) ‖ nonce_c ‖ nonce_s ‖ X25519 = 110 bytes.
+fn transcription(version, nc, ns, exchange) = wire.prefix_handshake_lan() + "\0" + oct_u32be(version) + nc + ns + exchange
+
+priv fn server_hello(id, version, nc, ns) =
+    let p = identity.public(id) in
+    {protocol_version: version, server_nonce: ns, signing_public_key: p.sgn, exchange_public_key: p.exchange, signature: identity.sign(id, transcription(version, nc, ns, p.exchange))}
+
+fn verify_hello(h, version_local, nc) =
+    if h.protocol_version != version_local then
+        {ok: false, err: "versao_diferente"}
+    else if count(nc) != size_nonce() or count(h.server_nonce) != size_nonce() or count(h.signing_public_key) != 32 or count(h.exchange_public_key) != 32 or count(h.signature) != 64 then
+        {ok: false, err: "assinatura_invalida"}
+    else if identity.identity_verify({sgn: h.signing_public_key, exchange: h.exchange_public_key}, transcription(h.protocol_version, nc, h.server_nonce, h.exchange_public_key), h.signature) then
+        {ok: true, err: ""}
+    else
+        {ok: false, err: "assinatura_invalida"}
+
+# ---- TOFU (em memória; persistência em aberto)
+
+fn tofu() = {per_host: map_new(), per_id: map_new()}
+
+fn pin(t, host, pub_sig) =
+    let did = identity.device_id(pub_sig) in
+    if map_has(t.per_host, host) == 1 then
+        {state: if oct_equal_ct(map_get_or(t.per_host, host, ""), pub_sig) then "fixado" else "conflito", t: t}
+    else if map_has(t.per_id, did) == 1 and not oct_equal_ct(map_get_or(t.per_id, did, ""), pub_sig) then
+        {state: "conflito", t: t}
+    else
+        {state: "primeiro_uso", t: {per_host: map_put(t.per_host, host, pub_sig), per_id: map_put(t.per_id, did, pub_sig)}}
+
+# ---- Testes
+
+priv fn id_test() = identity.fixed()
+
+fn nc() = oct_repeat(1, 24)
+
+fn ns() = oct_repeat(2, 24)
+
+# 38: anúncio com hostname .local. e 4 propriedades TXT na ordem; handshake verifica; nonce adulterado falha.
+fn test_lan_announce_and_handshake() =
+    let a = (announcement("  Sala de Reunião  ", "windows", (identity.public(id_test())).sgn, 0)).a in
+    let h = server_hello(id_test(), 1, nc(), ns()) in
+    let tampered = {h with server_nonce: oct_repeat(3, 24)} in
+    strings.lowercase(a.hostname) == a.hostname and slice(a.hostname, count(a.hostname) - 7, count(a.hostname)) == ".local." and count(a.txt) == 4 and (seq_nth(a.txt, 0)).k == "name" and (seq_nth(a.txt, 3)).k == "ver" and a.port == 7070 and (verify_hello(h, 1, nc())).ok and (verify_hello(tampered, 1, nc())).err == "assinatura_invalida" and (verify_hello(h, 2, nc())).err == "versao_diferente"
+
+fn test_lan_transcript() = count(transcription(1, nc(), ns(), oct_repeat(9, 32))) == 110
+
+# 38: TOFU: primeiro uso, depois fixado, impostor -> conflito.
+fn test_lan_tofu() =
+    let pa = (identity.public(id_test())).sgn in
+    let pb = oct_repeat(7, 32) in
+    let a = pin(tofu(), "sala", pa) in
+    let b = pin(a.t, "sala", pa) in
+    let c = pin(b.t, "sala", pb) in
+    a.state == "primeiro_uso" and b.state == "fixado" and c.state == "conflito"
+
+fn no_hyphen_double(s, i) =
+    if i + 1 >= count(s) then
+        true
+    else if at(s, i) == "-" and at(s, i + 1) == "-" then
+        false
+    else
+        no_hyphen_double(s, i + 1)
+
+# 39: nomes de 59, 60, 63 e 64 caracteres geram rótulo ≤ 63 bytes, terminado em -<short_id>, sem '-' inicial,
+# sem '--', com slug não vazio; separadores repetidos colapsam.
+fn test_lan_label() =
+    let short = "abcdefgh" in
+    let ok = fn(n) => let r = label_dns(oct_repeat(120, n - 3) + " -_", short) in
+        count(r) <= 63 and slice(r, count(r) - 9, count(r)) == "-abcdefgh" and at(r, 0) != "-" and no_hyphen_double(r, 0) and count(r) > 9 in
+    ok(59) and ok(60) and ok(63) and ok(64) and label_dns("Sala  --  Dois", short) == "sala-dois-abcdefgh" and label_dns("***", short) == "lumedesk-abcdefgh" and label_dns("Reunião", short) == "reuni-o-abcdefgh"
+
+fn test_lan_invalid_name() =
+    let p = (identity.public(id_test())).sgn in
+    not (announcement("   ", "w", p, 0)).ok and not (announcement(oct_repeat(97, 65), "w", p, 0)).ok and not (announcement("a\tb", "w", p, 0)).ok and (announcement(oct_repeat(97, 64), "w", p, 9000)).a.port == 9000

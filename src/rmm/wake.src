@@ -1,0 +1,57 @@
+# wake.src —: wake a machine that is off (Wake-on-LAN) through another machine of the same network.
+#
+# A magic packet only travels inside the local network, so the coordinator cannot send it. The panel picks a helper:
+# an online Windows machine of the same tenant with an IPv4 address in the same /24 as one of the sleeping machine's
+# addresses (from the last inventory). The helper runs `lumedesk wol <mac> <broadcast>` (net_wol in Lume: 6 x FF + 16 x
+# the MAC, UDP broadcast to port 9). The MAC and the addresses come from the inventory the sleeping machine sent
+# while it was on.
+
+use seq
+use map
+use service
+
+# "00:11:22:33:44:55", "00-11-22-33-44-55" or "001122334455" -> "001122334455" ("" if it is not a MAC).
+fn wak_mac(t) =
+    let h = strings_low_hex(t) in
+    if count(h) == 12 and h != "000000000000" and h != "ffffffffffff" then
+        h
+    else
+        ""
+
+priv fn strings_low_hex(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = ord(at(t, i)) in if c >= 48 and c <= 57 or c >= 97 and c <= 102 then acc + at(t, i) else if c >= 65 and c <= 70 then acc + chr(c + 32) else if c == 58 or c == 45 then acc else acc + "?")
+
+# "192.168.1.20/24" or "192.168.1.20" -> "192.168.1" ("" for anything that is not a private IPv4 of a LAN).
+fn wak_net24(addr) =
+    let ip = cut_slash(addr) in
+    let parts = split_dots(ip) in
+    if count(parts) != 4 or seq_any(parts, fn(p) => p == "" or count(p) > 3 or toint(p) > 255 or seq_any(seq_range(0, count(p)), fn(i) => ord(at(p, i)) < 48 or ord(at(p, i)) > 57) == 1) == 1 then ""
+    else
+        let a1 = toint(seq_nth(parts, 0)) in
+        let a2 = toint(seq_nth(parts, 1)) in
+        if a1 == 10 or (a1 == 172 and a2 >= 16 and a2 <= 31) or (a1 == 192 and a2 == 168) then seq_nth(parts, 0) + "." + seq_nth(parts, 1) + "." + seq_nth(parts, 2) else ""
+
+priv fn cut_slash(t) = (seq_fold(seq_range(0, count(t)), {done: false, s: ""}, fn(acc, i) => if acc.done then acc else if at(t, i) == "/" then {done: true, s: acc.s} else {done: false, s: acc.s + at(t, i)})).s
+
+priv fn split_dots(t) = seq_rev((seq_fold(seq_range(0, count(t) + 1), {xs: Nil, cur: ""}, fn(acc, k) => if k == count(t) or at(t, k) == "." then {xs: Cons(acc.cur, acc.xs), cur: ""} else {xs: acc.xs, cur: acc.cur + at(t, k)})).xs)
+
+priv fn nets_of(i) = seq_filter(seq_flatten(seq_map(i.rel.nics, fn(n) => seq_map(n.addresses, fn(a) => wak_net24(cut_slash(a))))), fn(x) => x != "")
+
+# {ok, err, helper, mac, bcast} for the machine did.
+fn wak_plan(s, did, now) =
+    let t = service.inv(s, did) in
+    let macs = seq_filter(seq_map(t.rel.nics, fn(n) => {mac: wak_mac(n.mac_address), nets: seq_filter(seq_map(n.addresses, fn(a) => wak_net24(cut_slash(a))), fn(x) => x != "")}), fn(n) => n.mac != "" and n.nets != Nil) in
+    let fail = fn(e) => {ok: false, err: e, helper: "", mac: "", bcast: ""} in
+    if map_has(s.invs, did) == 0 or not t.has_rel then fail("this machine never sent an inventory, so its network card is unknown")
+    else if service.status(s, did, now) == "online" then fail("this machine is already on")
+    else if macs == Nil then fail("the inventory has no network card with a local IPv4 address")
+    else
+        let pick = seq_fold(macs, {found: false, helper: "", mac: "", net: ""}, fn(acc, m) => if acc.found then acc else seq_fold(map_keys(s.invs), acc, fn(a2, d) => let h = service.inv(s, d) in if a2.found or d == did or h.tenant != t.tenant or service.status(s, d, now) != "online" or h.rel.platform != "Windows" then a2 else let common = seq_filter(m.nets, fn(n) => seq_any(nets_of(h), fn(x) => x == n) == 1) in if common == Nil then a2 else {found: true, helper: d, mac: m.mac, net: seq_nth(common, 0)})) in
+        if not pick.found then fail("no other Windows machine of this network is online in the same local network")
+        else {ok: true, err: "", helper: pick.helper, mac: pick.mac, bcast: pick.net + ".255"}
+
+# What the helper runs (PowerShell as the LumeDesk service, which installs lumedesk.exe in Program Files).
+fn wak_command(mac, bcast) = "& (Join-Path $env:ProgramFiles 'LumeDesk\\lumedesk.exe') wol " + mac + " " + bcast + "; exit $LASTEXITCODE"
+
+law mac_length() = count(wak_mac("00:11:22:33:44:55")) == 12
+
+fn test_wak_parts() = wak_mac("00:11:22:AA:bb:55") == "001122aabb55" and wak_mac("00-11-22-33-44") == "" and wak_mac("ff:ff:ff:ff:ff:ff") == "" and wak_net24("192.168.1.20/24") == "192.168.1" and wak_net24("10.0.5.7") == "10.0.5" and wak_net24("8.8.8.8") == "" and wak_net24("192.168.1.300") == "" and wak_command("001122334455", "192.168.1.255") == "& (Join-Path $env:ProgramFiles 'LumeDesk\\lumedesk.exe') wol 001122334455 192.168.1.255; exit $LASTEXITCODE"

@@ -1,0 +1,116 @@
+# fuzz_parsers.src — mutation fuzzing of every parser that reads bytes from the network or from disk
+#
+# A deterministic generator (64-bit LCG, seed per target, so any finding is reproducible) mutates valid seed inputs:
+# flip a byte, overwrite with an extreme value, insert, delete, truncate, append random bytes, duplicate a slice,
+# or replace the input with pure random bytes. Each target gets fuzz_rounds() inputs; a parser must answer every one
+# of them (ok or an error) without aborting the process: a run-time stop is a test failure, i.e. a finding. This is
+# the continuous fuzzing the original OmegaDesk plan ran every week,
+# here as plain Lume tests so every `lume verify` runs it.
+
+use seq
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/session
+use ../codec/control
+use ../codec/framing
+use ../codec/json
+use ../codec/hujson
+use ../quic/codec
+use ../quic/x509
+use ../mesh/stun
+use ../mesh/disco
+use ../mesh/ip_packet
+use ../relay/relay_frame
+use ../gateway/http1
+use ../gateway/web_tls
+use ../panel/panel_http
+use ../session/rfb
+use ../policy/recording
+use ../codec/invite
+use ../session/known_agents
+use ../session/book
+use ../rmm/agent_topic
+
+fn fuzz_rounds() = 400
+
+fn fuzz_max_len() = 4096
+
+law rounds_bounded(n: int) = if n >= 0 and n < 400 then n + 1 <= fuzz_rounds() else 1 == 1
+
+priv fn next(s) = s *% 6364136223846793005 +% 1442695040888963407
+
+priv fn below(s, n) = if n <= 0 then 0 else oct_lsr(s, 33) % n
+
+priv fn rnd_bytes(s, n) = seq_fold(seq_range(0, n), {s: s, b: ""}, fn(acc, i) => let t = next(acc.s) in {s: t, b: acc.b + chr(below(t, 256))})
+
+priv fn extreme(s) = seq_nth([0, 255, 127, 128, 1, 254], below(s, 6))
+
+# One mutation of x: {s, x}.
+fn fuzz_mutate(s0, x) =
+    let s1 = next(s0) in
+    let s2 = next(s1) in
+    let s3 = next(s2) in
+    let n = count(x) in
+    let k = below(s1, 8) in
+    let at_i = below(s2, if n > 0 then n else 1) in
+    let y = if k == 0 and n > 0 then slice(x, 0, at_i) + chr(bit_xor(ord(at(x, at_i)), 1 + below(s3, 255))) + slice(x, at_i + 1, n) else if k == 1 and n > 0 then slice(x, 0, at_i) + chr(extreme(s3)) + slice(x, at_i + 1, n) else if k == 2 then slice(x, 0, at_i) + chr(below(s3, 256)) + slice(x, at_i, n) else if k == 3 and n > 0 then slice(x, 0, at_i) + slice(x, at_i + 1, n) else if k == 4 then slice(x, 0, at_i) else if k == 5 then x + (rnd_bytes(s3, 1 + below(s3, 32))).b else if k == 6 and n > 0 then slice(x, 0, at_i) + slice(x, at_i, smaller(n, at_i + 1 + below(s3, 64))) + slice(x, at_i, n) else (rnd_bytes(s3, below(s3, 128))).b in
+    {s: s3, x: if count(y) > fuzz_max_len() then slice(y, 0, fuzz_max_len()) else y}
+
+priv fn smaller(a, b) = if a < b then a else b
+
+# Runs parse on fuzz_rounds() mutations of the seeds (one seed after the other, each mutation building on the last
+# input of that seed, so the inputs drift away from valid ones); answers how many inputs were tried.
+fn fuzz_run(seed, seeds, parse) =
+    let r = seq_fold(seq_range(0, fuzz_rounds()), {s: seed, cur: seeds, n: 0}, fn(acc, i) => let j = i % count(seeds) in let x = seq_nth(acc.cur, j) in let m = fuzz_mutate(acc.s, x) in let z = parse(m.x) in {s: m.s, cur: seq_map(seq_range(0, count(acc.cur)), fn(t) => if t == j then (if i % 7 == 6 then seq_nth(seeds, j) else m.x) else seq_nth(acc.cur, t)), n: acc.n + (if z then 1 else 1)}) in
+    r.n
+
+# ---- Targets (each answers true when the parser returned anything at all)
+
+fn test_fuzz_session_envelope() = fuzz_run(11, [ses_e_envelope(ses_ping(), ses_e_ping({sequence: 3, sent_at_micros: 9})), "", "\x0a\x00"], fn(x) => let e = ses_d_envelope(x) in e.ok or not e.ok) == fuzz_rounds()
+
+fn test_fuzz_control_envelope() = fuzz_run(12, [ctl_e_envelope(ctl_keepalive(), ""), ctl_e_envelope(ctl_update_chunk(), ctl_e_update_chunk({version: "1.0.0", offset: 5, data: "abc"}))], fn(x) => let e = ctl_d_envelope(x) in let m = if e.ok then pb_open(e.msg_body) else pb_open("") in e.ok or not e.ok) == fuzz_rounds()
+
+fn test_fuzz_admin_request() = fuzz_run(13, [ctl_e_admin_req({token: "t", n: ctl_req_list_routes(), msg_body: ""}), ctl_e_admin_req({token: "t", n: ctl_req_request_create(), msg_body: ctl_e_request_create({requester: "a", device: "b", reason: "c", levels: 2, ttl_secs: 60})})], fn(x) => let r = ctl_d_admin_req(x) in r.ok or not r.ok) == fuzz_rounds()
+
+fn test_fuzz_protobuf_fields() = fuzz_run(14, [ctl_e_request_entry({id: 1, requester: "a", device: "b", reason: "c", levels: 1, approvers: ["x", "y"], denied: false, expires_unix: 99})], fn(x) => let f = pb_read_fields(x) in f.ok or not f.ok) == fuzz_rounds()
+
+fn test_fuzz_framing() = fuzz_run(15, [(fra_encode(ses_e_envelope(ses_ping(), ses_e_ping({sequence: 1, sent_at_micros: 2})))).frame], fn(x) => let a = fra_all(fra_extend(fra_new(), x)) in a.err == "" or a.err != "") == fuzz_rounds()
+
+fn test_fuzz_json() = fuzz_run(16, ["{\"a\":[1,2.5e3,{\"b\":\"x\\u00e9\"}],\"c\":null,\"d\":true}", "[]", "\"\\ud83d\\ude00\""], fn(x) => let j = jsn_read(x) in j.ok or not j.ok) == fuzz_rounds()
+
+fn test_fuzz_hujson() = fuzz_run(17, ["{\n // comment\n \"acls\": [{\"action\": \"accept\",},], /* x */ }"], fn(x) => let j = huj_read(x) in j.ok or not j.ok) == fuzz_rounds()
+
+fn test_fuzz_quic_frames() = fuzz_run(18, ["\x01", "\x06\x00\x04abcd", "\x02\x05\x00\x00\x00"], fn(x) => let f = read_frames(x) in f.ok or not f.ok) == fuzz_rounds()
+
+fn test_fuzz_quic_transport_params() = fuzz_run(19, ["\x01\x04\x80\x00\x75\x30\x04\x04\x80\x10\x00\x00"], fn(x) => let t = read_tp(x) in t.ok or not t.ok) == fuzz_rounds()
+
+fn test_fuzz_stun() = fuzz_run(20, [request("aaaaaaaaaaaa")], fn(x) => let a = stun_read_request(x) in let b = read_reply(x) in a.ok or not a.ok) == fuzz_rounds()
+
+fn test_fuzz_disco() = fuzz_run(21, [to_text(disco_ping("AAAAAAAAAAAA", oct_repeat(5, 32), "EEEEEEEE", 2))], fn(x) => let d = of_text(x) in d.ok or not d.ok) == fuzz_rounds()
+
+fn test_fuzz_ip_packet() = fuzz_run(22, ["\x45\x00\x00\x1d\x00\x00\x00\x00\x40\x11\x00\x00\x64\x40\x00\x02\x64\x40\x00\x01\x1c\xe8\x1c\xe9\x00\x09\x00\x00x", "\x60\x00\x00\x00\x00\x08\x11\x40" + oct_repeat(1, 32) + "\x00\x01\x00\x02\x00\x08\x00\x00"], fn(x) => let p = ip_packet_parse(x) in p.ok or not p.ok) == fuzz_rounds()
+
+fn test_fuzz_relay_frame() = fuzz_run(23, [(encode(ping("abcdefgh"))).bytes, (encode(note_preferred(true))).bytes], fn(x) => let d = decode_body(oct_on(x, 0), slice(x, 5, count(x))) in d.ok or not d.ok) == fuzz_rounds()
+
+fn test_fuzz_http_request() = fuzz_run(24, ["GET /x?y=1 HTTP/1.1\r\nHost: a\r\nCookie: k=v\r\n\r\n", "POST /login HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc"], fn(x) => let a = read_request(x) in let b = panel_read(x) in true) == fuzz_rounds()
+
+fn test_fuzz_tls_record() = fuzz_run(25, ["\x16\x03\x01\x00\x05hello", "\x17\x03\x03\x00\x02ab"], fn(x) => let g = read_registration(x) in g.type_tag != "") == fuzz_rounds()
+
+fn test_fuzz_rfb() = fuzz_run(26, ["RFB 003.008\n\x01\x01\x03\x01\x00\x00\x00\x00\x00\x02\x00\x02"], fn(x) => let f = rfb_feed((rfb_new("x", 4, 4)).st, x) in f.close or not f.close) == fuzz_rounds()
+
+fn test_fuzz_recording() = fuzz_run(27, [(recording.writer()).bytes + "\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"], fn(x) => let r = recording_parse(x) in r.ok or not r.ok) == fuzz_rounds()
+
+fn test_fuzz_fingerprint_text() = fuzz_run(28, ["87:63:ad:9d:3e:bb:a2:42:02:6b:16:51:f7:04:92:53:02:cc:f5:59:ed:bf:d7:fa:aa:00:42:32:af:eb:4d:08"], fn(x) => let f = read_fingerprint(x) in f.ok or not f.ok) == fuzz_rounds()
+
+fn test_fuzz_invite() = fuzz_run(29, [invite_encode("coord.example.com:8080", oct_repeat(7, 64), "ldk_abc_def")], fn(x) => let d = invite_decode(x) in d.ok or not d.ok) == fuzz_rounds()
+
+fn test_fuzz_known_agents() = fuzz_run(30, ["192.168.0.25:7070 " + oct_to_hex(oct_repeat(1, 32)) + "\n10.0.0.5:7070 " + oct_to_hex(oct_repeat(2, 32)) + "\n"], fn(x) => let m = known_parse(x) in known_check(m, "a", "b") != "") == fuzz_rounds()
+
+fn test_fuzz_address_book() = fuzz_run(31, ["Office\x09office-pc.lume\x09office,windows\nLab\x09192.168.0.25:7070\x09lab\n"], fn(x) => let es = book_parse(x) in count(book_text(es)) >= 0) == fuzz_rounds()
+
+fn test_fuzz_agent_topic() = fuzz_run(32, [topic_make("abcd-efgh-ijkl-mnop-qrst-uvwx-yz23-4567", "inventory")], fn(x) => let t = topic_authorize(x, "abcd-efgh-ijkl-mnop-qrst-uvwx-yz23-4567") in t.ok or not t.ok) == fuzz_rounds()
+
+fn test_fuzz_mutations_vary() =
+    let a = fuzz_mutate(1, "hello world") in
+    let b = fuzz_mutate(a.s, a.x) in
+    a.s != b.s and count(a.x) <= fuzz_max_len() and (fuzz_mutate(7, oct_repeat(1, 5000))).x != "x"

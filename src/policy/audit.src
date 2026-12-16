@@ -1,0 +1,49 @@
+# auditoria.src — linha de auditoria JSON Lines, sem I/O
+#
+#   evento(ts_ms, componente, kind, outcome) -> e; com_actor(e, v), com_target, com_remote, com_sessao, com_detalhe
+#   linha(e) -> texto JSON compacto terminado em "\n", chaves nesta ordem:
+#       timestamp_ms, component, kind, outcome, actor?, target?, remote?, session_id?, detail?
+#   (opcional ausente é omitido; presente com texto vazio é escrito)
+# A camada de I/O abre o arquivo em modo append (nunca trunca), escreve a linha inteira e faz flush por
+# evento; erro de auditoria nunca derruba a operação auditada.
+
+use seq
+use ../codec/json
+
+priv fn kinds() = ["node_enrolled", "node_disconnected", "enrollment_denied", "policy_loaded", "policy_rejected", "session_connected", "session_disconnected", "session_denied", "mfa_challenged", "mfa_ok", "mfa_failed", "dlp_blocked", "recording_started", "recording_finished"]
+
+priv fn kind_valid(k) = seq_any(kinds(), fn(x) => x == k) == 1
+
+priv fn nothing() = {has: false, v: ""}
+
+fn event(ts, component, kind, outcome) = {ts: if ts < 0 then 0 else ts, component: component, kind: kind, outcome: outcome, actor: nothing(), target: nothing(), remote: nothing(), session: nothing(), detail_item: nothing()}
+
+fn with_actor(e, v) = {e with actor: {has: true, v: v}}
+
+fn with_target(e, v) = {e with target: {has: true, v: v}}
+
+fn with_remote(e, v) = {e with remote: {has: true, v: v}}
+
+fn with_session(e, v) = {e with session: {has: true, v: v}}
+
+fn with_detail(e, v) = {e with detail_item: {has: true, v: v}}
+
+priv fn opc(key, o) = if o.has then "," + jsn_quotes(key) + ":" + jsn_quotes(o.v) else ""
+
+fn line(e) = "{\"timestamp_ms\":" + str(e.ts) + ",\"component\":" + jsn_quotes(e.component) + ",\"kind\":" + jsn_quotes(e.kind) + ",\"outcome\":" + jsn_quotes(e.outcome) + opc("actor", e.actor) + opc("target", e.target) + opc("remote", e.remote) + opc("session_id", e.session) + opc("detail", e.detail_item) + "}\n"
+
+law ts_non_negative(t: int) = if t < 0 then 0 >= 0 else t >= 0
+
+# Exemplo real de linha de auditoria.
+fn test_aud_example() =
+    let e = with_detail(with_remote(with_actor(event(1762963200123, "agent", "session_denied", "denied"), "ID abc"), "100.64.0.9:7070"), "policy: no session rule") in
+    line(e) == "{\"timestamp_ms\":1762963200123,\"component\":\"agent\",\"kind\":\"session_denied\",\"outcome\":\"denied\",\"actor\":\"ID abc\",\"remote\":\"100.64.0.9:7070\",\"detail\":\"policy: no session rule\"}\n"
+
+# 31: session_id omitido quando ausente; ordem fixa; texto escapado; relógio antes de 1970 vira 0.
+fn test_aud_fields() =
+    let l = line(with_session(with_detail(event(0 - 5, "coordinator", "policy_loaded", "ok"), "a\"b\nc"), "s1")) in
+    let no = line(event(1, "agent", "mfa_ok", "ok")) in
+    l == "{\"timestamp_ms\":0,\"component\":\"coordinator\",\"kind\":\"policy_loaded\",\"outcome\":\"ok\",\"session_id\":\"s1\",\"detail\":\"a\\\"b\\nc\"}\n" and no == "{\"timestamp_ms\":1,\"component\":\"agent\",\"kind\":\"mfa_ok\",\"outcome\":\"ok\"}\n" and kind_valid("dlp_blocked") and not kind_valid("x")
+
+# Cada linha é JSON válido.
+fn test_aud_json_valid() = (jsn_read(slice(line(with_target(event(5, "agent", "recording_started", "ok"), "x")), 0, 0 - 1 + count(line(with_target(event(5, "agent", "recording_started", "ok"), "x")))))).ok

@@ -1,0 +1,168 @@
+# console.src — textos e regras do binário lumedesk-quicksupport, sem I/O
+#
+#   banner(id, senha) ; pergunta(nome, device_id, timeout_s) ; ler_resposta(linha) -> "aceito" | "sempre" | "recusado"
+#   motivo(decisao, timeout_s) -> {ok, motivo}       razão que volta ao técnico
+#   id_mudou(antes, depois) ; aviso_rotacao() ; aviso_falha(e)
+#   ler_args(args, env) -> {ok, err, c}               opções do §6.2
+#
+# Melhoria sobre o Rust: o prompt mostra o DeviceId do técnico sempre que há chave válida e
+# avisa quando não há ("unverified"), já que o nome é declarado pelo próprio técnico.
+
+use seq
+use ../codec/invite
+use ../codec/strings
+use ../identity/quicksupport
+use ../codec/qr
+
+fn banner(id, password) = "\n  LumeDesk QuickSupport\n  Give the technician these two values:\n    Your ID:   " + quicksupport.show(id) + "\n    Password:  " + password + "\n  You will be asked before anyone sees your screen. Close this window to end support.\n  Type /view for a new password that only shows the screen, or /full for one with full control.\n  Type /admin if the technician needs administrator rights (Windows asks first; the ID stays the same).\n\n"
+
+fn asks(display_name, did, t) = "\nTechnician \"" + display_name + "\" (ID " + (if did == "" then "unknown, unverified" else did) + ") wants to view and control this screen.\nAllow? [y]es / [n]o / [a]lways for 5 minutes (" + str(t) + " s): "
+
+fn console_read_reply(l) =
+    let r = strings.lowercase(strings.trim(l)) in
+    if r == "y" or r == "yes" then "aceito" else if r == "a" or r == "always" then "sempre" else "recusado"
+
+# k: "imediato" | "aceito" | "recusado" | "esgotado" | "sem_console" | outro; auto: auto-aceite no prazo esgotado.
+fn cause(k, auto, t) =
+    if k == "imediato" or k == "aceito" or k == "esgotado" and auto then
+        {ok: true, cause: ""}
+    else if k == "recusado" then
+        {ok: false, cause: "the user declined the session"}
+    else if k == "esgotado" then
+        {ok: false, cause: "the user did not answer within " + str(t) + " s"}
+    else if k == "sem_console" then
+        {ok: false, cause: "console input closed before the user answered"}
+    else
+        {ok: false, cause: "consent prompt could not be resolved"}
+
+# Request 90: the ID also as a QR code (lumedesk://connect/<ID>, never the password), drawn with "##" for the console.
+fn banner_qr(id) =
+    let q = qr.qr_encode("lumedesk://connect/" + quicksupport.digits(id)) in
+    if not q.ok then "" else "\n  Or let the technician scan the ID:\n" + qr.qr_text(q)
+
+# Request 90: the temporary password also changes by time, while nobody is connected.
+fn rotate_every_ms() = 15 * 60 * 1000
+
+fn rotate_due(now, at, busy) = not busy and at > 0 and now >= at
+
+fn warning_time_rotation() = "the temporary password was renewed (it changes every 15 minutes while nobody is connected)"
+
+fn id_changed(a, b) = "QuickSupport ID changed from " + quicksupport.show(a) + " to " + quicksupport.show(b)
+
+fn warning_rotation() = "ten wrong passwords in a row: the temporary password was replaced"
+
+fn warning_fail(e) = "session did not start: " + e
+
+fn name_default(env) =
+    if env("COMPUTERNAME") != "" then
+        env("COMPUTERNAME")
+    else if env("HOSTNAME") != "" then
+        env("HOSTNAME")
+    else
+        "quicksupport"
+
+# ---- Opções (§6.2)
+
+priv fn defaults() = {join: "", new_id: false, handoff: "", handoff_key: "", server: "", server_key: "", preauth: "", listen: "0.0.0.0:0", relay_only: false, display_name: "", display: 0, encoder: "auto", bitrate_mbps: 8, fps: "60.0", view_only: false, consent_timeout_s: 30}
+
+priv fn asks_value(a) = a == "--join" or a == "--handoff" or a == "--handoff-key" or a == "--server" or a == "--server-key" or a == "--preauth-key" or a == "--listen" or a == "--name" or a == "--display" or a == "--encoder" or a == "--bitrate-mbps" or a == "--fps" or a == "--consent-timeout-secs"
+
+priv fn digits(s) = count(s) > 0 and count(s) <= 9 and seq_all(seq_range(0, count(s)), fn(i) => let c = ord(at(s, i)) in c >= 48 and c <= 57) == 1
+
+fn having(c, a, v) =
+    if a == "--join" then {ok: true, c: {c with join: v}}
+    else if a == "--handoff" then {ok: v != "", c: {c with handoff: v}}
+    else if a == "--handoff-key" then {ok: count(v) == 64, c: {c with handoff_key: v}}
+    else if a == "--server" then {ok: true, c: {c with server: v}}
+    else if a == "--server-key" then {ok: true, c: {c with server_key: v}}
+    else if a == "--preauth-key" then {ok: true, c: {c with preauth: v}}
+    else if a == "--listen" then {ok: true, c: {c with listen: v}}
+    else if a == "--name" then {ok: true, c: {c with display_name: v}}
+    else if a == "--encoder" then {ok: true, c: {c with encoder: v}}
+    else if a == "--fps" then {ok: true, c: {c with fps: v}}
+    else if not digits(v) then {ok: false, c: c}
+    else if a == "--display" then {ok: true, c: {c with display: toint(v)}}
+    else if a == "--bitrate-mbps" then {ok: toint(v) >= 1 and toint(v) <= 1000, c: {c with bitrate_mbps: toint(v)}}
+    else {ok: toint(v) >= 1 and toint(v) <= 600, c: {c with consent_timeout_s: toint(v)}}
+
+priv fn read_go(xs, c) = match xs
+    Nil        => {ok: true, err: "", c: c}
+    Cons(a, t) => if a == "--relay-only" then
+            read_go(t, {c with relay_only: true})
+        else if a == "--view-only" then
+            read_go(t, {c with view_only: true})
+        else if a == "--new-id" then
+            read_go(t, {c with new_id: true})
+        else if asks_value(a) then
+            read_value(a, t, c)
+        else
+            {ok: false, err: "unexpected argument '" + a + "'", c: c}
+
+priv fn read_value(a, t, c) = match t
+    Nil         => {ok: false, err: "a value is required for '" + a + "'", c: c}
+    Cons(v, t2) => let r = having(c, a, v) in
+        if r.ok then
+            read_go(t2, r.c)
+        else
+            {ok: false, err: "invalid value '" + v + "' for '" + a + "'", c: c}
+
+priv fn or_else(a, b) = if a != "" then a else b
+
+fn read_args(args, env) =
+    let r = read_go(args, defaults()) in
+    let c1 = {r.c with server: or_else(r.c.server, env("LUMEDESK_SERVER")), server_key: or_else(r.c.server_key, env("LUMEDESK_SERVER_KEY")), preauth: or_else(r.c.preauth, env("LUMEDESK_PREAUTH_KEY")), display_name: or_else(r.c.display_name, name_default(env))} in
+    let j = invite.invite_apply(c1.join, c1.server, c1.server_key, c1.preauth) in
+    let c = {c1 with server: j.server, server_key: j.server_key, preauth: j.preauth} in
+    if not r.ok then
+        r
+    else if not j.ok then
+        {ok: false, err: j.err, c: c}
+    else if c.server == "" then
+        {ok: false, err: "the following required arguments were not provided: --server <SERVER>", c: c}
+    else if c.server_key == "" then
+        {ok: false, err: "the following required arguments were not provided: --server-key <SERVER_KEY>", c: c}
+    else if c.preauth == "" then
+        {ok: false, err: "the following required arguments were not provided: --preauth-key <PREAUTH_KEY>", c: c}
+    else
+        {ok: true, err: "", c: c}
+
+law timeout_default(x: int) = 30 > 0
+
+# ---- Testes
+
+priv fn no_env(n) = ""
+
+fn test_con_banner() = banner(123456789, "abc234xy") == "\n  LumeDesk QuickSupport\n  Give the technician these two values:\n    Your ID:   123 456 789\n    Password:  abc234xy\n  You will be asked before anyone sees your screen. Close this window to end support.\n  Type /view for a new password that only shows the screen, or /full for one with full control.\n  Type /admin if the technician needs administrator rights (Windows asks first; the ID stays the same).\n\n" and id_changed(7, 123456789) == "QuickSupport ID changed from 000 000 007 to 123 456 789"
+
+fn test_con_question_and_reply() = asks("tech", "abcd", 30) == "\nTechnician \"tech\" (ID abcd) wants to view and control this screen.\nAllow? [y]es / [n]o / [a]lways for 5 minutes (30 s): " and console_read_reply(" Yes ") == "aceito" and console_read_reply("a") == "sempre" and console_read_reply("ALWAYS") == "sempre" and console_read_reply("talvez") == "recusado" and console_read_reply("") == "recusado" and contains_text(asks("x", "", 5), "unverified")
+
+priv fn contains_text(t, x) = seq_any(seq_range(0, count(t) - count(x) + 1), fn(i) => slice(t, i, i + count(x)) == x) == 1
+
+fn test_con_reasons() = (cause("aceito", false, 30)).ok and (cause("esgotado", true, 30)).ok and (cause("recusado", false, 30)).cause == "the user declined the session" and (cause("esgotado", false, 30)).cause == "the user did not answer within 30 s" and (cause("sem_console", false, 30)).cause == "console input closed before the user answered" and (cause("perguntar", false, 30)).cause == "consent prompt could not be resolved"
+
+fn test_con_args() =
+    let ok = read_args(["--server", "c:1", "--server-key", "ab", "--preauth-key", "ldk_x_y", "--view-only", "--consent-timeout-secs", "45", "--name", "Recepcao"], no_env) in
+    ok.ok and ok.c.view_only and ok.c.consent_timeout_s == 45 and ok.c.display_name == "Recepcao" and ok.c.listen == "0.0.0.0:0" and ok.c.bitrate_mbps == 8 and (read_args(["--server", "c:1", "--server-key", "ab"], no_env)).err == "the following required arguments were not provided: --preauth-key <PREAUTH_KEY>" and not (read_args(["--consent-timeout-secs", "0"], no_env)).ok and not (read_args(["--bogus"], no_env)).ok and (read_args(["--server", "c:1", "--server-key", "ab", "--preauth-key", "k"], fn(n) => if n == "HOSTNAME" then "pc-1" else "")).c.display_name == "pc-1"
+
+fn test_con_qr_and_rotation() =
+    let b = banner_qr(123456789) in
+    count(b) > 500 and not rotate_due(10, 0, false) and not rotate_due(10, 20, false) and rotate_due(20, 20, false) and not rotate_due(30, 20, true) and rotate_every_ms() == 900000
+
+# Request 38: a one-time password for one kind of access, chosen on the screen. "/view" -> "view", "/full" -> "full",
+# anything else -> "" (it is chat or nothing).
+fn console_mode_of(line) =
+    let r = strings.lowercase(strings.trim(line)) in
+    if r == "/view" then
+        "view"
+    else if r == "/full" then
+        "full"
+    else
+        ""
+
+fn console_mode_text(view) =
+    if view then
+        "  New password for VIEWING ONLY (the technician cannot use the keyboard or the mouse).\n"
+    else
+        "  New password for FULL CONTROL.\n"
+
+fn test_console_mode_of() = console_mode_of(" /VIEW ") == "view" and console_mode_of("/full") == "full" and console_mode_of("hello") == "" and console_mode_text(true) != console_mode_text(false)

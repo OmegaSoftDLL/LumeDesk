@@ -1,0 +1,214 @@
+# nomes.src — endereços da mesh e nomes *.lume, sem I/O
+#
+# Addresses (owner's decision of 10/12/2026): index 1 <= i < 65535 -> IPv4 198.19.0.0 + i and IPv6 fd87:5ff5:7a5a:: with
+# i in the low 32 bits. 100.64.0.0/10 (CGNAT, Tailscale) and fd7a:115c:a1e0::/48 (Tailscale) are no longer used; index 53
+# (198.19.0.53) is the network's DNS and is never given to a node.
+#   enderecos(i) -> {ok, ipv4, ipv6}       (texto, como o Display do Rust)
+#   pool() -> p; alocar(p, agora_ms) -> {ok, indice, p}; liberar(p, indice, agora_ms) -> p
+# Nomes: rotulo(texto, max) ; dns() -> d
+#   registrar(d, tenant, id, hostname, ipv4, ipv6) -> {rotulo, fqdn, d}
+#   procurar(d, tenant, consulta) -> {achou, ipv4, ipv6, id}; reverso(d, ip) -> {achou, fqdn}; remover(d, tenant, fqdn)
+#
+# Decisões do dono do projeto (17/11/2026):
+#   - Nomes separados por tenant (§9.2-4): "desk.lume" pode existir em dois tenants, e a colisão de um
+#     tenant não revela nomes de outro. Os IPs continuam únicos na instalação inteira.
+#   - Reciclagem de endereços (§9.2-3): o índice de um nó efêmero removido volta ao pool depois de 24 h de
+#     quarentena (nenhum par fica com o IP antigo em cache); o Rust nunca reciclava.
+
+use seq
+use map
+use ../codec/octets
+use ../codec/strings
+use ../codec/address
+
+fn size_pool() = 65535
+
+fn quarantine_ms() = 86400000
+
+priv fn max_label() = 63
+
+fn suffix() = "lume"
+
+fn suffix_legacy() = "omega"
+
+# Index 53 is 198.19.0.53, the DNS address of the general VPN (15 §5.3): it is never given to a node.
+fn index_dns() = 53
+
+# Item 81: 198.19.254.0/24 (indexes 65024 to 65279) holds the virtual addresses of the policy's resources, which
+# each computer answers by itself (vpn_plane); it is never given to a node.
+fn index_vip_first() = 65024
+
+fn index_vip_last() = 65279
+
+fn index_ok(i)
+  requires i >= 0
+  ensures result == (i >= 1 and i < 65535 and i != 53 and (i < 65024 or i > 65279))
+= i >= 1 and i < 65535 and i != 53 and (i < 65024 or i > 65279)
+
+law dns_never_allocated(i: int) = if i == 53 then not index_ok(i) else 1 == 1
+
+law vip_never_allocated(i: int) = if i >= 65024 and i <= 65279 then not index_ok(i) else 1 == 1
+
+law pool_no_zero(i: int) = if i == 0 then not index_ok(i) else 1 == 1
+
+# The IPv6 /48 of a network (6 bytes). Networks made before 0.2.6 keep this fixed one; a new network draws its own
+# (RFC 4193: fd + 40 random bits), so two LumeDesk networks joined by one computer do not collide.
+fn names_default_v6() = "\xfd\x87\x5f\xf5\x7a\x5a"
+
+fn names_v6_ok(p) = count(p) == 6 and oct_on(p, 0) == 253
+
+fn addrs(i) = addrs_in(i, names_default_v6())
+
+fn addrs_in(i, v6) =
+    if not index_ok(i) or not names_v6_ok(v6) then
+        {ok: false, ipv4: "", ipv6: ""}
+    else
+        let v4 = 3323133952 + i in
+        {ok: true, ipv4: address.v4_text(oct_u32be(v4)), ipv6: address.v6_text(v6 + oct_repeat(0, 6) + oct_u32be(i))}
+
+fn test_names_addrs_in() = (addrs_in(5, "\xfd\x01\x02\x03\x04\x05")).ipv6 == "fd01:203:405::5" and not (addrs_in(5, "\xfe\x01\x02\x03\x04\x05")).ok and not (addrs_in(5, "\xfd")).ok and (addrs(5)).ipv4 == "198.19.0.5"
+
+# ---- Pool com reciclagem
+
+fn pool() = {upcoming: 1, free_list: Nil}
+
+fn allocate(p, now) =
+    let ready = seq_filter(p.free_list, fn(l) => now - l.since >= quarantine_ms()) in
+    match ready
+        Cons(l, r) => {ok: true, index: l.index, p: {p with free_list: seq_filter(p.free_list, fn(x) => x.index != l.index)}}
+        Nil        => if p.upcoming == index_dns() then
+                allocate({p with upcoming: p.upcoming + 1}, now)
+            else if p.upcoming >= index_vip_first() and p.upcoming <= index_vip_last() then
+                allocate({p with upcoming: index_vip_last() + 1}, now)
+            else if index_ok(p.upcoming) then
+                {ok: true, index: p.upcoming, p: {p with upcoming: p.upcoming + 1}}
+            else
+                {ok: false, index: 0, p: p}
+
+fn release(p, i, now) =
+    if not index_ok(i) or seq_any(p.free_list, fn(l) => l.index == i) == 1 then
+        p
+    else
+        {p with free_list: seq_concat(p.free_list, [{index: i, since: now}])}
+
+# ---- Rótulo DNS (sanitize_dns_label_with_len)
+
+priv fn alnum(c) = c >= 48 and c <= 57 or c >= 97 and c <= 122 or c >= 65 and c <= 90
+
+priv fn no_hyphen_end(s) =
+    if count(s) > 0 and at(s, count(s) - 1) == "-" then
+        no_hyphen_end(slice(s, 0, count(s) - 1))
+    else
+        s
+
+# Cada caractere Unicode não alfanumérico ASCII vira um '-' (nunca no início nem dois seguidos); corta em
+# min(max, 63) bytes e tira os '-' finais depois do corte; vazio vira "node".
+priv fn label(t, max) =
+    let lim = if max > max_label() then max_label() else max in
+    let r = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = ord(at(t, i)) in if bit_and(c, 192) == 128 then acc else if alnum(c) then acc + chr(if c >= 65 and c <= 90 then c + 32 else c) else if acc == "" or at(acc, count(acc) - 1) == "-" then acc else acc + "-") in
+    let cut_off = no_hyphen_end(if count(r) > lim then slice(r, 0, lim) else r) in
+    if cut_off == "" then "node" else cut_off
+
+# ---- Resolvedor por tenant
+
+fn dns() = {names: map_new(), reverse_list: map_new()}
+
+fn names_key(tenant, fqdn) = tenant + "\0" + fqdn
+
+fn free(d, tenant, fqdn, id) = map_has(d.names, names_key(tenant, fqdn)) == 0 or (map_get_or(d.names, names_key(tenant, fqdn), {ipv4: "", ipv6: "", id: ""})).id == id
+
+fn candidate(base, n) = if n <= 1 then base else label(base, max_label() - count("-" + str(n))) + "-" + str(n)
+
+fn find_free(d, tenant, base, id, n) =
+    let r = candidate(base, n) in
+    if free(d, tenant, r + "." + suffix(), id) or n > 100000 then
+        r
+    else
+        find_free(d, tenant, base, id, n + 1)
+
+fn names_register(d, tenant, id, hostname, v4, v6) =
+    let r = find_free(d, tenant, label(hostname, max_label()), id, 1) in
+    let fqdn = r + "." + suffix() in
+    let e = {ipv4: v4, ipv6: v6, id: id} in
+    {label: r, fqdn: fqdn, d: {names: map_put(d.names, names_key(tenant, fqdn), e), reverse_list: map_put(map_put(d.reverse_list, v4, fqdn), v6, fqdn)}}
+
+fn normalizar(q) =
+    let t0 = strings.lowercase(strings.trim(q)) in
+    let t = if count(t0) > 0 and at(t0, count(t0) - 1) == "." then slice(t0, 0, count(t0) - 1) else t0 in
+    let leg = "." + suffix_legacy() in
+    let lu = "." + suffix() in
+    if count(t) > count(leg) and slice(t, count(t) - count(leg), count(t)) == leg then slice(t, 0, count(t) - count(leg)) + lu else if count(t) > count(lu) and slice(t, count(t) - count(lu), count(t)) == lu then t else t + lu
+
+fn find(d, tenant, q) =
+    let k = names_key(tenant, normalizar(q)) in
+    if map_has(d.names, k) == 1 then
+        let e = map_get_or(d.names, k, {ipv4: "", ipv6: "", id: ""}) in
+        {found: true, ipv4: e.ipv4, ipv6: e.ipv6, id: e.id}
+    else
+        {found: false, ipv4: "", ipv6: "", id: ""}
+
+fn reverse(d, ip) =
+    if map_has(d.reverse_list, ip) == 1 then
+        {found: true, fqdn: map_get_or(d.reverse_list, ip, "")}
+    else
+        {found: false, fqdn: ""}
+
+fn remove(d, tenant, fqdn) =
+    let k = names_key(tenant, fqdn) in
+    if map_has(d.names, k) == 0 then
+        d
+    else
+        let e = map_get_or(d.names, k, {ipv4: "", ipv6: "", id: ""}) in
+        {names: map_remove(d.names, k), reverse_list: map_remove(map_remove(d.reverse_list, e.ipv4), e.ipv6)}
+
+# ---- Testes
+
+# 5: endereços nos limites.
+fn test_nom_addrs() =
+    let a = addrs(1) in
+    let b = addrs(256) in
+    let c = addrs(65534) in
+    a.ipv4 == "198.19.0.1" and a.ipv6 == "fd87:5ff5:7a5a::1" and b.ipv4 == "198.19.1.0" and c.ipv4 == "198.19.255.254" and c.ipv6 == "fd87:5ff5:7a5a::fffe" and not (addrs(0)).ok and not (addrs(65535)).ok and not (addrs(53)).ok
+
+# 1 e 5: rótulos.
+fn test_nom_label() =
+    let long = label(oct_repeat(97, 61) + "-" + "b", 62) in
+    label("Runner 01!", 63) == "runner-01" and label("Alice Desk", 63) == "alice-desk" and label("José", 63) == "jos" and label("***", 63) == "node" and long == oct_repeat(97, 61) and count(label(oct_repeat(98, 80), 63)) == 63
+
+# 5: colisões de 63 caracteres dão rótulos de 63 com "-2"; troca de hostname remove o nome antigo.
+fn test_nom_collisions() =
+    let h = oct_repeat(120, 70) in
+    let a = names_register(dns(), "t", "id1", h, "100.64.0.1", "fd7a:115c:a1e0::1") in
+    let b = names_register(a.d, "t", "id2", h, "100.64.0.2", "fd7a:115c:a1e0::2") in
+    let c = names_register(b.d, "t", "id3", "desk", "100.64.0.3", "fd7a:115c:a1e0::3") in
+    let d2 = names_register(remove(c.d, "t", c.fqdn), "t", "id3", "laptop", "100.64.0.3", "fd7a:115c:a1e0::3") in
+    count(a.label) == 63 and count(b.label) == 63 and slice(b.label, 61, 63) == "-2" and not (find(d2.d, "t", "desk")).found and (find(d2.d, "t", "laptop.lume.")).id == "id3" and (reverse(d2.d, "100.64.0.3")).fqdn == "laptop.lume"
+
+# Decisão do dono: nomes por tenant; o mesmo nó reinscrevendo mantém o nome; .omega resolve igual.
+fn test_nom_per_tenant() =
+    let a = names_register(dns(), "A", "id1", "desk", "100.64.0.1", "fd7a:115c:a1e0::1") in
+    let b = names_register(a.d, "B", "id2", "desk", "100.64.0.2", "fd7a:115c:a1e0::2") in
+    let a2 = names_register(b.d, "A", "id1", "desk", "100.64.0.1", "fd7a:115c:a1e0::1") in
+    let c = names_register(a2.d, "A", "id9", "desk", "100.64.0.9", "fd7a:115c:a1e0::9") in
+    b.fqdn == "desk.lume" and a2.fqdn == "desk.lume" and c.fqdn == "desk-2.lume" and (find(c.d, "B", "DESK.omega")).id == "id2" and (find(c.d, "A", "desk")).id == "id1" and not (find(c.d, "C", "desk")).found
+
+# Decisão do dono: o índice de efêmero removido volta só depois de 24 h.
+fn test_nom_recycling() =
+    let a = allocate(pool(), 0) in
+    let b = allocate(a.p, 0) in
+    let p2 = release(b.p, a.index, 1000) in
+    let too_early = allocate(p2, 1000 + quarantine_ms() - 1) in
+    let late = allocate(p2, 1000 + quarantine_ms()) in
+    a.index == 1 and b.index == 2 and too_early.index == 3 and late.index == 1 and not (allocate({upcoming: 65535, free_list: Nil}, 0)).ok
+
+# 15 §8 item 7: the pool skips 198.19.0.53, the DNS.
+fn test_nom_dns_reserved() =
+    let p = allocate({(pool()) with upcoming: index_dns() - 1}, 0) in
+    let q = allocate(p.p, 0) in
+    not (addrs(index_dns())).ok and (addrs(index_dns() - 1)).ipv4 == "198.19.0.52" and p.index == index_dns() - 1 and q.index == index_dns() + 1 and (addrs(q.index)).ipv4 == "198.19.0.54"
+
+# Item 81: the pool jumps over 198.19.254.0/24, the virtual addresses of resources.
+fn test_nom_vip_block() =
+    let a = allocate({(pool()) with upcoming: 65023}, 0) in
+    let b = allocate(a.p, 0) in
+    a.index == 65023 and b.ok and b.index == 65280 and (addrs(65280)).ipv4 == "198.19.255.0" and not (addrs(65024)).ok and not (addrs(65279)).ok

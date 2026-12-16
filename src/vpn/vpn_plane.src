@@ -1,0 +1,300 @@
+# vpn_plane.src — the general VPN's data plane, without I/O
+#
+#   plane_new(me, rules, exit_key, now_ms) -> v
+#       me = {ips: [ip], routes: [cidr] (my approved routes), is_exit (approved exit node)}
+#       rules = filter rules (packet_rules.rules_of_wire); exit_key = the chosen exit node's key ("" = none)
+#   plane_peers(v, peers) -> v          peers = [{key, ips: [ip], routes: [cidr] (primary), vpn (bool)}]
+#   plane_names(v, names) -> v          names for the DNS: [{fqdn, v4: [bytes], v6: [bytes]}]
+#   plane_out(v, pkt, now_ms) -> {v, to_peer: [{key, data}], to_tun: [data], why}
+#                                       a packet read from the TUN
+#   plane_vips(v, vips) -> v            vips = [{vip: ip, real: ip}] (item 81: a resource's own address)
+#   plane_in(v, key, pkt, now_ms) -> {v, to_tun: [data], why}
+#                                       a packet the tunnel of peer `key` opened (QUIC to 7070 never reaches here)
+#
+# why is "" when the packet went somewhere, else the reason it was dropped ("malformed", "no_route", "not_vpn",
+# "spoofed", "not_mine", "filter", "fragment", "unknown_peer"). A packet without a peer gets an ICMP unreachable back
+# on the TUN; an exit node that left the netmap drops internet traffic (fail closed, 15 §7).
+
+use seq
+use map
+use ../codec/address
+use routes
+use filter
+use dns_server
+use wg_nat
+
+fn dns_port() = 53
+
+law dns_port_53(x: int) = dns_port() == 53
+
+fn plane_new(me, rules, exit_key, now) = {bcast: false, flow_on: false, flows: map_new(), flows_dropped: 0, me: me, f: filter.filter_new(rules), exit_key: exit_key, peers: Nil, names: Nil, vips: Nil, vnat: map_new()}
+
+# ---- Item 81: a resource with its own name and address
+#
+# Each IPv4 resource of the policy gets a virtual address of 198.19.254.0/24 (routes.vip_of), and its name in the
+# network's DNS answers that address. A packet this computer sends to it leaves with the real address as destination
+# (checksums fixed), so the filter, the routes and the peer see the real one; the answer of that flow comes back
+# with the virtual address as source. Only answers of flows that left through a virtual address are rewritten: the
+# same server reached by its real address stays untouched. The real address goes through the VPN's own routes, so a
+# company network that repeats the home network (both 192.168.1.0/24) is still reached. Whole IPv4 TCP, UDP and
+# ICMP echo packets only; at most plane_vnat_max() flows, idle ones forgotten after plane_vnat_idle_ms().
+fn plane_vnat_max() = 4096
+
+fn plane_vnat_idle_ms() = 600000
+
+law vnat_bounded(n: int) = if n >= 0 and n < plane_vnat_max() then n + 1 <= plane_vnat_max() else 1 == 1
+
+fn plane_vips(v, vips) = {v with vips: seq_take(seq_filter(vips, fn(x) => x.vip.v == 4 and x.real.v == 4), 256)}
+
+priv fn vip_real(v, ip) = seq_fold(v.vips, {found: false, real: ip, vip: ip}, fn(acc, x) => if not acc.found and same(x.vip, ip) then {found: true, real: x.real, vip: x.vip} else acc)
+
+priv fn vnat_key(proto, far, far_port, near_port) = str(proto) + "|" + oct_to_hex(far.b) + "|" + str(far_port) + "|" + str(near_port)
+
+priv fn vnat_purge(t, now) = map_fold(t, t, fn(acc, k, e) => if now - e.at > plane_vnat_idle_ms() then map_remove(acc, k) else acc)
+
+priv fn vnat_ok(p) = p.v == 4 and p.frag.first and not p.frag.more and (p.proto == filter.proto_tcp() or p.proto == filter.proto_udp() or (p.proto == filter.proto_icmp() and (p.icmp_type == 8 or p.icmp_type == 0)))
+
+priv fn with_dst(pkt, ip) = wg_nat.wgn_fix(slice(pkt, 0, 16) + ip.b + slice(pkt, 20, count(pkt)))
+
+priv fn with_src(pkt, ip) = wg_nat.wgn_fix(slice(pkt, 0, 12) + ip.b + slice(pkt, 16, count(pkt)))
+
+# The packet to a virtual address, rewritten to the real one and its flow noted. {ok, v, pkt, why}
+fn plane_vip_out(v, pkt, p, now) =
+    let x = vip_real(v, p.dst) in
+    if not x.found then
+        {ok: true, v: v, pkt: pkt, why: ""}
+    else if not vnat_ok(p) then
+        {ok: false, v: v, pkt: "", why: "vip_unsupported"}
+    else
+        let k = vnat_key(p.proto, x.real, p.dport, p.sport) in
+        let t0 = if map_has(v.vnat, k) == 0 and map_size(v.vnat) >= plane_vnat_max() then vnat_purge(v.vnat, now) else v.vnat in
+        if map_has(t0, k) == 0 and map_size(t0) >= plane_vnat_max() then
+            {ok: false, v: {v with vnat: t0}, pkt: "", why: "vip_table_full"}
+        else
+            {ok: true, v: {v with vnat: map_put(t0, k, {vip: x.vip, at: now})}, pkt: with_dst(pkt, x.real), why: ""}
+
+# The answer of a flow that left through a virtual address: its source becomes that address again.
+fn plane_vip_in(v, pkt, p, now) =
+    if v.vips == Nil or p.v != 4 or not vnat_ok(p) then
+        {v: v, pkt: pkt}
+    else
+        let k = vnat_key(p.proto, p.src, p.sport, p.dport) in
+        if map_has(v.vnat, k) == 0 then
+            {v: v, pkt: pkt}
+        else
+            let e = map_get_or(v.vnat, k, {vip: p.src, at: 0}) in
+            {v: {v with vnat: map_put(v.vnat, k, {e with at: now})}, pkt: with_src(pkt, e.vip)}
+
+fn plane_peers(v, peers) = {v with peers: peers}
+
+fn plane_names(v, names) = {v with names: names}
+
+# Request 62: shields up, every new inbound flow refused (filter_shields).
+fn plane_shields(v, on) = {v with f: filter.filter_shields(v.f, on)}
+
+priv fn same(a, b) = a.v == b.v and a.b == b.b
+
+priv fn mine(v, ip) = seq_any(v.me.ips, fn(x) => same(x, ip)) == 1
+
+priv fn table(v) = seq_map(v.peers, fn(p) => {key: p.key, mesh_ip: if p.ips == Nil then address.ip_empty() else seq_nth(p.ips, 0), routes: p.routes, exit: false, all_ips: p.ips, up: p.up})
+
+priv fn drop(v, why) = {v: v, to_peer: Nil, to_tun: Nil, why: why}
+
+priv fn udp_payload(pkt, p) =
+    let ihl = if p.v == 4 then 4 * bit_and(ord(at(pkt, 0)), 15) else 40 in
+    slice(pkt, ihl + 8, count(pkt))
+
+priv fn be16(n) = chr(n / 256) + chr(n % 256)
+
+# The DNS reply as an IPv4/UDP packet from 198.19.0.53:53 back to the asker (checksum 0 is valid in IPv4 UDP).
+priv fn dns_reply(p, data_bytes) =
+    let total = 28 + count(data_bytes) in
+    let h0 = "\x45\x00" + be16(total) + "\x00\x00\x00\x00\x40\x11\x00\x00" + p.dst.b + p.src.b in
+    let s = ip_checksum(h0) in
+    slice(h0, 0, 10) + be16(s) + slice(h0, 12, 20) + be16(dns_port()) + be16(p.sport) + be16(8 + count(data_bytes)) + "\x00\x00" + data_bytes
+
+priv fn csum_add(b) = seq_loop(0, (count(b) + 1) / 2, 0, fn(k, s) => s + ord(at(b, 2 * k)) * 256 + (if 2 * k + 1 < count(b) then ord(at(b, 2 * k + 1)) else 0))
+
+priv fn fold(s) = if s > 65535 then fold(bit_and(s, 65535) + bit_shr(s, 16)) else s
+
+priv fn ip_checksum(h) = bit_xor(fold(csum_add(h)), 65535)
+
+priv fn peer_of_key(v, key) = seq_fold(v.peers, {found: false, p: {key: "", ips: Nil, routes: Nil, vpn: false, up: false}}, fn(acc, p) => if not acc.found and p.key == key then {found: true, p: p} else acc)
+
+# Item 76 (flow log): with flows on, every packet that passes the filter is counted under
+# "direction proto source destination:port"; at most plane_flows_max() flows wait between two takes (the others are
+# only counted as dropped). The node writes the lines once a minute; no payload is ever kept.
+fn plane_flows_max() = 1024
+
+fn plane_flows(v, on) = {v with flow_on: on}
+
+fn plane_flow_note(v, dir, p, n) =
+    if not v.flow_on then v
+    else
+        let k = dir + " " + str(p.proto) + " " + address.ip_text(p.src) + " " + address.ip_text(p.dst) + ":" + str(p.dport) in
+        let old = map_get_or(v.flows, k, {pkts: 0, bytes: 0}) in
+        if map_has(v.flows, k) == 0 and map_size(v.flows) >= plane_flows_max() then {v with flows_dropped: v.flows_dropped +% 1}
+        else {v with flows: map_put(v.flows, k, {pkts: old.pkts +% 1, bytes: old.bytes +% n})}
+
+# {lines, v}: one line per flow, "<unix> <flow> packets=N bytes=N", and the counters start again.
+fn plane_flows_take(v, unix) =
+    let ls = map_fold(v.flows, Nil, fn(acc, k, c) => Cons(str(unix) + " " + k + " packets=" + str(c.pkts) + " bytes=" + str(c.bytes), acc)) in
+    let extra = if v.flows_dropped > 0 then [str(unix) + " flows_not_counted=" + str(v.flows_dropped)] else Nil in
+    {lines: seq_concat(ls, extra), v: {v with flows: map_new(), flows_dropped: 0}}
+
+# Item 75 (forward broadcast): with --forward-broadcast a UDP packet to 255.255.255.255 or to the broadcast of the mesh
+# range (198.19.255.255) is copied to every peer that is up and takes VPN traffic (at most 32), so LAN games and
+# discovery tools work across the mesh. A node only takes such a packet in when it also turned the option on, the
+# packet comes from the peer's own mesh address and shields are off. Never TCP, never other destinations.
+fn plane_broadcast_max() = 32
+
+fn plane_broadcast(v, on) = {v with bcast: on}
+
+fn plane_is_broadcast(p) = p.v == 4 and p.proto == filter.proto_udp() and (same(p.dst, (address.read_ip("255.255.255.255")).ip) or same(p.dst, (address.read_ip("198.19.255.255")).ip))
+
+fn plane_out(v0, pkt0, now) =
+    let r0 = filter.pkt_parse(pkt0) in
+    let vx = if r0.ok then plane_vip_out(v0, pkt0, r0.p, now) else {ok: true, v: v0, pkt: pkt0, why: ""} in
+    let v = vx.v in
+    let pkt = vx.pkt in
+    let r = if vx.pkt == pkt0 then r0 else filter.pkt_parse(pkt) in
+    if not r0.ok or not r.ok then
+        drop(v, "malformed")
+    else if not vx.ok then
+        drop(v, vx.why)
+    else
+        let p = r.p in
+        if p.v == 4 and same(p.dst, routes.dns_ip()) and p.proto == filter.proto_udp() and p.dport == dns_port() then
+            let a = dns_server.dns_answer(udp_payload(pkt, p), v.names) in
+            {v: v, to_peer: Nil, to_tun: if a.reply then [dns_reply(p, a.data)] else Nil, why: ""}
+        else if v.bcast and plane_is_broadcast(p) then
+            {v: plane_flow_note({v with f: filter.filter_out(v.f, p, now)}, "out", p, count(pkt)), to_peer: seq_take(seq_map(seq_filter(v.peers, fn(q) => q.vpn and q.up), fn(q) => {key: q.key, data: pkt}), plane_broadcast_max()), to_tun: Nil, why: ""}
+        else if mine(v, p.dst) then
+            {v: v, to_peer: Nil, to_tun: [pkt], why: ""}
+        else
+            let direct = seq_fold(v.peers, {found: false, key: ""}, fn(acc, q) => if not acc.found and seq_any(q.ips, fn(x) => same(x, p.dst)) == 1 then {found: true, key: q.key} else acc) in
+            let pick = if direct.found then direct else routes.route_pick(table(v), p.dst, v.exit_key) in
+            if not pick.found then
+                {v: v, to_peer: Nil, to_tun: (let u = filter.unreachable(pkt) in if u == "" then Nil else [u]), why: "no_route"}
+            else
+                let q = peer_of_key(v, pick.key) in
+                if not q.p.vpn then
+                    drop(v, "not_vpn")
+                else
+                    {v: plane_flow_note({v with f: filter.filter_out(v.f, p, now)}, "out", p, count(pkt)), to_peer: [{key: pick.key, data: pkt}], to_tun: Nil, why: ""}
+
+fn plane_in(v, key, pkt, now) =
+    let r = filter.pkt_parse(pkt) in
+    let q = peer_of_key(v, key) in
+    if not r.ok then
+        {v: v, to_tun: Nil, why: "malformed"}
+    else if not q.found then
+        {v: v, to_tun: Nil, why: "unknown_peer"}
+    else
+        let p = r.p in
+        let src_peer = {mesh_ip: if q.p.ips == Nil then address.ip_empty() else seq_nth(q.p.ips, 0), routes: q.p.routes, is_my_exit: v.exit_key != "" and key == v.exit_key} in
+        let from_peer_ip = seq_any(q.p.ips, fn(x) => same(x, p.src)) == 1 in
+        if not from_peer_ip and not filter.source_ok(p, src_peer) then
+            {v: v, to_tun: Nil, why: "spoofed"}
+        else if plane_is_broadcast(p) then
+            (if v.bcast and from_peer_ip and not v.f.shields then {v: plane_flow_note(v, "in", p, count(pkt)), to_tun: [pkt], why: ""} else {v: v, to_tun: Nil, why: "broadcast"})
+        else if not mine(v, p.dst) and not v.me.is_exit and seq_any(v.me.routes, fn(c) => routes.cidr_contains(c, p.dst)) == 0 then
+            {v: v, to_tun: Nil, why: "not_mine"}
+        else
+            let a = filter.filter_in(v.f, p, now) in
+            if not a.ok then {v: {v with f: a.f}, to_tun: Nil, why: a.why} else (let b = plane_vip_in(plane_flow_note({v with f: a.f}, "in", p, count(pkt)), pkt, p, now) in {v: b.v, to_tun: [b.pkt], why: ""})
+
+# ---- Tests
+
+fn test_vpl_flows() =
+    let v = plane_flows(v0(), true) in
+    let a = plane_out(v, tcp4("100.64.0.5", "100.64.0.4", 40000, 22), 1) in
+    let b = plane_out(a.v, tcp4("100.64.0.5", "100.64.0.4", 40000, 22), 2) in
+    let t = plane_flows_take(b.v, 77) in
+    count(t.lines) == 1 and slice(seq_nth(t.lines, 0), 0, 3) == "77 " and map_size(t.v.flows) == 0 and map_size((plane_out(v0(), tcp4("100.64.0.5", "100.64.0.4", 40000, 22), 1)).v.flows) == 0
+
+priv fn ip(t) = (address.read_ip(t)).ip
+
+priv fn c(t) = (routes.cidr_parse(t)).c
+
+priv fn tcp4(src, dst, sport, dport) =
+    let h0 = "\x45\x00" + be16(40) + "\x00\x01\x00\x00\x40\x06\x00\x00" + (ip(src)).b + (ip(dst)).b in
+    slice(h0, 0, 10) + be16(ip_checksum(h0)) + slice(h0, 12, 20) + be16(sport) + be16(dport) + "\x00\x00\x00\x00\x00\x00\x00\x00\x50\x02\x00\x00\x00\x00\x00\x00"
+
+priv fn udp4(src, dst, sport, dport) =
+    let h0 = "\x45\x00" + be16(32) + "\x00\x01\x00\x00\x40\x11\x00\x00" + (ip(src)).b + (ip(dst)).b in
+    slice(h0, 0, 10) + be16(ip_checksum(h0)) + slice(h0, 12, 20) + be16(sport) + be16(dport) + be16(12) + "\x00\x00" + "ping"
+
+priv fn dnsq(src, sport, payload_data) =
+    let h0 = "\x45\x00" + be16(28 + count(payload_data)) + "\x00\x01\x00\x00\x40\x11\x00\x00" + (ip(src)).b + (ip("198.19.0.53")).b in
+    slice(h0, 0, 10) + be16(ip_checksum(h0)) + slice(h0, 12, 20) + be16(sport) + be16(53) + be16(8 + count(payload_data)) + "\x00\x00" + payload_data
+
+priv fn me5() = {ips: [ip("100.64.0.5")], routes: Nil, is_exit: false}
+
+priv fn peers() = [{key: "router", ips: [ip("100.64.0.4")], routes: [c("192.168.1.0/24")], vpn: true, up: true}, {key: "exit", ips: [ip("100.64.0.6")], routes: [c("0.0.0.0/0")], vpn: true, up: true}, {key: "rust", ips: [ip("100.64.0.7")], routes: Nil, vpn: false, up: true}]
+
+priv fn v0() = plane_peers(plane_new(me5(), [{srcs: [c("100.64.0.4/32")], dsts: [{c: c("100.64.0.5/32"), first: 22, last: 22}], protos: [6]}], "", 0), peers())
+
+fn test_vpl_out() =
+    let a = plane_out(v0(), tcp4("100.64.0.5", "100.64.0.4", 5000, 80), 1) in
+    let b = plane_out(v0(), tcp4("100.64.0.5", "192.168.1.20", 5000, 80), 1) in
+    let n = plane_out(v0(), tcp4("100.64.0.5", "8.8.8.8", 5000, 443), 1) in
+    let e = plane_out({(v0()) with exit_key: "exit"}, tcp4("100.64.0.5", "8.8.8.8", 5000, 443), 1) in
+    let r = plane_out(v0(), tcp4("100.64.0.5", "100.64.0.7", 5000, 80), 1) in
+    let loop = plane_out(v0(), tcp4("100.64.0.5", "100.64.0.5", 5000, 80), 1) in
+    (seq_nth(a.to_peer, 0)).key == "router" and (seq_nth(b.to_peer, 0)).key == "router" and n.why == "no_route" and count(n.to_tun) == 1 and (seq_nth(e.to_peer, 0)).key == "exit" and r.why == "not_vpn" and loop.to_tun == [tcp4("100.64.0.5", "100.64.0.5", 5000, 80)]
+
+# The answer to a flow this node opened comes back; spoofed sources and foreign destinations never reach the TUN.
+fn test_vpl_in() =
+    let o = plane_out(v0(), tcp4("100.64.0.5", "100.64.0.4", 5000, 80), 1) in
+    let back = plane_in(o.v, "router", tcp4("100.64.0.4", "100.64.0.5", 80, 5000), 2) in
+    let ssh = plane_in(v0(), "router", tcp4("100.64.0.4", "100.64.0.5", 41000, 22), 2) in
+    let lan = plane_in(v0(), "router", tcp4("192.168.1.9", "100.64.0.5", 41000, 22), 2) in
+    let spoof = plane_in(v0(), "router", tcp4("100.64.0.6", "100.64.0.5", 41000, 22), 2) in
+    let other = plane_in(v0(), "router", tcp4("100.64.0.4", "100.64.0.9", 41000, 22), 2) in
+    let closed = plane_in(v0(), "router", tcp4("100.64.0.4", "100.64.0.5", 41000, 23), 2) in
+    let stranger = plane_in(v0(), "nobody", tcp4("100.64.0.4", "100.64.0.5", 41000, 22), 2) in
+    count(back.to_tun) == 1 and count(ssh.to_tun) == 1 and lan.why == "filter" and spoof.why == "spoofed" and other.why == "not_mine" and closed.why == "filter" and stranger.why == "unknown_peer"
+
+# A name query to 198.19.0.53:53 is answered on the TUN and never leaves.
+fn test_vpl_dns() =
+    let q = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06router\x04lume\x00\x00\x01\x00\x01" in
+    let v = plane_names(v0(), [{fqdn: "router.lume", v4: [(ip("100.64.0.4")).b], v6: Nil}]) in
+    let r = plane_out(v, dnsq("100.64.0.5", 40001, q), 1) in
+    let a = seq_nth(r.to_tun, 0) in
+    let pa = (filter.pkt_parse(a)).p in
+    r.to_peer == Nil and count(r.to_tun) == 1 and pa.sport == 53 and pa.dport == 40001 and address.ip_text(pa.src) == "198.19.0.53" and slice(a, count(a) - 4, count(a)) == (ip("100.64.0.4")).b and ip_checksum(slice(a, 0, 20)) == 0
+
+# Request 62: with shields up the SSH packet the policy allows is refused; a reply to a flow opened here still enters.
+fn test_vpl_broadcast() =
+    let b = plane_broadcast(v0(), true) in
+    let pkt = udp4("100.64.0.5", "255.255.255.255", 5000, 5000) in
+    let o = plane_out(b, pkt, 1) in
+    let off = plane_out(v0(), pkt, 1) in
+    let i = plane_in(b, "router", udp4("100.64.0.4", "255.255.255.255", 5000, 5000), 1) in
+    let spoof = plane_in(b, "router", udp4("100.64.0.9", "255.255.255.255", 5000, 5000), 1) in
+    count(o.to_peer) >= 1 and seq_all(o.to_peer, fn(x) => x.data == pkt) == 1 and off.to_peer == Nil and count(i.to_tun) == 1 and spoof.to_tun == Nil and (plane_in(v0(), "router", udp4("100.64.0.4", "255.255.255.255", 5000, 5000), 1)).to_tun == Nil
+
+fn test_vpl_shields() =
+    let v = plane_shields(v0(), true) in
+    let syn = tcp4("100.64.0.4", "100.64.0.5", 40000, 22) in
+    let a = plane_in(v, "router", syn, 1000) in
+    let o = plane_out(v, tcp4("100.64.0.5", "100.64.0.4", 50000, 80), 1000) in
+    let b = plane_in(o.v, "router", tcp4("100.64.0.4", "100.64.0.5", 80, 50000), 1001) in
+    a.to_tun == Nil and a.why == "filter" and count(b.to_tun) == 1 and count((plane_in(v0(), "router", syn, 1000)).to_tun) == 1
+
+# Item 81: 198.19.254.7 stands for 192.168.1.10 behind the router; the packet leaves to the router with the real
+# address and valid checksums, its answer comes back from the virtual address, the same server reached directly
+# keeps its real address, and an unsupported packet to a virtual address is dropped.
+fn test_vpl_vip() =
+    let vip = ip("198.19.254.7") in
+    let v = plane_vips(v0(), [{vip: vip, real: ip("192.168.1.10")}]) in
+    let o = plane_out(v, tcp4("100.64.0.5", "198.19.254.7", 40000, 443), 1) in
+    let sent = (seq_nth(o.to_peer, 0)).data in
+    let back = plane_in(o.v, "router", tcp4("192.168.1.10", "100.64.0.5", 443, 40000), 2) in
+    let o2 = plane_out(back.v, tcp4("100.64.0.5", "192.168.1.10", 40001, 443), 3) in
+    let direct = plane_in(o2.v, "router", tcp4("192.168.1.10", "100.64.0.5", 443, 40001), 3) in
+    let gre = plane_out(v, slice(tcp4("100.64.0.5", "198.19.254.7", 1, 2), 0, 9) + chr(47) + slice(tcp4("100.64.0.5", "198.19.254.7", 1, 2), 10, 40), 4) in
+    o.why == "" and (seq_nth(o.to_peer, 0)).key == "router" and slice(sent, 16, 20) == (ip("192.168.1.10")).b and wg_nat.wgn_fix(sent) == sent
+        and back.why == "" and slice(seq_nth(back.to_tun, 0), 12, 16) == vip.b and wg_nat.wgn_fix(seq_nth(back.to_tun, 0)) == seq_nth(back.to_tun, 0)
+        and slice(seq_nth(direct.to_tun, 0), 12, 16) == (ip("192.168.1.10")).b and gre.why != "" and gre.to_peer == Nil

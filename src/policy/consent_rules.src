@@ -1,0 +1,91 @@
+# consent_rules.src — layered consent and access requests, without I/O
+#
+#   consent_mode(layers) -> "none" | "notify" | "ask"
+#       layers = {tenant, group, machine, user}, each "" (not set) or a mode; the most specific set layer wins;
+#       nothing set = "notify" (the person at the computer always sees that someone is connected)
+#   consent_answer(mode, asked_ms, answer, now_ms) -> {decided, allowed, why}
+#       answer = "" (none yet) | "yes" | "no"; "ask" without an answer for ask_ms() is a refusal
+#   request_new(id, requester, target, reason, levels, ttl_ms, now_ms) -> r      levels = 1 or 2 approvals
+#   request_approve(r, approver, now_ms) -> {ok, err, r} ; request_deny(r, approver, now_ms) -> {ok, err, r}
+#   request_valid(r, now_ms) -> bool                  approved by enough different people and not expired
+#
+# Rules: nobody approves their own request; the same person cannot give two of the approvals; a denial ends the
+# request; an approved request is usable only until its expiry (at most max_ttl_ms()); every step is returned as an
+# audit entry by the caller.
+
+use seq
+
+fn ask_ms() = 30000
+
+fn max_ttl_ms() = 86400000
+
+law ask_thirty(x: int) = ask_ms() == 30000
+
+priv fn mode_ok(m) = m == "none" or m == "notify" or m == "ask"
+
+fn consent_mode(l) =
+    if mode_ok(l.user) then
+        l.user
+    else if mode_ok(l.machine) then
+        l.machine
+    else if mode_ok(l.group) then
+        l.group
+    else if mode_ok(l.tenant) then
+        l.tenant
+    else
+        "notify"
+
+fn consent_answer(mode, asked, answer, now) =
+    if mode != "ask" then
+        {decided: true, allowed: true, why: if mode == "notify" then "notified" else "no consent required"}
+    else if answer == "yes" then
+        {decided: true, allowed: true, why: "accepted by the user"}
+    else if answer == "no" then
+        {decided: true, allowed: false, why: "refused by the user"}
+    else if now - asked >= ask_ms() then
+        {decided: true, allowed: false, why: "no answer from the user"}
+    else
+        {decided: false, allowed: false, why: "waiting for the user"}
+
+fn request_new(id, requester, target, reason, levels, ttl, now) = {id: id, requester: requester, target: target, reason: reason, levels: if levels >= 2 then 2 else 1, approvers: Nil, denied: false, expires: now + (if ttl <= 0 or ttl > max_ttl_ms() then max_ttl_ms() else ttl), created: now, starts: now, on: true}
+
+fn request_approve(r, who, now) =
+    if r.denied then
+        {ok: false, err: "request was denied", r: r}
+    else if now >= r.expires then
+        {ok: false, err: "request expired", r: r}
+    else if who == r.requester then
+        {ok: false, err: "nobody approves their own request", r: r}
+    else if seq_any(r.approvers, fn(a) => a == who) == 1 then
+        {ok: false, err: "already approved by " + who, r: r}
+    else if count(r.approvers) >= r.levels then
+        {ok: false, err: "request already approved", r: r}
+    else
+        {ok: true, err: "", r: {r with approvers: seq_concat(r.approvers, [who])}}
+
+fn request_deny(r, who, now) =
+    if who == r.requester then
+        {ok: false, err: "use cancel for your own request", r: r}
+    else
+        {ok: true, err: "", r: {r with denied: true}}
+
+fn request_valid(r, now) = not r.denied and now < r.expires and count(r.approvers) >= r.levels
+
+# ---- Tests
+
+fn test_cns_layers() = consent_mode({tenant: "none", group: "", machine: "ask", user: ""}) == "ask" and consent_mode({tenant: "ask", group: "none", machine: "", user: ""}) == "none" and consent_mode({tenant: "", group: "", machine: "", user: ""}) == "notify" and consent_mode({tenant: "bogus", group: "", machine: "", user: "notify"}) == "notify"
+
+fn test_cns_answer() =
+    let w = consent_answer("ask", 0, "", 29999) in
+    let t = consent_answer("ask", 0, "", 30000) in
+    not w.decided and t.decided and not t.allowed and (consent_answer("ask", 0, "yes", 10)).allowed and not (consent_answer("ask", 0, "no", 10)).allowed and (consent_answer("notify", 0, "", 0)).allowed
+
+fn test_cns_requests() =
+    let r = request_new(1, "carol", "pc-01", "fix the printer", 2, 3600000, 0) in
+    let self = request_approve(r, "carol", 10) in
+    let a = request_approve(r, "alice", 10) in
+    let twice = request_approve(a.r, "alice", 20) in
+    let b = request_approve(a.r, "bob", 20) in
+    let late = request_valid(b.r, 3600000) in
+    let d = request_deny(r, "bob", 5) in
+    not self.ok and a.ok and not request_valid(a.r, 15) and not twice.ok and b.ok and request_valid(b.r, 30) and not late and d.ok and not request_valid(d.r, 6) and not (request_approve(d.r, "alice", 7)).ok

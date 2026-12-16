@@ -1,0 +1,90 @@
+# approvers.src — "autoApprovers" of the HuJSON policy for the general VPN
+#
+#   approvers_parse(v) -> {ok, err, a}       v = the JSON value of "autoApprovers":
+#       {"routes": {"<cidr>": ["<selector>", ...], ...}, "exitNode": ["<selector>", ...]}
+#       a = {routes: [{c: cidr, sels}], exit: [selector]}; any other key, a CIDR that does not parse or a CIDR with
+#       host bits is an error (the whole policy is refused, as the rest of policy.src does)
+#   approvers_empty() -> a
+#   approvers_for(a, route) -> [selector]    who may approve this advertised route (route = parsed CIDR): the
+#       exitNode selectors for 0.0.0.0/0 and ::/0, else the selectors of every autoApprovers prefix that contains it
+#       (Tailscale: a route inside an approved prefix is approved too)
+#
+# Matching a selector against the node stays in policy.src (matches_sel), called by the coordinator.
+
+use seq
+use ../codec/json
+use routes
+
+fn approvers_empty() = {routes: Nil, exit: Nil}
+
+# An autoApprovers prefix of prefix_bits covers an advertised route only when the route is at least as long.
+fn covers(prefix_bits, route_bits) = route_bits >= prefix_bits
+
+law longer_route_covered(p: int, q: int) = if p >= 0 and q >= p then covers(p, q) else 1 == 1
+
+law shorter_route_not_covered(p: int, q: int) = if q < p then not covers(p, q) else 1 == 1
+
+priv fn e(m) = "invalid policy field: autoApprovers" + m
+
+priv fn fail(m) = {ok: false, err: e(m), a: approvers_empty()}
+
+priv fn texts(v, field) =
+    if jsn_kind(v) != "arr" then
+        {ok: false, err: e(field + ": expected an array of strings"), xs: Nil}
+    else
+        seq_fold(jsn_items(v), {ok: true, err: "", xs: Nil}, fn(acc, x) => if not acc.ok then acc else let t = jsn_into_text(x) in if not t.ok then {ok: false, err: e(field + ": expected an array of strings"), xs: Nil} else {acc with xs: seq_concat(acc.xs, [t.v])})
+
+priv fn route_entry(acc, pair) =
+    if not acc.ok then
+        acc
+    else
+        let k = jsn_pair_key(pair) in
+        let p = routes.cidr_parse(k) in
+        let s = texts(jsn_pair_value(pair), ".routes[\"" + k + "\"]") in
+        if not p.ok then
+            fail(".routes: invalid CIDR '" + k + "'")
+        else if not routes.is_network(p.c) then
+            fail(".routes: '" + k + "' has host bits set")
+        else if not s.ok then
+            {ok: false, err: s.err, a: acc.a}
+        else
+            {acc with a: {acc.a with routes: seq_concat(acc.a.routes, [{c: p.c, sels: s.xs}])}}
+
+priv fn top_entry(acc, pair) =
+    if not acc.ok then
+        acc
+    else
+        let k = jsn_pair_key(pair) in
+        let v = jsn_pair_value(pair) in
+        if k == "routes" then
+            (if jsn_kind(v) != "obj" then fail(".routes: expected an object") else seq_fold(jsn_pairs(v), acc, fn(a2, p) => route_entry(a2, p)))
+        else if k == "exitNode" then
+            (let s = texts(v, ".exitNode") in if s.ok then {acc with a: {acc.a with exit: s.xs}} else {ok: false, err: s.err, a: acc.a})
+        else
+            fail(": unknown key '" + k + "'")
+
+fn approvers_parse(v) =
+    if jsn_kind(v) != "obj" then
+        fail(": expected an object")
+    else
+        seq_fold(jsn_pairs(v), {ok: true, err: "", a: approvers_empty()}, fn(acc, p) => top_entry(acc, p))
+
+fn approvers_for(a, route) =
+    if routes.is_exit(route) then
+        a.exit
+    else
+        seq_fold(a.routes, Nil, fn(acc, r) => if routes.cidr_contains(r.c, {v: route.v, b: route.b}) and covers(r.c.bits, route.bits) then seq_concat(acc, r.sels) else acc)
+
+# ---- Tests
+
+priv fn parse_text(t) = approvers_parse((jsn_read(t)).v)
+
+priv fn c(t) = (routes.cidr_parse(t)).c
+
+fn test_apr_parse_and_for() =
+    let r = parse_text("{\"routes\": {\"10.0.0.0/8\": [\"tag:router\"], \"192.168.1.0/24\": [\"group:net\", \"tag:lab\"]}, \"exitNode\": [\"tag:exit\"]}") in
+    r.ok and approvers_for(r.a, c("10.1.0.0/16")) == ["tag:router"] and approvers_for(r.a, c("10.0.0.0/8")) == ["tag:router"] and approvers_for(r.a, c("0.0.0.0/0")) == ["tag:exit"] and approvers_for(r.a, c("::/0")) == ["tag:exit"] and approvers_for(r.a, c("172.16.0.0/12")) == Nil and approvers_for(r.a, c("8.0.0.0/6")) == Nil and approvers_for(r.a, c("192.168.1.0/24")) == ["group:net", "tag:lab"]
+
+fn test_apr_errors() = (parse_text("{\"routes\": {\"10.0.0.1/8\": [\"tag:r\"]}}")).err == "invalid policy field: autoApprovers.routes: '10.0.0.1/8' has host bits set" and (parse_text("{\"routes\": {\"x\": [\"tag:r\"]}}")).err == "invalid policy field: autoApprovers.routes: invalid CIDR 'x'" and (parse_text("{\"exit\": []}")).err == "invalid policy field: autoApprovers: unknown key 'exit'" and (parse_text("{\"exitNode\": \"tag:e\"}")).err == "invalid policy field: autoApprovers.exitNode: expected an array of strings" and (parse_text("[]")).err == "invalid policy field: autoApprovers: expected an object" and (parse_text("{}")).ok
+
+fn test_apr_covers() = covers(8, 24) and covers(24, 24) and not covers(24, 16) and covers(0, 0)

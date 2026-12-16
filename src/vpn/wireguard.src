@@ -1,0 +1,288 @@
+# wireguard.src — a WireGuard responder, so a phone with the official WireGuard app joins the network (item 78)
+#
+# The protocol of the WireGuard paper (§5.4, Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s), sans-IO:
+#   wg_new(sk, peers) -> st                   sk = this gateway's X25519 key; peers = wg_peers_parse(text)
+#   wg_receive(st, data, ep, now_ms, rnd) -> {st, reply, packets, why}
+#       data = one UDP datagram from ep = {ip, port}; reply = bytes to send back to ep ("" = none);
+#       packets = IPv4 packets the phone sent (each one checked against that phone's address)
+#   wg_send(st, pkt, now_ms) -> {st, ok, ep, data, why}   an IPv4 packet for a phone, sealed for its session
+#
+# Only the responder role: the phone always starts the handshake (its config has PersistentKeepalive = 25), so
+# the gateway needs no endpoint of its own for it. Checked before any work: sizes and types of every message, mac1
+# (the keyed hash over the responder's public key, in constant time), the TAI64N timestamp of each initiation
+# strictly greater than the last one of that phone (no replay of a handshake), at most wg_hs_per_second()
+# initiations per second (the cookie reply of §5.4.7 is not sent: past the limit initiations are dropped), the
+# transport counter inside a 64-message anti-replay window and below 2^60, sessions rejected after 180 s
+# (REJECT_AFTER_TIME) and a session used for sending only after the phone's first transport message (key
+# confirmation). A decrypted packet whose source is not the phone's own address is dropped (cryptokey routing).
+
+use seq
+use map
+use ../codec/octets
+use ../codec/base64
+use ../codec/address
+use ../crypto/crypto
+use ../crypto/blake2s
+use text
+
+fn wg_construction() = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
+
+fn wg_identifier() = "WireGuard v1 zx2c4 Jason@zx2c4.com"
+
+fn wg_reject_after_ms() = 180000
+
+fn wg_reject_after_messages() = 1152921504606846976
+
+fn wg_hs_per_second() = 50
+
+fn wg_max_peers() = 1024
+
+fn wg_window() = 64
+
+law wg_limits() = wg_reject_after_ms() == 180000 and wg_window() == 64 and wg_hs_per_second() > 0 and wg_max_peers() > 0
+
+priv fn hsh(x) = b2s_hash(x, 32, "")
+
+priv fn mac16(key, x) = b2s_hash(x, 16, key)
+
+priv fn kdf(ck, input) =
+    let t0 = b2s_hmac(ck, input) in
+    let t1 = b2s_hmac(t0, "\x01") in
+    let t2 = b2s_hmac(t0, t1 + "\x02") in
+    {a: t1, b: t2, c: b2s_hmac(t0, t2 + "\x03")}
+
+priv fn nonce(ctr) = "\0\0\0\0" + oct_u64le(ctr)
+
+priv fn seal(key, ctr, text, aad) = (crypto.aead_seal(key, nonce(ctr), aad, text)).data_bytes
+
+priv fn opn(key, ctr, sealed, aad) = crypto.aead_open(key, nonce(ctr), aad, sealed)
+
+priv fn dh(sk, pub) = crypto.x25519(sk, pub)
+
+priv fn le32(s, i) = oct_read_le(s, i, 4)
+
+priv fn c0() = hsh(wg_construction())
+
+priv fn h0() = hsh(c0() + wg_identifier())
+
+# ---- Peers: "name|public key (base64)|IPv4 address|preshared key (base64, optional)" per line, "#" comments.
+
+fn wg_key_of(b64) = let d = b64_decode(b64) in if d.ok and count(d.data_bytes) == 32 then d.data_bytes else ""
+
+priv fn bar_split(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+priv fn line_split(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+fn wg_name_ok(n) = count(n) >= 1 and count(n) <= 40 and seq_all(seq_range(0, count(n)), fn(i) => let o = ord(at(n, i)) in (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 45 or o == 95) == 1
+
+fn wg_peers_parse(text) =
+    seq_take(seq_fold(line_split(text), Nil, fn(acc, l) => let f = bar_split(l) in let pub = if count(f) >= 3 then wg_key_of(seq_nth(f, 1)) else "" in let ip = if count(f) >= 3 then address.read_ipv4(seq_nth(f, 2)) else {ok: false, ip: {v: 0, b: ""}} in let psk = if count(f) >= 4 and seq_nth(f, 3) != "" then wg_key_of(seq_nth(f, 3)) else oct_repeat(0, 32) in if count(l) == 0 or at(l, 0) == "#" or count(f) < 3 or not wg_name_ok(seq_nth(f, 0)) or pub == "" or not ip.ok or psk == "" or seq_any(acc, fn(p) => p.pub == pub or p.ip == ip.ip.b) == 1 then acc else seq_concat(acc, [{name: seq_nth(f, 0), pub: pub, ip: ip.ip.b, psk: psk, ts_s: 0 - 1, ts_n: 0}])), wg_max_peers())
+
+fn wg_new(sk, peers) =
+    let p = crypto.x25519_public(sk) in
+    {sk: sk, pub: p.key, peers: peers, sess: map_new(), cur: map_new(), sec: 0, hs: 0, mac1_key: hsh("mac1----" + p.key)}
+
+# The gateway switched off (no key, no phones): every message is refused as unknown.
+fn wg_off() = {sk: "", pub: "", peers: Nil, sess: map_new(), cur: map_new(), sec: 0, hs: 0, mac1_key: ""}
+
+# New list of phones (the file changed): a phone kept keeps its last handshake time; the sessions of a phone that
+# left (or whose key or address changed) are dropped at once.
+fn wg_set_peers(st, peers) =
+    let keep = seq_map(peers, fn(p) => let old = seq_filter(st.peers, fn(q) => q.pub == p.pub and q.ip == p.ip) in if old == Nil then p else {p with ts_s: (seq_nth(old, 0)).ts_s, ts_n: (seq_nth(old, 0)).ts_n}) in
+    let alive = fn(pub, ip) => seq_any(keep, fn(p) => p.pub == pub and p.ip == ip) == 1 in
+    {st with peers: keep, sess: map_fold(st.sess, map_new(), fn(acc, k, s) => if alive(s.peer, s.ip) then map_put(acc, k, s) else acc), cur: map_fold(st.cur, map_new(), fn(acc, k, v) => if seq_any(keep, fn(p) => oct_to_hex(p.pub) == k) == 1 then map_put(acc, k, v) else acc)}
+
+fn wg_is_phone(st, ip4) = seq_any(st.peers, fn(p) => p.ip == ip4) == 1
+
+# The phone's WireGuard configuration, as the app imports it (file or text). AllowedIPs: the network's range
+# 198.19.0.0/16, which holds the DNS address of *.lume names; PersistentKeepalive keeps the NAT of the phone's network open.
+fn wg_phone_config(phone_priv, phone_ip, gateway_pub, endpoint, dns_ip) = "[Interface]\nPrivateKey = " + b64_encode(phone_priv) + "\nAddress = " + phone_ip + "/32\nDNS = " + dns_ip + "\n\n[Peer]\nPublicKey = " + b64_encode(gateway_pub) + "\nEndpoint = " + endpoint + "\nAllowedIPs = 198.19.0.0/16\nPersistentKeepalive = 25\n"
+
+fn test_wg_phone_config() = let c = wg_phone_config(oct_repeat(1, 32), "10.211.0.2", oct_repeat(2, 32), "vpn.example.com:51820", "198.19.0.53") in count(c) > 100 and str_find(c, "Address = 10.211.0.2/32", 0) >= 0
+
+# ---- Anti-replay window (RFC 6479 style, 64 messages)
+
+priv fn shr(bits, n) = if n == 0 then bits else oct_lsr(bits, n)
+
+fn wg_replay_ok(r, c) = c >= 0 and c < wg_reject_after_messages() and (c > r.top or (r.top - c < wg_window() and bit_and(shr(r.bits, r.top - c), 1) == 0))
+
+fn wg_replay_mark(r, c) =
+    if c > r.top then {top: c, bits: if c - r.top >= wg_window() then 1 else bit_or(bit_shl(r.bits, c - r.top), 1)}
+    else {top: r.top, bits: bit_or(r.bits, bit_shl(1, r.top - c))}
+
+fn test_wg_replay() =
+    let r0 = {top: 0 - 1, bits: 0} in
+    let r1 = wg_replay_mark(r0, 0) in
+    let r2 = wg_replay_mark(r1, 5) in
+    let r3 = wg_replay_mark(r2, 200) in
+    wg_replay_ok(r0, 0) and not wg_replay_ok(r1, 0) and wg_replay_ok(r2, 3) and not wg_replay_ok(r2, 5) and not wg_replay_ok(r3, 100) and wg_replay_ok(r3, 199) and not wg_replay_ok(r3, 200) and not wg_replay_ok(r3, 0 - 1)
+
+# ---- Results
+
+priv fn none(st, why) = {st: st, reply: "", packets: Nil, why: why}
+
+priv fn ts_newer(p, ts) =
+    let s = oct_read_be(ts, 0, 8) in
+    let n = oct_read_be(ts, 8, 4) in
+    s > p.ts_s or (s == p.ts_s and n > p.ts_n)
+
+# Handshake initiation (type 1, 148 bytes) -> response (type 2, 92 bytes) and a new, unconfirmed session.
+priv fn initiation(st0, m, ep, now, rnd) =
+    let sec = now / 1000 in
+    let st = if sec != st0.sec then {st0 with sec: sec, hs: 0} else st0 in
+    if st.hs >= wg_hs_per_second() then none(st, "handshake_rate")
+    else if not oct_equal_ct(mac16(st.mac1_key, slice(m, 0, 116)), slice(m, 116, 132)) then none({st with hs: st.hs + 1}, "mac1")
+    else
+        let st1 = {st with hs: st.hs + 1} in
+        let sender = le32(m, 4) in
+        let ei = slice(m, 8, 40) in
+        let k0 = kdf(c0(), ei) in
+        let hh1 = hsh(hsh(h0() + st.pub) + ei) in
+        let d1 = dh(st.sk, ei) in
+        let k1 = kdf(k0.a, d1.key) in
+        let s = if d1.ok then opn(k1.b, 0, slice(m, 40, 88), hh1) else {ok: false, text: ""} in
+        let hh2 = hsh(hh1 + slice(m, 40, 88)) in
+        let peer = seq_filter(st.peers, fn(p) => s.ok and oct_equal_ct(p.pub, s.text)) in
+        if not s.ok or peer == Nil then none(st1, "unknown_peer")
+        else
+            let p = seq_nth(peer, 0) in
+            let d2 = dh(st.sk, p.pub) in
+            let k2 = kdf(k1.a, d2.key) in
+            let ts = if d2.ok then opn(k2.b, 0, slice(m, 88, 116), hh2) else {ok: false, text: ""} in
+            let hh3 = hsh(hh2 + slice(m, 88, 116)) in
+            if not ts.ok or count(ts.text) != 12 then none(st1, "timestamp")
+            else if not ts_newer(p, ts.text) then none(st1, "replayed_handshake")
+            else respond(st1, p, ei, sender, hh3, k2.a, ts.text, ep, now, rnd)
+
+# The response (type 2, 92 bytes) and the new session, still unconfirmed until the phone's first transport message.
+priv fn respond(st1, p, ei, sender, hh3, ck, ts, ep, now, rnd) =
+    if count(rnd) < 36 then none(st1, "no_randomness")
+    else
+        let epriv = slice(rnd, 0, 32) in
+        let er = crypto.x25519_public(epriv) in
+        let idx = le32(rnd, 32) in
+        if not er.ok or map_has(st1.sess, str(idx)) == 1 then none(st1, "no_randomness")
+        else
+            let k3 = kdf(ck, er.key) in
+            let hh4 = hsh(hh3 + er.key) in
+            let k4 = kdf(k3.a, (dh(epriv, ei)).key) in
+            let k5 = kdf(k4.a, (dh(epriv, p.pub)).key) in
+            let k6 = kdf(k5.a, p.psk) in
+            let hh5 = hsh(hh4 + k6.b) in
+            let empty = seal(k6.c, 0, "", hh5) in
+            let body = "\x02\0\0\0" + oct_u32le(idx) + oct_u32le(sender) + er.key + empty in
+            let msg = body + mac16(hsh("mac1----" + p.pub), body) + oct_repeat(0, 16) in
+            let keys = kdf(k6.a, "") in
+            let ses = {peer: p.pub, ip: p.ip, recv: keys.a, send: keys.b, sctr: 0, rp: {top: 0 - 1, bits: 0}, remote: sender, ok: false, born: now, ep: ep} in
+            let peers = seq_map(st1.peers, fn(q) => if q.pub == p.pub then {q with ts_s: oct_read_be(ts, 0, 8), ts_n: oct_read_be(ts, 8, 4)} else q) in
+            {st: prune({st1 with peers: peers, sess: map_put(st1.sess, str(idx), ses)}, now), reply: msg, packets: Nil, why: ""}
+
+# Sessions older than three REJECT_AFTER_TIME are forgotten, so the map stays bounded by the handshake rate.
+priv fn prune(st, now) = {st with sess: map_fold(st.sess, map_new(), fn(acc, k, s) => if now - s.born > 3 * wg_reject_after_ms() then acc else map_put(acc, k, s))}
+
+# An IPv4 packet without the padding (its total length), or "" when it is not IPv4.
+priv fn unpad(t) = if count(t) < 20 or bit_shr(ord(at(t, 0)), 4) != 4 then "" else (let n = oct_read_be(t, 2, 2) in if n < 20 or n > count(t) then "" else slice(t, 0, n))
+
+priv fn transport(st, m, ep, now) =
+    let k = str(le32(m, 4)) in
+    let ctr = oct_read_le(m, 8, 8) in
+    if map_has(st.sess, k) == 0 then none(st, "unknown_session")
+    else
+        let s = map_get_or(st.sess, k, {peer: "", ip: "", recv: "", send: "", sctr: 0, rp: {top: 0 - 1, bits: 0}, remote: 0, ok: false, born: 0, ep: ep}) in
+        if now - s.born > wg_reject_after_ms() then none(st, "expired")
+        else if not wg_replay_ok(s.rp, ctr) then none(st, "replay")
+        else
+            let o = opn(s.recv, ctr, slice(m, 16, count(m)), "") in
+            if not o.ok then none(st, "aead")
+            else
+                let s2 = {s with rp: wg_replay_mark(s.rp, ctr), ok: true, ep: ep} in
+                let st2 = {st with sess: map_put(st.sess, k, s2), cur: if s.ok then st.cur else map_put(st.cur, oct_to_hex(s.peer), k)} in
+                if o.text == "" then none(st2, "keepalive")
+                else
+                    let pkt = unpad(o.text) in
+                    if pkt == "" then none(st2, "malformed")
+                    else if slice(pkt, 12, 16) != s.ip then none(st2, "spoofed")
+                    else {st: st2, reply: "", packets: [pkt], why: ""}
+
+fn wg_receive(st, m, ep, now, rnd) =
+    if count(m) < 4 or slice(m, 1, 4) != "\0\0\0" then none(st, "malformed")
+    else if ord(at(m, 0)) == 1 and count(m) == 148 then initiation(st, m, ep, now, rnd)
+    else if ord(at(m, 0)) == 4 and count(m) >= 32 then transport(st, m, ep, now)
+    else none(st, "malformed")
+
+fn wg_send(st, pkt, now) =
+    let fail = fn(why) => {st: st, ok: false, ep: {ip: "", port: 0}, data: "", why: why} in
+    if count(pkt) < 20 or bit_shr(ord(at(pkt, 0)), 4) != 4 then fail("not_ipv4")
+    else
+        let dst = slice(pkt, 16, 20) in
+        let p = seq_filter(st.peers, fn(q) => q.ip == dst) in
+        if p == Nil then fail("no_peer")
+        else
+            let k = map_get_or(st.cur, oct_to_hex((seq_nth(p, 0)).pub), "") in
+            let s = map_get_or(st.sess, k, {peer: "", ip: "", recv: "", send: "", sctr: 0, rp: {top: 0 - 1, bits: 0}, remote: 0, ok: false, born: 0, ep: {ip: "", port: 0}}) in
+            if k == "" or not s.ok then fail("no_session")
+            else if now - s.born > wg_reject_after_ms() or s.sctr >= wg_reject_after_messages() then fail("expired")
+            else
+                let padded = pkt + oct_repeat(0, (16 - count(pkt) % 16) % 16) in
+                let data = "\x04\0\0\0" + oct_u32le(s.remote) + oct_u64le(s.sctr) + seal(s.send, s.sctr, padded, "") in
+                {st: {st with sess: map_put(st.sess, k, {s with sctr: s.sctr + 1})}, ok: true, ep: s.ep, data: data, why: ""}
+
+# ---- The phone's side, only to test the responder (and to show the exact message layout).
+
+fn wg_test_initiate(ipriv, rpub, epriv, ts, idx) =
+    let ipub = (crypto.x25519_public(ipriv)).key in
+    let ei = (crypto.x25519_public(epriv)).key in
+    let k0 = kdf(c0(), ei) in
+    let hh1 = hsh(hsh(h0() + rpub) + ei) in
+    let k1 = kdf(k0.a, (dh(epriv, rpub)).key) in
+    let es = seal(k1.b, 0, ipub, hh1) in
+    let hh2 = hsh(hh1 + es) in
+    let k2 = kdf(k1.a, (dh(ipriv, rpub)).key) in
+    let et = seal(k2.b, 0, ts, hh2) in
+    let hh3 = hsh(hh2 + et) in
+    let body = "\x01\0\0\0" + oct_u32le(idx) + ei + es + et in
+    {msg: body + mac16(hsh("mac1----" + rpub), body) + oct_repeat(0, 16), ck: k2.a, hh: hh3, epriv: epriv, ipriv: ipriv}
+
+fn wg_test_finish(i, resp, psk) =
+    let er = slice(resp, 12, 44) in
+    let k3 = kdf(i.ck, er) in
+    let hh4 = hsh(i.hh + er) in
+    let k4 = kdf(k3.a, (dh(i.epriv, er)).key) in
+    let k5 = kdf(k4.a, (dh(i.ipriv, er)).key) in
+    let k6 = kdf(k5.a, psk) in
+    let hh5 = hsh(hh4 + k6.b) in
+    let e = opn(k6.c, 0, slice(resp, 44, 60), hh5) in
+    let keys = kdf(k6.a, "") in
+    {ok: e.ok and count(resp) == 92, send: keys.a, recv: keys.b, remote: le32(resp, 4)}
+
+priv fn ipv4_test(src, dst, payload) =
+    let n = 20 + count(payload) in
+    "\x45\0" + chr(n / 256) + chr(n % 256) + "\0\0\0\0\x40\x11\0\0" + src + dst + payload
+
+fn test_wg_handshake_and_transport() =
+    let rpriv = oct_repeat(3, 32) in
+    let ipriv = oct_repeat(5, 32) in
+    let ipub = (crypto.x25519_public(ipriv)).key in
+    let peers = wg_peers_parse("# phones\nana|" + b64_encode(ipub) + "|10.77.0.2\n") in
+    let st = wg_new(rpriv, peers) in
+    let ts = oct_u64be(4611686018427387914) + oct_u32be(7) in
+    let i = wg_test_initiate(ipriv, st.pub, oct_repeat(9, 32), ts, 1234) in
+    let ep = {ip: "203.0.113.5", port: 51000} in
+    let r = wg_receive(st, i.msg, ep, 1000, oct_repeat(11, 32) + oct_u32le(77)) in
+    let f = wg_test_finish(i, r.reply, oct_repeat(0, 32)) in
+    let early = wg_send(r.st, ipv4_test("\x0a\0\0\x01", "\x0a\x4d\0\x02", "hello"), 1100) in
+    let pkt = ipv4_test("\x0a\x4d\0\x02", "\x0a\0\0\x01", "ping") in
+    let padded = pkt + oct_repeat(0, (16 - count(pkt) % 16) % 16) in
+    let t = "\x04\0\0\0" + oct_u32le(f.remote) + oct_u64le(0) + seal(f.send, 0, padded, "") in
+    let r2 = wg_receive(r.st, t, ep, 1200, "") in
+    let again = wg_receive(r2.st, t, ep, 1300, "") in
+    let back = wg_send(r2.st, ipv4_test("\x0a\0\0\x01", "\x0a\x4d\0\x02", "pong"), 1400) in
+    let ob = opn(f.recv, 0, slice(back.data, 16, count(back.data)), "") in
+    let replay_hs = wg_receive(r2.st, i.msg, ep, 1500, oct_repeat(12, 32) + oct_u32le(78)) in
+    count(peers) == 1 and count(i.msg) == 148 and count(r.reply) == 92 and f.ok and f.remote == 77 and not early.ok and r2.packets == [pkt] and again.why == "replay" and back.ok and ob.ok and slice(ob.text, 0, 24) == ipv4_test("\x0a\0\0\x01", "\x0a\x4d\0\x02", "pong") and replay_hs.why == "replayed_handshake"
+
+fn test_wg_refusals() =
+    let st = wg_new(oct_repeat(3, 32), wg_peers_parse("bob|" + b64_encode((crypto.x25519_public(oct_repeat(5, 32))).key) + "|10.77.0.3")) in
+    let stranger = wg_test_initiate(oct_repeat(6, 32), st.pub, oct_repeat(9, 32), oct_repeat(1, 12), 1) in
+    let badmac = "\x01\0\0\0" + oct_repeat(0, 144) in
+    (wg_receive(st, stranger.msg, {ip: "", port: 0}, 0, oct_repeat(1, 36))).why == "unknown_peer" and (wg_receive(st, badmac, {ip: "", port: 0}, 0, "")).why == "mac1" and (wg_receive(st, "junk", {ip: "", port: 0}, 0, "")).why == "malformed" and wg_peers_parse("x|notbase64|10.0.0.1\nbad name|" + b64_encode(oct_repeat(1, 32)) + "|10.0.0.2") == Nil

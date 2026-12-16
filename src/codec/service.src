@@ -1,0 +1,353 @@
+# servico.src — IPC serviço <-> worker (lumedesk.service.v1, service.proto)
+#
+# Pacote protobuf "lumedesk.service.v1" (see wire.src).
+#
+# - Cada mensagem é um ServiceEnvelope precedido de varint (length-delimited),
+#   o mesmo enquadramento da sessão, com MAX_IPC_FRAME_LEN = 4 MiB (09 §5).
+#   Comprimento anunciado acima do limite: erro antes de acumular o corpo.
+# - InjectInput reaproveita KeyEvent e PointerEvent de lumedesk.v1 (sessao.src).
+#
+# Prefixo dos nomes: svc_.
+
+use framing
+
+fn svc_version_protocol() = 1
+
+fn svc_max_frame() = 4194304
+
+# Nome-base do pipe e caminho por instância (09 §5: "{pid}.{contador}").
+fn svc_pipe_base() = "lumedesk-service"
+
+fn svc_pipe_path(instance) = "\\\\.\\pipe\\" + svc_pipe_base() + "." + instance
+
+# ---- Números dos campos do oneof ServiceEnvelope.message
+
+fn svc_worker_hello() = 1
+fn svc_service_welcome() = 2
+fn svc_desktop_directive() = 3
+fn svc_privacy_command() = 4
+fn svc_inject_input() = 5
+fn svc_worker_status() = 6
+fn svc_shutdown() = 7
+fn svc_heartbeat() = 8
+
+fn svc_variants() = [1, 2, 3, 4, 5, 6, 7, 8]
+
+# oneof InjectInput.event
+fn svc_event_keypress() = 1
+fn svc_event_pointer() = 2
+
+# ---- Enum CaptureBackend (aberto: valores desconhecidos preservados)
+
+fn svc_backend_unspecified() = 0
+fn svc_backend_dxgi() = 1
+fn svc_backend_wgc() = 2
+fn svc_backend_gdi() = 3
+
+# ---- Esquemas (KeyEvent/PointerEvent vêm de ses_esq)
+
+fn svc_left_envelope() = [pb_fm(1, "msg", "WorkerHello"), pb_fm(2, "msg", "ServiceWelcome"), pb_fm(3, "msg", "DesktopDirective"), pb_fm(4, "msg", "PrivacyCommand"), pb_fm(5, "msg", "InjectInput"), pb_fm(6, "msg", "WorkerStatus"), pb_fm(7, "msg", "Shutdown"), pb_fm(8, "msg", "Heartbeat")]
+
+fn svc_left(display_name) =
+    if display_name == "ServiceEnvelope" then
+        svc_left_envelope()
+    else if display_name == "WorkerHello" then
+        [pb_f(1, "u32"), pb_f(2, "u32"), pb_f(3, "u32")]
+    else if display_name == "ServiceWelcome" then
+        [pb_f(1, "u32"), pb_f(2, "bool")]
+    else if display_name == "DesktopDirective" then
+        [pb_f(1, "str")]
+    else if display_name == "PrivacyCommand" then
+        [pb_f(1, "bool"), pb_f(2, "i32")]
+    else if display_name == "InjectInput" then
+        [pb_fm(1, "msg", "KeyEvent"), pb_fm(2, "msg", "PointerEvent")]
+    else if display_name == "WorkerStatus" then
+        [pb_f(1, "str"), pb_f(2, "enum"), pb_f(3, "bool"), pb_f(4, "u64")]
+    else if display_name == "Shutdown" then
+        Nil
+    else if display_name == "Heartbeat" then
+        [pb_f(1, "u64")]
+    else
+        ses_left(display_name)
+
+# ---- ServiceEnvelope
+
+# Corpo do ServiceEnvelope com a variante n (0 = sem mensagem).
+fn svc_e_envelope(n, msg_body) = if n == 0 then "" else pb_e_msg(n, msg_body)
+
+# {ok, n (0 = nenhuma/desconhecida), corpo, err}
+fn svc_d_envelope(s) =
+    let r = pb_decode(s, svc_left_envelope(), svc_left) in
+    if not r.ok then
+        {ok: false, n: 0, msg_body: "", err: r.err}
+    else
+        let o = pb_oneof(r.m, svc_variants()) in
+        {ok: true, n: o.n, msg_body: o.b, err: ""}
+
+# ---- Mensagens
+
+fn svc_e_worker_hello(h) = pb_msg_of([pb_e_u32(1, h.protocol_version), pb_e_u32(2, h.session_id), pb_e_u32(3, h.pid)])
+
+fn svc_d_worker_hello(m) = {protocol_version: pb_u32(m, 1), session_id: pb_u32(m, 2), pid: pb_u32(m, 3)}
+
+fn svc_e_welcome(w) = pb_msg_of([pb_e_u32(1, w.protocol_version), pb_e_bool(2, w.accepted)])
+
+fn svc_d_welcome(m) = {protocol_version: pb_u32(m, 1), accepted: pb_bool(m, 2)}
+
+fn svc_e_desktop(d) = pb_msg_of([pb_e_str(1, d.desktop_name)])
+
+fn svc_d_desktop(m) = {desktop_name: pb_str(m, 1)}
+
+fn svc_e_privacy(p) = pb_msg_of([pb_e_bool(1, p.enable), pb_e_i32(2, p.conn_id)])
+
+fn svc_d_privacy(m) = {enable: pb_bool(m, 1), conn_id: pb_i32(m, 2)}
+
+# InjectInput: {evento (0 = nenhum, 1 = tecla, 2 = ponteiro), tecla, ponteiro}.
+# Só o campo do evento escolhido é emitido.
+fn svc_keypress_empty() = {hid_usage: 0, keysym: 0, pressed: false, modifiers: 0}
+
+fn svc_pointer_empty() = {display_index: 0, x: 0, y: 0, buttons: 0, wheel_x: 0, wheel_y: 0}
+
+fn svc_inject_keypress(k) = {event: 1, keypress: k, pointer: svc_pointer_empty()}
+
+fn svc_inject_pointer(p) = {event: 2, keypress: svc_keypress_empty(), pointer: p}
+
+fn svc_e_inject(i) =
+    if i.event == 1 then
+        pb_e_msg(1, ses_e_key_event(i.keypress))
+    else if i.event == 2 then
+        pb_e_msg(2, ses_e_pointer_event(i.pointer))
+    else
+        ""
+
+fn svc_d_inject(m) =
+    let o = pb_oneof(m, [1, 2]) in
+    if o.n == 1 then
+        svc_inject_keypress(ses_d_key_event(pb_open(o.b)))
+    else if o.n == 2 then
+        svc_inject_pointer(ses_d_pointer_event(pb_open(o.b)))
+    else
+        {event: 0, keypress: svc_keypress_empty(), pointer: svc_pointer_empty()}
+
+fn svc_e_status(s) = pb_msg_of([pb_e_str(1, s.current_desktop), pb_e_enum(2, s.backend), pb_e_bool(3, s.privacy_active), pb_e_u64(4, s.frames_captured)])
+
+fn svc_d_status(m) = {current_desktop: pb_str(m, 1), backend: pb_enum(m, 2), privacy_active: pb_bool(m, 3), frames_captured: pb_u64(m, 4)}
+
+fn svc_e_shutdown(s) = ""
+
+fn svc_e_heartbeat(h) = pb_msg_of([pb_e_u64(1, h.monotonic_ms)])
+
+fn svc_d_heartbeat(m) = {monotonic_ms: pb_u64(m, 1)}
+
+# ---- Enquadramento (09 §4.9)
+
+fn svc_encode(envelope) = fra_encode_lim(envelope, svc_max_frame())
+
+fn svc_new() = fra_new_lim(svc_max_frame())
+
+fn svc_extend(d, data_bytes) = fra_extend(d, data_bytes)
+
+# Próximo ServiceEnvelope: {tipo ("frame" | "faltam" | "erro"), n, corpo, d, err}.
+# Envelope que não decodifica é erro terminal (IpcError::Decode).
+fn svc_next(d) =
+    let r = fra_raw(d) in
+    if r.type_tag != "frame" then
+        fra_res(r.type_tag, 0, "", r.d, r.err)
+    else
+        let e = svc_d_envelope(r.msg) in
+        if not e.ok then
+            fra_res("erro", 0, "", fra_state_error(r.d, e.err), e.err)
+        else
+            fra_res("frame", e.n, e.msg_body, r.d, "")
+
+fn svc_all(d) =
+    let r = svc_next(d) in
+    if r.type_tag == "frame" then
+        let t = svc_all(r.d) in
+        {frames: Cons({n: r.n, msg_body: r.msg_body}, t.frames), d: t.d, err: t.err}
+    else
+        {frames: Nil, d: r.d, err: r.err}
+
+# Bytes a reservar para um frame IPC aceito: nunca acima de 4 MiB + 10.
+fn svc_reserved_attr(len, prefix)
+  requires len >= 0 and len <= 4194304 and prefix >= 1 and prefix <= 10
+  ensures result >= 1 and result <= 4194314
+= fra_reserved_attr(len, prefix)
+
+law ipc_limit_smaller_than_session(len: int) = if len >= 0 and len <= 4194304 then len <= 16777216 else 1 == 1
+
+# ---- Vetores derivados à mão da service.proto e da codificação protobuf (varint, tag = campo << 3 | tipo)
+# Cada hex abaixo foi montado campo a campo a partir da especificação; campos com valor padrão não vão ao fio.
+# ServiceEnvelope: o campo do oneof é a variante, sempre tipo 2 (LEN): worker_hello = 1 -> tag 0a,
+# service_welcome = 2 -> 12, desktop_directive = 3 -> 1a, privacy_command = 4 -> 22, inject_input = 5 -> 2a,
+# worker_status = 6 -> 32, shutdown = 7 -> 3a, heartbeat = 8 -> 42.
+# InjectInput: key = 1 -> tag 0a, pointer = 2 -> tag 12 (KeyEvent/PointerEvent de session.proto).
+
+fn svc_checks(n, msg_body, expected) = svc_e_envelope(n, msg_body) == expected
+
+fn svc_open(b) = let e = svc_d_envelope(b) in {ok: e.ok, n: e.n, m: pb_open(e.msg_body)}
+
+fn svc_keypress_vec() = {hid_usage: 4, keysym: 97, pressed: true, modifiers: 1}
+
+fn svc_pointer_vec() = {display_index: 1, x: 100, y: 200, buttons: 2, wheel_x: 0 - 5, wheel_y: 120, relative: false, dx: 0, dy: 0}
+
+fn svc_status_vec() = {current_desktop: "winsta0\\default", backend: svc_backend_wgc(), privacy_active: true, frames_captured: bit_shl(1, 40)}
+
+fn svc_hello_max_ex() = {protocol_version: 4294967295, session_id: 4294967295, pid: 4294967295}
+
+# 0a 07 | 08 01 versão | 10 02 sessão | 18 e1 21 pid 4321 (4321 = 33 * 128 + 97 -> e1 21)
+fn svc_hello_bytes() = oct_hex("0a070801100218e121")
+
+# 0a 12 | 08 ffffffff0f | 10 ffffffff0f | 18 ffffffff0f (u32::MAX em 5 bytes)
+fn svc_hello_max_bytes() = oct_hex("0a1208ffffffff0f10ffffffff0f18ffffffff0f")
+
+# 12 04 | 08 01 versão | 10 01 aceito
+fn svc_welcome_accepted_bytes() = oct_hex("120408011001")
+
+# 12 02 | 08 01 versão | (accepted false omitido)
+fn svc_welcome_rejected_bytes() = oct_hex("12020801")
+
+# 1a 12 | 0a 10 "winsta0\winlogon" (16 bytes)
+fn svc_desktop_bytes() = oct_hex("1a120a10") + "winsta0\\winlogon"
+
+# 22 04 | 08 01 enable | 10 07 conn_id
+fn svc_privacy_turns_on_bytes() = oct_hex("220408011007")
+
+# 22 0b | (enable false omitido) | 10 + int32 -1 em 10 bytes
+fn svc_privacy_negative_bytes() = oct_hex("220b10ffffffffffffffffff01")
+
+# 2a 0a | 0a 08 key [08 04 hid, 10 61 keysym 97, 18 01 pressed, 20 01 modifiers]
+fn svc_inject_keypress_bytes() = oct_hex("2a0a0a080804106118012001")
+
+# 2a 18 | 12 16 pointer [08 01 display, 10 64 x 100, 18 c801 y 200, 20 02 buttons,
+# 28 int32 -5 em 10 bytes (fb ff*8 01), 30 78 wheel_y 120]
+fn svc_inject_pointer_bytes() = oct_hex("2a18121608011064") + oct_hex("18c801200228fbffffffffffffffff013078")
+
+# 2a 00: InjectInput presente sem evento (corpo vazio)
+fn svc_inject_empty_bytes() = oct_hex("2a00")
+
+# 32 1c | 0a 0f "winsta0\default" (15 bytes) | 10 02 backend WGC | 18 01 privacidade |
+# 20 80 80 80 80 80 20 frames 2^40 (bit 40 = bit 5 do sexto grupo de 7 bits)
+fn svc_status_bytes() = oct_hex("321c0a0f") + "winsta0\\default" + oct_hex("1002180120808080808020")
+
+# 3a 00: Shutdown sem campos
+fn svc_shutdown_bytes() = oct_hex("3a00")
+
+# 42 0b | 08 + u64::MAX em 10 bytes
+fn svc_heartbeat_bytes() = oct_hex("420b08ffffffffffffffffff01")
+
+fn test_svc_vector_empty() = svc_checks(0, "", "") and (svc_open("")).n == 0
+
+# Frame = varint(9) || envelope
+fn test_svc_vector_worker_hello() = svc_checks(svc_worker_hello(), svc_e_worker_hello({protocol_version: 1, session_id: 2, pid: 4321}), svc_hello_bytes()) and (svc_encode(svc_hello_bytes())).frame == oct_hex("09") + svc_hello_bytes()
+
+fn test_svc_vector_worker_hello_max() = svc_checks(svc_worker_hello(), svc_e_worker_hello(svc_hello_max_ex()), svc_hello_max_bytes())
+
+fn test_svc_vector_welcome() = svc_checks(svc_service_welcome(), svc_e_welcome({protocol_version: 1, accepted: true}), svc_welcome_accepted_bytes()) and svc_checks(svc_service_welcome(), svc_e_welcome({protocol_version: 1, accepted: false}), svc_welcome_rejected_bytes())
+
+fn test_svc_vector_desktop() = svc_checks(svc_desktop_directive(), svc_e_desktop({desktop_name: "winsta0\\winlogon"}), svc_desktop_bytes())
+
+fn test_svc_vector_privacy() = svc_checks(svc_privacy_command(), svc_e_privacy({enable: true, conn_id: 7}), svc_privacy_turns_on_bytes()) and svc_checks(svc_privacy_command(), svc_e_privacy({enable: false, conn_id: 0 - 1}), svc_privacy_negative_bytes())
+
+fn test_svc_vector_inject_keypress() = svc_checks(svc_inject_input(), svc_e_inject(svc_inject_keypress(svc_keypress_vec())), svc_inject_keypress_bytes())
+
+fn test_svc_vector_inject_pointer() = svc_checks(svc_inject_input(), svc_e_inject(svc_inject_pointer(svc_pointer_vec())), svc_inject_pointer_bytes())
+
+fn test_svc_vector_inject_empty() = svc_checks(svc_inject_input(), svc_e_inject({event: 0, keypress: svc_keypress_empty(), pointer: svc_pointer_empty()}), svc_inject_empty_bytes())
+
+fn test_svc_vector_status() = svc_checks(svc_worker_status(), svc_e_status(svc_status_vec()), svc_status_bytes())
+
+# Frame = varint(2) || 3a 00
+fn test_svc_vector_shutdown() = svc_checks(svc_shutdown(), svc_e_shutdown({}), svc_shutdown_bytes()) and (svc_encode(svc_shutdown_bytes())).frame == oct_hex("023a00")
+
+fn test_svc_vector_heartbeat() = svc_checks(svc_heartbeat(), svc_e_heartbeat({monotonic_ms: 0 - 1}), svc_heartbeat_bytes())
+
+# Decodificação dos bytes derivados da especificação.
+
+fn test_svc_decodes_privacy_negative() =
+    let v = svc_open(svc_privacy_negative_bytes()) in
+    v.ok and v.n == svc_privacy_command() and svc_d_privacy(v.m) == {enable: false, conn_id: 0 - 1}
+
+fn test_svc_decodes_inject_pointer() =
+    let v = svc_open(svc_inject_pointer_bytes()) in
+    v.ok and svc_d_inject(v.m) == svc_inject_pointer(svc_pointer_vec())
+
+fn test_svc_decodes_inject_keypress() =
+    let v = svc_open(svc_inject_keypress_bytes()) in
+    svc_d_inject(v.m) == svc_inject_keypress(svc_keypress_vec())
+
+fn test_svc_decodes_inject_empty() =
+    let v = svc_open(svc_inject_empty_bytes()) in
+    v.ok and v.n == svc_inject_input() and (svc_d_inject(v.m)).event == 0
+
+fn test_svc_decodes_status() = let v = svc_open(svc_status_bytes()) in svc_d_status(v.m) == svc_status_vec()
+
+fn test_svc_decodes_heartbeat_max() =
+    let v = svc_open(svc_heartbeat_bytes()) in
+    (svc_d_heartbeat(v.m)).monotonic_ms == 0 - 1
+
+fn test_svc_decodes_hello_max() =
+    let v = svc_open(svc_hello_max_bytes()) in
+    svc_d_worker_hello(v.m) == svc_hello_max_ex()
+
+# InjectInput com tecla e ponteiro no mesmo corpo: a última ocorrência vence (oneof).
+fn test_svc_oneof_last_wins() =
+    let k = pb_e_msg(1, ses_e_key_event(svc_keypress_vec())) in
+    let p = pb_e_msg(2, ses_e_pointer_event(svc_pointer_vec())) in
+    (svc_d_inject(pb_open(k + p))).event == 2 and (svc_d_inject(pb_open(p + k))).event == 1
+
+# Variante desconhecida (versão futura): nenhuma mensagem.
+fn test_svc_variant_unknown() = let e = svc_d_envelope(oct_hex("4a00")) in e.ok and e.n == 0
+
+fn test_svc_string_invalid() = (svc_d_envelope(oct_hex("1a030a01ff"))).err == "utf8_invalido"
+
+# ---- Critérios 10–13 de 09 §8 (ipc.rs)
+
+# Fluxo de 14 frames: Envelope vazio + os 13 Envelopes derivados acima, cada um precedido do varint do tamanho.
+fn svc_relay_frame(env) = pb_varint(count(env)) + env
+
+fn svc_fluxo() = oct_hex("00") + svc_relay_frame(svc_hello_bytes()) + svc_relay_frame(svc_hello_max_bytes()) + svc_relay_frame(svc_welcome_accepted_bytes()) + svc_relay_frame(svc_welcome_rejected_bytes()) + svc_relay_frame(svc_desktop_bytes()) + svc_relay_frame(svc_privacy_turns_on_bytes()) + svc_relay_frame(svc_privacy_negative_bytes()) + svc_relay_frame(svc_inject_keypress_bytes()) + svc_relay_frame(svc_inject_pointer_bytes()) + svc_relay_frame(svc_inject_empty_bytes()) + svc_relay_frame(svc_status_bytes()) + svc_relay_frame(svc_shutdown_bytes()) + svc_relay_frame(svc_heartbeat_bytes())
+
+# 10. Ida e volta de uma moldura; sem mais quadros, "faltam" (None no Rust).
+fn test_svc_c10_forth_back() =
+    let f = (svc_encode(svc_e_envelope(svc_desktop_directive(), svc_e_desktop({desktop_name: "winsta0\\default"})))).frame in
+    let r = svc_next(svc_extend(svc_new(), f)) in
+    r.type_tag == "frame" and r.n == svc_desktop_directive() and svc_d_desktop(pb_open(r.msg_body)) == {desktop_name: "winsta0\\default"} and (svc_next(r.d)).type_tag == "faltam"
+
+fn svc_on_chunks(d, s, i, p, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let t = svc_all(svc_extend(d, slice(s, i, if i + p > count(s) then count(s) else i + p))) in
+        if t.err != "" then
+            0 - 1
+        else
+            svc_on_chunks(t.d, s, i + p, p, acc + count(t.frames))
+
+# 11. Quadros alimentados byte a byte são remontados (fluxo inteiro).
+fn test_svc_c11_byte_a_byte() = svc_on_chunks(svc_new(), svc_fluxo(), 0, 1, 0) == 14
+
+fn test_svc_c11_fluxo_whole() =
+    let r = svc_all(svc_extend(svc_new(), svc_fluxo())) in
+    r.err == "" and count(r.frames) == 14 and (r.frames)[1].n == svc_worker_hello()
+
+# 12. Prefixo MAX_IPC_FRAME_LEN + 1 -> grande_demais (TooLarge), sem esperar o corpo.
+fn test_svc_c12_large_too_much() =
+    let r = svc_next(svc_extend(svc_new(), pb_varint(4194305))) in
+    r.type_tag == "erro" and r.err == "grande_demais"
+
+fn test_svc_c12_limit_exact_waits() = (svc_next(svc_extend(svc_new(), pb_varint(4194304)))).type_tag == "faltam"
+
+# Um frame aceito na sessão (5 MiB) é recusado no IPC.
+fn test_svc_c12_limit_dedicated() = (svc_next(svc_extend(svc_new(), pb_varint(5242880)))).err == "grande_demais" and (fra_next(fra_extend(fra_new(), pb_varint(5242880)))).type_tag == "faltam"
+
+fn test_svc_c12_sending_large_too_much() = not (svc_encode(oct_repeat(0, 4194305))).ok and (svc_encode(oct_repeat(0, 10))).ok
+
+fn test_svc_varint_invalid_having_10_bytes() = (svc_next(svc_extend(svc_new(), oct_repeat(255, 10)))).err == "comprimento_invalido"
+
+fn test_svc_body_invalid_e_terminal() =
+    let r = svc_next(svc_extend(svc_new(), oct_hex("021a05"))) in
+    r.type_tag == "erro" and (svc_next(svc_extend(r.d, (svc_encode("")).frame))).type_tag == "erro"
+
+# 13. pipe_path por instância.
+fn test_svc_c13_pipe_path() = svc_pipe_path("7") == "\\\\.\\pipe\\lumedesk-service.7" and svc_pipe_path("1.1") != svc_pipe_path("1.2")

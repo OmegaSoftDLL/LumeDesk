@@ -1,0 +1,152 @@
+# monitores.src — multi-monitor, sem I/O
+#
+# Agente:  catalogo(displays) -> cat; catalogo_ou_sintetico(displays, preferido) (enumeração vazia vira um
+#          descritor sintético); selecionar(cat, idx) -> {ok, err, cat}; lista(cat) -> DisplayList
+#          Um SelectDisplay sempre recebe um DisplayList de volta, mesmo inválido.
+# Cliente: acorde(modificadores, hid) -> {e, cmd, pos}; alvo(estado, cmd, pos) -> {tem, index};
+#          resumo(estado) -> {tem, texto}
+# Os índices no fio são os do agente; o cliente traduz posição (tecla 1–9) para índice.
+
+use seq
+
+priv fn shift() = 1
+
+fn ctrl() = 2
+
+fn alt() = 4
+
+fn synthetic(n) = {index: n, name: "display " + str(n), width: 0, height: 0, origin_x: 0, origin_y: 0, scale_percent: 100, primary: n == 0}
+
+fn primary_go(ds) = match ds
+    Nil        => {has: false, index: 0}
+    Cons(d, t) => if d.primary then {has: true, index: d.index} else primary_go(t)
+
+fn active_default(ds) = let p = primary_go(ds) in if p.has then p.index else match ds
+    Cons(h, t) => h.index
+    Nil        => 0
+
+fn catalog(ds) = {displays: ds, active: active_default(ds)}
+
+fn has_index(cat, idx) = seq_any(cat.displays, fn(d) => d.index == idx) == 1
+
+fn select(cat, idx) =
+    if has_index(cat, idx) then
+        {ok: true, err: "", cat: {cat with active: idx}}
+    else
+        {ok: false, err: "monitor_desconhecido", cat: cat}
+
+# build_catalog: enumeração vazia vira um monitor sintético; --display inexistente mantém o padrão.
+fn catalog_or_synthetic(ds, preferred) =
+    let c = if ds == Nil then catalog([synthetic(preferred)]) else catalog(ds) in
+    (select(c, preferred)).cat
+
+fn list(cat) = {displays: cat.displays, active_display_index: cat.active}
+
+# ---- Cliente: acorde Ctrl+Alt+Shift + 1..9 / N / P
+
+fn all_mods(m) = bit_and(m, 7) == 7
+
+# cmd: "posicao" (pos 0..8), "proximo", "anterior"; e = false quando não é acorde.
+fn chord(mods, hid) =
+    if not all_mods(mods) then
+        {e: false, cmd: "", pos: 0}
+    else if hid >= 30 and hid <= 38 then
+        {e: true, cmd: "posicao", pos: hid - 30}
+    else if hid == 17 then
+        {e: true, cmd: "proximo", pos: 0}
+    else if hid == 19 then
+        {e: true, cmd: "anterior", pos: 0}
+    else
+        {e: false, cmd: "", pos: 0}
+
+fn state_empty() = {displays: Nil, active: 0}
+
+fn state_of(l) = {displays: l.displays, active: l.active_display_index}
+
+fn position_go(ds, idx, i) = match ds
+    Nil        => 0 - 1
+    Cons(d, t) => if d.index == idx then i else position_go(t, idx, i + 1)
+
+fn position_active(e) = position_go(e.displays, e.active, 0)
+
+fn nth_item(ds, p) = match ds
+    Nil        => {has: false, index: 0, name: ""}
+    Cons(d, t) => if p == 0 then {has: true, index: d.index, name: d.name} else nth_item(t, p - 1)
+
+fn goal(e, cmd, pos) =
+    let n = count(e.displays) in
+    if n == 0 then
+        {has: false, index: 0}
+    else
+        let pa = position_active(e) in
+        let cur = if pa < 0 then 0 else pa in
+        let p = if cmd == "proximo" then pos_following(cur, n) else if cmd == "anterior" then pos_previous(cur, n) else pos in
+        let d = nth_item(e.displays, p) in
+        if not d.has or d.index == e.active then {has: false, index: 0} else {has: true, index: d.index}
+
+priv fn digest(e) =
+    let n = count(e.displays) in
+    if n < 2 then
+        {has: false, text: ""}
+    else
+        let pa = position_active(e) in
+        let p1 = if pa < 0 then 0 else pa + 1 in
+        let display_name = (nth_item(e.displays, pa)).name in
+        {has: true, text: "display " + str(p1) + "/" + str(n) + (if display_name == "" then "" else ": " + display_name)}
+
+fn select_display(idx) = {display_index: idx, width: 0, height: 0, restore: false}
+
+# Request 51: set monitor idx to w x h (restore = put back the resolution it had when the session changed it).
+fn monitors_resize(idx, w, h, restore) = {display_index: idx, width: w, height: h, restore: restore}
+
+# Próxima e anterior posição no catálogo, com volta: nunca saem da lista.
+fn pos_following(cur, n)
+  requires n >= 1 and cur >= 0 and cur < n
+  ensures result >= 0 and result < n
+= if cur + 1 >= n then 0 else cur + 1
+
+fn pos_previous(cur, n)
+  requires n >= 1 and cur >= 0 and cur < n
+  ensures result >= 0 and result < n
+= if cur == 0 then n - 1 else cur - 1
+
+law following_on_list(c: int, n: int) = if n >= 1 and c >= 0 and c < n then pos_following(c, n) < n else 1 == 1
+
+# ---- Testes
+
+priv fn mon(i, display_name, prim) = {index: i, name: display_name, width: 1920, height: 1080, origin_x: 1920 * i, origin_y: 0, scale_percent: 100, primary: prim}
+
+# 7 e 29: o catálogo escolhe o primário; select(0) troca; índice desconhecido falha sem mudar o ativo.
+fn test_mon_catalog() =
+    let c = catalog([mon(0, "a", false), mon(1, "b", true)]) in
+    let s0 = select(c, 0) in
+    let s9 = select(c, 9) in
+    c.active == 1 and s0.ok and s0.cat.active == 0 and not s9.ok and s9.err == "monitor_desconhecido" and s9.cat.active == 1 and (list(s0.cat)).active_display_index == 0
+
+# Sem primário vale o primeiro; vazio vale 0.
+fn test_mon_default_active() = (catalog([mon(4, "x", false), mon(2, "y", false)])).active == 4 and (catalog(Nil)).active == 0
+
+# 29: enumeração vazia dá um monitor sintético com o preferido; preferido inexistente mantém o padrão.
+fn test_mon_synthetic() =
+    let s = catalog_or_synthetic(Nil, 2) in
+    let d = catalog_or_synthetic([mon(0, "a", true), mon(1, "b", false)], 7) in
+    count(s.displays) == 1 and s.active == 2 and (nth_item(s.displays, 0)).name == "display 2" and d.active == 0 and has_index(d, d.active)
+
+# 30: o acorde exige Ctrl+Alt+Shift; 1/9 -> posições 0/8; N/P; letra comum não; extra não atrapalha.
+fn test_mon_chord() =
+    let t = 7 in
+    (chord(t, 30)).pos == 0 and (chord(t, 38)).pos == 8 and (chord(t, 17)).cmd == "proximo" and (chord(t, 19)).cmd == "anterior" and not (chord(t, 4)).e and not (chord(6, 30)).e and (chord(t + 8, 30)).e
+
+# 31: índices [0, 1, 3].
+fn test_mon_target() =
+    let ds = [mon(0, "a", false), mon(1, "b", true), mon(3, "c", false)] in
+    let e1 = {displays: ds, active: 1} in
+    let e3 = {displays: ds, active: 3} in
+    let e0 = {displays: ds, active: 0} in
+    (goal(e1, "proximo", 0)).index == 3 and (goal(e1, "anterior", 0)).index == 0 and (goal(e1, "posicao", 2)).index == 3 and not (goal(e1, "posicao", 1)).has and not (goal(e1, "posicao", 7)).has and (goal(e3, "proximo", 0)).index == 0 and (goal(e0, "anterior", 0)).index == 3 and not (goal(state_empty(), "proximo", 0)).has
+
+# 32: resumo e SelectDisplay.
+fn test_mon_summary() =
+    let ds = [mon(0, "\\\\.\\DISPLAY1", true), mon(1, "\\\\.\\DISPLAY2", false), mon(3, "\\\\.\\DISPLAY4", false)] in
+    let r = digest({displays: ds, active: 3}) in
+    not (digest(state_empty())).has and r.has and r.text == "display 3/3: \\\\.\\DISPLAY4" and (digest({displays: [mon(0, "", true), mon(1, "", false)], active: 0})).text == "display 1/2" and (select_display(3)).display_index == 3

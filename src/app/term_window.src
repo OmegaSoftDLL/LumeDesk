@@ -1,0 +1,95 @@
+# term_window.src — the window of a remote terminal: draws term_screen.src and turns keys into what a shell reads
+#
+#   twin_new(scale) -> w
+#   twin_size(w, width, height) -> {cols, rows}      what fits in a window of that many pixels
+#   twin_event(w, e, shift, ctrl, clip) -> {w, send}  a window event; clip() = the text of the clipboard
+#   twin_draw(w, hwnd) -> w
+#
+# Letters come from the Consolas font, one picture per character and colours, made once.
+
+use seq
+use utf8
+use winsys
+use ui_render
+use term_screen
+use map
+
+fn twin_font() = "Consolas"
+
+priv fn pt() = 11
+
+fn twin_new() =
+    let m = win_text_render("MMMMMMMMMM", twin_font(), pt(), tsc_fg()) in
+    {t: tsc_new(100, 30), cw: if m.w >= 10 then m.w / 10 else 8, ch: if m.h > 0 then m.h else 16, off: 0, glyphs: map_new(), dirty: true}
+
+fn twin_size(w, width, height) = {cols: if width / w.cw < 2 then 2 else width / w.cw, rows: if height / w.ch < 2 then 2 else height / w.ch}
+
+fn twin_feed(w, data) = {w with t: tsc_feed(w.t, data), dirty: true}
+
+fn twin_resize(w, cols, rows) = {w with t: tsc_resize(w.t, cols, rows), off: 0, dirty: true}
+
+# Wheel and Shift+PageUp/PageDown walk into the past; typing comes back to now. Ctrl+V pastes.
+fn twin_event(w, e, shift, clip) =
+    let page = w.t.rows - 1 in
+    let go = fn(n) => {w: {w with off: if n < 0 then 0 else if n > w.t.pastn then w.t.pastn else n, dirty: true}, send: ""} in
+    let typed = fn(s) => {w: if w.off == 0 then w else {w with off: 0, dirty: true}, send: s} in
+    if e.kind == "wheel" then
+        go(w.off + (if e.delta > 0 then 3 else 0 - 3))
+    else if e.kind == "key_down" and shift and (e.key == 33 or e.key == 34) then
+        go(w.off + (if e.key == 33 then page else 0 - page))
+    else if e.kind == "key_down" then
+        (let s = tsc_key(e.key, shift, w.t.app) in if s == "" then {w: w, send: ""} else typed(s))
+    else if e.kind == "char" and e.key == 22 then
+        typed(tsc_paste(w.t, clip()))
+    else if e.kind == "char" and e.key == 9 and shift then
+        {w: w, send: ""}
+    else if e.kind == "char" then
+        typed(tsc_char(e.key))
+    else
+        {w: w, send: ""}
+
+priv fn glyph(w, cp, fg, bg) =
+    let key = str(cp) + "|" + str(fg) + "|" + str(bg) in
+    if map_has(w.glyphs, key) == 1 then
+        {w: w, pic: map_get_or(w.glyphs, key, {w: 0, h: 0, buf: buf_new(0)})}
+    else
+        let c = uir_canvas(w.cw, w.ch, bg) in
+        let r = uir_text_pic(uir_new(), fn(text, font, size, color) => win_text_render(text, font, size, color), twin_font(), utf8_encode_cp(cp), pt(), fg, bg) in
+        let d = if cp == 32 then c else uir_blit(c, r.pic, if r.pic.w < w.cw then (w.cw - r.pic.w) / 2 else 0, 0, w.cw) in
+        {w: {w with glyphs: map_put(if map_size(w.glyphs) > 2000 then map_new() else w.glyphs, key, d)}, pic: d}
+
+# The whole screen as one picture of width x height.
+fn twin_picture(w, width, height) =
+    let c = uir_canvas(width, height, tsc_bg()) in
+    let r = seq_fold(seq_range(0, w.t.rows), w, fn(a, y) => seq_fold(seq_range(0, w.t.cols), a, fn(acc, x) => let k = tsc_cell(acc.t, x, y, acc.off) in let here = acc.t.cursor and acc.off == 0 and y == acc.t.y and (x == acc.t.x or x == acc.t.cols - 1 and acc.t.x >= acc.t.cols) in if k.cp <= 32 and k.bg == tsc_bg() and not here then acc else (let g = glyph(acc, if k.cp < 32 then 32 else k.cp, if here then k.bg else k.fg, if here then k.fg else k.bg) in let z = uir_blit(c, g.pic, x * w.cw, y * w.ch, w.cw) in g.w))) in
+    {w: {r with dirty: false}, c: c}
+
+fn twin_draw(w, hwnd) =
+    let size = win_window_client_size(hwnd) in
+    if size.width <= 0 or size.height <= 0 then
+        w
+    else
+        let p = twin_picture(w, size.width, size.height) in
+        let z = win_window_draw_rect(hwnd, p.c.buf, size.width, size.height, 4 * size.width, 0, 0, size.width, size.height) in
+        p.w
+
+law twin_two_cells(n: int) = (if n < 2 then 2 else n) >= 2
+
+# ---- Tests
+
+priv fn w_t() = {t: tsc_new(10, 4), cw: 8, ch: 16, off: 0, glyphs: map_new(), dirty: true}
+
+priv fn e_t(kind, key, delta) = {kind: kind, key: key, delta: delta}
+
+fn test_twin_typing() =
+    let none = fn() => "" in
+    let w = twin_feed(w_t(), "1\r\n2\r\n3\r\n4\r\n5\r\n6") in
+    let back = (twin_event(w, e_t("wheel", 0, 120), false, none)).w in
+    let on = twin_event(back, e_t("char", 97, 0), false, none) in
+    back.off == 2 and on.send == "a" and on.w.off == 0 and (twin_event(w, e_t("char", 22, 0), false, fn() => "p\n")).send == "p\r" and (twin_event(w, e_t("char", 3, 0), false, none)).send == chr(3) and (twin_event(w, e_t("key_down", 38, 0), false, none)).send == "\x1b[A" and (twin_event(w, e_t("key_down", 33, 0), true, none)).w.off == 2 and (twin_event(w, e_t("key_up", 38, 0), false, none)).send == ""
+
+fn test_twin_sizes() =
+    let s = twin_size(w_t(), 800, 600) in
+    let z = twin_size(w_t(), 1, 1) in
+    let p = twin_picture(twin_feed(w_t(), "ab"), 90, 70) in
+    s.cols == 100 and s.rows == 37 and z.cols == 2 and z.rows == 2 and buf_len(p.c.buf) == 4 * 90 * 70 and not p.w.dirty

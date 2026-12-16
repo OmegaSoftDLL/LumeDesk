@@ -1,0 +1,237 @@
+# panel_auth.src — operator login of the web panel, without I/O
+#
+#   users_parse(text) -> {ok, err, users}     one operator per line: name:argon2id:<KiB>,<passes>:<salt hex>:<hash hex>[:<totp base32>]
+#                                             (older lines name:pbkdf2-sha256:<iterations>:... are still read)
+#                                             ("#" comments, blank lines); iterations >= 100000, salt >= 16 bytes, hash 32 bytes
+#   user_line_argon(name, password, salt, KiB, passes, totp) -> {ok, line}      what `lumedesk panel add-user` writes
+#   user_line(name, password, salt, iterations, totp) -> {ok, line}      the older PBKDF2 line
+#   auth_new() -> a
+#   panel_login(a, users, name, password, code, now_ms, random) -> {ok, err, a, token, csrf}
+#       random = 64 fresh bytes (32 for the session token, 32 for the CSRF token)
+#   session_of(a, token, now_ms) -> {ok, user, csrf}      csrf_ok(s, form_csrf) -> bool
+#   logout(a, token) -> a
+#
+# Rules: the password is compared through Argon2id (or the older PBKDF2) in constant time, and an unknown name costs the same as a
+# known one (a fixed dummy record); 5 failures lock the name for 15 minutes; a TOTP code is valid once (the counter
+# used is remembered per user, so a code seen on the wire cannot be replayed); a session lives 8 hours from login and
+# 30 minutes without use; tokens are 32 random bytes in hex, compared in constant time; the CSRF token is per session.
+
+use seq
+use map
+use ../codec/octets
+use ../codec/strings
+use ../crypto/crypto
+use ../policy/totp
+
+priv fn min_iterations() = 100000
+
+priv fn max_failures() = 5
+
+priv fn lockout_ms() = 900000
+
+priv fn session_ms() = 28800000
+
+priv fn idle_ms() = 1800000
+
+law lockout_after_five(f: int) = if f >= 5 then f >= max_failures() else 1 == 1
+
+priv fn parts(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == ":" then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs
+
+priv fn lines(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == "\n" then {xs: seq_concat(acc.xs, [strings.trim(slice(t, acc.start, i))]), start: i + 1} else acc)).xs
+
+priv fn hexok(t) = count(t) % 2 == 0 and seq_all(seq_range(0, count(t)), fn(i) => let c = ord(at(t, i)) in c >= 48 and c <= 57 or c >= 97 and c <= 102) == 1
+
+priv fn digits(t) = count(t) > 0 and count(t) <= 9 and seq_all(seq_range(0, count(t)), fn(i) => let c = ord(at(t, i)) in c >= 48 and c <= 57) == 1
+
+priv fn name_ok(n) = count(n) > 0 and count(n) <= 64 and seq_all(seq_range(0, count(n)), fn(i) => let c = ord(at(n, i)) in c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 46 or c == 95 or c == 64) == 1
+
+priv fn min_kib() = 19456
+
+priv fn max_kib() = 262144
+
+priv fn max_passes() = 10
+
+fn user_line_argon(name, password, salt, m_kib, passes, totp_text) =
+    let good = name_ok(name) and count(salt) >= 16 and m_kib >= min_kib() and m_kib <= max_kib() and passes >= 2 and passes <= max_passes() in
+    {ok: good, line: if not good then "" else name + ":argon2id:" + str(m_kib) + "," + str(passes) + ":" + oct_to_hex(salt) + ":" + oct_to_hex(crypto_argon2id(password, salt, m_kib, passes, 32)) + (if totp_text == "" then "" else ":" + totp_text)}
+
+# "19456,2": memory in KiB (at least 19 MiB, OWASP) and passes; both capped, so a wrong line cannot exhaust the server.
+priv fn argon_cost(t) =
+    let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == "," then i else acc) in
+    let a = if k < 0 then "" else slice(t, 0, k) in
+    let b = if k < 0 then "" else slice(t, k + 1, count(t)) in
+    if not digits(a) or not digits(b) then
+        {ok: false, kib: 0, passes: 0}
+    else
+        {ok: toint(a) >= min_kib() and toint(a) <= max_kib() and toint(b) >= 2 and toint(b) <= max_passes(), kib: toint(a), passes: toint(b)}
+
+# The password's hash under the user's own record.
+priv fn hash_of(u, password) =
+    if u.kib > 0 then
+        {ok: true, key: crypto_argon2id(password, u.salt, u.kib, u.iterations, 32)}
+    else
+        crypto.crypto_pbkdf2_sha256(password, u.salt, u.iterations, 32)
+
+priv fn user_of(l, k) =
+    let p = parts(l) in
+    let argon = count(p) >= 2 and seq_nth(p, 1) == "argon2id" in
+    let cost = if argon and count(p) >= 3 then argon_cost(seq_nth(p, 2)) else {ok: true, kib: 0, passes: 0} in
+    let bad = fn(m) => {ok: false, err: "panel users line " + str(k) + ": " + m, u: dummy()} in
+    if count(p) != 5 and count(p) != 6 then
+        bad("expected name:argon2id:KiB,passes:salt:hash[:totp]")
+    else if not name_ok(seq_nth(p, 0)) then
+        bad("invalid name")
+    else if not argon and seq_nth(p, 1) != "pbkdf2-sha256" then
+        bad("unsupported scheme " + seq_nth(p, 1))
+    else if argon and not cost.ok then
+        bad("argon2id cost must be KiB,passes: 19456 to 262144 KiB and 2 to 10 passes")
+    else if not argon and (not digits(seq_nth(p, 2)) or toint(seq_nth(p, 2)) < min_iterations()) then
+        bad("at least 100000 iterations")
+    else if not hexok(seq_nth(p, 3)) or count(seq_nth(p, 3)) < 32 then
+        bad("salt must be at least 16 bytes in lowercase hex")
+    else if not hexok(seq_nth(p, 4)) or count(seq_nth(p, 4)) != 64 then
+        bad("hash must be 32 bytes in lowercase hex")
+    else
+        let t = if count(p) == 6 then totp.key_material_of_text(seq_nth(p, 5)) else {ok: true, key: ""} in
+        if not t.ok then bad("invalid TOTP secret") else {ok: true, err: "", u: {name: seq_nth(p, 0), kib: cost.kib, iterations: if argon then cost.passes else toint(seq_nth(p, 2)), salt: oct_hex(seq_nth(p, 3)), hash: oct_hex(seq_nth(p, 4)), totp: t.key}}
+
+fn users_parse(text) =
+    let ls = lines(text) in
+    seq_fold(seq_range(0, count(ls)), {ok: true, err: "", users: Nil}, fn(acc, k) => let l = seq_nth(ls, k) in if not acc.ok or l == "" or at(l, 0) == "#" or slice(l, 0, 5) == "oidc:" then acc else let r = user_of(l, k + 1) in if not r.ok then {ok: false, err: r.err, users: Nil} else if seq_any(acc.users, fn(u) => u.name == r.u.name) == 1 then {ok: false, err: "panel users line " + str(k + 1) + ": duplicate name " + r.u.name, users: Nil} else {acc with users: seq_concat(acc.users, [r.u])})
+
+fn user_line(name, password, salt, iterations, totp_text) =
+    let k = crypto.crypto_pbkdf2_sha256(password, salt, iterations, 32) in
+    {ok: k.ok and name_ok(name) and count(salt) >= 16 and iterations >= min_iterations(), line: name + ":pbkdf2-sha256:" + str(iterations) + ":" + oct_to_hex(salt) + ":" + oct_to_hex(k.key) + (if totp_text == "" then "" else ":" + totp_text)}
+
+fn auth_new() = {last_login: map_new(), sessions: map_new(), fails: map_new(), totp_used: map_new()}
+
+priv fn dummy() = {name: "", kib: min_kib(), iterations: 2, salt: oct_repeat(0, 16), hash: oct_repeat(0, 32), totp: ""}
+
+priv fn find(users, name) = seq_fold(users, {found: false, u: dummy()}, fn(acc, u) => if not acc.found and u.name == name then {found: true, u: u} else acc)
+
+priv fn denied(a, e) = {ok: false, err: e, a: a, token: "", csrf: ""}
+
+priv fn fail_count(a, name, now) =
+    let f = map_get_or(a.fails, name, {n: 0, until: 0}) in
+    let f1 = if f.until > 0 and f.until <= now then {n: 0, until: 0} else f in
+    let n = f1.n + 1 in
+    {a with fails: map_put(a.fails, name, {n: n, until: if n >= max_failures() then now + lockout_ms() else 0})}
+
+priv fn locked(a, name, now) = (map_get_or(a.fails, name, {n: 0, until: 0})).until > now
+
+# The TOTP code: valid in the ±30 s window and newer than the last counter this user spent.
+priv fn totp_ok(a, u, code, now) =
+    if u.totp == "" then
+        {ok: true, c: 0}
+    else
+        let r = totp.read_code(code) in
+        let cs = if r.ok then totp.counters_matched(u.totp, r.n, now / 1000) else Nil in
+        let last = map_get_or(a.totp_used, u.name, 0 - 1) in
+        let fresh = seq_filter(cs, fn(c) => c > last) in
+        if fresh == Nil then {ok: false, c: 0} else {ok: true, c: seq_nth(fresh, 0)}
+
+fn panel_login(a, users, name, password, code, now, random) =
+    let w = find(users, name) in
+    let k = hash_of(w.u, password) in
+    let pw = k.ok and oct_equal_ct(k.key, w.u.hash) and w.found in
+    if count(random) != 64 then
+        denied(a, "no entropy for the session")
+    else if locked(a, name, now) then
+        denied(a, "too many failed logins; try again later")
+    else if not pw then
+        denied(fail_count(a, name, now), "wrong name, password or code")
+    else
+        let t = totp_ok(a, w.u, code, now) in
+        if not t.ok then
+            denied(fail_count(a, name, now), "wrong name, password or code")
+        else
+            let token = oct_to_hex(slice(random, 0, 32)) in
+            let csrf = oct_to_hex(slice(random, 32, 64)) in
+            let a1 = {a with fails: if map_has(a.fails, name) == 1 then map_remove(a.fails, name) else a.fails, totp_used: if w.u.totp == "" then a.totp_used else map_put(a.totp_used, name, t.c)} in
+            {ok: true, err: "", a: {a1 with sessions: map_put(a1.sessions, token, {user: name, csrf: csrf, born: now, seen: now}), last_login: map_put(a1.last_login, name, now)}, token: token, csrf: csrf}
+
+# The session map is keyed by the token; Lume maps hash keys with SipHash under a random seed, so the lookup time does
+# not reveal how much of a guessed token matches.
+fn session_of(a, token, now) =
+    let s = map_get_or(a.sessions, token, {user: "", csrf: "", born: 0, seen: 0}) in
+    if count(token) != 64 or s.user == "" or now - s.born > session_ms() or now - s.seen > idle_ms() then
+        {ok: false, user: "", csrf: "", a: a}
+    else
+        {ok: true, user: s.user, csrf: s.csrf, a: {a with sessions: map_put(a.sessions, token, {s with seen: now})}}
+
+fn csrf_ok(s, form_csrf) = s.ok and count(form_csrf) == count(s.csrf) and oct_equal_ct(form_csrf, s.csrf)
+
+fn logout(a, token) = if map_has(a.sessions, token) == 1 then {a with sessions: map_remove(a.sessions, token)} else a
+
+# Expired sessions and finished lockouts leave the maps (called now and then by the server).
+fn auth_sweep(a, now) = {a with sessions: map_fold(a.sessions, a.sessions, fn(acc, k, s) => if now - s.born > session_ms() or now - s.seen > idle_ms() then map_remove(acc, k) else acc), fails: map_fold(a.fails, a.fails, fn(acc, k, f) => if f.until > 0 and f.until <= now then map_remove(acc, k) else acc)}
+
+# ---- Tests
+
+priv fn salt() = oct_repeat(7, 16)
+
+priv fn rnd(b) = oct_repeat(b, 64)
+
+priv fn users() = (users_parse("# operators\n" + (user_line("alice", "correct horse battery", salt(), 100000, "")).line + "\n\n" + (user_line("bob", "another long one", salt(), 100000, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")).line + "\n")).users
+
+fn test_pan_users() =
+    let bad = users_parse("x:pbkdf2-sha256:1000:00112233445566778899aabbccddeeff:" + oct_to_hex(oct_repeat(1, 32))) in
+    let dup = users_parse((user_line("a", "p", salt(), 100000, "")).line + "\n" + (user_line("a", "q", salt(), 100000, "")).line) in
+    count(users()) == 2 and (seq_nth(users(), 1)).totp != "" and not bad.ok and bad.err == "panel users line 1: at least 100000 iterations" and not dup.ok and dup.err == "panel users line 2: duplicate name a"
+
+fn test_pan_login_session_csrf() =
+    let l = panel_login(auth_new(), users(), "alice", "correct horse battery", "", 1000, rnd(5)) in
+    let s = session_of(l.a, l.token, 2000) in
+    let idle = session_of(l.a, l.token, 2000 + idle_ms() + 1) in
+    let out = session_of(logout(l.a, l.token), l.token, 2000) in
+    l.ok and count(l.token) == 64 and s.ok and s.user == "alice" and csrf_ok(s, l.csrf) and not csrf_ok(s, oct_to_hex(oct_repeat(6, 32))) and not csrf_ok(s, "") and not idle.ok and not out.ok
+
+fn test_pan_lockout_and_unknown() =
+    let a = seq_fold(seq_range(0, 5), auth_new(), fn(acc, i) => (panel_login(acc, users(), "alice", "wrong", "", 1000, rnd(5))).a) in
+    let x = panel_login(a, users(), "alice", "correct horse battery", "", 2000, rnd(5)) in
+    let later = panel_login(a, users(), "alice", "correct horse battery", "", 2000 + lockout_ms(), rnd(5)) in
+    let ghost = panel_login(auth_new(), users(), "ghost", "", "", 1000, rnd(5)) in
+    not x.ok and x.err == "too many failed logins; try again later" and later.ok and not ghost.ok and ghost.err == "wrong name, password or code"
+
+# TOTP: the right code once; the same code again (replay) is refused.
+fn test_pan_totp_once() =
+    let u = seq_nth(users(), 1) in
+    let now = 1700000000000 in
+    let code = str(totp.code_n(u.totp, now / 1000) + 1000000) in
+    let c6 = slice(code, 1, 7) in
+    let a = panel_login(auth_new(), users(), "bob", "another long one", c6, now, rnd(5)) in
+    let b = panel_login(a.a, users(), "bob", "another long one", c6, now + 1000, rnd(6)) in
+    let none = panel_login(auth_new(), users(), "bob", "another long one", "", now, rnd(5)) in
+    a.ok and not b.ok and not none.ok
+
+# ---- Single sign-on (16 §6)
+
+# "oidc:<email>" lines of the users file: the verified e-mails allowed to log in through OpenID Connect.
+fn oidc_emails(text) = seq_fold(lines(text), Nil, fn(acc, l) => if count(l) > 5 and slice(l, 0, 5) == "oidc:" then seq_concat(acc, [lower_ascii(strings.trim(slice(l, 5, count(l))))]) else acc)
+
+priv fn lower_ascii(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+# A session for an identity the provider proved (the id_token was checked by oidc.jwt_verify).
+fn login_external(a, name, now, random) =
+    if count(random) != 64 then
+        {ok: false, err: "no entropy for the session", a: a, token: "", csrf: ""}
+    else
+        let token = oct_to_hex(slice(random, 0, 32)) in
+        let csrf = oct_to_hex(slice(random, 32, 64)) in
+        {ok: true, err: "", a: {a with sessions: map_put(a.sessions, token, {user: name, csrf: csrf, born: now, seen: now})}, token: token, csrf: csrf}
+
+fn test_pan_oidc_lines() =
+    let t = (user_line("alice", "correct horse battery", oct_repeat(7, 16), 100000, "")).line + "\noidc:Ops@Example.com\n# x\n" in
+    let u = users_parse(t) in
+    let l = login_external(auth_new(), "oidc:ops@example.com", 10, oct_repeat(4, 64)) in
+    u.ok and count(u.users) == 1 and oidc_emails(t) == ["ops@example.com"] and l.ok and (session_of(l.a, l.token, 20)).user == "oidc:ops@example.com"
+
+# New lines use Argon2id; the right password enters, a wrong one does not, an abusive cost is refused.
+fn test_pan_argon2id() =
+    let l = user_line_argon("carol", "a long passphrase", salt(), 19456, 2, "") in
+    let u = users_parse(l.line) in
+    let good = panel_login(auth_new(), u.users, "carol", "a long passphrase", "", 1000, rnd(5)) in
+    let wrong = panel_login(auth_new(), u.users, "carol", "a long passphrasE", "", 1000, rnd(5)) in
+    let huge = users_parse("x:argon2id:99999999,2:00112233445566778899aabbccddeeff:" + oct_to_hex(oct_repeat(1, 32))) in
+    let weak = users_parse("x:argon2id:8,1:00112233445566778899aabbccddeeff:" + oct_to_hex(oct_repeat(1, 32))) in
+    l.ok and u.ok and good.ok and not wrong.ok and not huge.ok and not weak.ok and not (user_line_argon("c", "p", salt(), 8, 2, "")).ok

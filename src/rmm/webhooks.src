@@ -1,0 +1,151 @@
+# webhooks.src — signed webhooks for alerts and audit events, without I/O
+#
+#   hook_body(event) -> JSON text              event = {kind, tenant, device, severity, detail, at_unix}
+#   hook_signature(key, at_unix, body) -> "t=<unix>,v1=<hex HMAC-SHA256(key, "<unix>." + body)>"
+#   hook_check(key, header, body, now_unix) -> {ok, err}      what a receiver does (also used by the tests)
+#   queue_new() ; queue_push(q, target, body, now_ms) -> q ; queue_due(q, now_ms) -> [item]
+#   queue_result(q, id, delivered, now_ms) -> q
+#
+# The signature covers the timestamp, and a receiver refuses one older than tolerance_s() (300 s): a captured
+# request cannot be replayed later. Delivery is retried with exponential backoff (10 s, 20 s, 40 s ... at most 1 h
+# between tries) and given up after 24 h; the queue keeps at most max_queue() items and drops the oldest first, with
+# the count of dropped items kept for the audit. Only https:// targets are accepted (no plain HTTP).
+
+use seq
+use ../codec/octets
+use ../codec/json
+use ../crypto/crypto
+
+fn tolerance_s() = 300
+
+fn max_queue() = 1000
+
+fn first_retry_ms() = 10000
+
+fn max_retry_ms() = 3600000
+
+fn give_up_ms() = 86400000
+
+law backoff_capped(n: int) = if n > 3600000 then n > max_retry_ms() else 1 == 1
+
+fn hook_body(e) = "{\"kind\":" + jsn_quotes(e.kind) + ",\"tenant\":" + jsn_quotes(e.tenant) + ",\"device\":" + jsn_quotes(e.device) + ",\"severity\":" + jsn_quotes(e.severity) + ",\"detail\":" + jsn_quotes(e.detail) + ",\"at\":" + str(e.at_unix) + "}"
+
+# Request 114: ready formats for chat services. generic = the signed JSON above; slack and teams = {"text"}, discord =
+# {"content"}, telegram = {"chat_id", "text"} for https://api.telegram.org/bot<token>/sendMessage. The text is one line a
+# person reads: "[LumeDesk] <kind> <severity> <device>: <detail>" (at most 1500 bytes).
+fn hook_format_ok(f) = f == "generic" or f == "slack" or f == "teams" or f == "discord" or f == "telegram"
+
+fn hook_text(e) =
+    let t = "[LumeDesk] " + e.kind + " " + e.severity + (if e.device != "" then " " + e.device else "") + (if e.detail != "" then ": " + e.detail else "") in
+    if count(t) > 1500 then
+        slice(t, 0, 1500)
+    else
+        t
+
+fn hook_body_as(format, chat, e) =
+    if format == "slack" or format == "teams" then
+        "{\"text\":" + jsn_quotes(hook_text(e)) + "}"
+    else if format == "discord" then
+        "{\"content\":" + jsn_quotes(hook_text(e)) + "}"
+    else if format == "telegram" then
+        "{\"chat_id\":" + jsn_quotes(chat) + ",\"text\":" + jsn_quotes(hook_text(e)) + "}"
+    else
+        hook_body(e)
+
+fn test_hook_body_as() =
+    let e = {kind: "rmm_alert", tenant: "", device: "pc.lume", severity: "critical", detail: "disk / 93%", at_unix: 1} in
+    hook_body_as("slack", "", e) == "{\"text\":\"[LumeDesk] rmm_alert critical pc.lume: disk / 93%\"}" and hook_body_as("telegram", "-100", e) == "{\"chat_id\":\"-100\",\"text\":\"[LumeDesk] rmm_alert critical pc.lume: disk / 93%\"}" and hook_body_as("generic", "", e) == hook_body(e) and hook_format_ok("teams") and not hook_format_ok("smtp")
+
+# Request 123: one audit event as a syslog message (RFC 5424) framed by its length for syslog over TLS (RFC 5425):
+# "<len> <PRI>1 <time> <host> lumedesk - <kind> - <text>". Facility 10 (authpriv); severity 4 (warning) for a
+# denied, error or critical outcome, else 6 (informational). The time is UTC with seconds.
+fn syslog_frame(e, host) =
+    let bad = e.severity == "denied" or e.severity == "error" or e.severity == "critical" in
+    let msg = "<" + str(10 * 8 + (if bad then 4 else 6)) + ">1 " + syslog_time(e.at_unix) + " " + host + " lumedesk - " + (if e.kind == "" then "-" else e.kind) + " - " + hook_text(e) in
+    str(count(msg)) + " " + msg
+
+priv fn two(n) = if n < 10 then "0" + str(n) else str(n)
+
+fn syslog_time(u0) =
+    let u = if u0 < 0 then 0 else u0 in
+    let z = u / 86400 + 719468 in
+    let s = u % 86400 in
+    let era = z / 146097 in
+    let doe = z - era * 146097 in
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+    let mp = (5 * doy + 2) / 153 in
+    let d = doy - (153 * mp + 2) / 5 + 1 in
+    let m = if mp < 10 then mp + 3 else mp - 9 in
+    let y = yoe + era * 400 + (if m <= 2 then 1 else 0) in
+    str(y) + "-" + two(m) + "-" + two(d) + "T" + two(s / 3600) + ":" + two(s % 3600 / 60) + ":" + two(s % 60) + "Z"
+
+fn test_syslog_frame() =
+    let e = {kind: "session_denied", tenant: "", device: "pc.lume", severity: "denied", detail: "x", at_unix: 1765375509} in
+    let m = "<84>1 2025-12-10T14:05:09Z srv lumedesk - session_denied - [LumeDesk] session_denied denied pc.lume: x" in
+    syslog_frame(e, "srv") == str(count(m)) + " " + m and syslog_time(0) == "1970-01-01T00:00:00Z"
+
+fn hook_signature(key, at_unix, body) = "t=" + str(at_unix) + ",v1=" + oct_to_hex(crypto.crypto_hmac_sha256(key, str(at_unix) + "." + body))
+
+priv fn after(t, prefix) =
+    if count(t) > count(prefix) and slice(t, 0, count(prefix)) == prefix then
+        slice(t, count(prefix), count(t))
+    else
+        ""
+
+priv fn digits(t) = count(t) > 0 and count(t) <= 12 and seq_all(seq_range(0, count(t)), fn(i) => let c = ord(at(t, i)) in c >= 48 and c <= 57) == 1
+
+fn hook_check(key, header, body, now) =
+    let c = seq_fold(seq_range(0, count(header)), 0 - 1, fn(acc, i) => if acc < 0 and at(header, i) == "," then i else acc) in
+    let t = if c < 0 then "" else after(slice(header, 0, c), "t=") in
+    let v = if c < 0 then "" else after(slice(header, c + 1, count(header)), "v1=") in
+    if not digits(t) or count(v) != 64 then
+        {ok: false, err: "malformed signature header"}
+    else if now - toint(t) > tolerance_s() or toint(t) - now > tolerance_s() then
+        {ok: false, err: "signature timestamp outside the tolerance"}
+    else if not oct_equal_ct(v, oct_to_hex(crypto.crypto_hmac_sha256(key, t + "." + body))) then
+        {ok: false, err: "signature mismatch"}
+    else
+        {ok: true, err: ""}
+
+fn hook_target_ok(url) = count(url) > 8 and slice(url, 0, 8) == "https://" and count(url) <= 2048
+
+fn queue_new() = {items: Nil, next_id: 1, dropped: 0}
+
+fn queue_push(q, target, body, now) =
+    if not hook_target_ok(target) then
+        {q with dropped: q.dropped + 1}
+    else
+        let q1 = {q with items: seq_concat(q.items, [{id: q.next_id, target: target, body: body, created: now, tries: 0, next: now}]), next_id: q.next_id + 1} in
+        if count(q1.items) > max_queue() then {q1 with items: seq_drop(q1.items, 1), dropped: q1.dropped + 1} else q1
+
+fn queue_due(q, now) = seq_filter(q.items, fn(x) => x.next <= now)
+
+priv fn wait_of(tries) =
+    let w = seq_fold(seq_range(0, if tries > 20 then 20 else tries), first_retry_ms(), fn(acc, i) => if acc * 2 > max_retry_ms() then max_retry_ms() else acc * 2) in
+    w
+
+fn queue_result(q, id, delivered, now) =
+    let q1 = seq_fold(q.items, {items: Nil, dropped: q.dropped}, fn(acc, x) => if x.id != id then {acc with items: seq_concat(acc.items, [x])} else if delivered then acc else if now - x.created >= give_up_ms() then {acc with dropped: acc.dropped + 1} else {acc with items: seq_concat(acc.items, [{x with tries: x.tries + 1, next: now + wait_of(x.tries)}])}) in
+    {q with items: q1.items, dropped: q1.dropped}
+
+# ---- Tests
+
+priv fn ev() = {kind: "alert_opened", tenant: "acme", device: "web01", severity: "critical", detail: "disk C: 95% \"full\"", at_unix: 1700000000}
+
+fn test_hook_sign_and_check() =
+    let k = oct_repeat(4, 32) in
+    let b = hook_body(ev()) in
+    let s = hook_signature(k, 1700000000, b) in
+    (hook_check(k, s, b, 1700000100)).ok and (hook_check(k, s, b + " ", 1700000100)).err == "signature mismatch" and (hook_check(k, s, b, 1700000400)).err == "signature timestamp outside the tolerance" and (hook_check(oct_repeat(5, 32), s, b, 1700000000)).err == "signature mismatch" and (hook_check(k, "garbage", b, 0)).err == "malformed signature header"
+
+fn test_hook_body_escapes() = hook_body(ev()) == "{\"kind\":\"alert_opened\",\"tenant\":\"acme\",\"device\":\"web01\",\"severity\":\"critical\",\"detail\":\"disk C: 95% \\\"full\\\"\",\"at\":1700000000}"
+
+fn test_hook_queue() =
+    let q = queue_push(queue_push(queue_new(), "https://hooks.example/a", "x", 0), "http://plain.example", "y", 0) in
+    let d = queue_due(q, 0) in
+    let f1 = queue_result(q, 1, false, 0) in
+    let f2 = queue_result(f1, 1, false, 10000) in
+    let ok = queue_result(f2, 1, true, 40000) in
+    let gone = queue_result(f1, 1, false, give_up_ms()) in
+    count(d) == 1 and q.dropped == 1 and queue_due(f1, 9999) == Nil and count(queue_due(f1, 10000)) == 1 and queue_due(f2, 29999) == Nil and count(queue_due(f2, 30000)) == 1 and ok.items == Nil and gone.items == Nil and gone.dropped == 2 and wait_of(30) == 3600000

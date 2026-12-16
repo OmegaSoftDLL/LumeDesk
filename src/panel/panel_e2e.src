@@ -1,0 +1,102 @@
+# panel_e2e.src — end-to-end test of the operator panel: a real coordinator with the panel
+# in a child process, and a TLS 1.3 browser stand-in (gateway/web_server test client) in the parent. Kept apart from
+# the panel modules so lumedesk-server does not carry test code.
+
+use seq
+use ../codec/octets
+use ../codec/test_ports
+use ../control/client
+use ../coordinator/server
+use ../gateway/web_tls
+use ../gateway/web_server
+use panel_auth
+use panel_server
+use panel_http
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn port(k) = test_ports.range(19) + k
+
+priv fn tk_admin() = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn users() = (panel_auth.users_parse((panel_auth.user_line("alice", "correct horse battery", oct_repeat(7, 16), 100000, "")).line)).users
+
+priv fn run(srv, p, deadline) =
+    if now_ms() >= deadline then
+        {srv: srv, p: p}
+    else
+        let s = server.coord_srv_step(srv, 10) in
+        let r = panel_server.panel_step(p, s, 10) in
+        run(r.csrv, r.p, deadline)
+
+fn panel_proc(pc, pa, pp, ms) =
+    let a = server.coord_srv_open({server.coord_srv_config(client.srv_id(), "127.0.0.1", pc, oct_repeat(9, 32)) with admin_ip: "127.0.0.1", admin_port: pa, admin_token: tk_admin()}, server.coord()) in
+    let o = panel_server.panel_open({users_file: "", allow: Nil, ip: "127.0.0.1", port: pp, users: users(), chain: [web_tls.cert_test()], p256: web_tls.priv_p256(), hosts: ["127.0.0.1"], oidc: panel_http.oidc_off(), fetch_exe: "", fetch_dir: "", audit: "", alts: Nil, policy: "", idp: panel_http.phttp_idp_off(), plugins: Nil}) in
+    if not a.ok or not o.ok then
+        9
+    else
+        let r = run(a.srv, o.p, now_ms() + ms) in
+        let z = server.coord_srv_shut(r.srv) + panel_server.panel_close(r.p) in
+        0
+
+priv fn has(s, x) = seq_any(seq_range(0, count(s) - count(x) + 1), fn(i) => slice(s, i, i + count(x)) == x) == 1
+
+priv fn ask(pp, req) =
+    let t = web_server.tls_send_out(web_server.tls_open(pp), req) in
+    let r = web_server.tls_read(t, now_ms() + 4000, fn(b) => has(b, "</html>") or (has(b, "\r\n\r\n") and (has(b, "303 ") or has(b, "Content-Length: 0")))) in
+    let c = web_server.tls_close(r) in
+    r.text
+
+priv fn panel_e2e_host(pp) = "Host: 127.0.0.1\r\n"
+
+priv fn cookie_of(t) =
+    let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and slice(t, i, i + 14) == "__Host-ldsess=" then i + 14 else acc) in
+    if k < 0 then "" else slice(t, k, k + 64)
+
+priv fn csrf_of(t) =
+    let k2 = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and slice(t, i, i + 19) == "name=\"csrf\" value=\"" then i + 19 else acc) in
+    if k2 < 0 then "" else slice(t, k2, k2 + 64)
+
+priv fn post(pp, path, cookie, body) = ask(pp, "POST " + path + " HTTP/1.1\r\n" + panel_e2e_host(pp) + (if cookie == "" then "" else "Cookie: __Host-ldsess=" + cookie + "\r\n") + "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " + str(count(body)) + "\r\n\r\n" + body)
+
+priv fn get(pp, path, cookie) = ask(pp, "GET " + path + " HTTP/1.1\r\n" + panel_e2e_host(pp) + (if cookie == "" then "" else "Cookie: __Host-ldsess=" + cookie + "\r\n") + "\r\n")
+
+# Login over HTTPS, a page with the session, an approval refused without CSRF and done with it, logout.
+fn panel_flow(pp) =
+    let anon = get(pp, "/", "") in
+    let l = post(pp, "/login", "", "name=alice&password=correct+horse+battery") in
+    let ck = cookie_of(l) in
+    let page = get(pp, "/routes", ck) in
+    let csrf = csrf_of(page) in
+    let no = post(pp, "/routes/approve", ck, "node=ghost&cidr=10.0.0.0/8") in
+    let yes = post(pp, "/routes/approve", ck, "csrf=" + csrf + "&node=ghost&cidr=10.0.0.0/8") in
+    let badhost = ask(pp, "GET /login HTTP/1.1\r\nHost: evil.example\r\n\r\n") in
+    let out = post(pp, "/logout", ck, "csrf=" + csrf) in
+    let after = get(pp, "/routes", ck) in
+    has(anon, "303 ") and count(ck) == 64 and has(page, "200 ") and has(page, "VPN routes") and count(csrf) == 64 and has(no, "403 ") and has(yes, "unknown node ghost") and has(badhost, "421 ") and has(out, "303 ") and has(after, "Location: /login")
+
+# The child needs a moment to listen (about 0.8 s under load on 22/11): wait for the port instead of a fixed sleep,
+# or the TLS test client reads nothing and aborts on an empty server flight.
+priv fn wait_listening(p, n) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 200) in
+    if fd >= 0 then
+        net_close(fd)
+    else if n <= 0 then
+        0
+    else
+        let s = os_sleep_ms(200) in
+        wait_listening(p, n - 1)
+
+fn test_panel_end_to_end() =
+    let pc = port(1) in
+    let pa = port(2) in
+    let pp = port(3) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => panel_proc(pc, pa, pp, 12000)))
+    else
+        let s = wait_listening(pp, 25) in
+        let r = panel_flow(pp) in
+        let k = os_kill(pid, 15) in
+        let w = os_waitpid_status(pid) in
+        r

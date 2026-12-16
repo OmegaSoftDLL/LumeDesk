@@ -1,0 +1,221 @@
+# estado.src — persistência do coordenador
+#
+#   serializar(c) -> texto JSON;  restaurar(c_novo, texto) -> {ok, err, c}
+#   salvar(c, caminho) -> ok      fs_write_private: temporário 0600, fsync e renomeação atômica
+#   carregar(c_novo, caminho) -> {ok, err, c}   arquivo ausente = estado vazio (ok)
+# O que persiste: chaves (só prefixo e SHA-256 do segredo, nunca o token), nós não efêmeros, a chave com que
+# cada um se inscreveu, o pool de endereços (próximo índice e livres em quarentena) e a próxima geração.
+# Não persistem: sessões, assinaturas de netmap, IDs QuickSupport e nós efêmeros (somem ao desconectar),
+# relays e política (vêm das flags). No Rust nada disso persistia: depois de um reinício, nenhum nó
+# conseguia se reinscrever.
+
+use geoip
+use sysinfo
+use seq
+use map
+use fs
+use ../codec/octets
+use ../codec/json
+use keys
+use names
+use coordinator
+
+priv fn version() = 1
+
+priv fn max_file() = 67108864
+
+priv fn q(s) = jsn_quotes(s)
+
+fn state_b(x) = if x then "true" else "false"
+
+priv fn list_txt(xs) = "[" + seq_fold(xs, "", fn(a, s) => (if a == "" then "" else a + ",") + q(s)) + "]"
+
+priv fn join(xs) = "[" + seq_fold(xs, "", fn(a, s) => if a == "" then s else a + "," + s) + "]"
+
+fn key_json(k) = "{\"prefixo\":" + q(k.prefix) + ",\"hash\":" + q(oct_to_hex(k.hash)) + ",\"tenant\":" + q(k.tenant) + ",\"usuario\":" + q(k.user_name) + ",\"reutilizavel\":" + state_b(k.is_reusable) + ",\"efemera\":" + state_b(k.ephem) + ",\"usada\":" + state_b(k.in_use) + ",\"tags\":" + list_txt(k.tags) + ",\"expira\":" + str(k.expires) + ",\"revogada\":" + state_b(k.revoked) + "}"
+
+fn node_json(n) = "{\"did\":" + q(n.did) + ",\"ass\":" + q(oct_to_hex(n.sgn)) + ",\"troca\":" + q(oct_to_hex(n.exchange)) + ",\"tenant\":" + q(n.tenant) + ",\"hostname\":" + q(n.hostname) + ",\"fqdn\":" + q(n.fqdn) + ",\"ipv4\":" + q(n.ipv4) + ",\"ipv6\":" + q(n.ipv6) + ",\"indice\":" + str(n.index) + ",\"endpoints\":" + list_txt(n.endpoints) + ",\"tags\":" + list_txt(n.tags) + ",\"usuario\":" + q(n.user_name) + ",\"rotas_aprovadas\":" + list_txt(n.approved) + ",\"chave_seq\":" + str(n.nk.sequence) + ",\"chave_expira\":" + str(n.nk.expires) + "}"
+
+# 16 §9: the published agent release survives a restart (the file itself stays where the operator put it).
+# 16 §7: open access requests survive a restart (they expire on their own within 24 h).
+priv fn request_json(r) = "{\"id\":" + str(r.id) + ",\"requester\":" + q(r.requester) + ",\"target\":" + q(r.target) + ",\"reason\":" + q(r.reason) + ",\"levels\":" + str(r.levels) + ",\"approvers\":" + join(seq_map(r.approvers, fn(a) => q(a))) + ",\"denied\":" + state_b(r.denied) + ",\"expires\":" + str(r.expires) + "}"
+
+priv fn requests_json(c) =
+    if map_size(c.requests) == 0 then
+        ""
+    else
+        ",\"requests\":" + join(map_fold(c.requests, Nil, fn(acc, k, r) => Cons(request_json(r), acc))) + ",\"next_request\":" + str(c.next_request)
+
+priv fn release_json(r) =
+    if not r.has then
+        ""
+    else
+        ",\"release\":{\"product\":" + q(r.offer.product) + ",\"platform\":" + q(r.offer.platform) + ",\"version\":" + q(r.offer.version) + ",\"size\":" + str(r.offer.size) + ",\"sha256\":" + q(oct_to_hex(r.offer.sha256)) + ",\"signature\":" + q(oct_to_hex(r.offer.signature)) + ",\"path\":" + q(r.path) + "}"
+
+# Item 108: maintenance windows [[did, until_s]].
+priv fn maint_json(c) = ",\"maint\":" + join(map_fold(c.maint, Nil, fn(acc, d, u) => Cons("[" + q(d) + "," + str(u) + "]", acc)))
+
+priv fn read_maint(v, nodes) = seq_fold(jsn_items(field(v, "maint")), map_new(), fn(m, x) => let it = jsn_items(x) in let d = (jsn_into_text(seq_nth(it, 0))).v in let u = whole(seq_nth(it, 1)) in if d != "" and u > 0 and map_has(nodes, d) == 1 then map_put(m, d, u) else m)
+
+# Devices blocked by the operator (coordinator.coordinator_block), with the record that unblocking restores.
+priv fn blocked_json(c) = ",\"bloqueados\":" + join(map_fold(c.blocked, Nil, fn(acc, d, b) => Cons("{\"did\":" + q(d) + ",\"desde\":" + str(b.since) + ",\"restaura\":" + state_b(b.restore) + ",\"prefixo\":" + q(b.prefix) + ",\"no\":" + node_json(b.node) + "}", acc)))
+
+# A bad entry is an error, not a device silently let back in.
+priv fn read_blocked(v) = seq_fold(jsn_items(v), {ok: true, m: map_new()}, fn(acc, x) => let d = txt(x, "did") in let n = read_node(field(x, "no")) in let rs = bol(x, "restaura") in if d == "" or (rs and not valid_node(n)) then {acc with ok: false} else {acc with m: map_put(acc.m, d, {since: num(x, "desde"), restore: rs, prefix: txt(x, "prefixo"), node: n})})
+
+priv fn serialize(c) =
+    let ks = map_fold(c.keys, Nil, fn(acc, p, k) => Cons(key_json(k), acc)) in
+    let ns = map_fold(c.nodes, Nil, fn(acc, d, n) => if n.is_ephemeral then acc else Cons(node_json(n), acc)) in
+    let ic = map_fold(c.enrolled_having, Nil, fn(acc, d, p) => if map_has(c.nodes, d) == 1 and (coordinator.node_by_did(c, d)).is_ephemeral then acc else Cons("[" + q(d) + "," + q(p) + "]", acc)) in
+    let lv = seq_map(c.pool.free_list, fn(l) => "[" + str(l.index) + "," + str(l.since) + "]") in
+    "{\"versao\":" + str(version()) + ",\"prox_geracao\":" + str(c.next_generation) + ",\"mesh_v6\":" + q(oct_to_hex(c.v6)) + ",\"pool\":{\"proximo\":" + str(c.pool.upcoming) + ",\"livres\":" + join(lv) + "},\"chaves\":" + join(ks) + ",\"nos\":" + join(ns) + ",\"inscrito_com\":" + join(ic) + release_json(c.release) + requests_json(c) + maint_json(c) + blocked_json(c) + "}"
+
+# ---- Leitura
+
+priv fn field(v, k) = (jsn_field(v, k)).v
+
+priv fn txt(v, k) = (jsn_into_text(field(v, k))).v
+
+priv fn whole(v) = match v
+    JNum(c, x, t) => if c == "u" or c == "i" then x else 0
+    JNull         => 0
+    JBool(x)      => 0
+    JText(s)      => 0
+    JList(xs)     => 0
+    JObj(ps)      => 0
+
+priv fn num(v, k) = whole(field(v, k))
+
+priv fn bol(v, k) = match field(v, k)
+    JBool(x)      => x
+    JNull         => false
+    JNum(c, x, t) => false
+    JText(s)      => false
+    JList(xs)     => false
+    JObj(ps)      => false
+
+priv fn txts(v, k) = seq_map(jsn_items(field(v, k)), fn(x) => (jsn_into_text(x)).v)
+
+priv fn hex(v, k) = oct_hex(txt(v, k))
+
+fn read_key(v) = {prefix: txt(v, "prefixo"), hash: hex(v, "hash"), tenant: txt(v, "tenant"), user_name: txt(v, "usuario"), is_reusable: bol(v, "reutilizavel"), ephem: bol(v, "efemera"), in_use: bol(v, "usada"), tags: txts(v, "tags"), expires: num(v, "expira"), revoked: bol(v, "revogada")}
+
+fn read_node(v) = {did: txt(v, "did"), sgn: hex(v, "ass"), exchange: hex(v, "troca"), tenant: txt(v, "tenant"), hostname: txt(v, "hostname"), fqdn: txt(v, "fqdn"), ipv4: txt(v, "ipv4"), ipv6: txt(v, "ipv6"), index: num(v, "indice"), endpoints: txts(v, "endpoints"), tags: txts(v, "tags"), is_ephemeral: false, qs: "", user_name: txt(v, "usuario"), caps: Nil, advertised: Nil, approved: txts(v, "rotas_aprovadas"), auto: Nil, nk: {sequence: num(v, "chave_seq"), expires: num(v, "chave_expira")}, geo: geoip.geo_nowhere(), pq_key: ""}
+
+priv fn read_requests(v) =
+    seq_fold(jsn_items(v), map_new(), fn(m, x) => let r = {id: num(x, "id"), requester: txt(x, "requester"), target: txt(x, "target"), reason: txt(x, "reason"), levels: if num(x, "levels") >= 2 then 2 else 1, approvers: seq_map(jsn_items(field(x, "approvers")), fn(a) => (jsn_into_text(a)).v), denied: bol(x, "denied"), expires: num(x, "expires")} in if r.id <= 0 or r.requester == "" or r.target == "" then m else map_put(m, str(r.id), r))
+
+priv fn read_release(v) =
+    let o = {product: txt(v, "product"), platform: txt(v, "platform"), version: txt(v, "version"), size: num(v, "size"), sha256: hex(v, "sha256"), signature: hex(v, "signature")} in
+    if jsn_kind(v) != "obj" or o.version == "" or count(o.sha256) != 32 or count(o.signature) != 64 then coordinator.release_none() else {has: true, offer: o, path: txt(v, "path")}
+
+fn valid_node(n) = count(n.sgn) == 32 and count(n.exchange) == 32 and names.index_ok(n.index) and n.did != "" and n.fqdn != ""
+
+fn validates_key(k) = count(k.hash) == 32 and k.prefix != ""
+
+fn with_name(d, n) = {names: map_put(d.names, names.names_key(n.tenant, n.fqdn), {ipv4: n.ipv4, ipv6: n.ipv6, id: n.did}), reverse_list: map_put(map_put(d.reverse_list, n.ipv4, n.fqdn), n.ipv6, n.fqdn)}
+
+priv fn restore(c0, t) =
+    let j = jsn_read(t) in
+    if not j.ok then
+        {ok: false, err: "estado ilegível: " + j.err, c: c0}
+    else if num(j.v, "versao") != version() then
+        {ok: false, err: "versão de estado desconhecida", c: c0}
+    else
+        let ks = seq_map(jsn_items(field(j.v, "chaves")), fn(x) => read_key(x)) in
+        let ns = seq_map(jsn_items(field(j.v, "nos")), fn(x) => read_node(x)) in
+        if seq_any(ks, fn(k) => not validates_key(k)) == 1 or seq_any(ns, fn(n) => not valid_node(n)) == 1 then
+            {ok: false, err: "estado com registro inválido", c: c0}
+        else
+            let pool = field(j.v, "pool") in
+            let free_list = seq_map(jsn_items(field(pool, "livres")), fn(x) => {index: whole(seq_nth(jsn_items(x), 0)), since: whole(seq_nth(jsn_items(x), 1))}) in
+            let ic = seq_fold(jsn_items(field(j.v, "inscrito_com")), map_new(), fn(m, x) => let it = jsn_items(x) in map_put(m, (jsn_into_text(seq_nth(it, 0))).v, (jsn_into_text(seq_nth(it, 1))).v)) in
+            let v6 = hex(j.v, "mesh_v6") in
+            let v6_ok = names.names_v6_ok(v6) in
+            let bl = read_blocked(field(j.v, "bloqueados")) in
+            if not bl.ok then {ok: false, err: "estado com registro inválido", c: c0} else {ok: true, err: "", c: {c0 with blocked: bl.m, v6: if v6_ok then v6 else c0.v6, v6_mark: v6_ok, next_generation: num(j.v, "prox_geracao"), pool: {upcoming: num(pool, "proximo"), free_list: free_list}, keys: seq_fold(ks, map_new(), fn(m, k) => map_put(m, k.prefix, k)), nodes: seq_fold(ns, map_new(), fn(m, n) => map_put(m, n.did, n)), enrolled_having: ic, dns: seq_fold(ns, names.dns(), fn(d, n) => with_name(d, n)), release: read_release(field(j.v, "release")), requests: read_requests(field(j.v, "requests")), next_request: if num(j.v, "next_request") > 0 then num(j.v, "next_request") else 1, maint: read_maint(j.v, seq_fold(ns, map_new(), fn(m, n) => map_put(m, n.did, 1)))}}
+
+fn save(c, path) = fs_write_private(path, serialize(c)) == 1
+
+fn load(c0, path) =
+    if fs_path_exists(path) == 0 then
+        {ok: true, err: "", c: c0}
+    else
+        let s = fs_size(path) in
+        if s > max_file() then
+            {ok: false, err: "estado ilegível ou maior que 64 MiB", c: c0}
+        else
+            restore(c0, fs_read_file(path))
+
+law version_one(x: int) = version() == 1
+
+# ---- Testes
+
+priv fn pub(n) = coordinator.pub(n)
+
+fn state_base() = coordinator.base()
+
+priv fn enrolled() =
+    let a = coordinator.enroll(state_base(), coordinator.enroll_req(coordinator.tok(1), "Alice Desk"), pub(10), 0) in
+    let e = coordinator.enroll(a.c, coordinator.enroll_req((keys.create("acme", "", false, true, ["tag:qs"], 0 - 1, oct_repeat(2, 32))).token, "kiosk"), pub(11), 0) in
+    e.c
+
+# Ida e volta: o nó volta com o mesmo IP e nome, reconecta com a chave original, e o efêmero não é salvo.
+fn test_est_round_trip() =
+    let c = enrolled() in
+    let r = restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(c)) in
+    let back = coordinator.enroll(r.c, coordinator.enroll_req(coordinator.tok(1), "Alice Desk"), pub(10), 1000) in
+    r.ok and map_size(r.c.nodes) == 1 and back.ok and back.me.ipv4 == "198.19.0.1" and back.me.fqdn == "alice-desk.lume" and back.generation >= c.next_generation and (names.find(r.c.dns, "acme", "alice-desk")).found
+
+# A block survives a restart, and so does what unblocking restores.
+fn test_est_blocked() =
+    let a = coordinator.enroll(state_base(), coordinator.enroll_req(coordinator.tok(1), "pc"), pub(10), 0) in
+    let k = coordinator.coordinator_block(a.c, "pc", 5000) in
+    let r = restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(k.c)) in
+    let e = coordinator.enroll(r.c, coordinator.enroll_req(coordinator.tok(1), "pc"), pub(10), 9000) in
+    let u = coordinator.coordinator_unblock(r.c, "pc") in
+    let back = coordinator.enroll(u.c, coordinator.enroll_req(coordinator.tok(1), "pc"), pub(10), 9000) in
+    r.ok and map_size(r.c.blocked) == 1 and not e.ok and u.ok and back.ok and back.me.ipv4 == a.me.ipv4
+
+# O arquivo não leva o token nem o segredo, só o hash.
+fn test_est_no_secret() =
+    let t = serialize(enrolled()) in
+    let s = (keys.split(coordinator.tok(1))).key_material in
+    not seq_any(seq_range(0, count(t) - count(s) + 1), fn(i) => slice(t, i, i + count(s)) == s) == 1
+
+# Arquivo real: salvar (0600, atômico) e carregar; ausente = vazio; corrompido é recusado.
+fn test_est_file() =
+    let d = ".tmp/t_estado_" + str(os_getpid()) in
+    let x = fs_mkdir_private(d) in
+    let c = enrolled() in
+    let ok = save(c, d + "/estado.json") in
+    let l = load(coordinator.coordinator_new(oct_repeat(9, 32)), d + "/estado.json") in
+    let empty = load(coordinator.coordinator_new(oct_repeat(9, 32)), d + "/nao.json") in
+    let y = fs_write_sync(d + "/ruim.json", "{\"versao\":1,\"nos\":[{\"did\":\"x\"}]}") in
+    ok and l.ok and map_size(l.c.nodes) == 1 and empty.ok and map_size(empty.c.nodes) == 0 and not (load(coordinator.coordinator_new(""), d + "/ruim.json")).ok and not (restore(coordinator.coordinator_new(""), "lixo")).ok
+
+# 16 §9: the published release comes back after a restart; a state without it (or with a broken one) has none.
+fn test_est_release() =
+    let o = {product: "lumedesk-agent", platform: "linux-x86_64", version: "1.2.3", size: 10, sha256: oct_repeat(1, 32), signature: oct_repeat(2, 64)} in
+    let c = coordinator.release_set(enrolled(), o, "/srv/agent") in
+    let r = restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(c)) in
+    let none = restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(enrolled())) in
+    r.ok and r.c.release.has and r.c.release.offer == o and r.c.release.path == "/srv/agent" and none.ok and not none.c.release.has
+
+# 16 §7: open access requests (with their approvals) and the next number come back after a restart.
+fn test_est_requests() =
+    let c0 = enrolled() in
+    let r = coordinator.requests_create(c0, "carol@example.com", "alice-desk.lume", "printer", 2, 60000, 1000) in
+    let a = coordinator.requests_approve(r.c, r.id, "ops@example.com", 2000) in
+    let back = restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(a.c)) in
+    let x = map_get_or(back.c.requests, "1", {id: 0, requester: "", target: "", reason: "", levels: 1, approvers: Nil, denied: false, expires: 0}) in
+    r.ok and back.ok and x.requester == "carol@example.com" and x.approvers == ["ops@example.com"] and x.levels == 2 and x.expires == 61000 and back.c.next_request == 2
+
+# 01 §4.8 (approved 22/11/2026): a rotated key, its sequence and expiry survive a restart; an old state file without
+# them reads as no rotation; an expired key is listed for the server to mark.
+fn test_est_node_key() =
+    let did = coordinator.did(10) in
+    let c = coordinator.coordinator_set_node_key(enrolled(), did, oct_repeat(77, 32), 3, 5000) in
+    let r = restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(c)) in
+    let n = coordinator.node_by_did(r.c, did) in
+    r.ok and n.exchange == oct_repeat(77, 32) and n.nk.sequence == 3 and n.nk.expires == 5000 and (coordinator.node_by_did((restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(enrolled()))).c, did)).nk.sequence == 0 and coordinator.coordinator_expired_keys(r.c, 5000) == [did] and coordinator.coordinator_expired_keys(r.c, 4999) == Nil

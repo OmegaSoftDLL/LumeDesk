@@ -1,0 +1,160 @@
+# node_key.src — node key rotation and expiry on the wire (01 §4.8, proposal of 22/11/2026, to be confirmed), without I/O
+#
+# Wire, only between two sides that announce the capability nodekey/1 (EnrollRequest field 200):
+#   NodeKeyCertificate {1 machine_signing_key (32), 2 node_exchange_key (32), 3 sequence, 4 issued_at_unix,
+#                       5 expires_at_unix, 6 signature (64)}       signature: Ed25519 over the §4.8 transcript
+#   ControlEnvelope 300 NodeKeyRotate {1 cert}                      node -> coordinator
+#   ControlEnvelope 301 NodeKeyRotateAck {1 sequence, 2 accepted, 3 reason (<= 128 bytes)}
+#
+#   nodekey_issue(id, node_seed, sequence, issued, expires) -> {ok, err, node_seed, cert}   (the node)
+#   nodekey_accept(rec, cert, now_s) -> {ok, err, rec}            (the coordinator, for the node of the channel)
+#   nodekey_published(rec, now_s) -> exchange key to publish (with the expired prefix once the key expired)
+#   nodekey_due(cert, now_s), nodekey_retry_s(attempt)            (when the node rotates by itself)
+#   nodekey_enroll_ok(rec, exchange)                              (a re-enroll must bring the last accepted key)
+#
+# The coordinator checks every size before anything else, binds the certificate to the machine key the node enrolled
+# with (never to what the message says alone), wants a strictly larger sequence, a window that has not ended and is no
+# longer than nodekey_max_lifetime_s(), at most one rotation per nodekey_min_interval_s(), and a strict signature.
+
+use seq
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/control
+use ../crypto/crypto
+use identity
+use machine
+
+fn nodekey_cap() = "nodekey/1"
+
+fn nodekey_env_rotate() = ctl_node_key_rotate()
+
+fn nodekey_env_ack() = ctl_node_key_ack()
+
+fn nodekey_max_lifetime_s() = 7776000
+
+fn nodekey_max_skew_s() = 300
+
+fn nodekey_min_interval_s() = 60
+
+fn nodekey_grace_ms() = 60000
+
+fn nodekey_max_reason() = 128
+
+fn nodekey_max_retry_s() = 3600
+
+law nodekey_lifetime_bounded(d: int) = if d > 0 and d <= 7776000 then d <= nodekey_max_lifetime_s() else 1 == 1
+
+law nodekey_retry_bounded(s: int) = if s >= 0 and s <= 3600 then s <= nodekey_max_retry_s() else 1 == 1
+
+# ---- Wire
+
+# The schemas live in codec/control (ctl_left_ext), so the control envelope validates these bodies too.
+fn nodekey_left(name) = ctl_left(name)
+
+fn nodekey_e_cert(c) = pb_msg_of([pb_e_bytes(1, c.machine.sgn), pb_e_bytes(2, c.node_exchange), pb_e_u64(3, c.sequence), pb_e_u64(4, c.emitted), pb_e_u64(5, c.expires), pb_e_bytes(6, c.signature)])
+
+fn nodekey_e_rotate(c) = pb_e_msg(1, nodekey_e_cert(c))
+
+fn nodekey_d_rotate(body) =
+    let r = pb_decode(body, nodekey_left("NodeKeyRotate"), nodekey_left) in
+    if not r.ok then {ok: false, err: r.err, cert: machine.cert_empty()}
+    else if not pb_has(r.m, 1) then {ok: false, err: "rotation without a certificate", cert: machine.cert_empty()}
+    else
+        let m = pb_msg(r.m, 1) in
+        {ok: true, err: "", cert: {machine: {sgn: pb_bytes(m, 1), exchange: ""}, node_exchange: pb_bytes(m, 2), sequence: pb_u64(m, 3), emitted: pb_u64(m, 4), expires: pb_u64(m, 5), signature: pb_bytes(m, 6)}}
+
+fn nodekey_e_ack(a) = pb_msg_of([pb_e_u64(1, a.sequence), pb_e_bool(2, a.accepted), pb_e_str(3, a.reason)])
+
+fn nodekey_d_ack(body) =
+    let r = pb_decode(body, nodekey_left("NodeKeyRotateAck"), nodekey_left) in
+    if not r.ok then {ok: false, err: r.err, sequence: 0, accepted: false, reason: ""}
+    else if count(pb_str(r.m, 3)) > nodekey_max_reason() then {ok: false, err: "reason too long", sequence: 0, accepted: false, reason: ""}
+    else {ok: true, err: "", sequence: pb_u64(r.m, 1), accepted: pb_bool(r.m, 2), reason: pb_str(r.m, 3)}
+
+# ---- The node
+
+fn nodekey_issue(id, node_seed, sequence, issued, expires) =
+    let p = crypto.x25519_public(node_seed) in
+    let pub = identity.public(id) in
+    if count(node_seed) != 32 or not p.ok then {ok: false, err: "bad node seed", node_seed: "", cert: machine.cert_empty()}
+    else {ok: true, err: "", node_seed: node_seed, cert: {machine: pub, node_exchange: p.key, sequence: sequence, emitted: issued, expires: expires, signature: identity.sign(id, machine.transcript_node(pub, p.key, sequence, issued, expires))}}
+
+# Rotate at 2/3 of the validity (a certificate without expiry never asks).
+fn nodekey_due(cert, now_s) = cert.expires > cert.emitted and cert.emitted >= 0 and now_s >= cert.emitted + (cert.expires - cert.emitted) / 3 * 2
+
+# 30 s, 60 s, 120 s ... up to an hour between failed tries.
+fn nodekey_retry_s(attempt) = seq_fold(seq_range(0, if attempt < 0 then 0 else if attempt > 12 then 12 else attempt), 30, fn(acc, i) => if acc * 2 > nodekey_max_retry_s() then nodekey_max_retry_s() else acc * 2)
+
+# ---- The coordinator
+
+fn nodekey_rec(sgn, exchange) = {sgn: sgn, exchange: exchange, sequence: 0, expires: 0, last_at: 0 - 1000000}
+
+priv fn no(rec, e) = {ok: false, err: e, rec: rec}
+
+fn nodekey_accept(rec, cert, now_s) =
+    if count(cert.machine.sgn) != 32 or count(cert.node_exchange) != 32 or count(cert.signature) != 64 then no(rec, "bad certificate sizes")
+    else if not oct_equal_ct(cert.machine.sgn, rec.sgn) then no(rec, "certificate of another machine")
+    else if cert.node_exchange == rec.exchange then no(rec, "the new key is the current key")
+    else if oct_take(cert.node_exchange, 6) == machine.prefix_key_stale() then no(rec, "the new key has the expired prefix")
+    else if now_s - rec.last_at < nodekey_min_interval_s() then no(rec, "rate limited")
+    else if cert.sequence <= 0 or cert.sequence <= rec.sequence then no(rec, "old sequence")
+    else if cert.emitted < 0 or cert.expires < 0 or cert.emitted > now_s + nodekey_max_skew_s() then no(rec, "issued in the future")
+    else if cert.expires <= cert.emitted or cert.expires <= now_s then no(rec, "certificate expired")
+    else if cert.expires - cert.emitted > nodekey_max_lifetime_s() then no(rec, "lifetime too long")
+    else if not (machine.verify_cert(cert, now_s)).ok then no(rec, "bad signature")
+    else {ok: true, err: "", rec: {sgn: rec.sgn, exchange: cert.node_exchange, sequence: cert.sequence, expires: cert.expires, last_at: now_s}}
+
+fn nodekey_published(rec, now_s) =
+    if rec.expires > 0 and now_s >= rec.expires then
+        machine.mark_as_key_stale(rec.exchange)
+    else
+        rec.exchange
+
+fn nodekey_enroll_ok(rec, exchange) = rec.sequence == 0 or oct_equal_ct(exchange, rec.exchange)
+
+# "30d", "12h", "90m", "3600s" -> seconds; 0 on anything else or above the maximum lifetime.
+fn nodekey_parse_duration(t) =
+    let n = count(t) in
+    let unit = if n > 0 then at(t, n - 1) else "" in
+    let digits = if n > 0 then slice(t, 0, n - 1) else "" in
+    let ok = n >= 2 and n <= 9 and seq_all(seq_range(0, count(digits)), fn(i) => ord(at(digits, i)) >= 48 and ord(at(digits, i)) <= 57) == 1 in
+    let v = if ok then toint(digits) else 0 in
+    let mult = if unit == "s" then 1 else if unit == "m" then 60 else if unit == "h" then 3600 else if unit == "d" then 86400 else 0 in
+    let s = v * mult in
+    if not ok or mult == 0 or s <= 0 or s > nodekey_max_lifetime_s() then 0 else s
+
+# ---- Tests (the ones the proposal lists)
+
+priv fn now0() = 1800000000
+
+priv fn fixture() =
+    let id = (identity.generate()).id in
+    {id: id, rec: nodekey_rec(id.pub_sig, id.pub_exchange)}
+
+priv fn cert_of(id, n, issued, expires) = (nodekey_issue(id, oct_repeat(n, 32), n, issued, expires)).cert
+
+fn test_nodekey_accepted_and_wire_round_trip() =
+    let f = fixture() in
+    let c = cert_of(f.id, 1, now0(), now0() + 86400) in
+    let d = nodekey_d_rotate(nodekey_e_rotate(c)) in
+    let a = nodekey_accept(f.rec, d.cert, now0()) in
+    let ack = nodekey_d_ack(nodekey_e_ack({sequence: 1, accepted: true, reason: ""})) in
+    d.ok and d.cert.node_exchange == c.node_exchange and a.ok and a.rec.exchange == c.node_exchange and a.rec.sequence == 1 and nodekey_published(a.rec, now0()) == c.node_exchange and ack.ok and ack.accepted and ack.sequence == 1 and nodekey_enroll_ok(a.rec, c.node_exchange) and not nodekey_enroll_ok(a.rec, f.id.pub_exchange)
+
+fn test_nodekey_refusals() =
+    let f = fixture() in
+    let other = (identity.generate()).id in
+    let a = nodekey_accept(f.rec, cert_of(f.id, 2, now0(), now0() + 86400), now0()) in
+    let again = nodekey_accept({a.rec with last_at: now0() - 100}, (nodekey_issue(f.id, oct_repeat(5, 32), 2, now0(), now0() + 86400)).cert, now0()) in
+    let c3 = cert_of(f.id, 3, now0(), now0() + 86400) in
+    (nodekey_accept(f.rec, cert_of(other, 1, now0(), now0() + 86400), now0())).err == "certificate of another machine" and again.err == "old sequence" and (nodekey_accept(a.rec, c3, now0() + 10)).err == "rate limited" and (nodekey_accept(f.rec, cert_of(f.id, 1, now0(), now0() + nodekey_max_lifetime_s() + 1), now0())).err == "lifetime too long" and (nodekey_accept(f.rec, cert_of(f.id, 1, now0() + 1000, now0() + 9000), now0())).err == "issued in the future" and (nodekey_accept(f.rec, cert_of(f.id, 1, now0() - 9000, now0() - 1), now0())).err == "certificate expired" and (nodekey_accept(f.rec, {c3 with signature: oct_repeat(1, 64)}, now0())).err == "bad signature" and (nodekey_accept(f.rec, {c3 with signature: "x"}, now0())).err == "bad certificate sizes" and (nodekey_accept(f.rec, {c3 with sequence: 9}, now0())).err == "bad signature"
+
+fn test_nodekey_expiry_and_schedule() =
+    let f = fixture() in
+    let c = cert_of(f.id, 1, now0(), now0() + 3000) in
+    let a = nodekey_accept(f.rec, c, now0()) in
+    let pubd = nodekey_published(a.rec, now0() + 3000) in
+    a.ok and oct_take(pubd, 6) == machine.prefix_key_stale() and oct_drop(pubd, 6) == oct_drop(c.node_exchange, 6) and not nodekey_due(c, now0() + 1999) and nodekey_due(c, now0() + 2000) and not nodekey_due(machine.cert_empty(), now0()) and nodekey_retry_s(0) == 30 and nodekey_retry_s(1) == 60 and nodekey_retry_s(20) == 3600 and nodekey_published(f.rec, now0()) == f.id.pub_exchange
+
+fn test_nodekey_bad_wire() =
+    not (nodekey_d_rotate("")).ok and not (nodekey_d_rotate("\x0a\x05abc")).ok and not (nodekey_d_ack(pb_e_str(3, oct_repeat(65, 200)))).ok and nodekey_parse_duration("30d") == 2592000 and nodekey_parse_duration("12h") == 43200 and nodekey_parse_duration("91d") == 0 and nodekey_parse_duration("d") == 0 and nodekey_parse_duration("5x") == 0 and nodekey_parse_duration("-5d") == 0

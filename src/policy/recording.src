@@ -1,0 +1,164 @@
+# gravacao.src — gravação de sessão .ldrec, sem I/O
+#
+# Arquivo := "ODREC001" Registro*; Registro := tipo u16 ‖ flags u16 ‖ tamanho u32 ‖ ts_ms u64 (BE) ‖ payload.
+# Tipos: 1 Metadata, 2 FrameData, 3 EndOfStream, 4 InputEvent, 5 ClipboardEvent. Flags: 1 FROM_USER, 2 KEYFRAME.
+#
+#   escritor() -> {w, bytes}            (bytes = o magic, já para gravar)
+#   registrar(w, tipo, flags, ts, payload) -> {ok, err, w, bytes, offset}
+#   dica_keyframe(w, ts)                (sem keyframe ainda, ou 16 KiB e 5 s desde o último)
+#   buscar_keyframe(indice, t) -> {tem, e}
+#   ler(arquivo) -> {ok, err, registros, indice}
+#   metadados(...) -> JSON com chaves em ordem alfabética; nome_arquivo(...)
+# Erros: "magic_invalido", "registro_truncado", "tipo_desconhecido", "payload_grande_demais".
+#
+# Só a flag KEYFRAME entra no índice; tempo e bytes nunca promovem um delta (issue #29). O índice não é
+# gravado no arquivo: quem lê o reconstrói pelas flags. O magic e o "magic" dos metadados são os do Rust
+# (fio.src), para que as gravações sejam legíveis nos dois sentidos.
+
+use seq
+use ../codec/octets
+use ../codec/wire
+use ../codec/json
+use totp
+
+fn t_metadata() = 1
+
+fn t_frame() = 2
+
+fn t_end() = 3
+
+fn t_input() = 4
+
+fn t_clipboard() = 5
+
+fn f_of_user() = 1
+
+fn f_keyframe() = 2
+
+priv fn size_header() = 16
+
+fn interval_bytes_kf() = 16384
+
+fn interval_ms_kf() = 5000
+
+fn max_payload() = 4294967295
+
+priv fn kind_valid(t) = t >= 1 and t <= 5
+
+fn writer() = {w: {written: 8, n: 0, index: Nil, last_off: 0, last_ts: 0}, bytes: wire.magic_recording()}
+
+priv fn header(type_tag, flags, n, ts) = oct_u16be(type_tag) + oct_u16be(flags) + oct_u32be(n) + oct_u64be(ts)
+
+fn register(w, type_tag, flags, ts, payload) =
+    if count(payload) > max_payload() then
+        {ok: false, err: "payload_grande_demais", w: w, bytes: "", offset: 0}
+    else
+        let b = header(type_tag, flags, count(payload), ts) + payload in
+        let off = w.written in
+        let kf = bit_and(flags, f_keyframe()) != 0 in
+        let w2 = if kf then {w with index: seq_concat(w.index, [{registration: w.n, ts: ts, offset: off}]), last_off: off, last_ts: ts} else w in
+        {ok: true, err: "", w: {w2 with written: w2.written + count(b), n: w2.n + 1}, bytes: b, offset: off}
+
+priv fn sub_sat(a, b) = if a > b then a - b else 0
+
+fn hint_keyframe(w, ts) = w.index == Nil or sub_sat(w.written, w.last_off) >= interval_bytes_kf() and sub_sat(ts, w.last_ts) >= interval_ms_kf()
+
+priv fn end(w, ts) = register(w, t_end(), 0, ts, "")
+
+# Último keyframe com ts <= t (igual vale); antes do primeiro, nenhum.
+fn search_keyframe(index, t) = seq_fold(index, {has: false, e: {registration: 0, ts: 0, offset: 0}}, fn(acc, e) => if e.ts <= t then {has: true, e: e} else acc)
+
+# ---- Leitura
+
+priv fn read_go(s, i, n, acc, idx) =
+    if i >= count(s) then
+        {ok: true, err: "", registrations: seq_rev(acc), index: seq_rev(idx)}
+    else if count(s) - i < size_header() then
+        {ok: false, err: "registro_truncado", registrations: Nil, index: Nil, expected: size_header(), available: count(s) - i}
+    else
+        let type_tag = oct_read_be(s, i, 2) in
+        let flags = oct_read_be(s, i + 2, 2) in
+        let nbytes = oct_read_be(s, i + 4, 4) in
+        let ts = oct_read_be(s, i + 8, 8) in
+        if not kind_valid(type_tag) then
+            {ok: false, err: "tipo_desconhecido", registrations: Nil, index: Nil, expected: 0, available: type_tag}
+        else if count(s) - i - size_header() < nbytes then
+            {ok: false, err: "registro_truncado", registrations: Nil, index: Nil, expected: nbytes, available: count(s) - i - size_header()}
+        else
+            let r = {type_tag: type_tag, flags: flags, ts: ts, payload: slice(s, i + size_header(), i + size_header() + nbytes)} in
+            let idx2 = if bit_and(flags, f_keyframe()) != 0 then Cons({registration: n, ts: ts, offset: i}, idx) else idx in
+            read_go(s, i + size_header() + nbytes, n + 1, Cons(r, acc), idx2)
+
+fn recording_parse(s) =
+    if count(s) < 8 or (slice(s, 0, 8) != wire.magic_recording() and slice(s, 0, 8) != wire.magic_recording_legacy()) then
+        {ok: false, err: "magic_invalido", registrations: Nil, index: Nil, expected: 0, available: 0}
+    else
+        let r = read_go(s, 8, 0, Nil, Nil) in
+        if r.ok then {ok: true, err: "", registrations: r.registrations, index: r.index, expected: 0, available: 0} else r
+
+# ---- Metadados e nome do arquivo
+
+fn pair(k, v) = jsn_quotes(k) + ":" + v
+
+fn metadata(agent, peer, remote, session_id, start_ms, user_name) =
+    "{" + pair("agent", jsn_quotes(agent)) + "," + pair("frame_payload", jsn_quotes(wire.packet_proto_session() + ".VideoFrame")) + "," + pair("input_payload", jsn_quotes(wire.packet_proto_session() + ".Envelope")) + "," + pair("magic", jsn_quotes(wire.magic_header_recording())) + "," + pair("peer", jsn_quotes(peer)) + "," + pair("protocol", jsn_quotes("desktop")) + "," + pair("remote", jsn_quotes(remote)) + "," + pair("session_id", jsn_quotes(session_id)) + "," + pair("started_unix_ms", str(start_ms)) + "," + pair("user", jsn_quotes(user_name)) + "," + pair("version", "1") + "}"
+
+fn name_file(start_ms, agent, subj, session_id) = str(start_ms) + "-" + totp.label_file(agent) + "-" + totp.label_file(subj) + "-" + session_id + "." + wire.extension_recording()
+
+law hint_no_index(x: int) = interval_bytes_kf() == 16384
+
+# ---- Testes
+
+priv fn save(regs) = seq_fold(regs, {w: (writer()).w, afile: (writer()).bytes}, fn(acc, r) => let x = register(acc.w, r.type_tag, r.flags, r.ts, r.p) in {w: x.w, afile: acc.afile + x.bytes})
+
+priv fn reg(type_tag, flags, ts, p) = {type_tag: type_tag, flags: flags, ts: ts, p: p}
+
+# Exemplo da: EndOfStream em ts 1 700 000 000 000.
+fn test_rec_example_eos() = oct_to_hex((end((writer()).w, 1700000000000)).bytes) == "00030000000000000000018bcfe56800"
+
+# 22: ida e volta com metadados e 5 frames (3 keyframes); busca em 3500 cai no keyframe de 3000.
+fn test_rec_forth_e_back() =
+    let g = save([reg(1, 0, 0, "{}"), reg(2, 2, 1000, "a"), reg(2, 0, 2000, "b"), reg(2, 2, 3000, "c"), reg(2, 0, 4000, "d"), reg(2, 2, 5000, "e")]) in
+    let l = recording_parse(g.afile) in
+    let b = search_keyframe(l.index, 3500) in
+    l.ok and count(l.registrations) == 6 and count(l.index) == 3 and b.has and b.e.ts == 3000 and l.index == g.w.index and (seq_nth(l.registrations, 3)).payload == "c"
+
+# 23: deltas nunca entram no índice; busca antes do primeiro -> nenhum; a dica volta só com 16 KiB e 5 s.
+fn test_rec_index_e_hint() =
+    let w0 = (writer()).w in
+    let a = register(w0, 2, 0, 0, "delta") in
+    let b = register(a.w, 2, 2, 1000, "kf") in
+    let little = register(b.w, 2, 0, 7000, "x") in
+    let very = register(b.w, 2, 0, 2000, oct_repeat(0, 20000)) in
+    hint_keyframe(w0, 0) and hint_keyframe(a.w, 0) and count(b.w.index) == 1 and not (search_keyframe(b.w.index, 500)).has and not hint_keyframe(b.w, 7000) and not hint_keyframe(little.w, 7000) and not hint_keyframe(very.w, 3000) and hint_keyframe(very.w, 6000)
+
+# 24 e 20: o offset devolvido é o do registro; o fim acrescenta EOS com o ts dado.
+fn test_rec_offsets_e_end() =
+    let w0 = (writer()).w in
+    let a = register(w0, 1, 0, 1, "1234") in
+    let b = register(a.w, 2, 2, 2, "") in
+    let e = end(b.w, 50) in
+    let l = recording_parse(wire.magic_recording() + a.bytes + b.bytes + e.bytes) in
+    a.offset == 8 and b.offset == 28 and (seq_nth(b.w.index, 0)).offset == 28 and l.ok and (seq_nth(l.registrations, 2)).type_tag == 3 and (seq_nth(l.registrations, 2)).ts == 50
+
+# 25: cabeçalho parcial de 5 bytes -> registro_truncado (16, 5); magic errado; tipo desconhecido antes do tamanho.
+fn test_rec_reading_invalid() =
+    let ok = (save([reg(3, 0, 1, "")])).afile in
+    let t5 = recording_parse(ok + "12345") in
+    let tp = recording_parse(wire.magic_recording() + header(9, 0, 4294967295, 0)) in
+    let pl = recording_parse(wire.magic_recording() + header(2, 0, 10, 0) + "abc") in
+    t5.err == "registro_truncado" and t5.expected == 16 and t5.available == 5 and (recording_parse("ODREC00")).err == "magic_invalido" and (recording_parse("XDREC001")).err == "magic_invalido" and tp.err == "tipo_desconhecido" and pl.err == "registro_truncado" and pl.expected == 10 and pl.available == 3
+
+# §4.13: metadados com chaves em ordem alfabética e o nome do arquivo.
+fn test_rec_metadata_e_name() =
+    let m = metadata("Agente \"1\"", "pc (ID x)", "100.64.0.9:7070", "0011223344556677", 1700000000000, "alice@example.com") in
+    let j = jsn_read(m) in
+    j.ok and slice(m, 0, 20) == "{\"agent\":\"Agente \\\"1" and (jsn_field(j.v, "magic")).found and name_file(1700000000000, "Office PC", "ID abc/def", "00ff") == "1700000000000-Office_PC-ID_abc_def-00ff.ldrec"
+
+# 22/11/2026: new files carry LDREC002; a legacy ODREC001 file with the same records still reads the same.
+fn test_recording_magic_new_and_legacy() =
+    let w = writer() in
+    let e = register(w.w, t_end(), 0, 5, "") in
+    let a = recording_parse(w.bytes + e.bytes) in
+    let b = recording_parse(wire.magic_recording_legacy() + e.bytes) in
+    slice(w.bytes, 0, 8) == "LDREC002" and a.ok and b.ok and count(a.registrations) == count(b.registrations)

@@ -1,0 +1,317 @@
+# agente.src — tarefa RMM do agente, sem I/O
+#
+#   agent_config(minutos) ; novo(cfg, agora_ms)
+#   inscrito(st) / agent_tick(st, agora_ms) -> {st, coletar: [motivo]}     motivos: 1 enrollment, 2 periodic, 3 change
+#   decidir(st, rel, motivo) -> {enviar, fp} ; enviado(st, fp) -> st
+#   fingerprint(rel) -> SHA-256 (hex) dos campos estáveis, com comprimento antes de cada campo
+#   resultados: guardar(st, res) ; proximo(st) -> {tem, res} ; entregue(st) -> st
+#   scripts: interpretes(shell, windows) ; conteudo(cand, texto) ; timeout_de(d, padrao) ; nome_arquivo(...)
+#            limitar(bytes) -> {dados, truncado} ; saida(bytes, truncado) ; utf8_lossy(bytes)
+#            falha_inicio(d, erro, agora_s) ; resultado(...)
+#   percentual(num, den) ; data_utc(texto) -> segundos ou -1
+#
+# Melhorias sobre o Rust:
+#   - §9 item 11: resultado de script não é descartado depois de ~60 s sem conexão; fica numa fila limitada
+#     (64 resultados, 8 MiB; acima disso sai o mais antigo, contado em "perdidos") e sai quando o link voltar.
+#   - §9 item 10: fingerprint SHA-256 estável (com comprimento antes de cada campo), não DefaultHasher.
+#   - timeout do script limitado a 24 h; o arquivo do script vai para uma pasta privada (nome_arquivo recebe a pasta).
+
+use seq
+use ../codec/octets
+use ../codec/strings
+use ../codec/version
+use ../crypto/crypto
+use schedule
+
+fn version_agent() = version.ver_text()
+
+priv fn interval_poll_ms() = 60000
+
+priv fn timeout_default_s() = 300
+
+fn timeout_max_s() = 86400
+
+fn max_out() = 65536
+
+priv fn max_pending() = 64
+
+fn max_bytes_pending() = 8388608
+
+fn suffix_truncated() = "\n[output truncated]"
+
+fn agent_config(minutes) = {inventory_ms: (if minutes < 1 then 1 else minutes) * 60000, poll_ms: interval_poll_ms(), timeout_default_s: timeout_default_s(), version: version_agent()}
+
+# O primeiro disparo de cada relógio só vem depois de um intervalo inteiro (o tick imediato é consumido, §4.1).
+fn rmm_agent_new(cfg, now) = {cfg: cfg, next_periodic: now + cfg.inventory_ms, next_poll: now + cfg.poll_ms, has_fp: false, last_fp: "", pending: Nil, pending_bytes: 0, lost: 0}
+
+# ---- Relatórios (§4.1)
+
+fn enrolled(st) = {st: st, collect: [1]}
+
+fn agent_tick(st, now) =
+    let p = now >= st.next_periodic in
+    let c = now >= st.next_poll in
+    {st: {st with next_periodic: if p then now + st.cfg.inventory_ms else st.next_periodic, next_poll: if c then now + st.cfg.poll_ms else st.next_poll}, collect: seq_concat(if p then [2] else Nil, if c and st.has_fp and not p then [3] else Nil)}
+
+# Mudança só é enviada se já houve um relatório enviado e o fingerprint mudou.
+fn decide(st, rel, cause) = let fp = fingerprint(rel) in {send: cause != 3 or st.has_fp and fp != st.last_fp, fp: fp}
+
+fn sent(st, fp) = {st with has_fp: true, last_fp: fp}
+
+# ---- Fingerprint (§4.3): só campos estáveis
+
+priv fn field(s) = oct_u32be(count(s)) + s
+
+priv fn num(x) = field(str(x))
+
+priv fn fingerprint(r) =
+    let base = field(r.hostname) + field(r.platform) + field(r.os_description) + field(r.os_version) + field(r.os_build) + field(r.architecture) + field(r.cpu_model) + num(r.processor_count) + num(r.total_memory_bytes) in
+    let ds = seq_fold(r.drives, "", fn(acc, d) => acc + field(d.name) + field(d.filesystem) + num(d.total_bytes)) in
+    let ns = seq_fold(r.nics, "", fn(acc, x) => acc + field(x.name) + field(x.mac_address)) in
+    let w = r.windows_update in
+    let wu = if r.has_windows_update then "W" + (if w.reboot_required then "1" else "0") + seq_fold(w.reboot_reasons, "", fn(acc, t) => acc + field(t)) else "-" in
+    oct_to_hex(crypto.crypto_sha256(base + num(count(r.drives)) + ds + num(count(r.nics)) + ns + field(r.current_user) + field(r.agent_version) + wu))
+
+# ---- Fila de resultados (melhoria do §9 item 11)
+
+fn size_res(r) = count(r.stdout) + count(r.stderr) + count(r.error) + count(r.script_id) + 64
+
+priv fn cut(st) =
+    if st.pending != Nil and (count(st.pending) > max_pending() or st.pending_bytes > max_bytes_pending()) then
+        cut({st with pending: seq_drop(st.pending, 1), pending_bytes: st.pending_bytes - size_res(seq_nth(st.pending, 0)), lost: st.lost + 1})
+    else
+        st
+
+fn store(st, res) = cut({st with pending: seq_concat(st.pending, [res]), pending_bytes: st.pending_bytes + size_res(res)})
+
+fn upcoming(st) = if st.pending == Nil then {has: false, res: res_empty()} else {has: true, res: seq_nth(st.pending, 0)}
+
+fn delivered(st) =
+    if st.pending == Nil then
+        st
+    else
+        {st with pending: seq_drop(st.pending, 1), pending_bytes: st.pending_bytes - size_res(seq_nth(st.pending, 0))}
+
+fn res_empty() = {run_id: 0, script_id: "", exit_code: 0, stdout: "", stderr: "", started_at_unix_secs: 0, duration_ms: 0, timed_out: false, failed_to_start: false, error: ""}
+
+# ---- Intérpretes (§4.4)
+
+fn args_ps() = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
+
+fn prelude_ps() = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n"
+
+fn cand(prog, args, ext, pre, wt) = {program: prog, args: args, ext: ext, prelude: pre, windows_text: wt}
+
+fn interpreters(shell, windows) =
+    if shell == 1 then
+        seq_concat(if windows then [cand("powershell.exe", args_ps(), ".ps1", prelude_ps(), true)] else Nil, [cand("pwsh", args_ps(), ".ps1", prelude_ps(), windows)])
+    else if shell == 2 then
+        [cand("pwsh", args_ps(), ".ps1", prelude_ps(), windows)]
+    else if shell == 3 then
+        [cand("bash", Nil, ".sh", "", false), cand("sh", Nil, ".sh", "", false)]
+    else if shell == 4 then
+        [cand("cmd.exe", ["/D", "/C"], ".cmd", "@chcp 65001 >nul\r\n", true)]
+    else
+        Nil
+
+fn no_cr_lf(s) = no_cr_go(s, 0, 0, Nil)
+
+fn no_cr_go(s, ini, i, acc) =
+    if i + 1 >= count(s) then
+        oct_unite(seq_rev(Cons(slice(s, ini, count(s)), acc)))
+    else if at(s, i) == "\r" and at(s, i + 1) == "\n" then
+        no_cr_go(s, i + 1, i + 2, Cons(slice(s, ini, i), acc))
+    else
+        no_cr_go(s, ini, i + 1, acc)
+
+fn with_crlf(s) = with_crlf_go(s, 0, 0, Nil)
+
+fn with_crlf_go(s, ini, i, acc) =
+    if i >= count(s) then
+        oct_unite(seq_rev(Cons(slice(s, ini, count(s)), acc)))
+    else if at(s, i) == "\n" then
+        with_crlf_go(s, i + 1, i + 1, Cons("\r\n", Cons(slice(s, ini, i), acc)))
+    else
+        with_crlf_go(s, ini, i + 1, acc)
+
+fn contents(c, script) =
+    let msg_body = c.prelude + script in
+    let end = if count(msg_body) > 0 and at(msg_body, count(msg_body) - 1) == "\n" then msg_body else msg_body + "\n" in
+    if c.windows_text then
+        "\xef\xbb\xbf" + with_crlf(no_cr_lf(end))
+    else
+        end
+
+fn timeout_of(d, default) =
+    let t = if d.timeout_secs <= 0 then default else d.timeout_secs in
+    if t > timeout_max_s() then
+        timeout_max_s()
+    else
+        t
+
+fn script_name_file(dir, run_id, random8, ext) = dir + "/lumedesk-rmm-" + str(run_id) + "-" + oct_to_hex(random8) + ext
+
+# ---- Saída (§4.4 passos 6 e 10)
+
+priv fn limit(b) =
+    if count(b) > max_out() then
+        {data_bytes: slice(b, 0, max_out()), truncated: true}
+    else
+        {data_bytes: b, truncated: false}
+
+priv fn output(b, truncated) = utf8_lossy(b) + (if truncated then suffix_truncated() else "")
+
+fn bt(s, i) = if i < count(s) then ord(at(s, i)) else 0 - 1
+
+fn cont(x) = x >= 128 and x <= 191
+
+# Comprimento de uma sequência UTF-8 válida em i (RFC 3629); 0 = inválida. "fim" = quantos bytes formam o maior
+# prefixo válido (para a regra do maior trecho inválido, como o String::from_utf8_lossy).
+fn seq_utf8(s, i) =
+    let b0 = bt(s, i) in
+    let b1 = bt(s, i + 1) in
+    let b2 = bt(s, i + 2) in
+    let b3 = bt(s, i + 3) in
+    if b0 < 128 then
+        {n: 1, pre: 1}
+    else if b0 >= 194 and b0 <= 223 then
+        (if cont(b1) then {n: 2, pre: 2} else {n: 0, pre: 1})
+    else if b0 >= 224 and b0 <= 239 then
+        let lo = if b0 == 224 then 160 else 128 in
+        let hi = if b0 == 237 then 159 else 191 in
+        if b1 >= lo and b1 <= hi then
+            (if cont(b2) then {n: 3, pre: 3} else {n: 0, pre: 2})
+        else
+            {n: 0, pre: 1}
+    else if b0 >= 240 and b0 <= 244 then
+        let lo = if b0 == 240 then 144 else 128 in
+        let hi = if b0 == 244 then 143 else 191 in
+        if b1 >= lo and b1 <= hi then
+            (if cont(b2) then (if cont(b3) then {n: 4, pre: 4} else {n: 0, pre: 3}) else {n: 0, pre: 2})
+        else
+            {n: 0, pre: 1}
+    else
+        {n: 0, pre: 1}
+
+fn lossy_go(s, ini, i, acc) =
+    if i >= count(s) then
+        seq_rev(Cons(slice(s, ini, count(s)), acc))
+    else
+        let q = seq_utf8(s, i) in
+        if q.n > 0 then
+            lossy_go(s, ini, i + q.n, acc)
+        else
+            lossy_go(s, i + q.pre, i + q.pre, Cons("\xef\xbf\xbd", Cons(slice(s, ini, i), acc)))
+
+fn utf8_lossy(s) = oct_unite(lossy_go(s, 0, 0, Nil))
+
+# ---- Resultados (§4.4)
+
+fn fail_start(d, error_info, now) = {run_id: d.run_id, script_id: d.script_id, exit_code: 0 - 1, stdout: "", stderr: "", started_at_unix_secs: now, duration_ms: 0, timed_out: false, failed_to_start: true, error: error_info}
+
+priv fn duration(ms) = if ms < 0 then 0 else if ms > 4294967295 then 4294967295 else ms
+
+fn agent_result_value(d, code_n, out, err, timed_out, start, dur_ms, error_info) = {run_id: d.run_id, script_id: d.script_id, exit_code: if timed_out then 0 - 1 else code_n, stdout: output(out.data_bytes, out.truncated), stderr: output(err.data_bytes, err.truncated), started_at_unix_secs: start, duration_ms: duration(dur_ms), timed_out: timed_out, failed_to_start: false, error: error_info}
+
+fn error_timeout(t) = "killed after " + str(t) + "s"
+
+# ---- Números (§4.2, critério 4)
+
+# round(100 * num / den), limitado a 0..100; den <= 0 dá 0.
+fn percentage(num0, den)
+  requires den >= 0
+  ensures result >= 0 and result <= 100
+= let num1 = if num0 < 0 then 0 else if num0 > den then den else num0 in
+    if den == 0 then 0 else if den <= 46116860184273879 then (num1 * 200 + den) / (2 * den) else num1 / (den / 100 + 1)
+
+law percentage_fits(n: int, d: int) = if d >= 0 then percentage(n, d) <= 100 else 1 == 1
+
+priv fn dig(s) = count(s) > 0 and seq_all(seq_range(0, count(s)), fn(i) => let c = ord(at(s, i)) in c >= 48 and c <= 57) == 1
+
+fn n_on(s, a, b) = if b > count(s) or not dig(slice(s, a, b)) then 0 - 1 else toint(slice(s, a, b))
+
+# "YYYY-MM-DD HH:MM:SS" em UTC -> segundos desde 1970; -1 se inválido ou antes de 1970.
+fn data_utc(t0) =
+    let t = strings.trim(t0) in
+    let a = n_on(t, 0, 4) in
+    let m = n_on(t, 5, 7) in
+    let d = n_on(t, 8, 10) in
+    let h = n_on(t, 11, 13) in
+    let mi = n_on(t, 14, 16) in
+    let s = n_on(t, 17, 19) in
+    if count(t) != 19 or at(t, 4) != "-" or at(t, 7) != "-" or at(t, 10) != " " or at(t, 13) != ":" or at(t, 16) != ":" then
+        0 - 1
+    else if a < 1970 or m < 1 or m > 12 or d < 1 or d > 31 or h < 0 or h > 23 or mi < 0 or mi > 59 or s < 0 or s > 60 then
+        0 - 1
+    else
+        schedule.days_of(a, m, d) * 86400 + h * 3600 + mi * 60 + s
+
+# ---- Testes
+
+fn rel0() = {reason: 2, collected_at_unix_secs: 1, hostname: "h", platform: "Linux", os_description: "Ubuntu", os_version: "24.04", os_build: "6.8", architecture: "x86_64", is_64_bit: true, cpu_model: "cpu", processor_count: 8, cpu_utilization_pct: 10, total_memory_bytes: 100, used_memory_bytes: 50, drives: [{name: "/", filesystem: "ext4", total_bytes: 100, used_bytes: 40}], nics: [{name: "eth0", mac_address: "aa", addresses: ["10.0.0.1/24"]}], current_user: "ana", uptime_secs: 5, agent_version: "0.1.0", has_windows_update: false, windows_update: {pending_security_updates: 0, pending_optional_updates: 0, reboot_required: false, last_scan_unix_secs: 0, reboot_reasons: Nil, scanned: false}, running_processes: ["a"], running_services: Nil, security: ""}
+
+# 1: inventário 900 s padrão (15 min), poll 60 s, timeout 300 s, versão não vazia; 0 min = 60 s; 5 min = 300 s.
+fn test_agt_config() = (agent_config(15)).inventory_ms == 900000 and (agent_config(0)).inventory_ms == 60000 and (agent_config(5)).inventory_ms == 300000 and (agent_config(15)).poll_ms == 60000 and (agent_config(15)).timeout_default_s == 300 and version_agent() != ""
+
+# 3: fingerprint ignora CPU, memória usada, uptime, processos, used_bytes e IPs; muda com current_user e disco novo.
+fn test_agt_fingerprint() =
+    let r = rel0() in
+    let v = {r with cpu_utilization_pct: 99, used_memory_bytes: 77, uptime_secs: 999, running_processes: ["b", "c"], collected_at_unix_secs: 9, reason: 3, drives: [{name: "/", filesystem: "ext4", total_bytes: 100, used_bytes: 90}], nics: [{name: "eth0", mac_address: "aa", addresses: ["10.0.0.2/24"]}]} in
+    fingerprint(r) == fingerprint(v) and fingerprint(r) != fingerprint({r with current_user: "bia"}) and fingerprint(r) != fingerprint({r with drives: Nil}) and count(fingerprint(r)) == 64 and fingerprint({r with hostname: "ab", platform: "c"}) != fingerprint({r with hostname: "a", platform: "bc"})
+
+# §4.1: inscrição relata; o primeiro periódico vem só depois de um intervalo; mudança só depois de um envio e só se
+# o fingerprint mudou.
+fn test_agt_loop() =
+    let st = rmm_agent_new(agent_config(15), 0) in
+    let too_early = agent_tick(st, 59999) in
+    let poll = agent_tick(st, 60000) in
+    let r = rel0() in
+    let d0 = decide(st, r, 3) in
+    let st1 = sent(st, (decide(st, r, 1)).fp) in
+    let equal = decide(st1, r, 3) in
+    let changed = decide(st1, {r with current_user: "bia"}, 3) in
+    let p = agent_tick(st1, 900000) in
+    (enrolled(st)).collect == [1] and too_early.collect == Nil and poll.collect == Nil and not d0.send and not equal.send and changed.send and (agent_tick(st1, 60000)).collect == [3] and p.collect == [2] and p.st.next_periodic == 1800000
+
+# Melhoria do §9 item 11: fila de resultados limitada; sai o mais antigo e conta os perdidos.
+fn test_agt_queue_results() =
+    let st = rmm_agent_new(agent_config(15), 0) in
+    let one = store(st, {res_empty() with run_id: 1}) in
+    let filled = seq_fold(seq_range(0, 70), st, fn(acc, i) => store(acc, {res_empty() with run_id: i})) in
+    let large = seq_fold(seq_range(0, 3), st, fn(acc, i) => store(acc, {res_empty() with run_id: i, stdout: oct_repeat(65, 4000000)})) in
+    (upcoming(one)).res.run_id == 1 and (upcoming(delivered(one))).has == false and count(filled.pending) == 64 and filled.lost == 6 and (upcoming(filled)).res.run_id == 6 and count(large.pending) == 2 and large.lost == 1 and (delivered(st)).pending == Nil
+
+# 10: cmd com BOM, chcp 65001 e CRLF sem \r\r\n; sh sem BOM; UNSPECIFIED sem intérprete; último candidato de POWERSHELL é pwsh.
+fn test_agt_file_script() =
+    let cmd = contents(seq_nth(interpreters(4, true), 0), "echo a\r\necho b") in
+    let sh = contents(seq_nth(interpreters(3, false), 0), "echo a") in
+    let ps = interpreters(1, true) in
+    slice(cmd, 0, 3) == "\xef\xbb\xbf" and contains(cmd, "chcp 65001") and slice(cmd, count(cmd) - 16, count(cmd)) == "echo a\r\necho b\r\n" and not contains(cmd, "\r\r\n") and sh == "echo a\n" and interpreters(0, true) == Nil and (seq_nth(ps, count(ps) - 1)).program == "pwsh" and seq_map(interpreters(1, false), fn(c) => c.program) == ["pwsh"] and seq_map(interpreters(3, false), fn(c) => c.program) == ["bash", "sh"] and (seq_nth(interpreters(4, false), 0)).program == "cmd.exe"
+
+priv fn contains(t, x) = contains_go(t, x, 0)
+
+priv fn contains_go(t, x, i) =
+    if i + count(x) > count(t) then
+        false
+    else if slice(t, i, i + count(x)) == x then
+        true
+    else
+        contains_go(t, x, i + 1)
+
+# 11: 3×64 KiB guarda 64 KiB e marca truncado; lossy termina com [output truncated]; UTF-8 inválido vira U+FFFD.
+fn test_agt_out_limited() =
+    let l = limit(oct_repeat(120, 3 * 65536)) in
+    let s = output(l.data_bytes, l.truncated) in
+    count(l.data_bytes) == 65536 and l.truncated and slice(s, count(s) - 19, count(s)) == "\n[output truncated]" and not (limit("abc")).truncated and output("abc", false) == "abc"
+
+fn test_agt_utf8_lossy() = utf8_lossy("olá") == "olá" and utf8_lossy("a\xffb") == "a\xef\xbf\xbdb" and utf8_lossy("\xe2\x82") == "\xef\xbf\xbd" and utf8_lossy("\xed\xa0\x80") == "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd" and utf8_lossy("\xc0\xaf") == "\xef\xbf\xbd\xef\xbf\xbd" and utf8_lossy("\xf0\x9f\x98\x80") == "\xf0\x9f\x98\x80" and utf8_lossy("\xf4\x90\x80\x80") == "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd" and utf8_lossy("") == ""
+
+# 4: percentuais e datas UTC.
+fn test_agt_numbers() = percentage(4, 1000) == 0 and percentage(376, 1000) == 38 and percentage(250, 100) == 100 and percentage(0 - 1, 100) == 0 and percentage(5, 0) == 0 and data_utc("1970-01-01 00:00:00") == 0 and data_utc("2026-10-31 14:03:11") == 1793455391 and data_utc("2026-13-01 00:00:00") == 0 - 1 and data_utc("garbage") == 0 - 1 and data_utc("2026-10-31") == 0 - 1 and data_utc("1969-12-31 23:59:59") == 0 - 1
+
+# Timeout: 0 = padrão; acima de 24 h é limitado; falha de início com exit -1; resultado de timeout com exit -1.
+fn test_agt_results() =
+    let d = {run_id: 7, script_id: "s", name: "n", shell: 3, content: "x", timeout_secs: 0} in
+    let f = fail_start(d, "bash: not found", 10) in
+    let r = agent_result_value(d, 0, limit("ok\n"), limit(""), true, 10, 1500, error_timeout(1)) in
+    timeout_of(d, 300) == 300 and timeout_of({d with timeout_secs: 5}, 300) == 5 and timeout_of({d with timeout_secs: 999999}, 300) == 86400 and f.failed_to_start and f.exit_code == 0 - 1 and f.started_at_unix_secs == 10 and r.exit_code == 0 - 1 and r.timed_out and r.error == "killed after 1s" and r.stdout == "ok\n" and script_name_file("/p", 7, "\x01\x02\x03\x04\x05\x06\x07\x08", ".sh") == "/p/lumedesk-rmm-7-0102030405060708.sh"

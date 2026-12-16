@@ -1,0 +1,54 @@
+# mcp_keys.src — text and named keys of the MCP tools as keyboard scancodes
+#
+#   text_strokes(text) -> {ok, err, strokes: [{xt, shift}]}    printable ASCII on a US layout
+#   key_xt(name) -> xt (0 = unknown)                           enter, tab, escape, backspace, delete, arrows, ...
+#
+# The strokes are XT scancodes (0x100 = extended) for viewer.viewer_key, which turns them into HID usages through
+# gateway/keyboard.src; shift() is the left Shift. A character outside printable ASCII is refused with its position:
+# typing it through a layout guess could produce a different character on the remote computer.
+
+use seq
+use ../gateway/keyboard
+
+fn shift() = 42
+
+law shift_is_left(x: int) = shift() == 42
+
+priv fn code_xt(code) = (keyboard.physical(code)).xt
+
+priv fn plain() = [["a", "KeyA"], ["b", "KeyB"], ["c", "KeyC"], ["d", "KeyD"], ["e", "KeyE"], ["f", "KeyF"], ["g", "KeyG"], ["h", "KeyH"], ["i", "KeyI"], ["j", "KeyJ"], ["k", "KeyK"], ["l", "KeyL"], ["m", "KeyM"], ["n", "KeyN"], ["o", "KeyO"], ["p", "KeyP"], ["q", "KeyQ"], ["r", "KeyR"], ["s", "KeyS"], ["t", "KeyT"], ["u", "KeyU"], ["v", "KeyV"], ["w", "KeyW"], ["x", "KeyX"], ["y", "KeyY"], ["z", "KeyZ"], ["1", "Digit1"], ["2", "Digit2"], ["3", "Digit3"], ["4", "Digit4"], ["5", "Digit5"], ["6", "Digit6"], ["7", "Digit7"], ["8", "Digit8"], ["9", "Digit9"], ["0", "Digit0"], [" ", "Space"], ["-", "Minus"], ["=", "Equal"], ["[", "BracketLeft"], ["]", "BracketRight"], ["\\", "Backslash"], [";", "Semicolon"], ["'", "Quote"], ["`", "Backquote"], [",", "Comma"], [".", "Period"], ["/", "Slash"], ["\n", "Enter"], ["\t", "Tab"]]
+
+priv fn shifted() = [["!", "Digit1"], ["@", "Digit2"], ["#", "Digit3"], ["$", "Digit4"], ["%", "Digit5"], ["^", "Digit6"], ["&", "Digit7"], ["*", "Digit8"], ["(", "Digit9"], [")", "Digit0"], ["_", "Minus"], ["+", "Equal"], ["{", "BracketLeft"], ["}", "BracketRight"], ["|", "Backslash"], [":", "Semicolon"], ["\"", "Quote"], ["~", "Backquote"], ["<", "Comma"], [">", "Period"], ["?", "Slash"]]
+
+priv fn find(table, c) = seq_fold(table, "", fn(acc, l) => if acc == "" and seq_nth(l, 0) == c then seq_nth(l, 1) else acc)
+
+priv fn lower(c) = let o = ord(c) in if o >= 65 and o <= 90 then chr(o + 32) else c
+
+priv fn upper(c) = let o = ord(c) in o >= 65 and o <= 90
+
+priv fn stroke(c) =
+    let p = find(plain(), lower(c)) in
+    if p != "" then
+        {ok: true, xt: code_xt(p), shift: upper(c)}
+    else
+        let s = find(shifted(), c) in
+        if s != "" then
+            {ok: true, xt: code_xt(s), shift: true}
+        else
+            {ok: false, xt: 0, shift: false}
+
+fn text_strokes(text) = seq_fold(seq_range(0, count(text)), {ok: true, err: "", strokes: Nil}, fn(acc, i) => if not acc.ok then acc else let s = stroke(at(text, i)) in if not s.ok then {ok: false, err: "character at position " + str(i) + " cannot be typed (printable ASCII only)", strokes: Nil} else {acc with strokes: seq_concat(acc.strokes, [{xt: s.xt, shift: s.shift}])})
+
+fn key_xt(name) =
+    let m = [["enter", "Enter"], ["tab", "Tab"], ["escape", "Escape"], ["backspace", "Backspace"], ["delete", "Delete"], ["up", "ArrowUp"], ["down", "ArrowDown"], ["left", "ArrowLeft"], ["right", "ArrowRight"], ["home", "Home"], ["end", "End"], ["pageup", "PageUp"], ["pagedown", "PageDown"]] in
+    let c = find(m, name) in
+    if c == "" then
+        0
+    else
+        code_xt(c)
+
+fn test_mkeys_text() =
+    let a = text_strokes("Hi!") in
+    a.ok and count(a.strokes) == 3 and (seq_nth(a.strokes, 0)).xt == 35 and (seq_nth(a.strokes, 0)).shift and not (seq_nth(a.strokes, 1)).shift and (seq_nth(a.strokes, 2)).xt == 2 and (seq_nth(a.strokes, 2)).shift and not (text_strokes("café")).ok and (text_strokes("café")).err == "character at position 3 cannot be typed (printable ASCII only)"
+
+fn test_mkeys_named() = key_xt("enter") == 28 and key_xt("delete") == 339 and key_xt("up") == 328 and key_xt("f13") == 0

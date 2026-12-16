@@ -1,0 +1,208 @@
+# controle_web.src — protocolo de texto lumedesk-web-control/1 do gateway
+#
+#   ler(texto) -> {ok, err, m}    m: {tipo, agent, password, code, key, pressed, modifiers, x, y, buttons, wheel_x,
+#                                     wheel_y, reason, sent_at}   (sent_at = texto do número, ecoado no pong)
+#       tipos: "connect" | "key" | "pointer" | "request-keyframe" | "ping"; campos extras e tipos desconhecidos recusados
+#   connected(agent, device_id) ; video_config(codec, w, h) ; web_control_pong(sent_at) ; stats(...) ; erro(msg)
+# Erro: "invalid control message: <motivo>".
+
+use seq
+use ../codec/json
+
+priv fn max_msg() = 4096
+
+fn max_agent() = 253
+
+fn max_password() = 256
+
+fn max_keypress() = 32
+
+fn max_reason() = 128
+
+priv fn empty() = {type_tag: "", agent_name: "", given_password: "", code: "", key_name: "", pressed: false, modifiers: 0, x: 0, y: 0, buttons: 0, wheel_x: 0, wheel_y: 0, reason: "", sent_at: "0"}
+
+priv fn fail(m) = {ok: false, err: "invalid control message: " + m, m: empty()}
+
+fn fields(type_tag) =
+    if type_tag == "connect" then ["agent", "password"]
+    else if type_tag == "key" then ["code", "key", "pressed", "modifiers"]
+    else if type_tag == "pointer" then ["x", "y", "buttons", "wheel_x", "wheel_y"]
+    else if type_tag == "request-keyframe" then ["reason"]
+    else ["sent_at_ms"]
+
+fn kind_ok(t) = t == "connect" or t == "key" or t == "pointer" or t == "request-keyframe" or t == "ping"
+
+fn req(type_tag) =
+    if type_tag == "connect" then
+        ["agent", "password"]
+    else if type_tag == "key" then
+        ["code", "key", "pressed"]
+    else if type_tag == "pointer" then
+        ["x", "y"]
+    else if type_tag == "ping" then
+        ["sent_at_ms"]
+    else
+        Nil
+
+priv fn get(v, k) = jsn_field(v, k)
+
+priv fn txt(v, k) = jsn_into_text((get(v, k)).v)
+
+fn is_bool(x) = jsn_kind(x) == "bool"
+
+priv fn bool_of(x) = match x
+    JBool(b)      => b
+    JNull         => false
+    JNum(c, n, t) => false
+    JText(s)      => false
+    JList(xs)     => false
+    JObj(ps)      => false
+
+fn num_class(x) = match x
+    JNum(c, n, t) => c
+    JNull         => ""
+    JBool(b)      => ""
+    JText(s)      => ""
+    JList(xs)     => ""
+    JObj(ps)      => ""
+
+fn num_value(x) = match x
+    JNum(c, n, t) => n
+    JNull         => 0
+    JBool(b)      => 0
+    JText(s)      => 0
+    JList(xs)     => 0
+    JObj(ps)      => 0
+
+fn num_text(x) = match x
+    JNum(c, n, t) => t
+    JNull         => ""
+    JBool(b)      => ""
+    JText(s)      => ""
+    JList(xs)     => ""
+    JObj(ps)      => ""
+
+# u32: inteiro >= 0 até 2^32-1 (negativo e fração falham, como no serde).
+fn u32_of(v, k, default) =
+    let c = get(v, k) in
+    if not c.found then {ok: true, v: default} else if num_class(c.v) == "u" and num_value(c.v) >= 0 and num_value(c.v) <= 4294967295 then {ok: true, v: num_value(c.v)} else {ok: false, v: 0}
+
+fn i32_of(v, k) =
+    let c = get(v, k) in
+    if not c.found then {ok: true, v: 0} else if (num_class(c.v) == "u" or num_class(c.v) == "i") and num_value(c.v) >= 0 - 2147483648 and num_value(c.v) <= 2147483647 then {ok: true, v: num_value(c.v)} else {ok: false, v: 0}
+
+fn char_agent(c) = c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 46 or c == 95 or c == 45
+
+fn control_extras(v, type_tag) = seq_fold(jsn_pairs(v), "", fn(acc, p) => let k = jsn_pair_key(p) in if acc != "" or k == "type" or seq_any(fields(type_tag), fn(f) => f == k) == 1 then acc else k)
+
+priv fn missing(v, type_tag) = seq_fold(req(type_tag), "", fn(acc, k) => if acc != "" or (get(v, k)).found then acc else k)
+
+fn validate(v, type_tag) =
+    let m = empty() in
+    if type_tag == "connect" then
+        let a = txt(v, "agent") in
+        let p = txt(v, "password") in
+        if not a.ok or not p.ok then fail("invalid type: expected a string")
+        else if count(a.v) < 1 or count(a.v) > max_agent() then fail("agent name length")
+        else if seq_all(seq_range(0, count(a.v)), fn(i) => char_agent(ord(at(a.v, i)))) != 1 then fail("agent name characters")
+        else if count(p.v) > max_password() then fail("password length")
+        else {ok: true, err: "", m: {m with type_tag: type_tag, agent_name: a.v, given_password: p.v}}
+    else if type_tag == "key" then
+        let c = txt(v, "code") in
+        let k = txt(v, "key") in
+        let pr = (get(v, "pressed")).v in
+        let md = u32_of(v, "modifiers", 0) in
+        if not c.ok or not k.ok or not is_bool(pr) or not md.ok then fail("invalid type in key message")
+        else if count(c.v) > max_keypress() or count(k.v) > max_keypress() then fail("key string length")
+        else {ok: true, err: "", m: {m with type_tag: type_tag, code: c.v, key_name: k.v, pressed: bool_of(pr), modifiers: md.v}}
+    else if type_tag == "pointer" then
+        let x = u32_of(v, "x", 0) in
+        let y = u32_of(v, "y", 0) in
+        let b = u32_of(v, "buttons", 0) in
+        let wx = i32_of(v, "wheel_x") in
+        let wy = i32_of(v, "wheel_y") in
+        if not x.ok or not y.ok or not b.ok or not wx.ok or not wy.ok then fail("invalid type in pointer message")
+        else if x.v > 65535 or y.v > 65535 then fail("pointer position out of range")
+        else {ok: true, err: "", m: {m with type_tag: type_tag, x: x.v, y: y.v, buttons: b.v, wheel_x: wx.v, wheel_y: wy.v}}
+    else if type_tag == "request-keyframe" then
+        let c = get(v, "reason") in
+        let r = jsn_into_text(c.v) in
+        if c.found and not r.ok then fail("invalid type: expected a string")
+        else if count(r.v) > max_reason() then fail("reason length")
+        else {ok: true, err: "", m: {m with type_tag: type_tag, reason: r.v}}
+    else
+        let s = (get(v, "sent_at_ms")).v in
+        if jsn_kind(s) != "num" then fail("ping timestamp") else {ok: true, err: "", m: {m with type_tag: type_tag, sent_at: num_text(s)}}
+
+fn web_control_parse(t) =
+    if count(t) > max_msg() then
+        fail(str(count(t)) + " bytes exceeds the 4096-byte limit")
+    else
+        let j = jsn_read(t) in
+        if not j.ok then
+            fail(j.err)
+        else if jsn_kind(j.v) != "obj" then
+            fail("expected a JSON object")
+        else
+            let ty = txt(j.v, "type") in
+            if not ty.ok then
+                fail("missing field `type`")
+            else if not kind_ok(ty.v) then
+                fail("unknown variant `" + ty.v + "`")
+            else if control_extras(j.v, ty.v) != "" then
+                fail("unknown field `" + control_extras(j.v, ty.v) + "`")
+            else if missing(j.v, ty.v) != "" then
+                fail("missing field `" + missing(j.v, ty.v) + "`")
+            else
+                validate(j.v, ty.v)
+
+law limit_msg(n: int) = if n > 4096 then n > max_msg() else 1 == 1
+
+# ---- Mensagens do gateway (type primeiro, campos na ordem da spec)
+
+fn web_control_q(s) = jsn_quotes(s)
+
+fn connected(agent_name, did) = "{\"type\":\"connected\",\"agent\":" + web_control_q(agent_name) + ",\"device_id\":" + web_control_q(did) + "}"
+
+fn video_config(codec, w, h) = "{\"type\":\"video-config\",\"codec\":" + web_control_q(codec) + ",\"width\":" + str(w) + ",\"height\":" + str(h) + "}"
+
+fn web_control_pong(sent_at) = "{\"type\":\"pong\",\"sent_at_ms\":" + sent_at + "}"
+
+fn stats(agent_rtt, browser_rtt, host_ms, sent_list, discarded, on_in_flight) = "{\"type\":\"stats\",\"agent_rtt_ms\":" + str(agent_rtt) + ",\"browser_rtt_ms\":" + str(browser_rtt) + ",\"host_processing_ms\":" + str(host_ms) + ",\"frames_sent\":" + str(sent_list) + ",\"frames_dropped\":" + str(discarded) + ",\"in_flight\":" + str(on_in_flight) + "}"
+
+fn error_info(msg) = "{\"type\":\"error\",\"message\":" + web_control_q(msg) + "}"
+
+# VideoCodec (session.proto): 1 H264, 2 H265 (o navegador não decodifica), 3 AV1, 4 VP9.
+fn codec_web(c) =
+    if c == 1 then
+        "avc1.42001f"
+    else if c == 3 then
+        "av01.0.04M.08"
+    else if c == 4 then
+        "vp09.00.10.08"
+    else
+        ""
+
+# ---- Testes (critério 10)
+
+fn test_ctw_fixtures() =
+    let c = web_control_parse("{\"type\":\"connect\",\"agent\":\"office-pc\",\"password\":\"correct horse\"}") in
+    c.ok and c.m.type_tag == "connect" and c.m.agent_name == "office-pc" and c.m.given_password == "correct horse" and video_config("avc1.42001f", 1920, 1080) == "{\"type\":\"video-config\",\"codec\":\"avc1.42001f\",\"width\":1920,\"height\":1080}"
+
+fn test_ctw_kinds() =
+    let k = web_control_parse("{\"type\":\"key\",\"code\":\"KeyA\",\"key\":\"a\",\"pressed\":true,\"modifiers\":1}") in
+    let p = web_control_parse("{\"type\":\"pointer\",\"x\":32768,\"y\":100,\"buttons\":1,\"wheel_y\":-120}") in
+    let r = web_control_parse("{\"type\":\"request-keyframe\"}") in
+    let g = web_control_parse("{\"type\":\"ping\",\"sent_at_ms\":1234.5}") in
+    k.ok and k.m.pressed and k.m.modifiers == 1 and p.ok and p.m.x == 32768 and p.m.wheel_y == 0 - 120 and p.m.wheel_x == 0 and r.ok and r.m.reason == "" and g.ok and web_control_pong(g.m.sent_at) == "{\"type\":\"pong\",\"sent_at_ms\":1234.5}"
+
+priv fn rejects(t) = not (web_control_parse(t)).ok
+
+fn test_ctw_rejections() =
+    let long = "{\"type\":\"connect\",\"agent\":\"" + seq_fold(seq_range(0, 254), "", fn(a, i) => a + "a") + "\",\"password\":\"\"}" in
+    let password = "{\"type\":\"connect\",\"agent\":\"a\",\"password\":\"" + seq_fold(seq_range(0, 257), "", fn(a, i) => a + "s") + "\"}" in
+    let cause = "{\"type\":\"request-keyframe\",\"reason\":\"" + seq_fold(seq_range(0, 129), "", fn(a, i) => a + "r") + "\"}" in
+    let large = "{\"type\":\"request-keyframe\",\"reason\":\"" + seq_fold(seq_range(0, 4100), "", fn(a, i) => a + "r") + "\"}" in
+    rejects("{\"type\":\"shutdown\"}") and rejects("{\"type\":\"connect\",\"agent\":\"\",\"password\":\"\"}") and rejects("{\"type\":\"connect\",\"agent\":\"a b\",\"password\":\"\"}") and rejects("{\"type\":\"connect\",\"agent\":\"../etc\",\"password\":\"\"}") and rejects(long) and rejects(password) and rejects("{\"type\":\"connect\",\"agent\":\"a\",\"password\":\"\",\"x\":1}") and rejects("{\"type\":\"key\",\"code\":\"" + seq_fold(seq_range(0, 33), "", fn(a, i) => a + "c") + "\",\"key\":\"a\",\"pressed\":true}") and rejects("{\"type\":\"pointer\",\"x\":65536,\"y\":0}") and rejects("{\"type\":\"pointer\",\"x\":-1,\"y\":0}") and rejects(cause) and (web_control_parse(large)).err == "invalid control message: " + str(count(large)) + " bytes exceeds the 4096-byte limit" and rejects("[]") and rejects("not json") and rejects("{\"type\":\"pointer\",\"x\":\"1\",\"y\":0}") and rejects("{\"type\":\"key\",\"code\":\"KeyA\",\"key\":\"a\"}") and rejects("{\"type\":\"ping\",\"sent_at_ms\":\"1\"}")
+
+fn test_ctw_server() = connected("Reception PC", "abcd") == "{\"type\":\"connected\",\"agent\":\"Reception PC\",\"device_id\":\"abcd\"}" and error_info("agent: invalid password") == "{\"type\":\"error\",\"message\":\"agent: invalid password\"}" and stats(5, 6, 4, 3, 0, 1) == "{\"type\":\"stats\",\"agent_rtt_ms\":5,\"browser_rtt_ms\":6,\"host_processing_ms\":4,\"frames_sent\":3,\"frames_dropped\":0,\"in_flight\":1}" and codec_web(1) == "avc1.42001f" and codec_web(2) == ""

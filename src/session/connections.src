@@ -1,0 +1,432 @@
+# conexoes.src — Connection Manager, sem I/O
+#
+# Biblioteca (no Rust nenhum binário usa). Pastas e entradas com propriedades herdadas campo a campo.
+#
+#   props_padrao(); herda_tudo(); herda_nada()
+#   pasta(id, nome, pai, props, herda); entrada(id, nome, host, pasta, props, herda, tags)
+#   props_pasta(pastas, id) -> {ok, props}       (sobe a cadeia de pais, protegido contra ciclo)
+#   props_entrada(pastas, e) -> {ok, props}
+#   retificar_tag(t); palavras_chave(q) -> {incluir, excluir, prefixo, chaves}; buscar(entradas, q)
+#   importar_rdp(texto, id) -> {ok, err, entrada}
+#   importar_rdg(xml) / importar_putty(xml) / importar_ldif(texto) -> {ok, err, pastas, entradas}
+#
+# Senhas dos arquivos importados nunca são lidas (o teste do Rust "RDCMan sem vazamento de credenciais").
+# Diferenças do Rust, anotadas na spec: o parser XML é endurecido (xml.src); no LDIF, o id da pasta de OU
+# leva o caminho inteiro ("ad-ou-hq/vendas"), para que OUs com o mesmo nome em ramos diferentes não colidam;
+# valores LDIF em base64 ("::") são ignorados e contados.
+
+use seq
+use ../codec/strings
+use xml
+
+priv fn port_default(protocol) =
+    if protocol == "lumedesk" then
+        4433
+    else if protocol == "rdp" then
+        3389
+    else if protocol == "ssh" then
+        22
+    else if protocol == "telnet" then
+        23
+    else if protocol == "vnc" then
+        5900
+    else
+        0
+
+fn props_default() = {user_name: "", domain_name: "", protocol: "lumedesk", port: 4433, gateway: "", console: false, clipboard: true, audio: true}
+
+fn inherits_everything() = {user_name: true, domain_name: true, protocol: true, port: true, gateway: true, console: true, clipboard: true, audio: true}
+
+fn inherits_nothing() = {user_name: false, domain_name: false, protocol: false, port: false, gateway: false, console: false, clipboard: false, audio: false}
+
+priv fn dir(id, display_name, parent, props, inherits) = {id: id, display_name: display_name, parent: parent, props: props, inherits: inherits}
+
+priv fn connections_input(id, display_name, host, dir_id, props, inherits, tags) = {id: id, display_name: display_name, host: host, dir: dir_id, props: props, inherits: inherits, tags: tags}
+
+# Campo herdado vem do pai; o resto vem do próprio.
+fn overlay(parent, p, h) = {user_name: if h.user_name then parent.user_name else p.user_name, domain_name: if h.domain_name then parent.domain_name else p.domain_name, protocol: if h.protocol then parent.protocol else p.protocol, port: if h.port then parent.port else p.port, gateway: if h.gateway then parent.gateway else p.gateway, console: if h.console then parent.console else p.console, clipboard: if h.clipboard then parent.clipboard else p.clipboard, audio: if h.audio then parent.audio else p.audio}
+
+fn find_dir(ps, id) = match ps
+    Nil        => {has: false, p: dir("", "", "", props_default(), inherits_everything())}
+    Cons(h, t) => if h.id == id then {has: true, p: h} else find_dir(t, id)
+
+# Cadeia da pasta até a raiz (raiz primeiro); ciclo ou pai inexistente -> ok false.
+fn chain(ps, id, seen, acc) =
+    if id == "" then
+        {ok: true, c: acc}
+    else if seq_any(seen, fn(v) => v == id) == 1 or count(seen) > 256 then
+        {ok: false, c: Nil}
+    else
+        let a = find_dir(ps, id) in
+        if not a.has then {ok: false, c: Nil} else chain(ps, a.p.parent, Cons(id, seen), Cons(a.p, acc))
+
+fn props_dir(ps, id) =
+    let c = chain(ps, id, Nil, Nil) in
+    if not c.ok then {ok: false, props: props_default()} else {ok: true, props: seq_fold(c.c, props_default(), fn(acc, p) => overlay(acc, p.props, p.inherits))}
+
+fn props_input(ps, e) =
+    let b = props_dir(ps, e.dir) in
+    if not b.ok then {ok: false, props: props_default()} else {ok: true, props: overlay(b.props, e.props, e.inherits)}
+
+# ---- Tags e busca
+
+priv fn lower(s) = strings.lowercase(s)
+
+fn no_hyphen_ends(s) =
+    if count(s) > 0 and at(s, 0) == "-" then
+        no_hyphen_ends(slice(s, 1, count(s)))
+    else if count(s) > 0 and at(s, count(s) - 1) == "-" then
+        no_hyphen_ends(slice(s, 0, count(s) - 1))
+    else
+        s
+
+fn swap_spaces(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let x = at(s, i) in
+        swap_spaces(s, i + 1, acc + (if x == " " then "-" else if x == "#" then "" else x))
+
+fn rectify_tag(t) = no_hyphen_ends(lower(swap_spaces(t, 0, "")))
+
+# Divide s em sep (um byte).
+priv fn split_go(s, sep, i, ini, acc) =
+    if i >= count(s) then
+        seq_rev(Cons(slice(s, ini, count(s)), acc))
+    else if at(s, i) == sep then
+        split_go(s, sep, i + 1, i + 1, Cons(slice(s, ini, i), acc))
+    else
+        split_go(s, sep, i + 1, ini, acc)
+
+priv fn split(s, sep) = split_go(s, sep, 0, 0, Nil)
+
+priv fn words(q) = seq_filter(split(q, " "), fn(w) => w != "")
+
+fn words_key(q) =
+    let ws = words(q) in
+    let n = count(ws) in
+    let terminates_space = count(q) > 0 and at(q, count(q) - 1) == " " in
+    seq_fold(seq_range(0, n), {include: Nil, exclude: Nil, prefix: Nil, keys: Nil}, fn(acc, i) => let w = seq_nth(ws, i) in if count(w) > 2 and slice(w, 0, 2) == "-#" then {acc with exclude: Cons(rectify_tag(slice(w, 2, count(w))), acc.exclude)} else if count(w) > 2 and slice(w, 0, 2) == "+#" then {acc with include: Cons(rectify_tag(slice(w, 2, count(w))), acc.include)} else if count(w) > 1 and at(w, 0) == "#" then (if i == n - 1 and not terminates_space then {acc with prefix: Cons(rectify_tag(slice(w, 1, count(w))), acc.prefix)} else {acc with include: Cons(rectify_tag(slice(w, 1, count(w))), acc.include)}) else {acc with keys: Cons(lower(w), acc.keys)})
+
+fn subsequence(k, s, i, j) =
+    if i >= count(k) then
+        true
+    else if j >= count(s) then
+        false
+    else if at(k, i) == at(s, j) then
+        subsequence(k, s, i + 1, j + 1)
+    else
+        subsequence(k, s, i, j + 1)
+
+priv fn separator(x) = x == " " or x == "-" or x == "_" or x == "."
+
+priv fn initial(s, i, new, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let x = at(s, i) in
+        if separator(x) then
+            initial(s, i + 1, true, acc)
+        else
+            initial(s, i + 1, false, if new then acc + x else acc)
+
+priv fn matches_sel(k, s) =
+    let m = lower(s) in
+    str_contains(m, k) or str_contains(initial(m, 0, true, ""), k) or subsequence(k, m, 0, 0)
+
+priv fn str_contains(s, k) = text_has(s, k, 0)
+
+fn text_has(s, k, i) =
+    if count(k) == 0 then
+        true
+    else if i + count(k) > count(s) then
+        false
+    else if slice(s, i, i + count(k)) == k then
+        true
+    else
+        text_has(s, k, i + 1)
+
+fn has_tag(e, t) = seq_any(e.tags, fn(x) => rectify_tag(x) == t) == 1
+
+fn has_prefix(e, p) = seq_any(e.tags, fn(x) => let r = rectify_tag(x) in count(r) >= count(p) and slice(r, 0, count(p)) == p) == 1
+
+fn search_for(es, q) =
+    let f = words_key(q) in
+    seq_filter(es, fn(e) => seq_all(f.include, fn(t) => has_tag(e, t)) == 1 and seq_all(f.exclude, fn(t) => not has_tag(e, t)) == 1 and seq_all(f.prefix, fn(p) => has_prefix(e, p)) == 1 and seq_all(f.keys, fn(k) => matches_sel(k, e.display_name) or matches_sel(k, e.host)) == 1)
+
+# ---- .rdp (linhas chave:tipo:valor)
+
+priv fn lines(t) = seq_map(split(t, "\n"), fn(l) => strings.trim(l))
+
+fn field_rdp(ls, key) = match ls
+    Nil        => {has: false, type_tag: "", v: ""}
+    Cons(l, r) => let a = str_idx(l, ":", 0) in
+        let b = if a < 0 then 0 - 1 else str_idx(l, ":", a + 1) in
+        if a > 0 and b > a and lower(slice(l, 0, a)) == key then
+            {has: true, type_tag: slice(l, a + 1, b), v: slice(l, b + 1, count(l))}
+        else
+            field_rdp(r, key)
+
+fn str_idx(s, sub, i) =
+    if i + count(sub) > count(s) then
+        0 - 1
+    else if slice(s, i, i + count(sub)) == sub then
+        i
+    else
+        str_idx(s, sub, i + 1)
+
+fn last_idx(s, sub, i) =
+    if i < 0 then
+        0 - 1
+    else if slice(s, i, i + count(sub)) == sub then
+        i
+    else
+        last_idx(s, sub, i - 1)
+
+priv fn whole(s) =
+    let t = strings.trim(s) in
+    if count(t) > 0 and count(t) <= 9 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1 then
+        toint(t)
+    else
+        0 - 1
+
+# Porta TCP válida (1..65535) ou -1: um .rdp ou XML com porta 70000 não passa adiante.
+priv fn port_of(s) = let n = whole(s) in if n >= 1 and n <= 65535 then n else 0 - 1
+
+fn port_or_else(n, default)
+  requires default >= 1 and default <= 65535
+  ensures result >= 1 and result <= 65535
+= if n >= 1 and n <= 65535 then n else default
+
+# "host", "host:porta", "[v6]", "[v6]:porta", v6 sem colchetes (dois ou mais ':' viram só host).
+priv fn host_port(a, default) =
+    if count(a) > 0 and at(a, 0) == "[" then
+        let f = str_idx(a, "]", 0) in
+        if f < 0 then
+            {host: a, port: default}
+        else
+            let resto = slice(a, f + 1, count(a)) in
+            {host: slice(a, 1, f), port: if count(resto) > 1 and at(resto, 0) == ":" and port_of(slice(resto, 1, count(resto))) > 0 then port_of(slice(resto, 1, count(resto))) else default}
+    else
+        let p1 = str_idx(a, ":", 0) in
+        let p2 = last_idx(a, ":", count(a) - 1) in
+        if p1 >= 0 and p1 == p2 and port_of(slice(a, p1 + 1, count(a))) > 0 then
+            {host: slice(a, 0, p1), port: port_of(slice(a, p1 + 1, count(a)))}
+        else
+            {host: a, port: default}
+
+fn import_rdp(t, id) =
+    let ls = lines(t) in
+    let fa = field_rdp(ls, "full address") in
+    if not fa.has or strings.trim(fa.v) == "" then
+        {ok: false, err: "sem_full_address", input: connections_input("", "", "", "", props_default(), inherits_everything(), Nil)}
+    else
+        let sp = field_rdp(ls, "server port") in
+        let hp = host_port(strings.trim(fa.v), port_or_else(if sp.has then port_of(sp.v) else 0 - 1, 3389)) in
+        let console = (field_rdp(ls, "connect to console")).v == "1" or (field_rdp(ls, "administrative session")).v == "1" in
+        let rc = field_rdp(ls, "redirectclipboard") in
+        let am = field_rdp(ls, "audiomode") in
+        let gu = whole((field_rdp(ls, "gatewayusagemethod")).v) in
+        let p = {user_name: (field_rdp(ls, "username")).v, domain_name: (field_rdp(ls, "domain")).v, protocol: "rdp", port: hp.port, gateway: if gu == 1 or gu == 2 then (field_rdp(ls, "gatewayhostname")).v else "", console: console, clipboard: if rc.has then rc.v == "1" else true, audio: if am.has then am.v == "0" else true} in
+        {ok: true, err: "", input: connections_input(id, hp.host, hp.host, "", p, inherits_nothing(), ["rdp"])}
+
+# ---- RDCMan (.rdg)
+
+fn name_rdg(node) =
+    let p = xml.child(node, "properties") in
+    if p.has and xml.text_of(p.node, "name") != "" then
+        xml.text_of(p.node, "name")
+    else
+        xml.text_of(node, "name")
+
+fn display_rdg(node) =
+    let p = xml.child(node, "properties") in
+    let d = if p.has then xml.text_of(p.node, "displayName") else "" in
+    if d != "" then
+        d
+    else
+        xml.text_of(node, "displayName")
+
+fn explicit(node, section) = let s = xml.child(node, section) in s.has and xml.attr(s.node, "inherit") == "None"
+
+# Seções explícitas definem os campos e desligam a herança deles; senão herdam e valores locais são ignorados.
+fn sections_rdg(node) =
+    let cred = explicit(node, "logonCredentials") in
+    let cxn = explicit(node, "connectionSettings") in
+    let gw = explicit(node, "gatewaySettings") in
+    let lc = (xml.child(node, "logonCredentials")).node in
+    let cs = (xml.child(node, "connectionSettings")).node in
+    let gs = (xml.child(node, "gatewaySettings")).node in
+    let port = port_of(xml.text_of(cs, "port")) in
+    {props: {user_name: if cred then xml.text_of(lc, "userName") else "", domain_name: if cred then xml.text_of(lc, "domain") else "", protocol: "rdp", port: if cxn and port > 0 then port else 3389, gateway: if gw and lower(xml.text_of(gs, "enabled")) == "true" then xml.text_of(gs, "hostName") else "", console: cxn and lower(xml.text_of(cs, "connectToConsole")) == "true", clipboard: true, audio: true}, inherits: {user_name: not cred, domain_name: not cred, protocol: false, port: not cxn, gateway: not gw, console: not cxn, clipboard: true, audio: true}}
+
+fn rdg_node(node, parent, st) =
+    if node.display_name == "file" or node.display_name == "group" then
+        let id = "rdg-group-" + str(st.ng + 1) in
+        let s = sections_rdg(node) in
+        let st2 = {st with ng: st.ng + 1, dirs: Cons(dir(id, name_rdg(node), parent, s.props, s.inherits), st.dirs)} in
+        seq_fold(node.children, st2, fn(acc, f) => rdg_node(f, id, acc))
+    else if node.display_name == "server" then
+        let s = sections_rdg(node) in
+        let host = name_rdg(node) in
+        let d = display_rdg(node) in
+        {st with ns: st.ns + 1, inputs: Cons(connections_input("rdg-srv-" + str(st.ns + 1), if d != "" then d else host, host, parent, s.props, s.inherits, ["rdg", "rdp"]), st.inputs)}
+    else
+        st
+
+fn import_rdg(t) =
+    let r = xml.xml_parse(t) in
+    if not r.ok then
+        {ok: false, err: r.err, dirs: Nil, inputs: Nil}
+    else if r.root.display_name != "RDCMan" then
+        {ok: false, err: "nao_e_rdcman", dirs: Nil, inputs: Nil}
+    else
+        let st = seq_fold(r.root.children, {ng: 0, ns: 0, dirs: Nil, inputs: Nil}, fn(acc, f) => rdg_node(f, "", acc)) in
+        {ok: true, err: "", dirs: seq_rev(st.dirs), inputs: seq_rev(st.inputs)}
+
+# ---- PuTTY Connection Manager (XML)
+
+fn protocol_putty(p) =
+    let m = lower(p) in
+    if m == "telnet" then
+        "telnet"
+    else if m == "rdp" then
+        "rdp"
+    else if m == "vnc" then
+        "vnc"
+    else
+        "ssh"
+
+fn putty_node(node, parent, st) =
+    if (node.display_name == "root" and xml.attr(node, "type") == "database") or (node.display_name == "container" and xml.attr(node, "type") == "folder") then
+        let id = "putty-pasta-" + str(st.ng + 1) in
+        let st2 = {st with ng: st.ng + 1, dirs: Cons(dir(id, xml.attr(node, "name"), parent, props_default(), inherits_everything()), st.dirs)} in
+        seq_fold(node.children, st2, fn(acc, f) => putty_node(f, id, acc))
+    else if node.display_name == "connection" then
+        let ci = (xml.child(node, "connection_info")).node in
+        let lg = (xml.child(node, "login")).node in
+        let proto = protocol_putty(xml.text_of(ci, "protocol")) in
+        let port = port_of(xml.text_of(ci, "port")) in
+        let display_name = if xml.text_of(ci, "name") != "" then xml.text_of(ci, "name") else xml.attr(node, "name") in
+        let p = {props_default() with user_name: xml.text_of(lg, "login"), protocol: proto, port: if port > 0 then port else port_default(proto)} in
+        {st with ns: st.ns + 1, inputs: Cons(connections_input("putty-" + str(st.ns + 1), display_name, xml.text_of(ci, "host"), parent, p, {inherits_nothing() with clipboard: true, audio: true, gateway: true, domain_name: true, console: true}, ["putty", proto]), st.inputs)}
+    else
+        st
+
+fn import_putty(t) =
+    let r = xml.xml_parse(t) in
+    if not r.ok then
+        {ok: false, err: r.err, dirs: Nil, inputs: Nil}
+    else if r.root.display_name != "configuration" then
+        {ok: false, err: "nao_e_putty", dirs: Nil, inputs: Nil}
+    else
+        let st = seq_fold(r.root.children, {ng: 0, ns: 0, dirs: Nil, inputs: Nil}, fn(acc, f) => putty_node(f, "", acc)) in
+        {ok: true, err: "", dirs: seq_rev(st.dirs), inputs: seq_rev(st.inputs)}
+
+# ---- LDIF do Active Directory
+
+# Junta linhas de continuação (começam com espaço) e separa registros por linha em branco.
+fn registrations(t) =
+    let ls = split(t, "\n") in
+    let st = seq_fold(ls, {regs: Nil, current: Nil}, fn(acc, l0) => let l = if count(l0) > 0 and at(l0, count(l0) - 1) == "\r" then slice(l0, 0, count(l0) - 1) else l0 in if strings.trim(l) == "" then (if acc.current == Nil then acc else {regs: Cons(seq_rev(acc.current), acc.regs), current: Nil}) else if at(l, 0) == "#" then acc else if at(l, 0) == " " then (match acc.current
+        Cons(h, t2) => {acc with current: Cons(h + slice(l, 1, count(l)), t2)}
+        Nil         => acc) else {acc with current: Cons(l, acc.current)}) in
+    seq_rev(if st.current == Nil then st.regs else Cons(seq_rev(st.current), st.regs))
+
+priv fn value(reg, key) =
+    match reg
+        Nil        => {has: false, b64: false, v: ""}
+        Cons(l, r) =>
+            let a = str_idx(l, ":", 0) in
+            if a > 0 and lower(slice(l, 0, a)) == lower(key) then (if count(l) > a + 1 and at(l, a + 1) == ":" then {has: true, b64: true, v: ""} else {has: true, b64: false, v: strings.trim(slice(l, a + 1, count(l)))}) else value(r, key)
+
+fn has_class(reg, klass) = seq_any(reg, fn(l) => let a = str_idx(l, ":", 0) in a > 0 and lower(slice(l, 0, a)) == "objectclass" and lower(strings.trim(slice(l, a + 1, count(l)))) == klass) == 1
+
+fn components(dn) = seq_map(split(dn, ","), fn(x) => strings.trim(x))
+
+fn cn_of(dn) = let cs = seq_filter(components(dn), fn(x) => count(x) > 3 and lower(slice(x, 0, 3)) == "cn=") in match cs
+    Cons(h, t) => slice(h, 3, count(h))
+    Nil        => ""
+
+# OUs da mais externa para a mais interna.
+fn ous(dn) = seq_rev(seq_map(seq_filter(components(dn), fn(x) => count(x) > 3 and lower(slice(x, 0, 3)) == "ou="), fn(x) => slice(x, 3, count(x))))
+
+fn id_or_else(path) = "ad-ou-" + lower(seq_fold(path, "", fn(a, x) => if a == "" then x else a + "/" + x))
+
+fn ensure_ous(ps, path) =
+    seq_fold(seq_range(1, count(path) + 1), ps, fn(acc, n) => let c = seq_take(path, n) in let id = id_or_else(c) in if (find_dir(acc, id)).has then acc else Cons(dir(id, seq_nth(c, n - 1), if n == 1 then "" else id_or_else(seq_take(path, n - 1)), props_default(), inherits_everything()), acc))
+
+fn import_ldif(t) =
+    let st = seq_fold(registrations(t), {dirs: Nil, inputs: Nil, ignored: 0, n: 0}, fn(acc, reg) => let dn = value(reg, "dn") in if not dn.has or dn.b64 then {acc with ignored: acc.ignored + 1} else let pth = ous(dn.v) in if has_class(reg, "computer") then (let h = value(reg, "dNSHostName") in let cn = cn_of(dn.v) in let ps = ensure_ous(acc.dirs, pth) in {acc with dirs: ps, n: acc.n + 1, inputs: Cons(connections_input("ad-pc-" + str(acc.n + 1), cn, if h.has and not h.b64 and h.v != "" then h.v else cn, if pth == Nil then "" else id_or_else(pth), {props_default() with protocol: "rdp", port: 3389}, {inherits_everything() with protocol: false, port: false}, ["ad", "rdp"]), acc.inputs)}) else if has_class(reg, "organizationalunit") then {acc with dirs: ensure_ous(acc.dirs, pth)} else acc) in
+    {ok: true, err: "", dirs: seq_rev(st.dirs), inputs: seq_rev(st.inputs), ignored: st.ignored}
+
+law port_node_interval(n: int, p: int) = if p >= 1 and p <= 65535 then port_or_else(n, p) <= 65535 else 1 == 1
+
+# ---- Testes
+
+priv fn first_one(xs) = match xs
+    Cons(h, t) => h
+    Nil        => connections_input("", "", "", "", props_default(), inherits_everything(), Nil)
+
+fn test_cm_defaults() =
+    let p = props_default() in
+    port_default("lumedesk") == 4433 and port_default("rdp") == 3389 and port_default("ssh") == 22 and port_default("telnet") == 23 and port_default("vnc") == 5900 and p.clipboard and p.audio and not p.console and p.port == 4433
+
+# Herança: campo marcado vem do pai; a cadeia resolve da raiz para baixo; ciclo e pai inexistente falham.
+fn test_cm_inheritance() =
+    let root = dir("r", "Raiz", "", {props_default() with user_name: "admin", domain_name: "CORP"}, {inherits_everything() with user_name: false, domain_name: false}) in
+    let descendant = dir("f", "Filha", "r", {props_default() with user_name: "joao", port: 9999}, {inherits_everything() with user_name: false}) in
+    let ps = [root, descendant] in
+    let e = connections_input("e", "srv", "srv.local", "f", {props_default() with domain_name: "OUTRO"}, {inherits_everything() with domain_name: false}, Nil) in
+    let pe = props_input(ps, e) in
+    let cycle = [dir("a", "A", "b", props_default(), inherits_everything()), dir("b", "B", "a", props_default(), inherits_everything())] in
+    pe.ok and pe.props.user_name == "joao" and pe.props.domain_name == "OUTRO" and pe.props.port == 4433 and not (props_dir(cycle, "a")).ok and not (props_dir(ps, "x")).ok and (props_dir([dir("o", "O", "sumiu", props_default(), inherits_everything())], "o")).ok == false
+
+fn test_cm_tags_and_words() =
+    let k = words_key("web -#Teste +#prod #lin") in
+    let k2 = words_key("#lin ") in
+    rectify_tag("#Meu Servidor-") == "meu-servidor" and k.exclude == ["teste"] and k.include == ["prod"] and k.prefix == ["lin"] and k.keys == ["web"] and k2.include == ["lin"] and k2.prefix == Nil
+
+fn test_cm_search() =
+    let es = [connections_input("1", "Web Server Prod", "web01.corp", "", props_default(), inherits_everything(), ["prod", "linux"]), connections_input("2", "Banco", "db01.corp", "", props_default(), inherits_everything(), ["teste"]), connections_input("3", "app_server", "10.0.0.3", "", props_default(), inherits_everything(), ["prod"])] in
+    count(search_for(es, "web")) == 1 and count(search_for(es, "wsp")) == 1 and count(search_for(es, "#prod ")) == 2 and count(search_for(es, "-#teste")) == 2 and count(search_for(es, "#lin")) == 1 and count(search_for(es, "as")) == 1 and count(search_for(es, "DB01")) == 1 and count(search_for(es, "zzz")) == 0
+
+fn test_cm_rdp() =
+    let t = "full address:s:[2001:db8::5]:3390\nusername:s:ana\ndomain:s:CORP\nadministrative session:i:1\nredirectclipboard:i:0\naudiomode:i:2\ngatewayusagemethod:i:1\ngatewayhostname:s:gw.corp\n" in
+    let r = import_rdp(t, "x") in
+    let v6 = import_rdp("full address:s:2001:db8::7\n", "y") in
+    let port = import_rdp("full address:s:srv\nserver port:i:4000\n", "z") in
+    let outside = import_rdp("full address:s:srv:70000\nserver port:i:99999\n", "f") in
+    r.ok and r.input.host == "2001:db8::5" and r.input.props.port == 3390 and r.input.props.user_name == "ana" and r.input.props.console and not r.input.props.clipboard and not r.input.props.audio and r.input.props.gateway == "gw.corp" and r.input.tags == ["rdp"] and v6.input.host == "2001:db8::7" and v6.input.props.port == 3389 and port.input.props.port == 4000 and outside.input.props.port == 3389 and outside.input.host == "srv:70000" and not (import_rdp("username:s:x\n", "w")).ok
+
+fn rdg_nested() = "<?xml version=\"1.0\" encoding=\"utf-8\"?><RDCMan programVersion=\"2.7\" schemaVersion=\"3\"><file><credentialsProfiles/><properties><name>Empresa</name></properties><logonCredentials inherit=\"None\"><userName>admin</userName><password>SEGREDO1</password><domain>CORP</domain></logonCredentials><group><properties><name>Filial &amp; Co</name></properties><logonCredentials inherit=\"FromParent\"><userName>ignorado</userName><password>SEGREDO2</password></logonCredentials><server><properties><name>srv1.corp</name><displayName>Servidor 1</displayName></properties><connectionSettings inherit=\"None\"><connectToConsole>True</connectToConsole><port>3390</port></connectionSettings></server></group><server><properties><name>srv2.corp</name></properties></server></file></RDCMan>"
+
+# RDCMan aninhado: pastas com pilha, herança pelo atributo inherit, entidades decodificadas, senha nunca lida.
+fn test_cm_rdg() =
+    let r = import_rdg(rdg_nested()) in
+    let s1 = first_one(r.inputs) in
+    let s2 = seq_nth(r.inputs, 1) in
+    let p1 = props_input(r.dirs, s1) in
+    let everything = seq_fold(r.inputs, "", fn(a, e) => a + e.props.user_name + e.display_name + e.host) + seq_fold(r.dirs, "", fn(a, p) => a + p.props.user_name + p.display_name) in
+    r.ok and count(r.dirs) == 2 and (seq_nth(r.dirs, 1)).display_name == "Filial & Co" and (seq_nth(r.dirs, 1)).parent == "rdg-group-1" and s1.id == "rdg-srv-1" and s1.display_name == "Servidor 1" and s1.dir == "rdg-group-2" and p1.props.user_name == "admin" and p1.props.domain_name == "CORP" and p1.props.console and p1.props.port == 3390 and s2.dir == "rdg-group-1" and s2.display_name == "srv2.corp" and not text_has(everything, "SEGREDO", 0) and not text_has(everything, "ignorado", 0) and s1.tags == ["rdg", "rdp"]
+
+# Schema 1 (sem <properties>).
+fn test_cm_rdg_schema1() =
+    let r = import_rdg("<RDCMan schemaVersion=\"1\"><file><name>Velho</name><server><name>h1</name><displayName>H Um</displayName></server></file></RDCMan>") in
+    r.ok and (first_one(r.inputs)).host == "h1" and (first_one(r.inputs)).display_name == "H Um" and (seq_nth(r.dirs, 0)).display_name == "Velho"
+
+fn test_cm_putty() =
+    let t = "<configuration version=\"0.7.1.136\"><root type=\"database\" name=\"Base\"><container type=\"folder\" name=\"Linux\"><container type=\"folder\" name=\"Prod\"><connection type=\"PuTTY\" name=\"web\"><connection_info><name>web</name><protocol>SSH</protocol><host>10.0.0.5</host><port>2222</port></connection_info><login><login>root</login><password>NAO</password></login></connection></container></container></root></configuration>" in
+    let r = import_putty(t) in
+    let e = first_one(r.inputs) in
+    r.ok and count(r.dirs) == 3 and (seq_nth(r.dirs, 2)).parent == (seq_nth(r.dirs, 1)).id and e.host == "10.0.0.5" and e.props.port == 2222 and e.props.user_name == "root" and e.props.protocol == "ssh" and e.tags == ["putty", "ssh"] and e.dir == (seq_nth(r.dirs, 2)).id
+
+fn test_cm_ldif() =
+    let t = "dn: OU=Vendas,OU=HQ,DC=corp,DC=com\nobjectClass: organizationalUnit\n\ndn: CN=PC1,OU=Vendas,OU=HQ,DC=corp,DC=com\nobjectClass: top\nobjectClass: computer\ndNSHostName: pc1.corp\n .com\n\ndn:: Q049eA==\nobjectClass: computer\n\ndn: CN=PC2,OU=Vendas,OU=Filial,DC=corp,DC=com\nobjectClass: computer\n" in
+    let r = import_ldif(t) in
+    let e = first_one(r.inputs) in
+    let pe = props_input(r.dirs, e) in
+    r.ok and count(r.inputs) == 2 and e.display_name == "PC1" and e.host == "pc1.corp.com" and e.dir == "ad-ou-hq/vendas" and pe.ok and pe.props.protocol == "rdp" and r.ignored == 1 and count(r.dirs) == 4 and (seq_nth(r.inputs, 1)).dir == "ad-ou-filial/vendas"
+
+fn test_cm_malformed() =
+    not (import_rdg("<RDCMan><file></RDCMan>")).ok and not (import_rdg("<outra/>")).ok and not (import_putty("<configuration>")).ok and (import_ldif("")).ok

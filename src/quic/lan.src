@@ -1,0 +1,432 @@
+# lan.src — QUIC direto sobre UDP, o modo LAN
+#
+# Servidor (agente): escuta em UDP (padrão 0.0.0.0:7070) com o certificado da identidade; o cliente
+# confere o fingerprint SHA-256 desse certificado. Cliente: socket UDP efêmero, SNI e ALPN do 02 §4.1.
+#
+#   lan_server(cfg, bind) -> {ok, err, srv}         cfg = connection.cfg_server(id, der)
+#   srv_step(srv, wait) -> srv;  srv_deliver(srv, d, now) -> {srv, outputs} (no network)
+#   lan_client(destination, fp, now) -> {ok, err, cli}   destination = sock; fp = 32 bytes
+#   cli_step(cli, wait) -> cli;  cli_reopen(cli) -> cli (network change: new socket, same connection)
+#   srv_close(srv), cli_close(cli)
+#
+# Defesas (regras de segurança do CONTRIBUTING.md; RFC 9000 §8, §21):
+# - Initial de origem nova só abre conexão com 1200 bytes ou mais (conexao.aceitar).
+# - No máximo 64 conexões e 8 por IP de origem.
+# - Com 16 handshakes ou mais em andamento, o servidor passa a exigir Retry: responde sem guardar
+#   estado, com um token HMAC-SHA256 (segredo sorteado na partida, nunca fixo) sobre o endereço de
+#   origem, o DCID original e a hora; o token vale 10 s. Retry é menor que o Initial que o provocou,
+#   então não amplifica. Token inválido ou vencido: o Initial é descartado.
+# - Migração de caminho validada com PATH_CHALLENGE (conexao.receber_de).
+# - O cliente relê as interfaces a cada 5 s; se mudaram (troca de Wi-Fi), reabre o socket e a conexão
+#   continua pelo caminho novo.
+
+use seq
+use netctl
+use ../codec/octets
+use ../codec/address
+use ../crypto/crypto
+use ../identity/identity
+use codec
+use connection
+use x509
+use ../codec/test_ports
+
+priv fn port_default() = 7070
+
+priv fn max_conns() = 64
+
+fn max_per_ip() = 8
+
+fn threshold_retry() = 16
+
+fn validity_token() = 10000
+
+priv fn interval_interfaces() = 5000
+
+priv fn max_udp() = 65536
+
+# Conexão que completou o TLS mas cuja sessão não se autenticou (senha/MFA, camada de sessão) sai em
+# 30 s: sem isso, 64 handshakes sem senha ocupariam a tabela para sempre (auditoria 16/11/2026).
+fn deadline_auth() = 30000
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc(t, v))
+
+priv fn smaller_def(a, b) = if a < 0 then b else if b < 0 then a else if a < b then a else b
+
+priv fn wait_ms(max_allowed, deadline, now)
+  requires max_allowed >= 0
+  ensures result >= 0 and result <= max_allowed
+= if deadline < 0 then
+        max_allowed
+    else if deadline - now < 0 then
+        0
+    else if deadline - now < max_allowed then
+        deadline - now
+    else
+        max_allowed
+
+law token_valid_for_ten_seconds(t: int, now: int) = if now >= t and now - t <= 10000 then now - t >= 0 else 1 == 1
+
+# ---- Token de Retry (validação de endereço, RFC 9000 §8.1.2)
+# token = hora (8 bytes BE) || tamanho do DCID original (1) || DCID original || HMAC-SHA256 (32)
+
+fn mac_token(seg, origin, hour, odcid, scid_retry) = crypto.crypto_hmac_sha256(seg, "lumedesk-retry-v2|" + address.socket_text(origin) + "|" + hour + chr(count(odcid)) + odcid + chr(count(scid_retry)) + scid_retry)
+
+fn token_new(seg, origin, odcid, scid_retry, now) =
+    let h = oct_be(now, 8) in
+    h + chr(count(odcid)) + odcid + mac_token(seg, origin, h, odcid, scid_retry)
+
+# dcid = o DCID do Initial que traz o token, que tem de ser o SCID do Retry que o emitiu.
+fn token_read(seg, origin, tk, dcid, now) =
+    if count(tk) < 8 + 1 + 8 + 32 or count(tk) > 8 + 1 + 20 + 32 then
+        {ok: false, odcid: ""}
+    else
+        let n = oct_on(tk, 8) in
+        if n < 8 or n > 20 or count(tk) != 9 + n + 32 then
+            {ok: false, odcid: ""}
+        else
+            let h = oct_take(tk, 8) in
+            let odcid = oct_slice_part(tk, 9, 9 + n) in
+            let t = oct_read_be(tk, 0, 8) in
+            if not oct_equal_ct(mac_token(seg, origin, h, odcid, dcid), oct_drop(tk, 9 + n)) or t > now or now - t > validity_token() then
+                {ok: false, odcid: ""}
+            else
+                {ok: true, odcid: odcid}
+
+# ---- Servidor
+
+priv fn srv_empty(cfg, seg) = {fd: 0 - 1, ep: 0 - 1, cfg: cfg, seg: seg, conns: Nil, force_retry: false, event_list: Nil}
+
+fn lan_server(cfg, bind) =
+    let s = crypto.random(32) in
+    if not s.ok or count(s.data_bytes) != 32 then
+        {ok: false, err: "sem_aleatoriedade", srv: srv_empty(cfg, "")}
+    else
+        let fd = net_udp_bind_addr(address.ip_text(bind.ip), bind.port) in
+        if fd < 0 then
+            {ok: false, err: "nao_foi_possivel_ligar_udp", srv: srv_empty(cfg, "")}
+        else
+            let nb = net_set_nonblocking(fd, 1) in
+            let ep = epoll_create_fd() in
+            let a = epoll_add(ep, fd, 1, epoll_in()) in
+            let v = srv_empty(cfg, s.data_bytes) in
+            {ok: true, err: "", srv: {v with fd: fd, ep: ep}}
+
+fn srv_port(srv) = net_local_port(srv.fd)
+
+priv fn ev(type_tag, key, remote) = {type_tag: type_tag, key: key, remote: remote}
+
+fn srv_events(srv) = {xs: srv.event_list, srv: {srv with event_list: Nil}}
+
+priv fn conn_empty() = {key: "", c: connection.connection_new("", connection.cfg_client("", ""), "", "", "", 0), authenticated: false}
+
+# A camada de sessão chama isto quando a senha (e o MFA) conferem.
+fn mark_as_authenticated(srv, key) = {srv with conns: seq_map(srv.conns, fn(x) => if x.key == key then {x with authenticated: true} else x)}
+
+fn no_auth_overdue(x, now) = not x.authenticated and now - x.c.created >= deadline_auth()
+
+priv fn find(srv, key) = seq_fold(srv.conns, {found: false, x: conn_empty()}, fn(acc, x) => if not acc.found and x.key == key then {found: true, x: x} else acc)
+
+fn lan_cxn(srv, key) = (find(srv, key)).x.c
+
+fn lan_swap(srv, key, c) = {srv with conns: seq_map(srv.conns, fn(x) => if x.key == key then {x with c: c} else x)}
+
+# Conta pelo endereço validado: durante uma migração ainda não validada vale o anterior, senão um
+# cliente forjaria a origem para ocupar as vagas de outro IP ou liberar as do seu (auditoria 16/11/2026).
+fn ip_validated(c) = if c.pth_validated then c.remote.ip else c.remote_prev.ip
+
+priv fn of_ip(srv, ip) = seq_len(seq_filter(srv.conns, fn(x) => ip_validated(x.c) == ip))
+
+fn on_handshake(srv) = seq_len(seq_filter(srv.conns, fn(x) => not x.c.ready))
+
+priv fn route(srv, origin, dcid) = seq_fold(srv.conns, {found: false, key: ""}, fn(acc, x) => if acc.found then acc else if x.key == dcid or (x.c.odcid == dcid and x.c.remote == origin) then {found: true, key: x.key} else acc)
+
+fn no_out(srv) = {srv: srv, outputs: Nil}
+
+# A conexão nova guarda o endereço de origem: é para lá que vão as respostas.
+priv fn fresh(srv, a, origin) = if not a.ok then no_out(srv) else let c = {a.c with remote: origin, has_remote: true, pth_rx: a.c.bytes_rx} in no_out({srv with conns: snoc(srv.conns, {key: c.scid, c: c, authenticated: false}), event_list: snoc(srv.event_list, ev("aceita", c.scid, origin))})
+
+# Um datagrama de entrada: conexão existente, Initial novo (com ou sem Retry) ou descarte.
+fn srv_deliver(srv, d, now) =
+    let h = codec.read_header(d.data_bytes, connection.size_cid()) in
+    if not h.ok then
+        no_out(srv)
+    else
+        let r = route(srv, d.origin, h.dcid) in
+        if r.found then
+            no_out(lan_swap(srv, r.key, connection.recv_of(lan_cxn(srv, r.key), d.data_bytes, d.origin, now)))
+        else if not h.long or h.type_tag != codec.t_initial() or h.version != 1 or count(d.data_bytes) < connection.mtu() then
+            no_out(srv)
+        else if seq_len(srv.conns) >= max_conns() or of_ip(srv, d.origin.ip) >= max_per_ip() then
+            no_out(srv)
+        else if srv.force_retry or on_handshake(srv) >= threshold_retry() then
+            with_retry(srv, d, h, now)
+        else
+            fresh(srv, connection.connection_accept(srv.cfg, d.data_bytes, now), d.origin)
+
+fn with_retry(srv, d, h, now) = if h.token == "" then (let n = crypto.random(connection.size_cid()) in if not n.ok then no_out(srv) else let pk = connection.retry_to(d.data_bytes, n.data_bytes, token_new(srv.seg, d.origin, h.dcid, n.data_bytes, now)) in if pk == "" then no_out(srv) else {srv: srv, outputs: [{to: d.origin, data_bytes: pk}]}) else let t = token_read(srv.seg, d.origin, h.token, h.dcid, now) in if not t.ok then no_out(srv) else let a = connection.accept_after_retry(srv.cfg, d.data_bytes, now, t.odcid) in fresh(srv, {ok: a.ok, c: {a.c with validated: true}}, d.origin)
+
+fn srv_timeout(srv, now) = {srv with conns: seq_map(srv.conns, fn(x) => {x with c: connection.timeout(x.c, now)})}
+
+fn srv_deadline(srv) = seq_fold(srv.conns, 0 - 1, fn(acc, x) => smaller_def(acc, connection.next_timeout(x.c)))
+
+priv fn collect(srv) = collect_on(srv, now_ms())
+
+priv fn collect_on(srv, now) = seq_fold(srv.conns, {srv with conns: Nil}, fn(acc, x) => if x.c.closed or connection.handshake_overdue(x.c, now) or no_auth_overdue(x, now) then {acc with event_list: snoc(acc.event_list, ev("fechada", x.key, x.c.remote))} else {acc with conns: snoc(acc.conns, x)})
+
+fn send_to(fd, to, data_bytes) = net_udp_send_to(fd, address.ip_text(to.ip), to.port, data_bytes)
+
+fn srv_transmit(srv, now) = seq_fold(srv.conns, {srv with conns: Nil}, fn(acc, x) => let t = connection.transmit(x.c, now) in let z = seq_fold(t.datagrams, 0, fn(n, dg) => n + send_to(acc.fd, t.c.remote, dg)) in {acc with conns: snoc(acc.conns, {x with c: t.c})})
+
+priv fn read_udp(fd, n, acc) =
+    if n == 0 then
+        acc
+    else
+        let d = net_udp_recv_from(fd, max_udp()) in
+        if d == "" then
+            acc
+        else
+            let ip = address.read_ip(net_last_peer_ip()) in
+            if not ip.ok then
+                read_udp(fd, n - 1, acc)
+            else
+                read_udp(fd, n - 1, snoc(acc, {origin: address.address_socket(address.unmap(ip.ip), net_last_peer_port()), data_bytes: d}))
+
+fn srv_step(srv, wait) =
+    let w = epoll_wait_ev(srv.ep, wait_ms(wait, srv_deadline(srv), now_ms())) in
+    let now = now_ms() in
+    let ds = if w.tag == 1 then read_udp(srv.fd, 64, Nil) else Nil in
+    let r = seq_fold(ds, no_out(srv), fn(acc, d) => let e = srv_deliver(acc.srv, d, now) in {srv: e.srv, outputs: seq_concat(acc.outputs, e.outputs)}) in
+    let z = seq_fold(r.outputs, 0, fn(n, s) => n + send_to(srv.fd, s.to, s.data_bytes)) in
+    collect(srv_transmit(srv_timeout(r.srv, now), now))
+
+fn srv_close(srv) = let a = if srv.ep >= 0 then net_close(srv.ep) else 0 in if srv.fd >= 0 then net_close(srv.fd) else 0
+
+# ---- Cliente
+
+fn bind_to(destination) = if destination.ip.v == 4 then "0.0.0.0" else "::"
+
+fn cli_empty() = {fd: 0 - 1, ep: 0 - 1, c: (conn_empty()).c, destination: address.sock_empty(), ifaces: Nil, next_ifaces: 0}
+
+priv fn open_udp(destination) =
+    let fd = net_udp_bind_addr(bind_to(destination), 0) in
+    if fd < 0 then
+        {ok: false, fd: 0 - 1, ep: 0 - 1}
+    else
+        let nb = net_set_nonblocking(fd, 1) in
+        let ep = epoll_create_fd() in
+        let a = epoll_add(ep, fd, 1, epoll_in()) in
+        {ok: true, fd: fd, ep: ep}
+
+# fp = "" asks for trust on first use (04 §4.9): the handshake accepts the agent's certificate and the caller checks
+# connection_peer_fp against its own list before any credential is sent.
+fn lan_client(destination, fp, now) =
+    if count(fp) != 32 and fp != "" then
+        {ok: false, err: "fingerprint_invalido", cli: cli_empty()}
+    else
+        let u = open_udp(destination) in
+        if not u.ok then
+            {ok: false, err: "nao_foi_possivel_ligar_udp", cli: cli_empty()}
+        else
+            let c = connection.quic_client(if fp == "" then connection.cfg_client_tofu() else connection.cfg_client("", fp), now) in
+            if c.closed then
+                (let z = close_udp(u.fd, u.ep) in {ok: false, err: "sem_aleatoriedade", cli: cli_empty()})
+            else
+                {ok: true, err: "", cli: {fd: u.fd, ep: u.ep, c: {c with remote: destination, has_remote: true}, destination: destination, ifaces: os_ipv4_interfaces(), next_ifaces: now + interval_interfaces()}}
+
+fn close_udp(fd, ep) = let a = if ep >= 0 then net_close(ep) else 0 in if fd >= 0 then net_close(fd) else 0
+
+# Troca de rede: socket novo (porta nova), a conexão QUIC segue e o servidor valida o caminho.
+fn cli_reopen(cli) =
+    let u = open_udp(cli.destination) in
+    if not u.ok then
+        cli
+    else
+        let z = close_udp(cli.fd, cli.ep) in
+        {cli with fd: u.fd, ep: u.ep}
+
+fn cli_transmit(cli, now) =
+    let t = connection.transmit(cli.c, now) in
+    let z = seq_fold(t.datagrams, 0, fn(n, dg) => n + send_to(cli.fd, cli.destination, dg)) in
+    {cli with c: t.c}
+
+fn cli_interfaces(cli, now) =
+    if now < cli.next_ifaces then
+        cli
+    else
+        let i = os_ipv4_interfaces() in
+        let c1 = {cli with next_ifaces: now + interval_interfaces(), ifaces: i} in
+        if i == cli.ifaces then
+            c1
+        else
+            cli_reopen(c1)
+
+fn cli_step(cli, wait) =
+    let w = epoll_wait_ev(cli.ep, wait_ms(wait, connection.next_timeout(cli.c), now_ms())) in
+    let now = now_ms() in
+    let ds = if w.tag == 1 then read_udp(cli.fd, 64, Nil) else Nil in
+    let c1 = seq_fold(ds, cli.c, fn(acc, d) => connection.recv_of(acc, d.data_bytes, d.origin, now)) in
+    cli_transmit(cli_interfaces({cli with c: connection.timeout(c1, now)}, now), now)
+
+fn cli_close(cli) = close_udp(cli.fd, cli.ep)
+
+# ---- Testes sem rede
+
+fn seg_test() = oct_repeat(77, 32)
+
+priv fn sk(t) = (address.read_socket(t)).sock
+
+fn test_lan_token() =
+    let o = sk("192.168.0.20:51000") in
+    let od = oct_repeat(9, 8) in
+    let sr = oct_repeat(3, 8) in
+    let t = token_new(seg_test(), o, od, sr, 5000) in
+    let ok = token_read(seg_test(), o, t, sr, 6000) in
+    ok.ok and ok.odcid == od and not (token_read(seg_test(), sk("192.168.0.21:51000"), t, sr, 6000)).ok and not (token_read(seg_test(), sk("192.168.0.20:51001"), t, sr, 6000)).ok and not (token_read(oct_repeat(78, 32), o, t, sr, 6000)).ok and not (token_read(seg_test(), o, t, sr, 5000 + validity_token() + 1)).ok and not (token_read(seg_test(), o, t, sr, 4999)).ok and not (token_read(seg_test(), o, oct_take(t, count(t) - 1) + chr(bit_xor(oct_on(t, count(t) - 1), 1)), sr, 6000)).ok and not (token_read(seg_test(), o, "", sr, 6000)).ok
+
+priv fn id_test() = (identity.of_keys(oct_repeat(7, 32), oct_repeat(8, 32))).id
+
+fn der_test() = x509.certificate_with(id_test(), oct_repeat(170, 16))
+
+priv fn cfg_test() = connection.cfg_server(id_test(), der_test())
+
+priv fn initial(n) =
+    let c = connection.client_with(connection.cfg_client("", crypto.crypto_sha256(der_test())), oct_repeat(n, 8), oct_repeat(n + 1, 8), oct_repeat(1, 32), oct_repeat(2, 32), 0) in
+    nth((connection.transmit(c, 0)).datagrams, 0)
+
+priv fn nth(xs, i) = match xs
+    Cons(h, t) => if i == 0 then h else nth(t, i - 1)
+    Nil        => ""
+
+# 8 conexões por IP; a nona do mesmo IP é descartada, a de outro IP entra; Initial curto é descartado.
+fn test_lan_limit_per_ip() =
+    let s0 = srv_empty(cfg_test(), seg_test()) in
+    let s1 = seq_fold(seq_range(0, 9), s0, fn(acc, n) => (srv_deliver(acc, {origin: sk("10.1.1.1:" + str(4000 + n)), data_bytes: initial(10 + 2 * n)}, 0)).srv) in
+    let s2 = (srv_deliver({s1 with force_retry: false}, {origin: sk("10.1.1.2:4000"), data_bytes: initial(80)}, 0)).srv in
+    let s3 = (srv_deliver(s0, {origin: sk("10.1.1.3:4000"), data_bytes: oct_take(initial(90), 600)}, 0)).srv in
+    seq_len(s1.conns) == max_per_ip() and seq_len(s2.conns) == max_per_ip() + 1 and seq_len(s3.conns) == 0
+
+# Com Retry exigido: Initial sem token recebe Retry e não cria estado; com o token certo cria; com
+# token de outro endereço é descartado.
+fn test_lan_stateless_retry() = let s0 = {(srv_empty(cfg_test(), seg_test())) with force_retry: true} in let o = sk("10.2.2.2:5555") in let ini = initial(30) in let e1 = srv_deliver(s0, {origin: o, data_bytes: ini}, 1000) in let rt = (nth_s(e1.outputs)).data_bytes in let c0 = connection.client_with(connection.cfg_client("", crypto.crypto_sha256(der_test())), oct_repeat(30, 8), oct_repeat(31, 8), oct_repeat(1, 32), oct_repeat(2, 32), 0) in let t0 = connection.transmit(c0, 0) in let c1 = connection.connection_recv(t0.c, rt, 1000) in let t1 = connection.transmit(c1, 1000) in let ini2 = nth(t1.datagrams, 0) in let e2 = srv_deliver(s0, {origin: o, data_bytes: ini2}, 1500) in let e3 = srv_deliver(s0, {origin: sk("10.2.2.3:5555"), data_bytes: ini2}, 1500) in seq_len(e1.srv.conns) == 0 and seq_len(e1.outputs) == 1 and count(rt) < count(ini) and c1.retry_done and seq_len(e2.srv.conns) == 1 and (lan_cxn(e2.srv, (nth_x(e2.srv.conns)).key)).validated and seq_len(e3.srv.conns) == 0
+
+fn nth_s(xs) = match xs
+    Cons(h, t) => h
+    Nil        => {to: address.sock_empty(), data_bytes: ""}
+
+fn nth_x(xs) = match xs
+    Cons(h, t) => h
+    Nil        => conn_empty()
+
+# ---- Testes de rede (loopback, 2 processos): servidor de eco num filho, cliente no pai
+
+priv fn port_base() = test_ports.range(3)
+
+priv fn eco_streams(srv, bufs) = seq_fold(srv.conns, {srv: srv, bufs: bufs}, fn(acc, x) => let e = connection.event_list(lan_cxn(acc.srv, x.key)) in let ids = seq_map(seq_filter(e.xs, fn(v) => v.type_tag == "stream" or v.type_tag == "legivel"), fn(v) => v.id) in seq_fold(ids, {srv: lan_swap(acc.srv, x.key, e.c), bufs: acc.bufs}, fn(a2, id) => let l = connection.parse(lan_cxn(a2.srv, x.key), id) in let k = x.key + "/" + str(id) in let prev = seq_fold(a2.bufs, "", fn(s, b) => if b.k == k then b.d else s) in let everything = prev + l.data_bytes in let resto = seq_filter(a2.bufs, fn(b) => b.k != k) in if l.fin then (let w = connection.connection_write(l.c, id, "eco:" + everything, true) in {srv: lan_swap(a2.srv, x.key, w.c), bufs: resto}) else {srv: lan_swap(a2.srv, x.key, l.c), bufs: snoc(resto, {k: k, d: everything})}))
+
+priv fn serve_eco(srv, bufs, deadline, migr) =
+    if now_ms() >= deadline then
+        migr
+    else
+        let s1 = srv_step(srv, 20) in
+        let m = seq_fold(s1.conns, migr, fn(acc, x) => if x.c.migrations > acc then x.c.migrations else acc) in
+        let e = eco_streams(s1, bufs) in
+        serve_eco(e.srv, e.bufs, deadline, m)
+
+# Código de saída do filho: 0 sem migração vista, 1 com migração; 9 se não abriu o socket.
+fn server_eco(p, ms, retry) = let a = lan_server(cfg_test(), sk("127.0.0.1:" + str(p))) in if not a.ok then 9 else let m = serve_eco({a.srv with force_retry: retry}, Nil, now_ms() + ms, 0) in let z = srv_close(a.srv) in if m > 0 then 1 else 0
+
+fn wait_ready(cli, deadline) =
+    if now_ms() >= deadline or cli.c.ready or cli.c.closed then
+        cli
+    else
+        wait_ready(cli_step(cli, 20), deadline)
+
+priv fn wait_reply(cli, id, acc, deadline, reopen_on) =
+    if now_ms() >= deadline then
+        {ok: false, data_bytes: acc, cli: cli}
+    else
+        let l = connection.parse(cli.c, id) in
+        let c1 = {cli with c: l.c} in
+        if l.fin then
+            {ok: true, data_bytes: acc + l.data_bytes, cli: c1}
+        else
+            let c2 = if reopen_on > 0 and count(acc + l.data_bytes) >= reopen_on then cli_reopen(c1) else c1 in
+            wait_reply(cli_step(c2, 20), id, acc + l.data_bytes, deadline, if c2.fd != c1.fd then 0 else reopen_on)
+
+priv fn data_test() = connection.large(200000)
+
+fn eco_lan(retry, fp, reopen_on) =
+    let p = port_base() in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => server_eco(p, 6000, retry)))
+    else
+        let s = os_sleep_ms(300) in
+        let a = lan_client(sk("127.0.0.1:" + str(p)), fp, now_ms()) in
+        let r = if not a.ok then {ok: false, data_bytes: "", cli: a.cli, ready: false, port0: 0, port1: 0, retry: false} else let c1 = wait_ready(a.cli, now_ms() + 3000) in let port0 = net_local_port(c1.fd) in let ab = connection.open(c1.c, true) in let w = connection.connection_write(ab.c, ab.id, data_test(), true) in let e = wait_reply({c1 with c: w.c}, ab.id, "", now_ms() + 5000, reopen_on) in {ok: e.ok, data_bytes: e.data_bytes, cli: e.cli, ready: c1.c.ready, port0: port0, port1: net_local_port(e.cli.fd), retry: c1.c.retry_done} in
+        let z = cli_close(r.cli) in
+        let st = os_waitpid_status(pid) in
+        {r: r, st: st}
+
+fn fp_test() = crypto.crypto_sha256(der_test())
+
+fn test_lan_echo() =
+    let x = eco_lan(false, fp_test(), 0) in
+    x.r.ok and x.r.ready and x.r.data_bytes == "eco:" + data_test() and not x.r.retry and x.st == 0
+
+fn test_lan_echo_with_retry() =
+    let x = eco_lan(true, fp_test(), 0) in
+    x.r.ok and x.r.retry and x.r.data_bytes == "eco:" + data_test()
+
+# Troca de rede no meio da transferência: socket novo, o servidor valida o caminho e a resposta chega.
+fn test_lan_migration() =
+    let x = eco_lan(false, fp_test(), 60000) in
+    x.r.ok and x.r.data_bytes == "eco:" + data_test() and x.r.port0 != x.r.port1 and x.st == 256
+
+fn test_lan_wrong_fingerprint() = let x = eco_lan(false, oct_repeat(1, 32), 0) in not x.r.ready and not x.r.ok
+
+# Handshake que não termina em 10 s sai da tabela.
+fn test_lan_handshake_expired() =
+    let s0 = srv_empty(cfg_test(), seg_test()) in
+    let s1 = (srv_deliver(s0, {origin: sk("10.3.3.3:4000"), data_bytes: initial(40)}, 0)).srv in
+    seq_len(s1.conns) == 1 and seq_len((collect_on(s1, 9999)).conns) == 1 and seq_len((collect_on(s1, 10000)).conns) == 0
+
+# ---- Auditoria de 16/11/2026, 2ª rodada
+
+# O token só vale com o DCID igual ao SCID do Retry que o emitiu.
+fn test_lan_token_bound_to_retry() =
+    let o = sk("192.168.0.20:51000") in
+    let t = token_new(seg_test(), o, oct_repeat(9, 8), oct_repeat(3, 8), 5000) in
+    (token_read(seg_test(), o, t, oct_repeat(3, 8), 5500)).ok and not (token_read(seg_test(), o, t, oct_repeat(4, 8), 5500)).ok
+
+# Migração não validada não muda a contagem por IP.
+fn test_lan_ip_validated_in_count() = let s0 = srv_empty(cfg_test(), seg_test()) in let s1 = (srv_deliver(s0, {origin: sk("10.4.4.4:4000"), data_bytes: initial(50)}, 0)).srv in let x = nth_x(s1.conns) in let migrated = {x.c with remote_prev: x.c.remote, remote: sk("10.5.5.5:4000"), pth_validated: false} in let s2 = {s1 with conns: [{x with c: migrated}]} in of_ip(s2, (sk("10.4.4.4:1")).ip) == 1 and of_ip(s2, (sk("10.5.5.5:1")).ip) == 0
+
+# Conexão sem sessão autenticada sai em 30 s; a autenticada fica.
+fn test_lan_no_auth_exits() = let s0 = srv_empty(cfg_test(), seg_test()) in let s1 = (srv_deliver(s0, {origin: sk("10.6.6.6:4000"), data_bytes: initial(60)}, 0)).srv in let x = nth_x(s1.conns) in let is_ready = {s1 with conns: [{x with c: {x.c with ready: true}}]} in let authd = mark_as_authenticated(is_ready, x.key) in seq_len((collect_on(is_ready, 29999)).conns) == 1 and seq_len((collect_on(is_ready, 30000)).conns) == 0 and seq_len((collect_on(authd, 30000)).conns) == 1
+
+# Modo LAN por IPv6 (loopback ::1).
+fn eco_lan6() =
+    let p = test_ports.range(13) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => 0) + (let a = lan_server(cfg_test(), sk("[::1]:" + str(p))) in if not a.ok then 9 else let m = serve_eco(a.srv, Nil, now_ms() + 4000, 0) in let z = srv_close(a.srv) in 0))
+    else
+        let s = os_sleep_ms(300) in
+        let a = lan_client(sk("[::1]:" + str(p)), fp_test(), now_ms()) in
+        let r = if not a.ok then {ok: false, data_bytes: ""} else let c1 = wait_ready(a.cli, now_ms() + 3000) in let ab = connection.open(c1.c, true) in let w = connection.connection_write(ab.c, ab.id, "ola v6", true) in let e = wait_reply({c1 with c: w.c}, ab.id, "", now_ms() + 3000, 0) in let z = cli_close(e.cli) in {ok: e.ok, data_bytes: e.data_bytes} in
+        let st = os_waitpid_status(pid) in
+        r.ok and r.data_bytes == "eco:ola v6" and st == 0
+
+fn test_lan_echo_ipv6() = eco_lan6()
+
+# Trust on first use (04 §4.9): without a fingerprint the handshake completes (the CertificateVerify still proves the
+# server holds the certificate key) and the client reads the certificate's fingerprint to check against its list.
+fn test_lan_tofu() =
+    let x = eco_lan(false, "", 0) in
+    x.r.ok and x.r.ready and x.r.data_bytes == "eco:" + data_test() and connection.connection_peer_fp(x.r.cli.c) == fp_test()

@@ -1,0 +1,461 @@
+# seckey.src — the viewer's FIDO2 security key used on the remote computer
+#
+# A site or Windows itself, on the remote computer, asks for a security key; the key is plugged into the technician's
+# computer. LumeDesk shows up on the remote computer as a passkey authenticator (Windows 11's plugin API, through the
+# Lume std module webauthn_plugin) and passes each CTAP2 request over the session to the viewer, which hands it to the
+# key (std module ctap) and sends back the key's answer. No driver.
+#
+# Remote computer:
+#   - `lumedesk passkeys prepare` (as administrator, once): writes AppxManifest.xml and the logo beside lumedesk.exe;
+#   - `lumedesk passkeys on` (as the user): registers that folder as a package (Windows' Developer Mode is required
+#     for a package that is not a signed MSIX) and the authenticator, through the alias that carries the package's
+#     identity; the user turns it on in Settings > Accounts > Passkeys > Advanced options;
+#   - Windows starts `lumedesk.exe -Embedding` (the package's COM server) when a dialog needs the authenticator:
+#     skey_plugin_main serves the class and forwards each request to the named pipe skey_pipe();
+#   - the agent (agent_host) of a session whose viewer offered its key takes the requests from the pipe
+#     (skey_agent_poll), sends them to the viewer and answers Windows with what comes back (skey_agent_answer); an
+#     unanswered request is cancelled after skey_timeout_ms(), and every pending one when the session ends.
+# Viewer (`lumedesk connect ... --security-key`):
+#   - offers its key at the start of the session;
+#   - each request runs in a helper process (`lumedesk security-key <job file>`) so the session goes on while the
+#     person decides: the helper asks first (computer and site named), then talks to the key, asking for its PIN in
+#     Windows' own credential dialog when the key wants one. Windows lets only an elevated process open a FIDO key:
+#     a viewer that is not elevated says so and refuses.
+#
+# Limits: at most skey_max_pending() requests at a time per session, each request and answer at most
+# session.ses_seckey_max() bytes, the PIN is never written anywhere and its buffer is cleared after use.
+
+use seq
+use process
+use sysinfo
+use winsys
+use utf8
+use std/ctap
+use std/webauthn_plugin
+use ../codec/octets
+use ../codec/session
+use ../crypto/crypto
+use ../media/png
+use ../service/selfexe
+
+fn skey_pipe() = "lumedesk-passkeys"
+
+# LumeDesk's class id and AAGUID (fixed: Windows and sites know the authenticator by them).
+fn skey_clsid() = "8F4A2C61-3D7B-4E15-A9C2-6B1E0D4F7A35"
+
+fn skey_aaguid() = "\x4c\x44\x50\x4b\x8f\x4a\x2c\x61\x3d\x7b\x4e\x15\xa9\xc2\x6b\x1e"
+
+fn skey_rp_id() = "lumedesk.tech"
+
+fn skey_name() = "LumeDesk (security key of the technician)"
+
+# SYSTEM creates the pipe (the agent); the plugin runs as the signed-in user.
+fn skey_sddl() = "D:(A;;GA;;;SY)(A;;GRGW;;;IU)"
+
+fn skey_timeout_ms() = 120000
+
+fn skey_poll_ms() = 100
+
+fn skey_max_pending() = 4
+
+fn skey_room(n: int) -> bool
+  requires n >= 0
+  ensures result == (n < 4)
+= n < skey_max_pending()
+
+law skey_pending_bounded(n: int) = if n >= 0 and skey_room(n) then n + 1 <= 4 else 1 == 1
+
+fn skey_kind_code(k) =
+    if k == "make" then
+        session.ses_seckey_make()
+    else if k == "get" then
+        session.ses_seckey_get()
+    else
+        0
+
+fn skey_kind_text(c) =
+    if c == session.ses_seckey_make() then
+        "make"
+    else if c == session.ses_seckey_get() then
+        "get"
+    else
+        ""
+
+# CTAP status -> what Windows is told. 0x27 operation denied, 0x2D keep-alive cancel, 0x2F user action timeout:
+# cancelled; 0x2E no credentials: not found; anything else: failure.
+fn skey_hr(status) =
+    if status == 0 then
+        0
+    else if status == 39 or status == 45 or status == 47 then
+        webauthn_plugin_hr_cancelled()
+    else if status == 46 then
+        webauthn_plugin_hr_not_found()
+    else
+        webauthn_plugin_hr_fail()
+
+# --- the agent's side ---------------------------------------------------------------------------------------------
+
+fn skey_none() = {on: false, pend: Nil, next_id: 1, poll_at: 0}
+
+fn skey_offer(s) = {s with on: true}
+
+fn skey_count(s) = seq_len(s.pend)
+
+fn skey_add(s, req, now) =
+    if not skey_room(skey_count(s)) then
+        {s: s, id: 0, ok: false}
+    else
+        let id = s.next_id in
+        {s: {s with pend: seq_concat(s.pend, [{id: id, req: req, tx: req.transaction, at: now}]), next_id: if id >= 1000000 then 1 else id + 1}, id: id, ok: true}
+
+priv fn take_by(s, keep) =
+    let hit = seq_filter(s.pend, fn(p) => not keep(p)) in
+    if hit == Nil then {s: s, item: {id: 0, req: {ok: 0}, tx: "", at: 0}, found: false} else {s: {s with pend: seq_filter(s.pend, keep)}, item: seq_nth(hit, 0), found: true}
+
+fn skey_take(s, id) = take_by(s, fn(p) => p.id != id)
+
+fn skey_take_tx(s, tx) = take_by(s, fn(p) => p.tx != tx or tx == "")
+
+fn skey_expired(s, now) = {s: {s with pend: seq_filter(s.pend, fn(p) => now - p.at < skey_timeout_ms())}, items: seq_filter(s.pend, fn(p) => now - p.at >= skey_timeout_ms())}
+
+priv fn rec(id, kind, data) = {id: id, kind: kind, data: data, status: 0}
+
+# One look at the pipe: a new request goes to the viewer, a cancel ends the matching one. {s, out}: out are the
+# SecurityKey messages for the viewer.
+fn skey_agent_poll(s, now) =
+    if not s.on or now < s.poll_at or not skey_room(skey_count(s)) then
+        {s: s, out: Nil}
+    else
+        let r = webauthn_plugin_next(skey_pipe(), skey_sddl(), 1) in
+        let s1 = {s with poll_at: now + skey_poll_ms()} in
+        if r.ok != 1 then
+            {s: s1, out: Nil}
+        else if r.kind == "cancel" then
+            let t = skey_take_tx(s1, r.transaction) in
+            let a = if t.found then webauthn_plugin_reply(t.item.req, webauthn_plugin_hr_cancelled(), "") else 0 in
+            let b = webauthn_plugin_reply(r, 0, "") in
+            {s: t.s, out: if t.found then [rec(t.item.id, session.ses_seckey_cancel(), "")] else Nil}
+        else if count(r.request) == 0 or count(r.request) > session.ses_seckey_max() then
+            (let z = webauthn_plugin_reply(r, webauthn_plugin_hr_fail(), "") in {s: s1, out: Nil})
+        else
+            let a = skey_add(s1, r, now) in
+            if not a.ok then (let z = webauthn_plugin_reply(r, webauthn_plugin_hr_cancelled(), "") in {s: s1, out: Nil}) else {s: a.s, out: [rec(a.id, skey_kind_code(r.kind), r.request)]}
+
+# The viewer's answer: Windows gets the key's CBOR, or the HRESULT that matches the key's status.
+fn skey_agent_answer(s, a) =
+    let t = skey_take(s, a.id) in
+    if not t.found then
+        s
+    else
+        let z = webauthn_plugin_reply(t.item.req, skey_hr(a.status), if a.status == 0 then a.data else "") in
+        t.s
+
+# Requests older than skey_timeout_ms() are cancelled; {s, out} tells the viewer to stop them too.
+fn skey_agent_expire(s, now) =
+    let e = skey_expired(s, now) in
+    let z = seq_fold(e.items, 0, fn(acc, p) => acc + webauthn_plugin_reply(p.req, webauthn_plugin_hr_cancelled(), "")) in
+    {s: e.s, out: seq_map(e.items, fn(p) => rec(p.id, session.ses_seckey_cancel(), ""))}
+
+# The session ended: Windows hears "cancelled" for everything still waiting.
+fn skey_agent_end(s) =
+    let z = seq_fold(s.pend, 0, fn(acc, p) => acc + webauthn_plugin_reply(p.req, webauthn_plugin_hr_cancelled(), "")) in
+    skey_none()
+
+# --- the viewer's side --------------------------------------------------------------------------------------------
+
+fn skey_client_none() = {on: false, job: {pid: 0 - 1, out_fd: 0 - 1, err_fd: 0 - 1, out: "", deadline: 0, file: ""}, cur: 0, queue: Nil}
+
+fn skey_client_on() = {(skey_client_none()) with on: true}
+
+fn skey_helper_ms() = 180000
+
+fn skey_offer_msg() = rec(0, session.ses_seckey_offer(), "")
+
+# The job file: the computer's name on the first line, then "<kind> <hex request>".
+fn skey_job_text(peer, kind, data) = strings_one_line(peer) + chr(10) + kind + " " + oct_to_hex(data) + chr(10)
+
+priv fn strings_one_line(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => if ord(at(t, i)) < 32 or count(acc) >= 120 then acc else acc + at(t, i))
+
+priv fn line_at(t, k) =
+    let r = seq_fold(seq_range(0, count(t)), {n: 0, cur: "", out: ""}, fn(acc, i) => if acc.n > k then acc else if at(t, i) == chr(10) then (if acc.n == k then {n: k + 1, cur: "", out: acc.cur} else {n: acc.n + 1, cur: "", out: acc.out}) else {acc with cur: acc.cur + at(t, i)}) in
+    if r.n > k then r.out else if r.n == k then r.cur else ""
+
+priv fn word(t, k) =
+    let r = seq_fold(seq_range(0, count(t)), {n: 0, cur: "", out: "", done: false}, fn(acc, i) => if acc.done then acc else if at(t, i) == " " then (if acc.n == k then {acc with out: acc.cur, done: true} else {acc with n: acc.n + 1, cur: ""}) else {acc with cur: acc.cur + at(t, i)}) in
+    if r.done then r.out else if r.n == k then r.cur else ""
+
+fn skey_job_parse(t) =
+    let peer = line_at(t, 0) in
+    let l = line_at(t, 1) in
+    let kind = word(l, 0) in
+    let h = word(l, 1) in
+    let d = if count(h) > 2 * session.ses_seckey_max() then {ok: false, v: ""} else oct_of_hex(h) in
+    if (kind != "make" and kind != "get") or not d.ok or count(d.v) == 0 or count(d.v) > session.ses_seckey_max() then {ok: false, peer: "", kind: "", data: ""} else {ok: true, peer: peer, kind: kind, data: d.v}
+
+# What the helper prints: "<status> <hex answer>".
+fn skey_result_text(status, data) = str(status) + " " + (if data == "" then "-" else oct_to_hex(data)) + chr(10)
+
+fn skey_result_parse(t) =
+    let l = line_at(t, 0) in
+    let st = toint(word(l, 0)) in
+    let h = word(l, 1) in
+    let d = if h == "-" then {ok: true, v: ""} else if count(h) > 2 * session.ses_seckey_max() then {ok: false, v: ""} else oct_of_hex(h) in
+    if word(l, 0) == "" or count(word(l, 0)) > 3 or seq_any(seq_range(0, count(word(l, 0))), fn(i) => ord(at(word(l, 0), i)) < 48 or ord(at(word(l, 0), i)) > 57) == 1 or h == "" or st < 0 or st > 255 or not d.ok or count(d.v) > session.ses_seckey_max() then {status: 39, data: ""} else {status: st, data: d.v}
+
+fn test_skey_texts() =
+    let j = skey_job_parse(skey_job_text("PC-1\nx", "get", "\xa1\x01\x02")) in
+    j.ok and j.peer == "PC-1x" and j.kind == "get" and j.data == "\xa1\x01\x02" and not (skey_job_parse("p\nput 00\n")).ok and not (skey_job_parse("p\nget zz\n")).ok and not (skey_job_parse("p\nget \n")).ok and (skey_result_parse(skey_result_text(0, "\xa1\x01"))).data == "\xa1\x01" and (skey_result_parse(skey_result_text(46, ""))).status == 46 and (skey_result_parse("junk")).status == 39 and (skey_result_parse("300 -")).status == 39
+
+priv fn job_idle(c) = c.job.pid < 0
+
+priv fn start(c, peer, r, dir, now) =
+    let rnd = crypto.random(8) in
+    let f = dir + "/seckey-" + oct_to_hex(rnd.data_bytes) + ".txt" in
+    if not rnd.ok or fs_write_private(f, skey_job_text(peer, skey_kind_text(r.kind), r.data)) != 1 then
+        {c: c, out: [{(rec(r.id, session.ses_seckey_answer(), "")) with status: 39}]}
+    else
+        let s = os_spawn_pipes(selfexe.sxe_path(), ["security-key", f], true) in
+        if s.ok != 1 then
+            (let z = fs_remove(f) in {c: c, out: [{(rec(r.id, session.ses_seckey_answer(), "")) with status: 39}]})
+        else
+            {c: {c with job: {pid: s.pid, out_fd: s.out_fd, err_fd: s.err_fd, out: "", deadline: now + skey_helper_ms(), file: f}, cur: r.id}, out: Nil}
+
+# A request from the agent: run it now, or keep it until the current one ends (at most skey_max_pending()).
+fn skey_client_request(c, peer, r, dir, now) =
+    if not c.on then
+        {c: c, out: [{(rec(r.id, session.ses_seckey_answer(), "")) with status: 39}]}
+    else if r.kind == session.ses_seckey_cancel() then
+        if c.cur == r.id and not job_idle(c) then
+            (let k = os_kill_tree(c.job.pid) in {c: end_job(c), out: Nil})
+        else
+            {c: {c with queue: seq_filter(c.queue, fn(q) => q.id != r.id)}, out: Nil}
+    else if skey_kind_text(r.kind) == "" or count(r.data) == 0 then
+        {c: c, out: Nil}
+    else if not job_idle(c) then
+        if seq_len(c.queue) >= skey_max_pending() then {c: c, out: [{(rec(r.id, session.ses_seckey_answer(), "")) with status: 39}]} else {c: {c with queue: seq_concat(c.queue, [r])}, out: Nil}
+    else
+        start(c, peer, r, dir, now)
+
+priv fn end_job(c) =
+    let a = os_fd_close(c.job.out_fd) + os_fd_close(c.job.err_fd) in
+    let b = if c.job.file != "" and fs_path_exists(c.job.file) == 1 then fs_remove(c.job.file) else 0 in
+    {c with job: (skey_client_none()).job, cur: 0}
+
+priv fn drain(job) =
+    let r = os_fd_read_some(job.out_fd, 65536) in
+    if r.n > 0 and count(job.out) + r.n <= 65536 then drain({job with out: job.out + r.data}) else job
+
+# Each turn of the viewer: the helper's answer goes to the agent and the next queued request starts.
+fn skey_client_step(c, peer, dir, now) =
+    if job_idle(c) then
+        if c.queue == Nil then {c: c, out: Nil} else let q = seq_nth(c.queue, 0) in start({c with queue: seq_drop(c.queue, 1)}, peer, q, dir, now)
+    else
+        let job = drain(c.job) in
+        let w = os_wait_nohang(job.pid) in
+        if w.done == 1 or now >= job.deadline then
+            let k = if w.done == 1 then 0 else os_kill_tree(job.pid) in
+            let last = drain(job) in
+            let res = if w.done == 1 then skey_result_parse(last.out) else {status: 47, data: ""} in
+            let id = c.cur in
+            {c: end_job({c with job: last}), out: [{(rec(id, session.ses_seckey_answer(), res.data)) with status: res.status}]}
+        else
+            {c: {c with job: job}, out: Nil}
+
+# --- the helper process (`lumedesk security-key <job file>`) -------------------------------------------------------
+
+# The site the request is for: authenticatorMakeCredential carries rp = {id: ...} under key 2,
+# authenticatorGetAssertion the rp id under key 1.
+priv fn map_get(m, k) = match m
+    CbMap(xs) => seq_fold(xs, CbNull, fn(acc, p) => if acc == CbNull and p.k == CbInt(k) then p.v else acc)
+    _         => CbNull
+
+priv fn text_of(v) = match v
+    CbText(s) => s
+    _         => ""
+
+priv fn map_text(m, name) = match m
+    CbMap(xs) => seq_fold(xs, "", fn(acc, p) => if acc == "" and p.k == CbText(name) then text_of(p.v) else acc)
+    _         => ""
+
+priv fn body(data) =
+    if count(data) > 0 and (ord(at(data, 0)) == 1 or ord(at(data, 0)) == 2) then
+        slice(data, 1, count(data))
+    else
+        data
+
+fn skey_rp_of(kind, data) =
+    let d = cbor_decode(body(data)) in
+    if d.ok != 1 then
+        ""
+    else if kind == "make" then
+        map_text(map_get(d.v, 2), "id")
+    else
+        text_of(map_get(d.v, 1))
+
+fn test_skey_rp_of() =
+    let mk = cbor_encode(CbMap([{k: CbInt(1), v: CbBytes("h")}, {k: CbInt(2), v: CbMap([{k: CbText("id"), v: CbText("example.com")}])}])) in
+    let gt = cbor_encode(CbMap([{k: CbInt(1), v: CbText("login.example.org")}, {k: CbInt(2), v: CbBytes("h")}])) in
+    skey_rp_of("make", mk) == "example.com" and skey_rp_of("get", gt) == "login.example.org" and skey_rp_of("get", chr(2) + gt) == "login.example.org" and skey_rp_of("get", "\xff") == ""
+
+fn skey_question(peer, rp, kind) =
+    let who = if peer == "" then "The remote computer" else peer in
+    let site = if rp == "" then "a site" else rp in
+    who + (if kind == "make" then " asks to register your security key with " else " asks to sign in to ") + site + " with your security key." + chr(10) + chr(10) + "Allow it? You will touch the key to confirm."
+
+# The PIN, typed in Windows' credential dialog (credui.dll); "" when cancelled. The wide buffer is cleared after.
+fn skey_pin_prompt(caption, text) =
+    if ws_win() == 0 then
+        ""
+    else
+        let msg = ws_wstr(text) in
+        let cap = ws_wstr(caption) in
+        let target = ws_wstr("LumeDesk security key") in
+        let user = ws_wstr("Security key PIN") in
+        let ub = buf_new(1028) in
+        let uz = buf_copy(ub, 0, user, 0, buf_len(user)) in
+        let pw = buf_new(512) in
+        let save = buf_new(8) in
+        let ma = buf_addr(msg) in
+        let ca = buf_addr(cap) in
+        let info = ws_put64(ws_put64(ws_put64(ws_put32(buf_new(40), 0, 40), 8, 0, 0), 16, ma, 0), 24, ca, 0) in
+        let ia = buf_addr(info) in
+        let ta = buf_addr(target) in
+        let ua = buf_addr(ub) in
+        let pa = buf_addr(pw) in
+        let sa = buf_addr(save) in
+        # GENERIC_CREDENTIALS | ALWAYS_SHOW_UI | DO_NOT_PERSIST | KEEP_USERNAME
+        let r = ws_call("credui.dll", "CredUIPromptForCredentialsW", [ia, ta, 0, 0, ua, 514, pa, 256, sa, 1310850]) in
+        let pin = if r == 0 then wide_text(pw, 0, "") else "" in
+        let z = seq_fold(seq_range(0, 512), 0, fn(acc, i) => let w = buf_set(pw, i, 0) in acc) in
+        pin
+
+priv fn wide_text(b, i, acc) =
+    if i + 1 >= buf_len(b) or count(acc) > 252 then
+        acc
+    else
+        let u = buf_get(b, i) + 256 * buf_get(b, i + 1) in
+        if u == 0 then
+            acc
+        else
+            wide_text(b, i + 2, acc + (if u < 128 then chr(u) else utf8_encode_cp(u)))
+
+priv fn ask(title, text) = win_message_box(0, title, text, 52) == 6
+
+priv fn tell(text) = win_message_box(0, "LumeDesk", text, 48)
+
+priv fn wants_pin(status) = status == 54 or status == 43 or status == 44 or status == 49 or status == 51
+
+# Runs one request: the person's yes, the key, the PIN when the key asks for it. Prints skey_result_text.
+fn skey_helper_main(args) =
+    let path = if count(args) == 1 then seq_nth(args, 0) else "" in
+    if path == "" or fs_is_private(path) != 1 or fs_size(path) > 65536 then
+        (let o = emit(skey_result_text(39, "")) in 2)
+    else
+        let j = skey_job_parse(fs_read_file(path)) in
+        let rm = fs_remove(path) in
+        let out = fn(st, d) => let o = emit(skey_result_text(st, d)) in 0 in
+        if not j.ok then
+            out(39, "")
+        else if win_is_elevated() != 1 then
+            (let t = tell("The remote computer asked for your security key, but Windows lets only a program run as administrator talk to a security key." + chr(10) + chr(10) + "Open LumeDesk as administrator to use your key in remote sessions.") in out(39, ""))
+        else if not ask("LumeDesk — security key", skey_question(j.peer, skey_rp_of(j.kind, j.data), j.kind)) then
+            out(39, "")
+        else
+            let devs = ctap_devices() in
+            if devs == Nil then
+                (let t = tell("No security key was found on this computer. Plug it in and try again on the remote computer.") in out(39, ""))
+            else
+                let o = ctap_open(seq_nth(devs, 0)) in
+                if o.ok != 1 then
+                    (let t = tell("The security key could not be opened: " + o.err) in out(39, ""))
+                else
+                    let r = ctap_request(o.dev, j.kind, j.data, "", 60000) in
+                    let r2 = if r.ok == 1 and wants_pin(r.status) then with_pin(o.dev, j) else r in
+                    let c = ctap_close(o.dev) in
+                    if r2.ok != 1 then out(39, "") else out(r2.status, if r2.status == 0 then r2.response else "")
+
+priv fn with_pin(dev, j) =
+    let left = ctap_pin_retries(dev) in
+    let pin = skey_pin_prompt("LumeDesk — security key", "Type the PIN of your security key (" + str(left) + " tries left before it locks).") in
+    if pin == "" then
+        {ok: 1, err: "", status: 39, response: ""}
+    else
+        let t = ctap_pin_token(dev, pin) in
+        if t.ok != 1 then
+            {ok: 1, err: t.err, status: if t.status > 0 then t.status else 49, response: ""}
+        else
+            ctap_request(dev, j.kind, j.data, t.token, 60000)
+
+# --- the remote computer: the package and the plugin --------------------------------------------------------------
+
+fn skey_plugin_arg(a) = a == "-Embedding" or a == "/Embedding" or a == "-embedding" or a == "/embedding"
+
+# Started by Windows as the COM server: serves until five minutes without a call.
+fn skey_plugin_main() = let r = webauthn_plugin_serve(skey_clsid(), skey_pipe(), 300000) in if r.ok == 1 then 0 else 1
+
+fn skey_alias() = "lumedesk-passkeys.exe"
+
+fn skey_manifest() = webauthn_plugin_manifest({name: "LumeDesk.Passkeys", publisher: "CN=LumeDesk Local Code Signing", version: "1.0.0.0", display: "LumeDesk", app_exe: "lumedesk.exe", alias: skey_alias(), plugin_exe: "lumedesk.exe", clsid: skey_clsid(), logo: "lumedesk-passkeys.png"})
+
+fn test_skey_manifest() =
+    let m = skey_manifest() in
+    count(m) > 500 and seq_any(seq_range(0, count(m) - 20), fn(i) => slice(m, i, i + 20) == "8F4A2C61-3D7B-4E15-A") == 1 and count(skey_aaguid()) == 16 and count(webauthn_plugin_info(skey_aaguid())) == 64
+
+priv fn folder() =
+    let p = selfexe.sxe_path() in
+    seq_fold(seq_range(0, count(p)), "", fn(acc, i) => if at(p, i) == "\\" or at(p, i) == "/" then slice(p, 0, i) else acc)
+
+# A 44x44 logo: LumeDesk's accent colour.
+priv fn logo_png() =
+    let b = seq_fold(seq_range(0, 44 * 44), buf_new(44 * 44 * 4), fn(acc, i) => let a = buf_set(acc, i * 4, 225) in let g = buf_set(a, i * 4 + 1, 120) in let r = buf_set(g, i * 4 + 2, 30) in buf_set(r, i * 4 + 3, 255)) in
+    png_logo(b)
+
+priv fn png_logo(b) = skey_png(b, 44, 44)
+
+fn skey_png(bgra, w, h) = png.png_of_bgra(bgra, w, h, w)
+
+priv fn say(t) = let o = emit(t + chr(10)) in 0
+
+priv fn windir() = let w = os_getenv("WINDIR") in if w != "" then w else "C:\\Windows"
+
+priv fn ps(cmd) = os_run(windir() + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+
+# The execution alias that starts lumedesk.exe with the package's identity.
+priv fn alias_path() = os_getenv("LOCALAPPDATA") + "\\Microsoft\\WindowsApps\\" + skey_alias()
+
+fn skey_passkeys_main(args) =
+    let a = if args == Nil then "" else seq_nth(args, 0) in
+    let dir = folder() in
+    let man = dir + "\\AppxManifest.xml" in
+    if a == "prepare" then
+        if win_is_elevated() != 1 then
+            (let z = say("run `lumedesk passkeys prepare` as administrator (it writes beside lumedesk.exe)") in 1)
+        else if fs_write_sync(man, skey_manifest()) != 1 or fs_write_sync(dir + "\\lumedesk-passkeys.png", logo_png()) != 1 then
+            (let z = say("error: cannot write " + man) in 1)
+        else
+            (let z = say("ready: now, as the user who will use it, run `lumedesk passkeys on`") in 0)
+    else if a == "on" then
+        if webauthn_plugin_supported() != 1 then
+            (let z = say("this Windows has no passkey plugins (Windows 11 24H2 / 25H2, November 2025 update or later)") in 1)
+        else if fs_path_exists(man) != 1 then
+            (let z = say("first, as administrator: lumedesk passkeys prepare") in 1)
+        else
+            let p = ps("Add-AppxPackage -Register '" + man + "'") in
+            let r = if p == 0 then os_run(alias_path(), ["passkeys", "register"]) else 1 in
+            if p != 0 then (let z = say("error: Windows did not take the package (Developer Mode is needed for an unsigned package)") in 1)
+            else if r != 0 then 1
+            else (let z = say("then turn LumeDesk on in Settings > Accounts > Passkeys > Advanced options") in 0)
+    else if a == "register" then
+        let r = webauthn_plugin_register(skey_clsid(), skey_name(), skey_rp_id(), webauthn_plugin_info(skey_aaguid())) in
+        if r.ok == 1 then (let z = say("registered") in 0) else (let z = say("error: " + r.err + " (hr " + str(r.hr) + "; Developer Mode is needed for an unsigned package)") in 1)
+    else if a == "off" then
+        let r = os_run(alias_path(), ["passkeys", "unregister"]) in
+        let p = ps("Get-AppxPackage LumeDesk.Passkeys | Remove-AppxPackage") in
+        (let z = say("removed") in 0)
+    else if a == "unregister" then
+        let r = webauthn_plugin_remove(skey_clsid()) in
+        if r.ok == 1 then 0 else 1
+    else if a == "status" then
+        (let z = say("passkey plugin: " + webauthn_plugin_state(skey_clsid())) in 0)
+    else
+        (let z = say("usage: lumedesk passkeys prepare | on | off | status") in 2)

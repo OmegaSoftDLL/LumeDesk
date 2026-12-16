@@ -1,0 +1,252 @@
+# filter.src — the general VPN's inbound packet filter
+#
+#   pkt_parse(b) -> {ok, err, p}        p = {v, src, dst (ip {v, b}), proto, sport, dport, icmp_type, frag {id, first,
+#                                       more}} for IPv4 and IPv6; IPv6 with an extension header before the transport
+#                                       header is refused
+#   filter_new(rules) -> f              rules = [{srcs: [cidr], dsts: [{c: cidr, first, last}], protos: [n]}]
+#                                       (FilterRule of 15 §5.1, CIDRs parsed by routes.cidr_parse)
+#   filter_out(f, p, now_ms) -> f       a packet this node sends: its flow is remembered, so the answer comes back
+#   filter_in(f, p, now_ms) -> {ok, why, f}      a packet arriving from the mesh, after the source check
+#   source_ok(p, peer) -> bool          antispoofing (§4.1 step 2.2): peer = {mesh_ip, routes, is_my_exit}
+#   unreachable(p) -> bytes             ICMP / ICMPv6 "destination unreachable" for the TUN (§4.1 step 1.4)
+#
+# A flow lives 120 s after its last packet (TCP/UDP) or 30 s (ICMP echo); the table keeps at most max_flows() and,
+# when full, first drops the expired flows and then the oldest one. A non-first IPv4 fragment enters only when the
+# first fragment of the same datagram (id, source, destination, protocol) entered in the last 30 s.
+
+use seq
+use map
+use ../codec/octets
+use ../codec/address
+use routes
+
+fn max_flows() = 65536
+
+fn flow_ms() = 120000
+
+fn echo_ms() = 30000
+
+fn frag_ms() = 30000
+
+law flows_limited(n: int) = if n >= 0 and n < 65536 then n + 1 <= max_flows() else 1 == 1
+
+fn proto_icmp() = 1
+
+fn proto_tcp() = 6
+
+fn proto_udp() = 17
+
+fn proto_icmp6() = 58
+
+priv fn u16(b, i) = oct_on(b, i) * 256 + oct_on(b, i + 1)
+
+priv fn p_empty() = {v: 0, src: address.ip_empty(), dst: address.ip_empty(), proto: 0, sport: 0, dport: 0, icmp_type: 0 - 1, frag: {id: 0, first: true, more: false}}
+
+priv fn fail(e) = {ok: false, err: e, p: p_empty()}
+
+priv fn ports(b, off, proto) =
+    if proto == proto_tcp() or proto == proto_udp() then
+        (if off + 4 <= count(b) then {ok: true, s: u16(b, off), d: u16(b, off + 2), t: 0 - 1} else {ok: false, s: 0, d: 0, t: 0 - 1})
+    else if proto == proto_icmp() or proto == proto_icmp6() then
+        (if off + 8 <= count(b) then {ok: true, s: u16(b, off + 4), d: u16(b, off + 4), t: oct_on(b, off)} else {ok: false, s: 0, d: 0, t: 0 - 1})
+    else
+        {ok: true, s: 0, d: 0, t: 0 - 1}
+
+priv fn parse4(b) =
+    let ihl = 4 * bit_and(oct_on(b, 0), 15) in
+    let total = u16(b, 2) in
+    if count(b) < 20 or ihl < 20 or ihl > count(b) or total != count(b) then
+        fail("bad_ipv4_header")
+    else
+        let fl = u16(b, 6) in
+        let offset = bit_and(fl, 8191) in
+        let more = bit_and(fl, 8192) != 0 in
+        let proto = oct_on(b, 9) in
+        let base = {(p_empty()) with v: 4, src: {v: 4, b: slice(b, 12, 16)}, dst: {v: 4, b: slice(b, 16, 20)}, proto: proto, frag: {id: u16(b, 4), first: offset == 0, more: more}} in
+        if offset != 0 then
+            {ok: true, err: "", p: base}
+        else
+            let pt = ports(b, ihl, proto) in
+            if not pt.ok then fail("truncated_transport") else {ok: true, err: "", p: {base with sport: pt.s, dport: pt.d, icmp_type: pt.t}}
+
+priv fn parse6(b) =
+    if count(b) < 40 or 40 + u16(b, 4) != count(b) then
+        fail("bad_ipv6_header")
+    else
+        let nh = oct_on(b, 6) in
+        if nh != proto_tcp() and nh != proto_udp() and nh != proto_icmp6() then
+            fail("ipv6_extension_header")
+        else
+            let pt = ports(b, 40, nh) in
+            if not pt.ok then fail("truncated_transport") else {ok: true, err: "", p: {(p_empty()) with v: 6, src: {v: 6, b: slice(b, 8, 24)}, dst: {v: 6, b: slice(b, 24, 40)}, proto: nh, sport: pt.s, dport: pt.d, icmp_type: pt.t}}
+
+fn pkt_parse(b) =
+    if count(b) < 1 then
+        fail("too_short")
+    else if bit_shr(oct_on(b, 0), 4) == 4 then
+        parse4(b)
+    else if bit_shr(oct_on(b, 0), 4) == 6 then
+        parse6(b)
+    else
+        fail("bad_version")
+
+# ---- Rules
+
+priv fn default_protos() = [proto_tcp(), proto_udp(), proto_icmp(), proto_icmp6()]
+
+priv fn has_ports(proto) = proto == proto_tcp() or proto == proto_udp()
+
+fn rule_matches(r, p) =
+    let ps = if r.protos == Nil then default_protos() else r.protos in
+    seq_any(ps, fn(n) => n == p.proto) == 1 and seq_any(r.srcs, fn(c) => routes.cidr_contains(c, p.src)) == 1 and seq_any(r.dsts, fn(d) => routes.cidr_contains(d.c, p.dst) and (not has_ports(p.proto) or (p.dport >= d.first and p.dport <= d.last))) == 1
+
+fn filter_new(rules) = {rules: rules, flows: map_new(), frags: map_new(), dropped: 0, shields: false}
+
+# Request 62: shields up keeps the flows table (answers to what this computer opened) and ignores every rule.
+fn filter_shields(f, on) = {f with shields: on}
+
+priv fn ipk(ip) = oct_to_hex(ip.b)
+
+# Echo request / reply share the identifier: the request leaving remembers it, the reply arriving finds it.
+priv fn is_echo_req(p) = p.proto == proto_icmp() and p.icmp_type == 8 or p.proto == proto_icmp6() and p.icmp_type == 128
+
+priv fn is_echo_rep(p) = p.proto == proto_icmp() and p.icmp_type == 0 or p.proto == proto_icmp6() and p.icmp_type == 129
+
+# Key from this node's side: proto | local | local port | remote | remote port.
+priv fn key_out(p) = str(p.proto) + "|" + ipk(p.src) + "|" + str(p.sport) + "|" + ipk(p.dst) + "|" + str(p.dport)
+
+priv fn key_in(p) = str(p.proto) + "|" + ipk(p.dst) + "|" + str(p.dport) + "|" + ipk(p.src) + "|" + str(p.sport)
+
+priv fn frag_key(p) = str(p.frag.id) + "|" + ipk(p.src) + "|" + ipk(p.dst) + "|" + str(p.proto)
+
+priv fn sweep(m, now) = map_fold(m, m, fn(acc, k, v) => if v <= now then map_remove(acc, k) else acc)
+
+priv fn oldest(m) = map_fold(m, {k: "", v: 0 - 1}, fn(acc, k, v) => if acc.v < 0 or v < acc.v then {k: k, v: v} else acc)
+
+# Room for one more entry: expired ones go first, then the one that expires soonest.
+priv fn room(m, now) =
+    if map_size(m) < max_flows() then
+        m
+    else
+        let s = sweep(m, now) in
+        if map_size(s) < max_flows() then
+            s
+        else
+            map_remove(s, (oldest(s)).k)
+
+priv fn remember(m, k, until, now) = if map_has(m, k) == 1 then map_put(m, k, until) else map_put(room(m, now), k, until)
+
+fn filter_out(f, p, now) =
+    if p.proto == proto_tcp() or p.proto == proto_udp() then
+        {f with flows: remember(f.flows, key_out(p), now + flow_ms(), now)}
+    else if is_echo_req(p) then
+        {f with flows: remember(f.flows, key_out(p), now + echo_ms(), now)}
+    else
+        f
+
+priv fn live(m, k, now) = map_get_or(m, k, 0) > now
+
+priv fn admitted(f, p, now) = (not f.shields and seq_any(f.rules, fn(r) => rule_matches(r, p)) == 1) or ((p.proto == proto_tcp() or p.proto == proto_udp()) and live(f.flows, key_in(p), now)) or (is_echo_rep(p) and live(f.flows, key_in(p), now))
+
+fn filter_in(f, p, now) =
+    if p.v == 4 and not p.frag.first then
+        if live(f.frags, frag_key(p), now) then {ok: true, why: "", f: f} else {ok: false, why: "fragment", f: {f with dropped: f.dropped + 1}}
+    else if not admitted(f, p, now) then
+        {ok: false, why: "filter", f: {f with dropped: f.dropped + 1}}
+    else
+        let fl = if p.proto == proto_tcp() or p.proto == proto_udp() then (if live(f.flows, key_in(p), now) then remember(f.flows, key_in(p), now + flow_ms(), now) else f.flows) else f.flows in
+        let fr = if p.v == 4 and p.frag.more then remember(f.frags, frag_key(p), now + frag_ms(), now) else f.frags in
+        {ok: true, why: "", f: {f with flows: fl, frags: fr}}
+
+# ---- Source check (before the filter)
+
+fn source_ok(p, peer) = (peer.mesh_ip.v == p.src.v and peer.mesh_ip.b == p.src.b) or peer.is_my_exit or seq_any(peer.routes, fn(c) => not routes.is_exit(c) and routes.cidr_contains(c, p.src)) == 1
+
+# ---- ICMP destination unreachable (IPv4 type 3 code 0; IPv6 type 1 code 0), from the address the packet wanted
+
+priv fn csum_add(b) = seq_loop(0, (count(b) + 1) / 2, 0, fn(k, s) => s + oct_on(b, 2 * k) * 256 + (if 2 * k + 1 < count(b) then oct_on(b, 2 * k + 1) else 0))
+
+priv fn fold(s) = if s > 65535 then fold(bit_and(s, 65535) + bit_shr(s, 16)) else s
+
+priv fn csum(b) = bit_xor(fold(csum_add(b)), 65535)
+
+priv fn be16(n) = chr(n / 256) + chr(n % 256)
+
+priv fn with_sum(m, at_i, s) = slice(m, 0, at_i) + be16(s) + slice(m, at_i + 2, count(m))
+
+fn unreachable(orig) =
+    let r = pkt_parse(orig) in
+    if not r.ok or r.p.proto == proto_icmp() or r.p.proto == proto_icmp6() then
+        ""
+    else if r.p.v == 4 then
+        let quoted = slice(orig, 0, if count(orig) > 548 then 548 else count(orig)) in
+        let m0 = "\x03\x00\x00\x00\x00\x00\x00\x00" + quoted in
+        let m = with_sum(m0, 2, csum(m0)) in
+        let h0 = "\x45\x00" + be16(20 + count(m)) + "\x00\x00\x00\x00\x40\x01\x00\x00" + r.p.dst.b + r.p.src.b in
+        with_sum(h0, 10, csum(h0)) + m
+    else
+        let quoted = slice(orig, 0, if count(orig) > 1232 then 1232 else count(orig)) in
+        let m0 = "\x01\x00\x00\x00\x00\x00\x00\x00" + quoted in
+        let pseudo = r.p.dst.b + r.p.src.b + "\x00\x00" + be16(count(m0)) + "\x00\x00\x00\x3a" in
+        let m = with_sum(m0, 2, csum(pseudo + m0)) in
+        "\x60\x00\x00\x00" + be16(count(m)) + "\x3a\x40" + r.p.dst.b + r.p.src.b + m
+
+# ---- Tests
+
+priv fn c(t) = (routes.cidr_parse(t)).c
+
+priv fn ip4(t) = (address.read_ipv4(t)).ip.b
+
+priv fn tcp4(src, dst, sport, dport) =
+    let h0 = "\x45\x00" + be16(40) + "\x00\x01\x00\x00\x40\x06\x00\x00" + ip4(src) + ip4(dst) in
+    with_sum(h0, 10, csum(h0)) + be16(sport) + be16(dport) + oct_repeat(0, 16)
+
+priv fn icmp4(src, dst, t, ident) =
+    let h0 = "\x45\x00" + be16(28) + "\x00\x02\x00\x00\x40\x01\x00\x00" + ip4(src) + ip4(dst) in
+    with_sum(h0, 10, csum(h0)) + chr(t) + "\x00\x00\x00" + be16(ident) + "\x00\x01"
+
+priv fn p(b) = (pkt_parse(b)).p
+
+# Rules of the 07 §5.4 example for tag:prod 100.64.0.5: group:ops (100.64.0.2) may reach tcp 22.
+priv fn prod() = filter_new([{srcs: [c("100.64.0.2/32")], dsts: [{c: c("100.64.0.5/32"), first: 22, last: 22}], protos: [6]}])
+
+# 15 §8 item 1.
+fn test_vfl_rules_and_flows() =
+    let f = prod() in
+    let ssh = filter_in(f, p(tcp4("100.64.0.2", "100.64.0.5", 40000, 22)), 1000) in
+    let tel = filter_in(f, p(tcp4("100.64.0.2", "100.64.0.5", 40000, 23)), 1000) in
+    let other = filter_in(f, p(tcp4("100.64.0.3", "100.64.0.5", 40000, 22)), 1000) in
+    let f2 = filter_out(f, p(tcp4("100.64.0.5", "100.64.0.3", 51000, 443)), 1000) in
+    let back = filter_in(f2, p(tcp4("100.64.0.3", "100.64.0.5", 443, 51000)), 5000) in
+    let late = filter_in(f2, p(tcp4("100.64.0.3", "100.64.0.5", 443, 51000)), 1000 + 120001) in
+    ssh.ok and not tel.ok and tel.why == "filter" and not other.ok and back.ok and not late.ok and tel.f.dropped == 1
+
+fn test_vfl_echo() =
+    let f = prod() in
+    let rq = filter_in(f, p(icmp4("100.64.0.3", "100.64.0.5", 8, 77)), 10) in
+    let f2 = filter_out(f, p(icmp4("100.64.0.5", "100.64.0.3", 8, 77)), 10) in
+    let rep = filter_in(f2, p(icmp4("100.64.0.3", "100.64.0.5", 0, 77)), 20) in
+    let wrong = filter_in(f2, p(icmp4("100.64.0.3", "100.64.0.5", 0, 78)), 20) in
+    not rq.ok and rep.ok and not wrong.ok
+
+# 15 §8 item 2: the source must be the peer's mesh IP, inside one of its routes, or the chosen exit node.
+fn test_vfl_source() =
+    let peer = {mesh_ip: (address.read_ip("100.64.0.3")).ip, routes: [c("192.168.1.0/24"), c("0.0.0.0/0")], is_my_exit: false} in
+    source_ok(p(tcp4("100.64.0.3", "100.64.0.5", 1, 2)), peer) and source_ok(p(tcp4("192.168.1.40", "100.64.0.5", 1, 2)), peer) and not source_ok(p(tcp4("100.64.0.4", "100.64.0.5", 1, 2)), peer) and not source_ok(p(tcp4("8.8.8.8", "100.64.0.5", 1, 2)), peer) and source_ok(p(tcp4("8.8.8.8", "100.64.0.5", 1, 2)), {peer with is_my_exit: true})
+
+fn test_vfl_parse_rejects() =
+    let v6ext = "\x60\x00\x00\x00" + be16(8) + "\x00\x40" + oct_repeat(1, 32) + oct_repeat(0, 8) in
+    let v6tcp = "\x60\x00\x00\x00" + be16(20) + "\x06\x40" + oct_repeat(1, 32) + be16(5) + be16(80) + oct_repeat(0, 16) in
+    let q = pkt_parse(v6tcp) in
+    (pkt_parse(v6ext)).err == "ipv6_extension_header" and q.ok and q.p.dport == 80 and q.p.v == 6 and (pkt_parse("")).err == "too_short" and (pkt_parse("\x45" + oct_repeat(0, 10))).err == "bad_ipv4_header" and (pkt_parse("\x75" + oct_repeat(0, 30))).err == "bad_version"
+
+# 15 §8 item 5: the reply comes from the address the packet wanted, quotes the packet and has valid checksums.
+fn test_vfl_unreachable() =
+    let orig = tcp4("100.64.0.5", "10.9.9.9", 5000, 80) in
+    let u = unreachable(orig) in
+    let r = pkt_parse(u) in
+    r.ok and r.p.proto == 1 and r.p.icmp_type == 3 and address.v4_text(r.p.src.b) == "10.9.9.9" and address.v4_text(r.p.dst.b) == "100.64.0.5" and csum(slice(u, 0, 20)) == 0 and csum(slice(u, 20, count(u))) == 0 and slice(u, 28, count(u)) == orig and unreachable(icmp4("1.1.1.1", "2.2.2.2", 8, 1)) == ""
+
+fn test_vfl_table_full() =
+    let m = seq_fold(seq_range(0, 5), map_new(), fn(acc, i) => map_put(acc, "k" + str(i), 100 + i)) in
+    (oldest(m)).k == "k0" and map_size(sweep(m, 102)) == 2

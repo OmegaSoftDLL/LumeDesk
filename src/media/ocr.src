@@ -1,0 +1,259 @@
+# ocr.src — find a text on a picture with the OCR that comes with Windows (item 148), through the camaleão
+#
+# Windows.Media.Ocr (part of Windows 10 and 11, signed by Microsoft, no download) reads the picture the viewer
+# already has; nothing leaves the operator's computer. It is reached with the WinRT helpers of std/winsys
+# (RoGetActivationFactory, vtable calls with ints and pointers only), the same way as Windows Hello.
+#
+#   ocr_find(frame, text) -> {ok, err, found, x, y, w, h}   frame: the I420 picture {w, h, y, u, v}; the box is in
+#                                                           frame pixels; the match ignores case and repeated blanks
+#   ocr_match(lines, text) -> the same answer over already read lines [{words: [{text, x, y, w, h}]}] (tested here)
+
+use seq
+use winsys
+use ../codec/octets
+use avc444
+
+fn ocr_text_max() = 200
+
+fn ocr_timeout_ms() = 15000
+
+law ocr_limits() = ocr_text_max() > 0 and ocr_timeout_ms() <= 30000
+
+priv fn none(err) = {ok: err == "", err: err, found: false, x: 0, y: 0, w: 0, h: 0}
+
+priv fn low(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+# Blanks collapsed and cut at both ends: "  Save   as " -> "save as".
+fn ocr_norm(s) =
+    let r = seq_fold(seq_range(0, count(s)), {out: "", sp: true}, fn(acc, i) => let c = at(s, i) in if c == " " or c == chr(9) or c == chr(10) or c == chr(13) then {acc with sp: true} else {out: acc.out + (if acc.sp and acc.out != "" then " " else "") + c, sp: false}) in
+    low(r.out)
+
+priv fn joined(ws, i, j) = seq_fold(seq_range(i, j + 1), "", fn(acc, k) => if acc == "" then (seq_nth(ws, k)).text else acc + " " + (seq_nth(ws, k)).text)
+
+priv fn has_text(hay, needle) = count(needle) <= count(hay) and seq_any(seq_range(0, count(hay) - count(needle) + 1), fn(i) => slice(hay, i, i + count(needle)) == needle) == 1
+
+priv fn box(ws, i, j) =
+    let xs = seq_map(seq_range(i, j + 1), fn(k) => seq_nth(ws, k)) in
+    let x0 = seq_fold(xs, 1000000000, fn(a, w) => if w.x < a then w.x else a) in
+    let y0 = seq_fold(xs, 1000000000, fn(a, w) => if w.y < a then w.y else a) in
+    let x1 = seq_fold(xs, 0, fn(a, w) => if w.x + w.w > a then w.x + w.w else a) in
+    let y1 = seq_fold(xs, 0, fn(a, w) => if w.y + w.h > a then w.y + w.h else a) in
+    {ok: true, err: "", found: true, x: x0, y: y0, w: x1 - x0, h: y1 - y0}
+
+# The shortest run of words of one line whose text holds the wanted text; the first line that has it wins.
+fn ocr_match(lines, text) =
+    let want = ocr_norm(text) in
+    if want == "" then none("") else seq_fold(lines, none(""), fn(acc, l) => if acc.found then acc else in_line(l.words, want))
+
+priv fn in_line(ws, want) =
+    let n = count(ws) in
+    # Runs of 1 word first, then 2, ...: the shortest run wins, the leftmost among runs of the same length.
+    seq_fold(seq_range(1, n + 1), none(""), fn(acc, len) => if acc.found then acc else seq_fold(seq_range(0, n - len + 1), acc, fn(a2, i) => if a2.found then a2 else if has_text(ocr_norm(joined(ws, i, i + len - 1)), want) then box(ws, i, i + len - 1) else a2))
+
+fn test_ocr_match() =
+    let w = fn(t, x) => {text: t, x: x, y: 10, w: 30, h: 12} in
+    let ls = [{words: [w("File", 0), w("Edit", 40)]}, {words: [w("Save", 0), w("As...", 40), w("Close", 80)]}] in
+    let a = ocr_match(ls, "  save  AS ") in
+    let b = ocr_match(ls, "edit") in
+    a.found and a.x == 0 and a.w == 70 and b.x == 40 and b.w == 30 and not (ocr_match(ls, "print")).found and not (ocr_match(ls, "")).found and ocr_norm(" A  b ") == "a b"
+
+# ---- Windows.Media.Ocr
+
+priv fn iid_engine_statics() = ws_guid(1543481434, 13188, 13632, [153, 64, 105, 145, 32, 212, 40, 168])
+
+priv fn iid_bitmap_factory() = ws_guid(3382700905, 11618, 19783, [166, 179, 79, 219, 106, 7, 253, 248])
+
+priv fn iid_memory_buffer() = ws_guid(4223982890, 9307, 4580, [175, 152, 104, 148, 35, 38, 12, 248])
+
+priv fn iid_byte_access() = ws_guid(1527591477, 19898, 19780, [134, 94, 143, 29, 14, 79, 208, 77])
+
+priv fn factory(cls, iid) =
+    let ri = ws_call("combase.dll", "RoInitialize", ws_l1(1)) in
+    let h = ws_hstr(cls) in
+    let pf = buf_new(8) in
+    let hr = ws_call("combase.dll", "RoGetActivationFactory", ws_l3(h, buf_addr(iid), buf_addr(pf))) in
+    let d = ws_hstr_free(h) in
+    if hr != 0 or buf_len(iid) == 0 then
+        0
+    else
+        ws_u64(pf, 0)
+
+priv fn out_ptr(obj, idx) =
+    let p = buf_new(8) in
+    let hr = ws_vcall(obj, idx, ws_l1(buf_addr(p))) in
+    if hr != 0 then
+        0
+    else
+        ws_u64(p, 0)
+
+priv fn out_u32(obj, idx) =
+    let p = buf_new(8) in
+    let hr = ws_vcall(obj, idx, ws_l1(buf_addr(p))) in
+    if hr != 0 then
+        0 - 1
+    else
+        ws_u32(p, 0)
+
+# The text of an HSTRING, which is deleted.
+priv fn hstring_text(h) =
+    if h == 0 then
+        ""
+    else
+        let pl = buf_new(8) in
+        let addr = ws_callq("combase.dll", "WindowsGetStringRawBuffer", ws_l2(h, buf_addr(pl))) in
+        let n = ws_u32(pl, 0) in
+        let t = if addr == 0 or n <= 0 or n > 4096 then "" else ws_wtext(ws_copyx(addr, 2 * n), 0, 2 * n) in
+        let d = ws_hstr_free(h) in
+        t
+
+# A float of 32 bits to whole pixels (OCR boxes are never negative).
+fn ocr_f32(bits) =
+    let e = bit_and(oct_lsr(bits, 23), 255) - 127 in
+    let m = bit_or(bit_and(bits, 8388607), 8388608) in
+    if bit_and(bits, 2147483648) != 0 or e < 0 then
+        0
+    else if e <= 23 then
+        oct_lsr(m, 23 - e)
+    else if e > 40 then
+        0
+    else
+        m * bit_shl(1, e - 23)
+
+fn test_ocr_f32() = ocr_f32(0) == 0 and ocr_f32(1065353216) == 1 and ocr_f32(1120403456) == 100 and ocr_f32(1078774989) == 3 and ocr_f32(3212836864) == 0
+
+# The picture as a BGRA8 SoftwareBitmap; at most dim pixels each way (halved until it fits): {bmp, scale}.
+priv fn bitmap_of(frame, dim) =
+    let k = scale_of(frame.w, frame.h, dim, 1) in
+    let w = frame.w / k in
+    let h = frame.h / k in
+    let img = bgra_of(frame, k, w, h) in
+    let f = factory("Windows.Graphics.Imaging.SoftwareBitmap", iid_bitmap_factory()) in
+    if f == 0 then
+        {bmp: 0, scale: k}
+    else
+        let pb = buf_new(8) in
+        let hr = ws_vcall(f, 6, ws_l4(87, w, h, buf_addr(pb))) in
+        let r = ws_release(f) in
+        let bmp = if hr != 0 then 0 else ws_u64(pb, 0) in
+        let ok = if bmp == 0 then false else fill(bmp, img, w, h) in
+        if ok then
+            {bmp: bmp, scale: k}
+        else
+            let z = ws_release(bmp) in
+            {bmp: 0, scale: k}
+
+priv fn scale_of(w, h, dim, k) =
+    if dim <= 0 or w / k <= dim and h / k <= dim or k >= 16 then
+        k
+    else
+        scale_of(w, h, dim, k * 2)
+
+priv fn bgra_of(frame, k, w, h) =
+    if k == 1 then
+        # 4:2:0 or 4:4:4 (item 53)
+        avc444.a444_bgra(frame)
+    else
+        # Gray from the luma, one pixel of every k x k block: enough to read text.
+        let img = buf_new(4 * w * h) in
+        let z = seq_fold(seq_range(0, w * h), 0, fn(acc, i) => let g = ord(at(frame.y, (i / w) * k * frame.w + (i % w) * k)) in let a = buf_set(buf_set(buf_set(buf_set(img, 4 * i, g), 4 * i + 1, g), 4 * i + 2, g), 4 * i + 3, 255) in acc) in
+        img
+
+# ISoftwareBitmap.LockBuffer(Write = 2).
+priv fn locked(bmp) = let p = buf_new(8) in if ws_vcall(bmp, 15, ws_l2(2, buf_addr(p))) != 0 then 0 else ws_u64(p, 0)
+
+# Writes the pixels into the bitmap through IBitmapBuffer -> IMemoryBufferReference -> IMemoryBufferByteAccess.
+priv fn fill(bmp, img, w, h) =
+    let bb = locked(bmp) in
+    if bb == 0 then false
+    else
+        let pd = buf_new(16) in
+        let hp = ws_vcall(bb, 7, ws_l2(0, buf_addr(pd))) in
+        let stride = ws_u32(pd, 12) in
+        let start = ws_u32(pd, 0) in
+        let mb = ws_qi(bb, iid_memory_buffer()) in
+        let rf = if mb == 0 then 0 else out_ptr(mb, 6) in
+        let ba = if rf == 0 then 0 else ws_qi(rf, iid_byte_access()) in
+        let pa = buf_new(8) in
+        let pc = buf_new(8) in
+        let hg = if ba == 0 then 1 else ws_vcall(ba, 3, ws_l2(buf_addr(pa), buf_addr(pc))) in
+        let base = ws_u64(pa, 0) in
+        let cap = ws_u32(pc, 0) in
+        let ok = hp == 0 and hg == 0 and base != 0 and stride >= 4 * w and start + stride * h <= cap in
+        let c = if ok then seq_fold(seq_range(0, h), 0, fn(acc, r) => let q = ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(base + start + r * stride, buf_addr(img) + 4 * w * r, 4 * w)) in acc) else 0 in
+        let keep = buf_len(img) in
+        let z = ws_release(ba) + ws_release(rf) + ws_release(mb) + ws_release(bb) in
+        ok
+
+# Waits for IAsyncOperation<OcrResult>: the result pointer, 0 on error or timeout.
+priv fn await_ptr(op, deadline) =
+    let info = if op == 0 then 0 else ws_qi(op, ws_iid_async_info()) in
+    if info == 0 then
+        let z0 = ws_release(op) in
+        0
+    else
+        let r = poll(op, info, deadline) in
+        let z = ws_release(info) + ws_release(op) in
+        r
+
+priv fn poll(op, info, deadline) =
+    let st = out_u32(info, 7) in
+    if st == 1 then
+        out_ptr(op, 8)
+    else if st != 0 then
+        0
+    else if os_monotonic_ns() >= deadline then
+        let c = ws_vcall(info, 9, Nil) in
+        0
+    else
+        let p = win_pump_messages() in
+        let z = os_sleep_ms(20) in
+        poll(op, info, deadline)
+
+# IVectorView: GetAt 6, get_Size 7.
+priv fn items(view) =
+    let n = out_u32(view, 7) in
+    if view == 0 or n <= 0 then Nil else seq_filter(seq_map(seq_range(0, if n > 2000 then 2000 else n), fn(i) => let p = buf_new(8) in if ws_vcall(view, 6, ws_l2(i, buf_addr(p))) != 0 then 0 else ws_u64(p, 0)), fn(x) => x != 0)
+
+priv fn word_of(wd, k) =
+    let rb = buf_new(16) in
+    let hr = ws_vcall(wd, 6, ws_l1(buf_addr(rb))) in
+    let t = hstring_text(out_ptr(wd, 7)) in
+    let z = ws_release(wd) in
+    {text: t, x: k * ocr_f32(ws_u32(rb, 0)), y: k * ocr_f32(ws_u32(rb, 4)), w: k * ocr_f32(ws_u32(rb, 8)), h: k * ocr_f32(ws_u32(rb, 12))}
+
+priv fn line_of(ln, k) =
+    let wv = out_ptr(ln, 6) in
+    let ws = seq_map(items(wv), fn(wd) => word_of(wd, k)) in
+    let z = ws_release(wv) + ws_release(ln) in
+    {words: ws}
+
+# IOcrEngine.RecognizeAsync, waited for.
+priv fn recognize(eng, bmp) =
+    let po = buf_new(8) in
+    let hr = ws_vcall(eng, 6, ws_l2(bmp, buf_addr(po))) in
+    if hr != 0 then
+        0
+    else
+        await_ptr(ws_u64(po, 0), os_monotonic_ns() + ocr_timeout_ms() * 1000000)
+
+# Reads every line of the picture: {ok, err, lines}.
+fn ocr_read(frame) =
+    if ws_win() == 0 then {ok: false, err: "OCR needs Windows", lines: Nil}
+    else if frame.w <= 0 or frame.h <= 0 or count(frame.y) < frame.w * frame.h then {ok: false, err: "no picture yet", lines: Nil}
+    else
+        let st = factory("Windows.Media.Ocr.OcrEngine", iid_engine_statics()) in
+        let dim = if st == 0 then 0 else out_u32(st, 6) in
+        let eng = if st == 0 then 0 else out_ptr(st, 10) in
+        let z0 = ws_release(st) in
+        if eng == 0 then {ok: false, err: "Windows OCR is not available (no OCR language installed)", lines: Nil}
+        else
+            let b = bitmap_of(frame, if dim > 0 then dim else 2600) in
+            let res = if b.bmp == 0 then 0 else recognize(eng, b.bmp) in
+            let lv = if res == 0 then 0 else out_ptr(res, 6) in
+            let ls = seq_map(items(lv), fn(ln) => line_of(ln, b.scale)) in
+            let z = ws_release(lv) + ws_release(res) + ws_release(b.bmp) + ws_release(eng) in
+            if res == 0 then {ok: false, err: "Windows OCR did not read the picture", lines: Nil} else {ok: true, err: "", lines: ls}
+
+fn ocr_find(frame, text) =
+    if text == "" or count(text) > ocr_text_max() then none("text must have 1 to " + str(ocr_text_max()) + " characters")
+    else (let r = ocr_read(frame) in if not r.ok then none(r.err) else ocr_match(r.lines, text))

@@ -1,0 +1,328 @@
+# endereco.src — endereços IP e de socket, no texto que o Rust usa no fio
+#
+# O coordenador manda
+# NodeInfo.ipv4/ipv6 e os endpoints como texto: o Display do Rust na ida e o
+# FromStr na volta. Este módulo segue as duas regras ao pé da letra:
+# - IPv4: quatro partes decimais de 1 a 3 dígitos, cada uma ≤ 255, sem zero
+#   à esquerda ("01" é recusado);
+# - IPv6: grupos hex de 1 a 4 dígitos, "::" no máximo uma vez e cobrindo ao
+#   menos um grupo, IPv4 embutido só nos últimos 32 bits; o texto de saída é o
+#   do RFC 5952 (minúsculas, a maior sequência de 2+ grupos zero vira "::",
+#   a primeira em caso de empate) e ::ffff:a.b.c.d sai em forma pontuada;
+# - socket: "ip:porta" ou "[ipv6]:porta", com "%escopo" opcional dentro dos
+#   colchetes; a porta aceita zeros à esquerda e precisa caber em u16.
+#
+# Registros: ip = {v: 4 | 6, b: 4 ou 16 bytes}; socket = {ip, porta, escopo}.
+# Sem prefixo: endereco.ler_ip, endereco.ip_texto, endereco.ler_socket...
+
+use octets
+use seq
+
+# ---- Contratos ----
+
+fn size_ip(v)
+  requires v == 4 or v == 6
+  ensures result == 4 or result == 16
+= if v == 4 then 4 else 16
+
+law port_fits(p: int) = if p >= 0 and p <= 65535 then p < 65536 else 1 == 1
+
+# ---- Leitura de números ----
+
+fn address_c(t, i) = if i >= 0 and i < count(t) then ord_at(t, i) else 0 - 1
+
+priv fn dig(base, x) =
+    if x >= 48 and x <= 57 then
+        x - 48
+    else if base == 10 then
+        0 - 1
+    else if x >= 97 and x <= 102 then
+        x - 87
+    else if x >= 65 and x <= 70 then
+        x - 55
+    else
+        0 - 1
+
+# Lê dígitos enquanto houver e couber em maxd (0 = sem limite). Para assim que
+# o valor passar do teto (estouro, que recusa a leitura como no Rust).
+fn num_step(t, i, base, maxd, n, v, ceiling) =
+    let d = dig(base, address_c(t, i)) in
+    if d < 0 or maxd > 0 and n >= maxd then
+        {n: n, v: v, i: i, overflow: false}
+    else
+        let v2 = v * base + d in
+        if v2 > ceiling then
+            {n: n, v: v, i: i, overflow: true}
+        else
+            num_step(t, i + 1, base, maxd, n + 1, v2, ceiling)
+
+fn fail_num(i) = {ok: false, v: 0, i: i}
+
+fn read_num(t, i, base, maxd, zero_ok, ceiling) =
+    let r = num_step(t, i, base, maxd, 0, 0, ceiling) in
+    if r.overflow or r.n == 0 then
+        fail_num(i)
+    else if not zero_ok and r.n > 1 and address_c(t, i) == 48 then
+        fail_num(i)
+    else
+        {ok: true, v: r.v, i: r.i}
+
+# ---- IPv4 ----
+
+fn v4_part(t, st, k) =
+    if not st.ok then
+        st
+    else
+        let j = if k == 0 then st.i else if address_c(t, st.i) == 46 then st.i + 1 else 0 - 1 in
+        if j < 0 then
+            {st with ok: false}
+        else
+            let r = read_num(t, j, 10, 3, false, 255) in
+            if r.ok then
+                {ok: true, b: st.b + chr(r.v), i: r.i}
+            else
+                {st with ok: false}
+
+fn read_v4(t, i) = seq_loop(0, 4, {ok: true, b: "", i: i}, fn(k, st) => v4_part(t, st, k))
+
+# ---- IPv6 ----
+
+# Grupos a partir de i: k já lidos, até limite. Tenta IPv4 embutido quando
+# ainda cabem dois grupos. Uma leitura que falha não avança i.
+fn groups(t, i, k, max_allowed, acc) =
+    if k >= max_allowed then
+        {g: acc, n: k, v4: false, i: i}
+    else
+        let pre = if k == 0 then i else if address_c(t, i) == 58 then i + 1 else 0 - 1 in
+        if pre < 0 then
+            {g: acc, n: k, v4: false, i: i}
+        else
+            let a = if k < max_allowed - 1 then read_v4(t, pre) else {ok: false, b: "", i: pre} in
+            if a.ok then
+                {g: acc + a.b, n: k + 2, v4: true, i: a.i}
+            else
+                let r = read_num(t, pre, 16, 4, true, 65535) in
+                if r.ok then
+                    groups(t, r.i, k + 1, max_allowed, acc + oct_u16be(r.v))
+                else
+                    {g: acc, n: k, v4: false, i: i}
+
+fn fail_v6(i) = {ok: false, b: "", i: i}
+
+fn read_v6(t, i) =
+    let h = groups(t, i, 0, 8, "") in
+    if h.n == 8 then
+        {ok: true, b: h.g, i: h.i}
+    else if h.v4 or address_c(t, h.i) != 58 or address_c(t, h.i + 1) != 58 then
+        fail_v6(i)
+    else
+        let r = groups(t, h.i + 2, 0, 7 - h.n, "") in
+        {ok: true, b: h.g + oct_repeat(0, 16 - count(h.g) - count(r.g)) + r.g, i: r.i}
+
+# ---- Endereços IP ----
+
+fn ip_empty() = {v: 0, b: ""}
+
+fn fail_ip() = {ok: false, ip: ip_empty()}
+
+fn read_ipv4(t) =
+    let r = read_v4(t, 0) in
+    if r.ok and r.i == count(t) then
+        {ok: true, ip: {v: 4, b: r.b}}
+    else
+        fail_ip()
+
+fn read_ipv6(t) =
+    let r = read_v6(t, 0) in
+    if r.ok and r.i == count(t) then
+        {ok: true, ip: {v: 6, b: r.b}}
+    else
+        fail_ip()
+
+# IpAddr::from_str: IPv4 primeiro, depois IPv6.
+fn read_ip(t) = let a = read_ipv4(t) in if a.ok then a else read_ipv6(t)
+
+fn ipv4_of(a, b, c2, d) = {v: 4, b: chr(a) + chr(b) + chr(c2) + chr(d)}
+
+fn ipv6_of_bytes(b) = {v: 6, b: b}
+
+fn v4_text(b) = str(oct_on(b, 0)) + "." + str(oct_on(b, 1)) + "." + str(oct_on(b, 2)) + "." + str(oct_on(b, 3))
+
+fn seg(b, k) = oct_read_be(b, 2 * k, 2)
+
+fn hx3(v) =
+    if v >= 256 then
+        oct_digit_hex(v / 256) + oct_digit_hex(v / 16 % 16) + oct_digit_hex(v % 16)
+    else if v >= 16 then
+        oct_digit_hex(v / 16) + oct_digit_hex(v % 16)
+    else
+        oct_digit_hex(v)
+
+fn hx4(v) =
+    if v >= 4096 then
+        oct_digit_hex(v / 4096) + oct_digit_hex(v / 256 % 16) + oct_digit_hex(v / 16 % 16) + oct_digit_hex(v % 16)
+    else
+        hx3(v)
+
+# Maior sequência de grupos zero: {ini, tam}; a primeira vence o empate.
+fn zeros(b) =
+    let f = seq_loop(0, 8, {ci: 0, ct: 0, bi: 0, bt: 0}, fn(k, s) => if seg(b, k) == 0 then (let ci = if s.ct == 0 then k else s.ci in let ct = s.ct + 1 in if ct > s.bt then {ci: ci, ct: ct, bi: ci, bt: ct} else {s with ci: ci, ct: ct}) else {s with ct: 0}) in
+    {ini: f.bi, nbytes: f.bt}
+
+priv fn join(b, a, z) = seq_loop(a, z, "", fn(k, acc) => if k == a then hx4(seg(b, k)) else acc + ":" + hx4(seg(b, k)))
+
+fn mapped(b) = oct_take(b, 10) == oct_repeat(0, 10) and oct_on(b, 10) == 255 and oct_on(b, 11) == 255
+
+fn v6_text(b) =
+    if mapped(b) then
+        "::ffff:" + v4_text(oct_drop(b, 12))
+    else
+        let z = zeros(b) in
+        if z.nbytes > 1 then
+            join(b, 0, z.ini) + "::" + join(b, z.ini + z.nbytes, 8)
+        else
+            join(b, 0, 8)
+
+# Socket duplo (bind em ::) entrega a origem IPv4 como ::ffff:a.b.c.d; aqui ela volta a ser IPv4,
+# para casar com os endereços do netmap e com o IPv4 do disco (05 §5.2).
+fn unmap(ip) =
+    if ip.v == 6 and count(ip.b) == 16 and seq_all(seq_range(0, 10), fn(i) => oct_on(ip.b, i) == 0) == 1 and oct_on(ip.b, 10) == 255 and oct_on(ip.b, 11) == 255 then
+        {v: 4, b: oct_drop(ip.b, 12)}
+    else
+        ip
+
+fn ip_text(ip) = if ip.v == 4 then v4_text(ip.b) else v6_text(ip.b)
+
+# The destination text for a socket. A dual socket (bound to ::) takes an IPv4 destination only as ::ffff:a.b.c.d (RFC 3493
+# §3.7): Linux also accepts the plain form, Windows refuses it (send fails, so DNS and STUN never answered there; found in
+# the first internet test, 10/12/2026).
+fn address_send_text(ip, dual) = if dual and ip.v == 4 then "::ffff:" + v4_text(ip.b) else ip_text(ip)
+
+fn test_address_send_text() = address_send_text(ipv4_of(8, 8, 8, 8), true) == "::ffff:8.8.8.8" and address_send_text(ipv4_of(8, 8, 8, 8), false) == "8.8.8.8" and address_send_text((read_ip("2001:db8::1")).ip, true) == "2001:db8::1"
+
+# ---- Sockets ----
+
+fn sock_empty() = {ip: ip_empty(), port: 0, scope_of: 0}
+
+fn fail_sock() = {ok: false, sock: sock_empty()}
+
+fn port_on(t, i) = let p = read_num(t, i, 10, 0, true, 65535) in if p.ok and p.i == count(t) then p else fail_num(i)
+
+fn read_sock4(t) =
+    let r = read_v4(t, 0) in
+    if not r.ok or address_c(t, r.i) != 58 then
+        fail_sock()
+    else
+        let p = port_on(t, r.i + 1) in
+        if p.ok then
+            {ok: true, sock: {ip: {v: 4, b: r.b}, port: p.v, scope_of: 0}}
+        else
+            fail_sock()
+
+fn scope_on(t, i) =
+    if address_c(t, i) != 37 then
+        {ok: true, v: 0, i: i}
+    else
+        read_num(t, i + 1, 10, 0, true, 4294967295)
+
+fn read_sock6(t) =
+    if address_c(t, 0) != 91 then
+        fail_sock()
+    else
+        let r = read_v6(t, 1) in
+        if not r.ok then
+            fail_sock()
+        else
+            let e = scope_on(t, r.i) in
+            if not e.ok or address_c(t, e.i) != 93 or address_c(t, e.i + 1) != 58 then
+                fail_sock()
+            else
+                let p = port_on(t, e.i + 2) in
+                if p.ok then
+                    {ok: true, sock: {ip: {v: 6, b: r.b}, port: p.v, scope_of: e.v}}
+                else
+                    fail_sock()
+
+# SocketAddr::from_str: v4 primeiro, depois v6.
+fn read_socket(t) = let a = read_sock4(t) in if a.ok then a else read_sock6(t)
+
+fn address_socket(ip, port) = {ip: ip, port: port, scope_of: 0}
+
+fn socket_text(s) =
+    if s.ip.v == 4 then
+        v4_text(s.ip.b) + ":" + str(s.port)
+    else
+        "[" + v6_text(s.ip.b) + (if s.scope_of != 0 then "%" + str(s.scope_of) else "") + "]:" + str(s.port)
+
+# parse_endpoints do Rust: os inválidos somem em silêncio.
+fn read_sockets(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => let r = read_socket(h) in if r.ok then Cons(r.sock, read_sockets(t)) else read_sockets(t)
+
+fn sockets_text(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(socket_text(h), sockets_text(t))
+
+# ---- Host e porta
+
+priv fn last_two_dots(t, i) = if i < 0 then 0 - 1 else if ord_at(t, i) == 58 then i else last_two_dots(t, i - 1)
+
+fn closes_bracket(t, i) = if i >= count(t) then 0 - 1 else if ord_at(t, i) == 93 then i else closes_bracket(t, i + 1)
+
+fn fail_end() = {ok: false, host: "", port: 0}
+
+priv fn port_of(t, i) = let p = port_on(t, i) in if p.ok and p.v > 0 then {ok: true, v: p.v} else {ok: false, v: 0}
+
+# Endereço de serviço: "host:porta" ou "[ipv6]:porta", porta 1..65535. {ok, host, porta}
+fn split_host_port(a) =
+    if count(a) == 0 then
+        fail_end()
+    else if ord_at(a, 0) == 91 then
+        let j = closes_bracket(a, 1) in
+        if j < 0 or j + 1 >= count(a) or ord_at(a, j + 1) != 58 then
+            fail_end()
+        else
+            let p = port_of(a, j + 2) in
+            if p.ok and (read_ipv6(slice(a, 1, j))).ok then
+                {ok: true, host: slice(a, 1, j), port: p.v}
+            else
+                fail_end()
+    else
+        let i = last_two_dots(a, count(a) - 1) in
+        if i <= 0 then
+            fail_end()
+        else
+            let p = port_of(a, i + 1) in
+            if p.ok then
+                {ok: true, host: slice(a, 0, i), port: p.v}
+            else
+                fail_end()
+
+# ---- Testes ----
+
+priv fn forth(t) = let r = read_ip(t) in if r.ok then ip_text(r.ip) else "ERRO"
+
+priv fn sk(t) = let r = read_socket(t) in if r.ok then socket_text(r.sock) else "ERRO"
+
+fn test_end_ipv4() = forth("1.2.3.4") == "1.2.3.4" and forth("0.0.0.0") == "0.0.0.0" and forth("255.255.255.255") == "255.255.255.255" and forth("100.64.0.1") == "100.64.0.1" and (read_ip("1.2.3.4")).ip.v == 4
+
+fn test_end_ipv4_reject() = seq_all(["01.2.3.4", "1.2.3.04", "256.1.1.1", "1.2.3", "1.2.3.4.5", " 1.2.3.4", "1.2.3.4 ", "1..2.3", "1.2.3.", "1234.1.1.1", "", "a.b.c.d", "1.2.3.-4"], fn(t) => not (read_ipv4(t)).ok) == 1
+
+fn test_end_ipv6_rfc5952() = forth("::") == "::" and forth("::1") == "::1" and forth("fd7a:115c:a1e0::1") == "fd7a:115c:a1e0::1" and forth("FD7A:115C:A1E0:0:0:0:0:1") == "fd7a:115c:a1e0::1" and forth("fd7a:115c:a1e0:0:0:0:3f:ffff") == "fd7a:115c:a1e0::3f:ffff" and forth("1:0:0:2:0:0:0:3") == "1:0:0:2::3" and forth("1:0:0:2:0:0:3:4") == "1::2:0:0:3:4" and forth("1:0:2:3:4:5:6:7") == "1:0:2:3:4:5:6:7" and forth("0001:00:000:0:0:0:0:0") == "1::"
+
+fn test_end_ipv6_forms() = forth("1:2:3:4:5:6:7::") == "1:2:3:4:5:6:7:0" and forth("::0:0:0:0:0:0:0") == "::" and forth("::2:3:4:5:6:7:8") == "0:2:3:4:5:6:7:8" and forth("1:2:3:4:5:6:1.2.3.4") == "1:2:3:4:5:6:102:304" and forth("::1.2.3.4") == "::102:304" and forth("::ffff:1.2.3.4") == "::ffff:1.2.3.4" and forth("::FFFF:0102:0304") == "::ffff:1.2.3.4" and (read_ip("::1")).ip.v == 6 and count((read_ip("::1")).ip.b) == 16
+
+fn test_end_ipv6_reject() = seq_all(["1:2:3:4:5:6:7:8:9", "1::2::3", "1.2.3.4::", "12345::", ":1::", "1:2:3:4:5:6:7:8::", "::1.2.3", "1:2:3:4:5:6:7:1.2.3.4", "::g", ":::", "1:", "[::1]", "::1 ", "1:2:3:4:5:6:7", "::01.2.3.4"], fn(t) => not (read_ipv6(t)).ok) == 1
+
+fn test_end_sockets() = sk("1.2.3.4:7070") == "1.2.3.4:7070" and sk("[::1]:7070") == "[::1]:7070" and sk("[fe80::1%3]:80") == "[fe80::1%3]:80" and sk("[fe80::1%0]:80") == "[fe80::1]:80" and sk("1.2.3.4:0080") == "1.2.3.4:80" and sk("[FD7A:115C:A1E0::1]:0") == "[fd7a:115c:a1e0::1]:0" and sk("1.2.3.4:65535") == "1.2.3.4:65535"
+
+fn test_end_sockets_reject() = seq_all(["1.2.3.4:65536", "::1:80", "[::1]", "[::1]80", "host:80", "1.2.3.4", "1.2.3.4:", "[::1]:", "[1.2.3.4]:80", "1.2.3.4:8a", "[::1%]:80", "[::1%4294967296]:80", ""], fn(t) => not (read_socket(t)).ok) == 1
+
+fn test_end_list_drops_invalid() = sockets_text(read_sockets(["10.0.0.1:7070", "lixo", "[::1]:1", "1.2.3.4:99999"])) == ["10.0.0.1:7070", "[::1]:1"]
+
+fn test_end_constructors() = ip_text(ipv4_of(100, 64, 0, 1)) == "100.64.0.1" and socket_text(address_socket(ipv4_of(10, 0, 0, 2), 41641)) == "10.0.0.2:41641" and size_ip(4) == 4 and size_ip(6) == 16
+
+fn test_end_unmap() =
+    let m = unmap((read_ip("0:0:0:0:0:ffff:7f00:1")).ip) in
+    let v6 = (read_ip("2804:14c::5")).ip in
+    m.v == 4 and ip_text(m) == "127.0.0.1" and unmap(v6) == v6 and ip_text(unmap((read_ip("::ffff:10.0.0.9")).ip)) == "10.0.0.9" and unmap((read_ip("1.2.3.4")).ip) == (read_ip("1.2.3.4")).ip

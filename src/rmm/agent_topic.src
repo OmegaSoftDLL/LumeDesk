@@ -1,0 +1,54 @@
+# agent_topic.src — RMM topics bound to the agent's identity: agent.<device_id>.<channel> (08 §6.6, §8 item 25), without I/O
+#
+#   topic_make(device_text, channel) -> "agent.<device_text>.<channel>"
+#   topic_authorize(topic, authenticated_device_text) -> {ok, err, device, channel}
+#
+# The Tactical RMM bus (NATS subjects per agent), as the Rust AgentTopic has it: exactly three segments split by ".",
+# the first is "agent", the channel is one of inventory|scripts|checks|updates (else "malformed topic"), and the device
+# must be the device that authenticated on this connection (else "unauthorized topic"): an agent can never publish to
+# or read another agent's topic. Stricter than the Rust: a topic longer than topic_max_len() is refused before it is
+# split, and an empty authenticated device never matches.
+
+use seq
+
+fn topic_max_len() = 128
+
+law topic_len_bounded(n: int) = if n >= 0 and n <= 128 then n <= topic_max_len() else 1 == 1
+
+fn topic_channels() = ["inventory", "scripts", "checks", "updates"]
+
+fn topic_make(device, channel) = "agent." + device + "." + channel
+
+priv fn segments(s) =
+    let r = seq_loop(0, count(s), {xs: Nil, cur: ""}, fn(i, acc) => if at(s, i) == "." then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {xs: acc.xs, cur: acc.cur + at(s, i)}) in
+    seq_concat(r.xs, [r.cur])
+
+priv fn refuse(e) = {ok: false, err: e, device: "", channel: ""}
+
+fn topic_authorize(topic, authenticated) =
+    if count(topic) > topic_max_len() then refuse("malformed topic")
+    else
+        let xs = segments(topic) in
+        let p = seq_concat(xs, ["", "", ""]) in
+        let device = seq_nth(p, 1) in
+        let channel = seq_nth(p, 2) in
+        if count(xs) != 3 or seq_nth(p, 0) != "agent" or device == "" or seq_any(topic_channels(), fn(c) => c == channel) == 0 then refuse("malformed topic")
+        else if authenticated == "" or device != authenticated then refuse("unauthorized topic")
+        else {ok: true, err: "", device: device, channel: channel}
+
+# ---- Tests (08 §8 item 25: the topic is bound to the identity)
+
+priv fn dev_a() = "abcd-efgh-ijkl-mnop-qrst-uvwx-yz23-4567"
+
+priv fn dev_b() = "bbbb-efgh-ijkl-mnop-qrst-uvwx-yz23-4567"
+
+fn test_topic_bound_to_identity() =
+    let ok = topic_authorize(topic_make(dev_a(), "inventory"), dev_a()) in
+    let other = topic_authorize(topic_make(dev_b(), "scripts"), dev_a()) in
+    ok.ok and ok.device == dev_a() and ok.channel == "inventory" and not other.ok and other.err == "unauthorized topic" and not (topic_authorize(topic_make(dev_a(), "checks"), "")).ok
+
+fn test_topic_malformed() =
+    let bad = fn(t) => (topic_authorize(t, dev_a())).err == "malformed topic" in
+    bad("") and bad("agent") and bad("agent." + dev_a()) and bad("agent." + dev_a() + ".shell") and bad("node." + dev_a() + ".checks") and bad("agent." + dev_a() + ".checks.x") and bad("agent..checks") and bad("agent." + dev_a() + ".") and bad(topic_make(dev_a() + seq_fold(seq_range(0, 100), "", fn(acc, i) => acc + "x"), "updates"))
+
+fn test_topic_every_channel() = seq_all(topic_channels(), fn(c) => (topic_authorize(topic_make(dev_a(), c), dev_a())).ok) == 1

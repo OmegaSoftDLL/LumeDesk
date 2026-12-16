@@ -1,0 +1,196 @@
+# mlkem.src — ML-KEM-768 (FIPS 203), the post-quantum key encapsulation of the hybrid key exchange (item 96)
+#
+#   mlk_keygen_from(d, z) -> {ok, ek, dk}       d, z: 32 random bytes each (ML-KEM.KeyGen_internal, Alg. 16)
+#   mlk_encaps_from(ek, m) -> {ok, key, ct}     m: 32 random bytes (Alg. 17); refuses an ek that fails §7.2
+#   mlk_decaps(dk, ct) -> {ok, key}             (Alg. 18) with implicit rejection: a bad ct gives J(z || ct)
+#   mlk_keygen(), mlk_encaps(ek)                the same with fresh randomness from crypto.random
+#
+# Sizes of ML-KEM-768: ek 1184, dk 2400, ct 1088, shared key 32 bytes. Every length is checked before any
+# decoding. A polynomial is a 512-byte buffer of 256 coefficients (u16 little-endian, always 0..q-1); the zeta
+# tables are 17^BitRev7(i) and 17^(2 BitRev7(i)+1) mod q (FIPS 203 Appendix A, computed from the definition).
+# Decapsulation compares the re-encrypted ciphertext and selects the key without a branch on the result.
+
+use seq
+use ../codec/octets
+use sha3
+use crypto
+
+fn mlk_ek_bytes() = 1184
+
+fn mlk_dk_bytes() = 2400
+
+fn mlk_ct_bytes() = 1088
+
+law mlk_sizes() = mlk_dk_bytes() == 1152 + mlk_ek_bytes() + 64 and mlk_ct_bytes() == 3 * 320 + 128 and mlk_ek_bytes() == 1152 + 32
+
+priv fn mlk_zetas() = "\x01\x00\xc1\x06\x14\x0a\xd9\x0c\x52\x0a\x76\x02\x69\x07\x50\x03\x26\x04\x7f\x07\xc1\x00\x1d\x03\xe2\x0a\xbc\x0c\x39\x02\xd2\x06\x28\x01\x8f\x09\x3b\x05\xc4\x05\xe6\x0b\x38\x00\xc0\x08\x35\x05\x92\x05\x2e\x08\x17\x02\x42\x0b\x59\x09\x3f\x0b\xb6\x07\x35\x03\x21\x01\x4b\x01\xb5\x0c\xdc\x06\xad\x04\x00\x09\xe5\x08\x07\x08\x8a\x02\xb9\x07\xd1\x09\x78\x02\x31\x0b\x21\x00\x28\x05\x7b\x07\x0f\x09\x9b\x05\x27\x03\xc4\x01\x9e\x05\x34\x0b\xfe\x05\x62\x09\x57\x0a\x39\x0a\xc9\x05\x88\x02\xaa\x09\x26\x0c\xcb\x04\x8e\x03\x11\x00\xc9\x0a\x47\x02\x59\x0a\x65\x06\xd3\x02\xf0\x08\x4c\x04\x81\x05\x66\x0a\xd1\x0c\xe9\x00\xf4\x02\x6c\x08\xc7\x0b\xea\x0b\xa7\x06\x73\x06\xe5\x0a\xfd\x06\x37\x07\xb8\x03\xb5\x05\x7f\x0a\xab\x03\x04\x09\x85\x09\x54\x09\xdd\x02\x21\x09\x0c\x01\x81\x02\x30\x06\xfa\x08\xf5\x07\x94\x0c\x77\x01\xf5\x09\x2a\x08\x6d\x06\x27\x04\x3f\x01\xd5\x0a\xf5\x02\x33\x08\x31\x02\xa2\x09\x22\x0a\xf4\x0a\x44\x04\x93\x01\x02\x04\x77\x04\x66\x08\xd7\x0a\x76\x03\xba\x06\xbc\x04\x52\x07\x05\x04\x3e\x08\x77\x0b\x75\x03\x6a\x08"
+
+priv fn mlk_gammas() = "\x11\x00\xf0\x0c\xc9\x0a\x38\x02\x47\x02\xba\x0a\x59\x0a\xa8\x02\x65\x06\x9c\x06\xd3\x02\x2e\x0a\xf0\x08\x11\x04\x4c\x04\xb5\x08\x81\x05\x80\x07\x66\x0a\x9b\x02\xd1\x0c\x30\x00\xe9\x00\x18\x0c\xf4\x02\x0d\x0a\x6c\x08\x95\x04\xc7\x0b\x3a\x01\xea\x0b\x17\x01\xa7\x06\x5a\x06\x73\x06\x8e\x06\xe5\x0a\x1c\x02\xfd\x06\x04\x06\x37\x07\xca\x05\xb8\x03\x49\x09\xb5\x05\x4c\x07\x7f\x0a\x82\x02\xab\x03\x56\x09\x04\x09\xfd\x03\x85\x09\x7c\x03\x54\x09\xad\x03\xdd\x02\x24\x0a\x21\x09\xe0\x03\x0c\x01\xf5\x0b\x81\x02\x80\x0a\x30\x06\xd1\x06\xfa\x08\x07\x04\xf5\x07\x0c\x05\x94\x0c\x6d\x00\x77\x01\x8a\x0b\xf5\x09\x0c\x03\x2a\x08\xd7\x04\x6d\x06\x94\x06\x27\x04\xda\x08\x3f\x01\xc2\x0b\xd5\x0a\x2c\x02\xf5\x02\x0c\x0a\x33\x08\xce\x04\x31\x02\xd0\x0a\xa2\x09\x5f\x03\x22\x0a\xdf\x02\xf4\x0a\x0d\x02\x44\x04\xbd\x08\x93\x01\x6e\x0b\x02\x04\xff\x08\x77\x04\x8a\x08\x66\x08\x9b\x04\xd7\x0a\x2a\x02\x76\x03\x8b\x09\xba\x06\x47\x06\xbc\x04\x45\x08\x52\x07\xaf\x05\x05\x04\xfc\x08\x3e\x08\xc3\x04\x77\x0b\x8a\x01\x75\x03\x8c\x09\x6a\x08\x97\x04"
+
+priv fn tab(s, i) = ord(at(s, 2 * i)) + 256 * ord(at(s, 2 * i + 1))
+
+priv fn mq(x) = let r = x % 3329 in if r < 0 then r + 3329 else r
+
+priv fn pg(p, i) = buf_get(p, 2 * i) + 256 * buf_get(p, 2 * i + 1)
+
+priv fn ps(p, i, v) = buf_set(buf_set(p, 2 * i, bit_and(v, 255)), 2 * i + 1, v / 256)
+
+priv fn pnew() = buf_new(512)
+
+priv fn pcopy(p) = let d = buf_new(512) in let z = buf_copy(d, 0, p, 0, 512) in d
+
+priv fn padd(a, b) = seq_loop(0, 256, pnew(), fn(i, h) => ps(h, i, mq(pg(a, i) + pg(b, i))))
+
+priv fn psub(a, b) = seq_loop(0, 256, pnew(), fn(i, h) => ps(h, i, mq(pg(a, i) - pg(b, i))))
+
+# Algorithm 9 (NTT) and 10 (inverse NTT, then times 3303 = 128^-1 mod q).
+fn mlk_ntt(p) =
+    let r = seq_fold([128, 64, 32, 16, 8, 4, 2], {f: pcopy(p), i: 1}, fn(acc, len) => seq_loop(0, 128 / len, acc, fn(s, a) => let start = 2 * len * s in let z = tab(mlk_zetas(), a.i) in {f: seq_loop(start, start + len, a.f, fn(j, b) => let t = z * pg(b, j + len) % 3329 in let x = pg(b, j) in ps(ps(b, j + len, mq(x - t)), j, mq(x + t))), i: a.i + 1})) in
+    r.f
+
+fn mlk_intt(p) =
+    let r = seq_fold([2, 4, 8, 16, 32, 64, 128], {f: pcopy(p), i: 127}, fn(acc, len) => seq_loop(0, 128 / len, acc, fn(s, a) => let start = 2 * len * s in let z = tab(mlk_zetas(), a.i) in {f: seq_loop(start, start + len, a.f, fn(j, b) => let t = pg(b, j) in let u = pg(b, j + len) in ps(ps(b, j, mq(t + u)), j + len, z * mq(u - t) % 3329)), i: a.i - 1})) in
+    seq_loop(0, 256, r.f, fn(j, b) => ps(b, j, pg(b, j) * 3303 % 3329))
+
+# Algorithm 11 and 12: products in the NTT domain.
+priv fn pmul(f, g) =
+    seq_loop(0, 128, pnew(), fn(i, h) => let a0 = pg(f, 2 * i) in let a1 = pg(f, 2 * i + 1) in let b0 = pg(g, 2 * i) in let b1 = pg(g, 2 * i + 1) in ps(ps(h, 2 * i, (a0 * b0 + a1 * b1 % 3329 * tab(mlk_gammas(), i)) % 3329), 2 * i + 1, (a0 * b1 + a1 * b0) % 3329))
+
+priv fn three() = [0, 1, 2]
+
+priv fn dot(xs, ys) = seq_fold(three(), pnew(), fn(acc, j) => padd(acc, pmul(seq_nth(xs, j), seq_nth(ys, j))))
+
+# Algorithm 7 (SampleNTT): rejection sampling from SHAKE128(rho || j || i). A longer SHAKE output extends the
+# shorter one, so asking for more bytes when 504 were not enough gives the same polynomial as reading on.
+priv fn sample_try(seed, n) =
+    let x = sha3_shake128(seed, n) in
+    let r = seq_loop(0, n / 3, {p: pnew(), c: 0}, fn(t, a) => if a.c >= 256 then a else (let c0 = ord(at(x, 3 * t)) in let c1 = ord(at(x, 3 * t + 1)) in let c2 = ord(at(x, 3 * t + 2)) in let d1 = c0 + 256 * (c1 % 16) in let d2 = c1 / 16 + 16 * c2 in let a1 = if d1 < 3329 then {p: ps(a.p, a.c, d1), c: a.c + 1} else a in if d2 < 3329 and a1.c < 256 then {p: ps(a1.p, a1.c, d2), c: a1.c + 1} else a1)) in
+    if r.c >= 256 or n >= 65536 then r.p else sample_try(seed, 2 * n)
+
+priv fn matrix(rho) = seq_map(three(), fn(i) => seq_map(three(), fn(j) => sample_try(rho + chr(j) + chr(i), 504)))
+
+priv fn column(a, i) = seq_map(three(), fn(j) => seq_nth(seq_nth(a, j), i))
+
+# Algorithm 8 with eta = 2, fed by PRF = SHAKE256(s || N) of 128 bytes.
+priv fn cbd2(bs) =
+    seq_loop(0, 256, pnew(), fn(i, p) => let byte = ord(at(bs, i / 2)) in let nib = if i % 2 == 0 then bit_and(byte, 15) else byte / 16 in ps(p, i, mq(bit_and(nib, 1) + bit_and(nib / 2, 1) - bit_and(nib / 4, 1) - bit_and(nib / 8, 1))))
+
+priv fn prf(s, n) = sha3_shake256(s + chr(n), 128)
+
+# Algorithm 5 and 6 (ByteEncode_d, ByteDecode_d): d bits per coefficient, least significant bit first.
+priv fn flush(out, acc, n, o) = if n < 8 then {acc: acc, n: n, o: o} else (let z = buf_set(out, o, bit_and(acc, 255)) in flush(out, acc / 256, n - 8, o + 1))
+
+priv fn enc(p, d) =
+    let out = buf_new(32 * d) in
+    let r = seq_loop(0, 256, {acc: 0, n: 0, o: 0}, fn(i, s) => flush(out, s.acc + bit_shl(pg(p, i), s.n), s.n + d, s.o)) in
+    buf_to_str(out, 0, 32 * d)
+
+priv fn fill(s, acc, n, o, d) = if n >= d then {acc: acc, n: n, o: o} else fill(s, acc + bit_shl(ord(at(s, o)), n), n + 8, o + 1, d)
+
+priv fn dec(s, d) =
+    let r = seq_loop(0, 256, {p: pnew(), acc: 0, n: 0, o: 0}, fn(i, st) => let f = fill(s, st.acc, st.n, st.o, d) in let v = bit_and(f.acc, bit_shl(1, d) - 1) in {p: ps(st.p, i, if d == 12 then v % 3329 else v), acc: bit_shr(f.acc, d), n: f.n - d, o: f.o}) in
+    r.p
+
+priv fn vec_enc(xs, d) = seq_fold(xs, "", fn(acc, p) => acc + enc(p, d))
+
+priv fn vec_dec(s, d) = seq_map(three(), fn(i) => dec(slice(s, 32 * d * i, 32 * d * (i + 1)), d))
+
+# Compress_d and Decompress_d with integer rounding (half up).
+priv fn pcompress(p, d) = seq_loop(0, 256, pnew(), fn(i, h) => ps(h, i, bit_and((bit_shl(pg(p, i), d + 1) + 3329) / 6658, bit_shl(1, d) - 1)))
+
+priv fn pdecompress(p, d) = seq_loop(0, 256, pnew(), fn(i, h) => ps(h, i, (6658 * pg(p, i) + bit_shl(1, d)) / bit_shl(1, d + 1)))
+
+# K-PKE (Algorithms 13, 14 and 15).
+priv fn pke_keygen(d) =
+    let g = sha3_512(d + chr(3)) in
+    let rho = slice(g, 0, 32) in
+    let sigma = slice(g, 32, 64) in
+    let a = matrix(rho) in
+    let s = seq_map(three(), fn(i) => mlk_ntt(cbd2(prf(sigma, i)))) in
+    let e = seq_map(three(), fn(i) => mlk_ntt(cbd2(prf(sigma, 3 + i)))) in
+    let t = seq_map(three(), fn(i) => padd(dot(seq_nth(a, i), s), seq_nth(e, i))) in
+    {ek: vec_enc(t, 12) + rho, dk: vec_enc(s, 12)}
+
+priv fn pke_encrypt(ek, m, r) =
+    let t = vec_dec(slice(ek, 0, 1152), 12) in
+    let a = matrix(slice(ek, 1152, 1184)) in
+    let y = seq_map(three(), fn(i) => mlk_ntt(cbd2(prf(r, i)))) in
+    let e1 = seq_map(three(), fn(i) => cbd2(prf(r, 3 + i))) in
+    let e2 = cbd2(prf(r, 6)) in
+    let u = seq_map(three(), fn(i) => padd(mlk_intt(dot(column(a, i), y)), seq_nth(e1, i))) in
+    let mu = pdecompress(dec(m, 1), 1) in
+    let v = padd(padd(mlk_intt(dot(t, y)), e2), mu) in
+    vec_enc(seq_map(u, fn(p) => pcompress(p, 10)), 10) + enc(pcompress(v, 4), 4)
+
+priv fn pke_decrypt(dk, c) =
+    let u = seq_map(three(), fn(i) => pdecompress(dec(slice(c, 320 * i, 320 * i + 320), 10), 10)) in
+    let v = pdecompress(dec(slice(c, 960, 1088), 4), 4) in
+    let s = vec_dec(dk, 12) in
+    enc(pcompress(psub(v, mlk_intt(dot(s, seq_map(u, fn(p) => mlk_ntt(p))))), 1), 1)
+
+# §7.2: the encapsulation key has the right size and every coefficient is below q (decode then encode is identity).
+fn mlk_ek_ok(ek) = count(ek) == mlk_ek_bytes() and vec_enc(vec_dec(slice(ek, 0, 1152), 12), 12) == slice(ek, 0, 1152)
+
+fn mlk_keygen_from(d, z) =
+    if count(d) != 32 or count(z) != 32 then {ok: false, ek: "", dk: ""}
+    else (let k = pke_keygen(d) in {ok: true, ek: k.ek, dk: k.dk + k.ek + sha3_256(k.ek) + z})
+
+fn mlk_encaps_from(ek, m) =
+    if count(m) != 32 or not mlk_ek_ok(ek) then {ok: false, key: "", ct: ""}
+    else (let g = sha3_512(m + sha3_256(ek)) in {ok: true, key: slice(g, 0, 32), ct: pke_encrypt(ek, m, slice(g, 32, 64))})
+
+# §7.3: sizes and the hash check of the decapsulation key, then Algorithm 18.
+fn mlk_decaps(dk, c) =
+    if count(dk) != mlk_dk_bytes() or count(c) != mlk_ct_bytes() or sha3_256(slice(dk, 1152, 2336)) != slice(dk, 2336, 2368) then {ok: false, key: ""}
+    else
+        let m2 = pke_decrypt(slice(dk, 0, 1152), c) in
+        let g = sha3_512(m2 + slice(dk, 2336, 2368)) in
+        let bad = sha3_shake256(slice(dk, 2368, 2400) + c, 32) in
+        let c2 = pke_encrypt(slice(dk, 1152, 2336), m2, slice(g, 32, 64)) in
+        let diff = seq_loop(0, 1088, 0, fn(i, acc) => bit_or(acc, bit_xor(ord(at(c, i)), ord(at(c2, i))))) in
+        let mask = bit_and(bit_shr(diff - 1, 8), 255) in
+        {ok: true, key: buf_to_str(seq_loop(0, 32, buf_new(32), fn(i, b) => let x = ord(at(bad, i)) in buf_set(b, i, bit_xor(x, bit_and(mask, bit_xor(ord(at(g, i)), x))))), 0, 32)}
+
+fn mlk_keygen() =
+    let r = crypto.random(64) in
+    if not r.ok then {ok: false, ek: "", dk: ""} else mlk_keygen_from(slice(r.data_bytes, 0, 32), slice(r.data_bytes, 32, 64))
+
+fn mlk_encaps(ek) =
+    let r = crypto.random(32) in
+    if not r.ok then {ok: false, key: "", ct: ""} else mlk_encaps_from(ek, r.data_bytes)
+
+# ---- Tests
+
+priv fn mlk_test_keys() = mlk_keygen_from(oct_repeat(1, 32), oct_repeat(2, 32))
+
+fn test_mlk_roundtrip() =
+    let k = mlk_test_keys() in
+    let e = mlk_encaps_from(k.ek, oct_repeat(3, 32)) in
+    let d = mlk_decaps(k.dk, e.ct) in
+    k.ok and e.ok and d.ok and count(k.ek) == 1184 and count(k.dk) == 2400 and count(e.ct) == 1088 and count(e.key) == 32 and d.key == e.key
+
+# A changed ciphertext gives the implicit-rejection key J(z || ct), never the real one.
+fn test_mlk_implicit_rejection() =
+    let k = mlk_test_keys() in
+    let e = mlk_encaps_from(k.ek, oct_repeat(3, 32)) in
+    let bad = chr(bit_xor(ord(at(e.ct, 0)), 1)) + slice(e.ct, 1, 1088) in
+    let d = mlk_decaps(k.dk, bad) in
+    d.ok and d.key != e.key and d.key == sha3_shake256(oct_repeat(2, 32) + bad, 32)
+
+# §7.2 and §7.3: a coefficient >= q in ek, wrong sizes and a dk whose hash does not match are refused.
+fn test_mlk_input_checks() =
+    let k = mlk_test_keys() in
+    let ek_bad = "\xff\xff\xff" + slice(k.ek, 3, 1184) in
+    let dk_bad = slice(k.dk, 0, 2336) + chr(bit_xor(ord(at(k.dk, 2336)), 1)) + slice(k.dk, 2337, 2400) in
+    not (mlk_encaps_from(ek_bad, oct_repeat(3, 32))).ok and not (mlk_encaps_from(slice(k.ek, 0, 1183), oct_repeat(3, 32))).ok and not (mlk_decaps(k.dk, "x")).ok and not (mlk_decaps(dk_bad, (mlk_encaps_from(k.ek, oct_repeat(3, 32))).ct)).ok and not (mlk_keygen_from("short", oct_repeat(2, 32))).ok
+
+fn test_mlk_ntt_inverse() =
+    let p = seq_loop(0, 256, buf_new(512), fn(i, b) => ps(b, i, i * 13 % 3329)) in
+    buf_to_str(mlk_intt(mlk_ntt(p)), 0, 512) == buf_to_str(p, 0, 512)
+
+# Two key pairs never agree on a key by accident, and fresh randomness gives fresh keys.
+fn test_mlk_distinct() =
+    let k1 = mlk_test_keys() in
+    let k2 = mlk_keygen_from(oct_repeat(4, 32), oct_repeat(2, 32)) in
+    let e = mlk_encaps_from(k1.ek, oct_repeat(3, 32)) in
+    k1.ek != k2.ek and (mlk_decaps(k2.dk, e.ct)).key != e.key

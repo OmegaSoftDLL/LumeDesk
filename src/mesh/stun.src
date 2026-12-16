@@ -1,0 +1,232 @@
+# stun.src — STUN mínimo do RFC 5389
+#
+# - e_stun(d): len ≥ 20, dois bits altos do byte 0 zerados e magic cookie em
+#   [4..8). LDWG (0x4C) e o disco (0x54) têm bits altos 01, então não há
+#   ambiguidade no demux do socket.
+# - pedido(tx): binding request de 48 bytes do nó, com SOFTWARE
+#   "lumedesk-v1" (wire.src) e FINGERPRINT (CRC-32 IEEE XOR 0x5354554E).
+# - ler_pedido(d): lado do relay; atributos bem formados e FINGERPRINT, se
+#   presente, com 4 bytes e conferindo sobre os bytes anteriores a ele.
+# - resposta(tx, sock): binding success com XOR-MAPPED-ADDRESS.
+# - ler_resposta(d): aceita XOR-MAPPED-ADDRESS (0x0020) e a variante 0x8020;
+#   MAPPED-ADDRESS (0x0001) é reserva; IPv6 IPv4-mapeado vira IPv4.
+#
+# Todo comprimento lido do datagrama é conferido contra os bytes restantes
+# antes de qualquer fatia (regras de segurança do CONTRIBUTING.md).
+# Erros: "nao_stun", "nao_e_o_tipo_esperado", "atributos_malformados".
+# Sem prefixo: stun.pedido, stun.ler_resposta...
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../codec/wire
+use ../crypto/rfc
+use std/hash
+
+fn cookie() = "\x21\x12\xa4\x42"
+
+priv fn size_header() = 20
+
+fn kind_request() = "\x00\x01"
+
+fn kind_success() = "\x01\x01"
+
+fn attr_mapped() = 1
+
+fn attr_xor_mapped() = 32
+
+fn attr_xor_mapped_alt() = 32800
+
+fn attr_software() = 32802
+
+fn attr_fingerprint() = 32808
+
+fn xor_fingerprint() = 1398035790
+
+# ---- Contratos
+
+# Comprimento de atributo com o acolchoamento de 4 bytes.
+fn padded(l)
+  requires l >= 0 and l <= 65535
+  ensures result >= l and result <= l + 3
+= l + (4 - l % 4) % 4
+
+law attribute_fits(pos: int, l: int, end: int) = if pos >= 0 and l >= 0 and pos + 4 + l <= end then pos + 4 <= end else 1 == 1
+
+# ---- CRC-32 IEEE (refletido, polinômio 0xEDB88320)
+
+fn printing(b) = bit_xor(hash.crc32(b), xor_fingerprint())
+
+# ---- Detecção e pedido
+
+fn e_stun(d) = count(d) >= size_header() and bit_and(ord_at(d, 0), 192) == 0 and oct_slice_part(d, 4, 8) == cookie()
+
+# O tx_id (12 bytes aleatórios) vem de quem chama: o motor da mesh sorteia.
+fn request(tx) =
+    let sw = wire.stun_software() in
+    let a = kind_request() + oct_u16be(4 + padded(count(sw)) + 8) + cookie() + tx + oct_u16be(attr_software()) + oct_u16be(count(sw)) + sw + oct_repeat(0, padded(count(sw)) - count(sw)) in
+    a + oct_u16be(attr_fingerprint()) + oct_u16be(4) + oct_u32be(printing(a))
+
+fn tx_of(d) = oct_slice_part(d, 8, 20)
+
+# ---- Atributos
+
+priv fn fail(e) = {ok: false, err: e, tx: "", sock: address.sock_empty()}
+
+# Lado do relay: percorre os atributos e confere o FINGERPRINT.
+fn walk_request(d, pos, end) =
+    if pos >= end then
+        ""
+    else if end - pos < 4 then
+        "atributos_malformados"
+    else
+        let t = oct_read_be(d, pos, 2) in
+        let l = oct_read_be(d, pos + 2, 2) in
+        let p = padded(l) in
+        if p > end - pos - 4 then
+            "atributos_malformados"
+        else if t == attr_fingerprint() and (l != 4 or oct_read_be(d, pos + 4, 4) != printing(oct_take(d, pos))) then
+            "atributos_malformados"
+        else
+            walk_request(d, pos + 4 + p, end)
+
+fn stun_read_request(d) =
+    if not e_stun(d) then
+        fail("nao_stun")
+    else if oct_take(d, 2) != kind_request() then
+        fail("nao_e_o_tipo_esperado")
+    else
+        let n = oct_read_be(d, 2, 2) in
+        if n > count(d) - size_header() then
+            fail("atributos_malformados")
+        else
+            let e = walk_request(d, size_header(), size_header() + n) in
+            if e != "" then
+                fail(e)
+            else
+                {ok: true, err: "", tx: tx_of(d), sock: address.sock_empty()}
+
+# Endereço de um atributo; com xor, a máscara é cookie || tx_id.
+priv fn mask(b, key) = seq_loop(0, count(b), "", fn(i, acc) => acc + chr(bit_xor(ord_at(b, i), ord_at(key, i))))
+
+fn no_mapping(ip) = if ip.v == 6 and address.mapped(ip.b) then {v: 4, b: oct_drop(ip.b, 12)} else ip
+
+fn addr_of(v, xor, tx) =
+    if count(v) < 4 then
+        {ok: false, sock: address.sock_empty()}
+    else
+        let fam = oct_on(v, 1) in
+        let pb = oct_read_be(v, 2, 2) in
+        let port = if xor then bit_xor(pb, 8466) else pb in
+        let n = if fam == 1 then 4 else if fam == 2 then 16 else 0 in
+        if n == 0 or count(v) - 4 < n then
+            {ok: false, sock: address.sock_empty()}
+        else
+            let raw_bytes = oct_slice_part(v, 4, 4 + n) in
+            let b = if xor then mask(raw_bytes, cookie() + tx) else raw_bytes in
+            {ok: true, sock: {ip: no_mapping({v: if n == 4 then 4 else 6, b: b}), port: port, scope_of: 0}}
+
+fn found_empty() = {has: false, sock: address.sock_empty()}
+
+fn walk_reply(d, pos, end, tx, xa, ma) =
+    if pos >= end then
+        {ok: true, xa: xa, ma: ma}
+    else if end - pos < 4 then
+        {ok: false, xa: xa, ma: ma}
+    else
+        let t = oct_read_be(d, pos, 2) in
+        let l = oct_read_be(d, pos + 2, 2) in
+        let p = padded(l) in
+        if p > end - pos - 4 then
+            {ok: false, xa: xa, ma: ma}
+        else
+            let v = oct_slice_part(d, pos + 4, pos + 4 + l) in
+            if t == attr_xor_mapped() or t == attr_xor_mapped_alt() then
+                let a = addr_of(v, true, tx) in
+                if a.ok then
+                    walk_reply(d, pos + 4 + p, end, tx, {has: true, sock: a.sock}, ma)
+                else
+                    {ok: false, xa: xa, ma: ma}
+            else if t == attr_mapped() then
+                let a = addr_of(v, false, tx) in
+                if a.ok then
+                    walk_reply(d, pos + 4 + p, end, tx, xa, {has: true, sock: a.sock})
+                else
+                    {ok: false, xa: xa, ma: ma}
+            else
+                walk_reply(d, pos + 4 + p, end, tx, xa, ma)
+
+fn read_reply(d) =
+    if not e_stun(d) then
+        fail("nao_stun")
+    else if oct_take(d, 2) != kind_success() then
+        fail("nao_e_o_tipo_esperado")
+    else
+        let n = oct_read_be(d, 2, 2) in
+        if n > count(d) - size_header() then
+            fail("atributos_malformados")
+        else
+            let tx = tx_of(d) in
+            let r = walk_reply(d, size_header(), size_header() + n, tx, found_empty(), found_empty()) in
+            if not r.ok then
+                fail("atributos_malformados")
+            else if r.xa.has then
+                {ok: true, err: "", tx: tx, sock: r.xa.sock}
+            else if r.ma.has then
+                {ok: true, err: "", tx: tx, sock: r.ma.sock}
+            else
+                fail("atributos_malformados")
+
+# ---- Resposta (lado do relay)
+
+fn stun_reply(tx, s) =
+    let fam = if s.ip.v == 4 then 1 else 2 in
+    let bytes = mask(s.ip.b, cookie() + tx) in
+    let al = 4 + count(s.ip.b) in
+    kind_success() + oct_u16be(4 + al) + cookie() + tx + oct_u16be(attr_xor_mapped()) + oct_u16be(al) + "\x00" + chr(fam) + oct_u16be(bit_xor(s.port, 8466)) + bytes
+
+# ---- Testes
+
+fn tx_test() = oct_hex("b7e7a701bc34d686fa87dfae")
+
+priv fn sk(t) = (address.read_socket(t)).sock
+
+priv fn swap(s, i) = oct_take(s, i) + oct_one(bit_xor(oct_on(s, i), 1)) + oct_drop(s, i + 1)
+
+fn test_stun_crc32() = hash.crc32("123456789") == 3421780262 and hash.crc32("") == 0
+
+fn test_stun_request() =
+    let p = request(tx_test()) in
+    count(p) == 44 and e_stun(p) and oct_read_be(p, 40, 4) == printing(oct_take(p, 36)) and slice(p, 24, 36) == "lumedesk-v1\0" and oct_read_be(p, 22, 2) == 11 and oct_read_be(p, 2, 2) == 24 and (stun_read_request(p)).tx == tx_test() and not (stun_read_request(swap(p, 25))).ok and (stun_read_request(swap(p, 25))).err == "atributos_malformados"
+
+# RFC 5769 §2.1: pedido real com MESSAGE-INTEGRITY e FINGERPRINT.
+fn rfc_request() = rfc.col(5769, 185, 211, 10, 21)
+
+fn test_stun_rfc5769_request() =
+    let p = rfc_request() in
+    count(p) == 108 and e_stun(p) and (stun_read_request(p)).ok and (stun_read_request(p)).tx == tx_test() and not (stun_read_request(swap(p, 30))).ok
+
+fn test_stun_rfc5769_reply_ipv4() =
+    let r = read_reply(rfc.col(5769, 241, 260, 5, 16)) in
+    r.ok and r.tx == tx_test() and address.socket_text(r.sock) == "192.0.2.1:32853"
+
+fn test_stun_rfc5769_reply_ipv6() =
+    let r = read_reply(rfc.col(5769, 297, 322, 5, 16)) in
+    r.ok and address.socket_text(r.sock) == "[2001:db8:1234:5678:11:2233:4455:6677]:32853"
+
+fn test_stun_reply_forth_back() =
+    let a = read_reply(stun_reply(tx_test(), sk("203.0.113.7:41641"))) in
+    let b = read_reply(stun_reply(tx_test(), sk("[2001:db8::9]:3478"))) in
+    let c = read_reply(stun_reply(tx_test(), sk("[::ffff:198.51.100.2]:5"))) in
+    a.ok and address.socket_text(a.sock) == "203.0.113.7:41641" and address.socket_text(b.sock) == "[2001:db8::9]:3478" and address.socket_text(c.sock) == "198.51.100.2:5" and count(stun_reply(tx_test(), sk("1.2.3.4:5"))) == 32 and count(stun_reply(tx_test(), sk("[::1]:5"))) == 44 and (stun_read_request(stun_reply(tx_test(), sk("1.2.3.4:5")))).err == "nao_e_o_tipo_esperado"
+
+fn with_attr(t, v) = kind_success() + oct_u16be(4 + padded(count(v))) + cookie() + tx_test() + oct_u16be(t) + oct_u16be(count(v)) + v + oct_repeat(0, padded(count(v)) - count(v))
+
+fn test_stun_reserved_attr_e_variant() =
+    let m = read_reply(with_attr(attr_mapped(), "\x00\x01" + oct_u16be(80) + "\x0a\x00\x00\x01")) in
+    let x = read_reply(with_attr(attr_xor_mapped_alt(), "\x00\x01" + oct_u16be(bit_xor(80, 8466)) + mask("\x0a\x00\x00\x01", cookie()))) in
+    address.socket_text(m.sock) == "10.0.0.1:80" and address.socket_text(x.sock) == "10.0.0.1:80" and not (read_reply(with_attr(attr_software(), "abc"))).ok
+
+fn test_stun_garbage() = seq_all(["", oct_repeat(0, 19), oct_repeat(0, 20), "\x01\x01\x00\x00\x21\x12\xa4\x41" + oct_repeat(0, 12), "\x41\x01\x00\x00" + cookie() + oct_repeat(0, 12)], fn(d) => not (read_reply(d)).ok and not (stun_read_request(d)).ok) == 1 and (read_reply(kind_success() + oct_u16be(8) + cookie() + tx_test() + "\x00\x20\x00\x08\x00\x01")).err == "atributos_malformados" and (read_reply(kind_success() + oct_u16be(0) + cookie() + tx_test())).err == "atributos_malformados" and (read_reply(with_attr(attr_xor_mapped(), "\x00\x03\x00\x00\x01\x02\x03\x04"))).err == "atributos_malformados" and (read_reply(with_attr(attr_xor_mapped(), "\x00\x02\x00\x00\x01\x02\x03\x04"))).err == "atributos_malformados"
+
+fn test_stun_demux() = not e_stun("LDWG" + oct_repeat(0, 72)) and not e_stun("\x54\x53\xf0\x9f\x92\xac" + oct_repeat(0, 60)) and e_stun(request(tx_test()))

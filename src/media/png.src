@@ -1,0 +1,139 @@
+# png.src — PNG encoder for screenshots (RFC 2083 / PNG spec: IHDR, IDAT, IEND; 8-bit RGB, no interlace)
+#
+#   png_of_bgra(bgra, w, h, stride_px) -> bytes      bgra = a string of rows of 4-byte pixels (B, G, R, A)
+#   png_of_i420(frame) -> bytes                      frame = {w, h, y, u, v} as the H.264 decoder gives it
+#
+# Each row is written with filter type 0 and the whole image goes through zlib (std/deflate, level 6); every chunk
+# carries its CRC-32 (std/hash). Images larger than max_pixels() are refused (empty result).
+
+use seq
+use std/hash
+use std/deflate
+use ../codec/octets
+use avc444
+
+fn max_pixels() = 33177600
+
+law pixels_limited(n: int) = if n > 33177600 then n > max_pixels() else 1 == 1
+
+priv fn chunk(kind, data_bytes) = oct_u32be(count(data_bytes)) + kind + data_bytes + oct_u32be(hash.crc32(kind + data_bytes))
+
+priv fn signature() = "\x89PNG\r\n\x1a\n"
+
+fn png_of_bgra(bgra, w, h, stride_px) =
+    if w <= 0 or h <= 0 or w * h > max_pixels() or stride_px < w or count(bgra) < 4 * stride_px * (h - 1) + 4 * w then
+        ""
+    else
+        let row = 3 * w + 1 in
+        let raw = buf_new(row * h) in
+        let z = seq_loop(0, h, 0, fn(y, acc) => seq_loop(0, w, acc, fn(x, a2) => let s = 4 * (y * stride_px + x) in let d = y * row + 1 + 3 * x in let p = buf_set(raw, d, ord(at(bgra, s + 2))) in let q = buf_set(raw, d + 1, ord(at(bgra, s + 1))) in let r = buf_set(raw, d + 2, ord(at(bgra, s))) in a2)) in
+        let c = zlib_compress_level(raw, row * h, 6) in
+        let ihdr = oct_u32be(w) + oct_u32be(h) + "\x08\x02\x00\x00\x00" in
+        signature() + chunk("IHDR", ihdr) + chunk("IDAT", buf_to_str(c.buf, 0, c.n)) + chunk("IEND", "")
+
+fn png_of_i420(f) =
+    if f.w <= 0 or f.h <= 0 or f.w * f.h > max_pixels() then
+        ""
+    else
+        let n = f.w * f.h in
+        # 4:2:0 or 4:4:4 (item 53)
+        let img = avc444.a444_bgra(f) in
+        png_of_bgra(buf_to_str(img, 0, 4 * n), f.w, f.h, f.w)
+
+# ---- Decoder for small pictures (item 18: the logo of an own brand)
+#
+#   png_decode(bytes, max_side) -> {ok, err, w, h, bgra}   8-bit RGB or RGBA, no interlace, at most max_side x max_side
+#
+# The file comes from the administrator, but it is still read as hostile: the size of every chunk is checked against
+# the file, the width and height before anything is allocated, and the inflated data must be exactly the size the
+# header announces: zlib_decompress_max stops as soon as the output would pass
+# that size, so a small "zip bomb" never allocates more. The file is also capped at 256 KiB and must sit in the
+# administrator's folder. Filters 0 to 4 (Paeth included) are undone.
+fn png_max_file() = 262144
+
+priv fn bad(e) = {ok: false, err: e, w: 0, h: 0, bgra: ""}
+
+priv fn idat_of(p, pos, acc) =
+    if pos + 12 > count(p) then
+        {ok: false, data: ""}
+    else
+        let n = oct_read_be(p, pos, 4) in
+        let kind = slice(p, pos + 4, pos + 8) in
+        if n < 0 or n > count(p) - pos - 12 then
+            {ok: false, data: ""}
+        else if kind == "IEND" then
+            {ok: true, data: acc}
+        else
+            idat_of(p, pos + 12 + n, if kind == "IDAT" then acc + slice(p, pos + 8, pos + 8 + n) else acc)
+
+priv fn paeth(a, b, c) =
+    let p = a + b - c in
+    let pa = if p > a then p - a else a - p in
+    let pb = if p > b then p - b else b - p in
+    let pc = if p > c then p - c else c - p in
+    if pa <= pb and pa <= pc then
+        a
+    else if pb <= pc then
+        b
+    else
+        c
+
+priv fn unfilter(raw, w, h, bpp) =
+    let stride = w * bpp in
+    let out = buf_new(stride * h) in
+    let ok = seq_fold(seq_range(0, h), true, fn(acc, r) =>
+        let f = buf_get(raw, r * (stride + 1)) in
+        if not acc or f > 4 then false
+        else (let z = seq_fold(seq_range(0, stride), 0, fn(z0, x) =>
+            let v = buf_get(raw, r * (stride + 1) + 1 + x) in
+            let a = if x >= bpp then buf_get(out, r * stride + x - bpp) else 0 in
+            let b = if r > 0 then buf_get(out, (r - 1) * stride + x) else 0 in
+            let c = if r > 0 and x >= bpp then buf_get(out, (r - 1) * stride + x - bpp) else 0 in
+            let p = if f == 0 then 0 else if f == 1 then a else if f == 2 then b else if f == 3 then (a + b) / 2 else paeth(a, b, c) in
+            buf_set(out, r * stride + x, (v + p) % 256)) in true)) in
+    {ok: ok, buf: out}
+
+fn png_decode(p, max_side) =
+    if count(p) < 33 or count(p) > png_max_file() or slice(p, 0, 8) != signature() or slice(p, 12, 16) != "IHDR" or oct_read_be(p, 8, 4) != 13 then
+        bad("not a PNG file (or larger than 256 KiB)")
+    else
+        let w = oct_read_be(p, 16, 4) in
+        let h = oct_read_be(p, 20, 4) in
+        let depth = ord(at(p, 24)) in
+        let ct = ord(at(p, 25)) in
+        let bpp = if ct == 6 then 4 else if ct == 2 then 3 else 0 in
+        if w < 1 or h < 1 or w > max_side or h > max_side then bad("the picture must be at most " + str(max_side) + " pixels on each side")
+        else if depth != 8 or bpp == 0 or ord(at(p, 28)) != 0 then bad("only 8-bit RGB or RGBA PNG without interlace is read")
+        else
+            let d = idat_of(p, 33, "") in
+            let want = h * (w * bpp + 1) in
+            let raw = if d.ok and d.data != "" then zlib_decompress_max(buf_from_str(d.data), count(d.data), want) else {ok: 0, buf: buf_new(1), n: 0, err: "no image data"} in
+            if not d.ok or raw.ok != 1 or raw.n != want then bad("damaged PNG data")
+            else
+                let u = unfilter(raw.buf, w, h, bpp) in
+                if not u.ok then bad("damaged PNG data")
+                else
+                    let bgra = buf_new(4 * w * h) in
+                    let z = seq_fold(seq_range(0, w * h), 0, fn(acc, i) => let s = i * bpp in buf_set(buf_set(buf_set(buf_set(bgra, 4 * i, buf_get(u.buf, s + 2)), 4 * i + 1, buf_get(u.buf, s + 1)), 4 * i + 2, buf_get(u.buf, s)), 4 * i + 3, if bpp == 4 then buf_get(u.buf, s + 3) else 255)) in
+                    {ok: true, err: "", w: w, h: h, bgra: buf_to_str(bgra, 0, 4 * w * h)}
+
+# ---- Tests
+
+# What the encoder writes, the decoder reads back (RGB with filter 0), and broken input is refused.
+fn test_png_decode() =
+    let src = "\x00\x00\xff\xff\xff\x00\x00\xff\x10\x20\x30\xff\x40\x50\x60\xff" in
+    let d = png_decode(png_of_bgra(src, 2, 2, 2), 64) in
+    d.ok and d.w == 2 and d.h == 2 and d.bgra == src and not (png_decode("nope", 64)).ok and not (png_decode(png_of_bgra(src, 2, 2, 2), 1)).ok and not (png_decode(slice(png_of_bgra(src, 2, 2, 2), 0, 40), 64)).ok
+
+fn test_png_paeth() = paeth(10, 20, 15) == 15 and paeth(10, 20, 30) == 10 and paeth(30, 20, 10) == 30
+
+# A 2x1 image (red, blue): signature, IHDR fields, chunk CRCs and the decompressed rows.
+fn test_png_small() =
+    let p = png_of_bgra("\x00\x00\xff\xff\xff\x00\x00\xff", 2, 1, 2) in
+    let ihdr_len = oct_read_be(p, 8, 4) in
+    let idat_len = oct_read_be(p, 33, 4) in
+    let idat = slice(p, 41, 41 + idat_len) in
+    let raw = zlib_decompress(buf_from_str(idat), idat_len) in
+    slice(p, 0, 8) == "\x89PNG\r\n\x1a\n" and ihdr_len == 13 and slice(p, 12, 16) == "IHDR" and oct_read_be(p, 16, 4) == 2 and oct_read_be(p, 20, 4) == 1 and slice(p, 24, 29) == "\x08\x02\x00\x00\x00" and oct_read_be(p, 29, 4) == hash.crc32(slice(p, 12, 29)) and slice(p, 37, 41) == "IDAT" and raw.ok and buf_to_str(raw.buf, 0, raw.n) == "\x00\xff\x00\x00\x00\x00\xff" and slice(p, count(p) - 8, count(p) - 4) == "IEND"
+
+fn test_png_refuses() = png_of_bgra("", 0, 1, 0) == "" and png_of_bgra("abc", 2, 2, 2) == "" and png_of_bgra("", 7000, 7000, 7000) == ""

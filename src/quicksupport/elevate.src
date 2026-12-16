@@ -1,0 +1,89 @@
+# elevate.src —: quick support asks for administrator rights without changing its ID.
+#
+# The person (or the technician, by chat) types /admin. The running copy seals its 65-byte identity with a random
+# one-time key (ChaCha20-Poly1305, nonce random, AAD = wire.domain_support_handoff() + the time), writes the sealed
+# blob to a file in its own TEMP folder (Administrators can read it, so the elevated copy works even when the UAC
+# prompt runs it as another account), and starts itself through UAC with --handoff <file> --handoff-key <hex>. The
+# key never touches the disk; the file alone is useless. The elevated copy reads at most elv_max_bytes(), deletes the
+# file at once, refuses a blob older than elv_ttl_s(), and uses the same identity, so the technician reconnects to
+# the same ID. The first copy leaves as soon as UAC is accepted.
+
+use seq
+use sysinfo
+use ../codec/octets
+use ../codec/wire
+use ../crypto/crypto
+
+fn elv_ttl_s() = 120
+
+fn elv_max_bytes() = 512
+
+priv fn aad(t) = wire.domain_support_handoff() + ":" + str(t)
+
+# {ok, blob}: 12 bytes of time (decimal, padded), 12 of nonce, then the sealed material.
+fn elv_seal(material, key, nonce, now_s) =
+    let t = pad_left(str(now_s), 12) in
+    let s = crypto.aead_seal(key, nonce, aad(t), material) in
+    {ok: s.ok and count(key) == 32 and count(nonce) == 12, blob: t + nonce + s.data_bytes}
+
+priv fn pad_left(s, n) = if count(s) >= n then s else pad_left("0" + s, n)
+
+fn elv_open(blob, key, now_s) =
+    if count(blob) < 12 + 12 + 16 or count(blob) > elv_max_bytes() or count(key) != 32 then
+        {ok: false, err: "the handoff is damaged", material: ""}
+    else
+        let t = slice(blob, 0, 12) in
+        let at_s = toint(t) in
+        let o = crypto.aead_open(key, slice(blob, 12, 24), aad(t), slice(blob, 24, count(blob))) in
+        if not o.ok then {ok: false, err: "the handoff does not match its key", material: ""}
+        else if now_s < at_s or now_s - at_s > elv_ttl_s() then {ok: false, err: "the handoff expired", material: ""}
+        else {ok: true, err: "", material: o.text}
+
+# Writes the handoff and returns {ok, path, key_hex}.
+fn elv_write(material, now_s) =
+    let k = crypto.random(32) in
+    let n = crypto.random(12) in
+    let tag = crypto.random(8) in
+    let dir = if os_getenv("TEMP") != "" then os_getenv("TEMP") else "." in
+    let path = dir + "\\lumedesk-handoff-" + oct_to_hex(tag.data_bytes) + ".bin" in
+    let s = elv_seal(material, k.data_bytes, n.data_bytes, now_s) in
+    let w = if k.ok and n.ok and tag.ok and s.ok then fs_write_sync(path, s.blob) else 0 in
+    {ok: w == 1, path: path, key_hex: if w == 1 then oct_to_hex(k.data_bytes) else ""}
+
+# Reads and deletes the handoff: {ok, err, material}.
+fn elv_take(path, key_hex, now_s) =
+    let k = oct_of_hex(key_hex) in
+    let small = fs_path_exists(path) == 1 and fs_size(path) <= elv_max_bytes() in
+    let blob = if small then fs_read_file(path) else "" in
+    let z = fs_remove(path) in
+    if not small then {ok: false, err: "the handoff file is missing", material: ""}
+    else if not k.ok then {ok: false, err: "invalid --handoff-key", material: ""}
+    else elv_open(blob, k.v, now_s)
+
+# The command line for the elevated copy: the original arguments (quoted when needed) plus the handoff.
+priv fn quote_arg(a) =
+    if a == "" or seq_any(seq_range(0, count(a)), fn(i) => at(a, i) == " " or at(a, i) == "\t") == 1 then
+        "\"" + a + "\""
+    else
+        a
+
+# prefix: "support" for the single app (lumedesk support ...), "" for the stand-alone lumedesk-quicksupport.
+fn elv_args(prefix, xs, path, key_hex) = seq_fold(xs, prefix, fn(acc, a) => (if acc == "" then "" else acc + " ") + quote_arg(a)) + " --handoff " + quote_arg(path) + " --handoff-key " + key_hex
+
+fn elv_is_admin_line(line) = strings_low(line) == "/admin"
+
+priv fn strings_low(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in if c == 32 or c == 9 or c == 13 then acc else acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+law ttl_positive() = elv_ttl_s() > 0 and elv_max_bytes() >= 12 + 12 + 16 + 65
+
+fn test_elv_roundtrip() =
+    let m = "\x01" + oct_repeat(3, 64) in
+    let k = oct_repeat(7, 32) in
+    let s = elv_seal(m, k, oct_repeat(9, 12), 1000) in
+    let o = elv_open(s.blob, k, 1050) in
+    let late = elv_open(s.blob, k, 1000 + elv_ttl_s() + 1) in
+    let wrong = elv_open(s.blob, oct_repeat(8, 32), 1050) in
+    let early = elv_open(s.blob, k, 999) in
+    s.ok and o.ok and o.material == m and not late.ok and not wrong.ok and not early.ok
+
+fn test_elv_args() = elv_args("", ["--name", "X"], "h", "ab") == "--name X --handoff h --handoff-key ab" and elv_args("support", ["--join", "a b", "--name", "X"], "C:\\T\\h.bin", "ab") == "support --join \"a b\" --name X --handoff C:\\T\\h.bin --handoff-key ab" and elv_is_admin_line(" /ADMIN\r") and not elv_is_admin_line("/adm")

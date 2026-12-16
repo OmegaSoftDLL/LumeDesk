@@ -1,0 +1,203 @@
+# resolvedor.src — DNS sem bloquear o laço epoll (endereços de relay e coordenador por nome)
+#
+# O dns_resolve da biblioteca espera a resposta parado; num laço único (mesh/no.src) um servidor DNS
+# que não responde (ou um atacante na rota que descarta as consultas) congelaria tudo. Aqui a
+# consulta é uma máquina de estados: quem chama registra o fd no próprio epoll e chama ler/tick.
+#
+#   novo(nome, agora) -> r      r.fase: "pronto" (r.ips) | "consultando" (r.fd) | "falhou" (r.err)
+#   ler(r, agora) -> r          quando o epoll avisa que r.fd tem dados
+#   resolver_tick(r, agora) -> r         prazos: 1 s por consulta, 5 s no total
+#   prazo(r) -> ms ou -1;  fechar(r)
+#
+# Ordem (como o dns_resolve): IP literal; arquivo hosts; cada servidor do resolv.conf (no Windows, os
+# dos adaptadores ativos), consulta A e depois AAAA. Defesas contra resposta forjada: id da consulta
+# sorteado (16 bits), porta de origem efêmera sorteada pelo sistema, resposta aceita só do IP e da
+# porta 53 do servidor consultado e com o mesmo id; resposta truncada passa ao próximo servidor.
+
+use seq
+use test_ports
+use netctl
+use dns
+use octets
+use address
+use ../crypto/crypto
+
+fn deadline_lookup() = 1000
+
+fn deadline_total() = 5000
+
+fn max_reply() = 4096
+
+fn t_a() = 1
+
+fn t_aaaa() = 28
+
+fn resolver_empty(display_name) = {display_name: display_name, phase: "falhou", ips: Nil, err: "", fd: 0 - 1, dual: false, servers: Nil, srv: "", port: 53, type_tag: t_a(), id: 0, deadline: 0 - 1, end: 0 - 1}
+
+priv fn ready(display_name, ips) = {(resolver_empty(display_name)) with phase: "pronto", ips: ips}
+
+priv fn failed(r, err) = let z = resolver_shut(r) in {r with phase: "falhou", err: err, fd: 0 - 1, deadline: 0 - 1}
+
+fn resolver_shut(r) = if r.fd >= 0 then net_close(r.fd) else 0
+
+# RFC 6761 §6.3: "localhost" and names under it are always the loopback, never asked to a DNS server (Windows keeps no
+# localhost line in its hosts file, and an answer from the network for it could point anywhere).
+fn dnsr_is_localhost(n) =
+    let s = dnsr_lower(if count(n) > 0 and at(n, count(n) - 1) == "." then slice(n, 0, count(n) - 1) else n) in
+    s == "localhost" or count(s) > 10 and slice(s, count(s) - 10, count(s)) == ".localhost"
+
+priv fn dnsr_lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else at(s, i)))
+
+fn resolver_new(display_name, now) = if (address.read_ip(display_name)).ok then ready(display_name, [display_name]) else if count(display_name) == 0 or count(display_name) > 253 then {(resolver_empty(display_name)) with err: "nome_invalido"} else if dnsr_is_localhost(display_name) then ready(display_name, ["127.0.0.1", "::1"]) else let h = dnsr_hosts_lookup(fs_read_file(dnsr_hosts_path()), display_name) in if h != Nil then ready(display_name, h) else let ss = dnsr_nameservers(dnsr_resolv_text()) in if ss == Nil then {(resolver_empty(display_name)) with err: "sem_servidor_dns"} else let u = open_udp_dual() in if u.fd < 0 then {(resolver_empty(display_name)) with err: "sem_socket"} else lookup({(resolver_empty(display_name)) with phase: "consultando", fd: u.fd, dual: u.dual, servers: ss, end: now + deadline_total()}, t_a(), now)
+
+fn open_udp() = (open_udp_dual()).fd
+
+# {fd, dual}: dual = bound to :: (IPv4 servers are then addressed as ::ffff:a.b.c.d, see address_send_text).
+fn open_udp_dual() =
+    let a = net_udp_bind_addr("::", 0) in
+    let fd = if a >= 0 then a else net_udp_bind_addr("0.0.0.0", 0) in
+    let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+    {fd: fd, dual: a >= 0}
+
+priv fn first(xs) = match xs
+    Cons(h, t) => h
+    Nil        => ""
+
+fn resto(xs) = match xs
+    Cons(h, t) => t
+    Nil        => Nil
+
+# Consulta do tipo pedido ao primeiro servidor da lista.
+fn lookup(r, type_tag, now) =
+    if r.servers == Nil then
+        failed(r, "sem_resposta")
+    else
+        let n = crypto.random(2) in
+        if not n.ok or count(n.data_bytes) != 2 then
+            failed(r, "sem_aleatoriedade")
+        else
+            let id = oct_read_be(n.data_bytes, 0, 2) in
+            let pk = dnsr_query(id, r.display_name, type_tag) in
+            if pk == "" then
+                failed(r, "nome_invalido")
+            else
+                let srv = first(r.servers) in
+                let ip = address.read_ip(srv) in
+                let z = net_udp_send_to(r.fd, if ip.ok then address.address_send_text(ip.ip, r.dual) else srv, r.port, pk) in
+                {r with srv: srv, type_tag: type_tag, id: id, deadline: now + deadline_lookup()}
+
+fn next_server(r, now) = lookup({r with servers: resto(r.servers)}, t_a(), now)
+
+priv fn same_ip(a, b) =
+    let x = address.read_ip(a) in
+    let y = address.read_ip(b) in
+    x.ok and y.ok and address.unmap(x.ip) == address.unmap(y.ip)
+
+# Lê as respostas disponíveis; descarta as que não vêm do servidor consultado ou com outro id.
+fn resolver_parse(r, now) = if r.phase != "consultando" then r else read_n(r, now, 16)
+
+fn read_n(r, now, n) =
+    if n == 0 or r.phase != "consultando" then
+        r
+    else
+        let d = net_udp_recv_from(r.fd, max_reply()) in
+        if d == "" then
+            r
+        else if not same_ip(net_last_peer_ip(), r.srv) or net_last_peer_port() != r.port then
+            read_n(r, now, n - 1)
+        else
+            let p = dnsr_parse(d, r.id) in
+            if p.ok != 1 then
+                read_n(r, now, n - 1)
+            else
+                read_n(reply(r, p, now), now, n - 1)
+
+priv fn reply(r, p, now) =
+    if p.truncated == 1 then
+        next_server(r, now)
+    else if p.rcode == 3 then
+        failed(r, "nome_inexistente")
+    else if p.rcode != 0 then
+        next_server(r, now)
+    else if p.addrs != Nil then
+        (let z = resolver_shut(r) in {r with phase: "pronto", ips: p.addrs, fd: 0 - 1, deadline: 0 - 1})
+    else if r.type_tag == t_a() then
+        lookup(r, t_aaaa(), now)
+    else
+        next_server(r, now)
+
+fn resolver_tick(r, now) =
+    if r.phase != "consultando" then
+        r
+    else if now >= r.end then
+        failed(r, "tempo_esgotado")
+    else if now >= r.deadline then
+        next_server(r, now)
+    else
+        r
+
+fn resolver_deadline(r) = if r.phase != "consultando" then 0 - 1 else if r.deadline < r.end then r.deadline else r.end
+
+law deadline_total_larger(x: int) = deadline_total() > deadline_lookup()
+
+# ---- Testes (sem rede externa: servidor DNS falso em 127.0.0.1 num processo filho)
+
+fn test_res_ip_literal() =
+    let a = resolver_new("192.0.2.7", 0) in
+    let b = resolver_new("2001:db8::1", 0) in
+    a.phase == "pronto" and a.ips == ["192.0.2.7"] and b.phase == "pronto" and (resolver_new("", 0)).phase == "falhou"
+
+fn test_res_localhost_via_hosts() =
+    let r = resolver_new("localhost", 0) in
+    r.phase == "pronto" and r.ips == ["127.0.0.1", "::1"]
+
+fn test_res_localhost_rfc6761() = dnsr_is_localhost("LocalHost.") and dnsr_is_localhost("app.localhost") and not dnsr_is_localhost("localhost.example.com") and not dnsr_is_localhost("notlocalhost") and (resolver_new("x.localhost", 0)).ips == ["127.0.0.1", "::1"]
+
+# Resposta forjada (id errado, origem errada) é descartada; prazo esgotado passa ao próximo e falha no total.
+priv fn with_server(srv, port) = {(resolver_empty("exemplo.test")) with phase: "consultando", fd: open_udp(), servers: [srv], port: port, end: 5000}
+
+fn test_res_deadlines() =
+    let r0 = lookup(with_server("127.0.0.1", 53), t_a(), 0) in
+    let r1 = resolver_tick(r0, 999) in
+    let r2 = resolver_tick(r1, 1000) in
+    let z = resolver_shut(r2) in
+    let r3 = lookup(with_server("127.0.0.1", 53), t_a(), 0) in
+    let r4 = resolver_tick({r3 with deadline: 99999}, 5000) in
+    r0.phase == "consultando" and r1.phase == "consultando" and r2.phase == "falhou" and r4.phase == "falhou" and r4.err == "tempo_esgotado" and resolver_deadline(r0) == 1000
+
+# Servidor DNS falso: responde primeiro com id errado, depois de outra porta, depois a resposta certa.
+fn reply_dns(q, id, ip4) =
+    let qd = oct_drop(q, 12) in
+    oct_be(id, 2) + "\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + qd + "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + ip4
+
+fn dns_falso(fd, ms) =
+    let z = net_set_nonblocking(fd, 0) in
+    let q = net_udp_recv_from(fd, 512) in
+    let pip = net_last_peer_ip() in
+    let pp = net_last_peer_port() in
+    let id = oct_read_be(q, 0, 2) in
+    let a = net_udp_send_to(fd, pip, pp, reply_dns(q, (id + 1) % 65536, "\x0a\x00\x00\x09")) in
+    let other = net_udp_bind_addr("127.0.0.1", 0) in
+    let b = net_udp_send_to(other, pip, pp, reply_dns(q, id, "\x0a\x00\x00\x08")) in
+    let c = net_udp_send_to(fd, pip, pp, reply_dns(q, id, "\xc0\x00\x02\x05")) in
+    0
+
+priv fn wait_for(r, deadline) =
+    if r.phase != "consultando" or os_monotonic_ns() / 1000000 >= deadline then
+        r
+    else
+        let x = os_sleep_ms(20) in
+        wait_for(resolver_parse(r, os_monotonic_ns() / 1000000), deadline)
+
+fn test_res_discards_forged() =
+    let fd = net_udp_bind_addr("127.0.0.1", 0) in
+    let port = net_local_port(fd) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => dns_falso(fd, 2000)))
+    else
+        let z = net_close(fd) in
+        let r0 = lookup(with_server("127.0.0.1", port), t_a(), 0) in
+        let r = wait_for(r0, os_monotonic_ns() / 1000000 + 1500) in
+        let w = os_waitpid(pid) in
+        fd >= 0 and r.phase == "pronto" and r.ips == ["192.0.2.5"]

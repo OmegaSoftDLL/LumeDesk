@@ -1,0 +1,409 @@
+# ui_render.src — draws a ui_model screen into a BGRA picture and turns mouse and keyboard into ui_model events
+#. The LumeDesk window draws its own controls, as RustDesk's Flutter does: the Lume's native
+# controls do not report clicks yet (Lume #32), while win_text_render gives the system font at the monitor's DPI.
+#
+#   uir_new() -> ui                                   {focus, hover, pressed, cache}
+#   uir_draw(screen, ui, scale_pct, render) -> {ui, w, h, buf}     buf = top-down BGRA, w * h * 4 bytes
+#   uir_hit(screen, x, y, scale_pct) -> id ("" = none; only controls that take input)
+#   uir_input(screen, ui, evs, scale_pct, paste) -> {ui, out: [ev]}   evs = winsys window events; paste() -> text
+#
+# render(text, font, size_pt, color) -> {w, h, bgra} (winsys.win_text_render; tests pass a fake). Text pictures are
+# blended once onto their background colour and kept in ui.cache (at most uir_cache_max() entries), so redrawing a
+# screen costs row copies (buf_copy), not per-pixel work. Rectangles are filled by copying one prepared row.
+
+use seq
+use utf8
+use ui_model
+use ../media/logo
+use ../codec/qr
+
+fn uir_cache_max() = 256
+
+fn uir_new() = {focus: "", hover: "", pressed: "", cache: Nil, fit: ""}
+
+# ---- Colours (0xRRGGBB) and fonts
+
+fn uir_bg() = 15921906
+
+fn uir_white() = 16777215
+
+fn uir_text() = 2105376
+
+fn uir_muted() = 7368816
+
+fn uir_border() = 13421772
+
+# Item 18: an own brand may change the accent (netsetup.net_brand_apply); the hover colour is the same, 20 % darker.
+fn uir_accent() = let e = os_getenv("LUMEDESK_ACCENT") in if e == "" then 26316 else toint(e)
+
+fn uir_accent_hover() =
+    let c = uir_accent() in
+    if c == 26316 then 20911 else (bit_and(bit_shr(c, 16), 255) * 4 / 5) * 65536 + (bit_and(bit_shr(c, 8), 255) * 4 / 5) * 256 + bit_and(c, 255) * 4 / 5
+
+fn uir_button() = 15132390
+
+fn uir_button_hover() = 14211288
+
+fn uir_font() = "Segoe UI"
+
+priv fn sc(v, s) = (v * s + 50) / 100
+
+# ---- Canvas
+
+priv fn px4(color) =
+    let b = buf_new(4) in
+    buf_set(buf_set(buf_set(buf_set(b, 0, bit_and(color, 255)), 1, bit_and(bit_shr(color, 8), 255)), 2, bit_and(bit_shr(color, 16), 255)), 3, 255)
+
+# A row of n pixels of one colour, by doubling with buf_copy (log2 n copies).
+priv fn row_of(color, n) =
+    let r = buf_new(4 * (if n < 1 then 1 else n)) in
+    let a = buf_copy(r, 0, px4(color), 0, 4) in
+    row_fill(r, 4, 4 * n)
+
+priv fn row_fill(r, have, need) =
+    if have >= need then
+        r
+    else
+        let k = if have * 2 > need then need - have else have in
+        let z = buf_copy(r, have, r, 0, k) in
+        row_fill(r, have + k, need)
+
+fn uir_canvas(w, h, color) = let c = {w: w, h: h, buf: buf_new(4 * w * h)} in uir_fill(c, 0, 0, w, h, color)
+
+priv fn clip(c, x, y, w, h) =
+    let x0 = if x < 0 then 0 else x in
+    let y0 = if y < 0 then 0 else y in
+    let x1 = if x + w > c.w then c.w else x + w in
+    let y1 = if y + h > c.h then c.h else y + h in
+    {x: x0, y: y0, w: x1 - x0, h: y1 - y0}
+
+fn uir_fill(c, x, y, w, h, color) =
+    let k = clip(c, x, y, w, h) in
+    if k.w <= 0 or k.h <= 0 then
+        c
+    else
+        let r = row_of(color, k.w) in
+        let z = seq_fold(seq_range(k.y, k.y + k.h), 0, fn(acc, yy) => buf_copy(c.buf, 4 * (yy * c.w + k.x), r, 0, 4 * k.w)) in
+        c
+
+fn uir_frame(c, x, y, w, h, t, color) = uir_fill(uir_fill(uir_fill(uir_fill(c, x, y, w, t, color), x, y + h - t, w, t, color), x, y, t, h, color), x + w - t, y, t, h, color)
+
+# ---- Text: rendered once, blended onto its background, cached
+
+priv fn mix(f, b, a) = (f * a + b * (255 - a) + 127) / 255
+
+priv fn blend(t, fg, bg) =
+    let n = t.w * t.h in
+    let out = buf_new(4 * (if n < 1 then 1 else n)) in
+    let z = seq_fold(seq_range(0, n), 0, fn(acc, i) => let a = buf_get(t.bgra, 4 * i + 3) in let o = 4 * i in let q = buf_set(buf_set(buf_set(buf_set(out, o, mix(bit_and(fg, 255), bit_and(bg, 255), a)), o + 1, mix(bit_and(bit_shr(fg, 8), 255), bit_and(bit_shr(bg, 8), 255), a)), o + 2, mix(bit_and(bit_shr(fg, 16), 255), bit_and(bit_shr(bg, 16), 255), a)), o + 3, 255) in acc) in
+    {w: t.w, h: t.h, buf: out}
+
+priv fn text_key(text, pt, fg, bg) = text + "|" + str(pt) + "|" + str(fg) + "|" + str(bg)
+
+fn uir_text_pic(ui, render, font, text, pt, fg, bg) =
+    let k = font + "|" + text_key(text, pt, fg, bg) in
+    let hit = seq_filter(ui.cache, fn(e) => e.k == k) in
+    if hit != Nil then
+        {ui: ui, pic: (seq_nth(hit, 0)).pic}
+    else
+        let t = if text == "" then {w: 0, h: 0, bgra: buf_new(0)} else render(text, font, pt, fg) in
+        let pic = blend(t, fg, bg) in
+        let c = if count(ui.cache) >= uir_cache_max() then seq_drop(ui.cache, 1) else ui.cache in
+        {ui: {ui with cache: seq_concat(c, [{k: k, pic: pic}])}, pic: pic}
+
+# Copies a picture at (x, y), cut to max_w columns and to the canvas.
+fn uir_blit(c, pic, x, y, max_w) =
+    let w = if pic.w > max_w then max_w else pic.w in
+    let k = clip(c, x, y, w, pic.h) in
+    if k.w <= 0 or k.h <= 0 then
+        c
+    else
+        let z = seq_fold(seq_range(0, k.h), 0, fn(acc, r) => buf_copy(c.buf, 4 * ((k.y + r) * c.w + k.x), pic.buf, 4 * ((k.y - y + r) * pic.w + (k.x - x)), 4 * k.w)) in
+        c
+
+# ---- Controls
+
+priv fn takes_input(kind) = kind == "button" or kind == "default_button" or kind == "edit" or kind == "password" or kind == "check" or kind == "list" or kind == "nav"
+
+fn uir_sidebar() = 1973067
+
+fn uir_nav_on() = 3616931
+
+fn uir_side_text() = 14737663
+
+fn uir_ok() = 1484090
+
+fn uir_off() = 13840175
+
+# The surface a control sits on: inside a card it is white, inside the sidebar dark, else the window background.
+priv fn inside(k, c) = k.x >= c.x and k.y >= c.y and k.x + k.w <= c.x + c.w and k.y + k.h <= c.y + c.h
+
+fn uir_surface(screen, k) = seq_fold(screen.controls, uir_bg(), fn(acc, c) => if c.id != k.id and c.kind == "card" and inside(k, c) then uir_white() else if c.id != k.id and c.kind == "sidebar" and inside(k, c) then uir_sidebar() else acc)
+
+priv fn logo_pic(ui, size, bg) =
+    let key = "logo|" + str(size) + "|" + str(bg) in
+    let hit = seq_filter(ui.cache, fn(e) => e.k == key) in
+    let mine = os_getenv("LUMEDESK_LOGO") in
+    if hit != Nil then {ui: ui, pic: (seq_nth(hit, 0)).pic} else (let p = if mine != "" then logo.logo_own(mine, size, bg) else logo.logo_picture(size, bg) in {ui: {ui with cache: seq_concat(ui.cache, [{k: key, pic: p}])}, pic: p})
+
+# A "qr" control: its text drawn as a QR code (black on white, quiet zone of 4 modules), as large as whole modules fit
+# in the control; made once and kept in the cache like the logo. Too long a text draws only the white square.
+fn uir_qr_pic(ui, text, side) =
+    let key = "qr|" + str(side) + "|" + text in
+    let hit = seq_filter(ui.cache, fn(e) => e.k == key) in
+    if hit != Nil then
+        {ui: ui, pic: (seq_nth(hit, 0)).pic}
+    else
+        let sd = if side < 1 then 1 else side in
+        let pic0 = {w: sd, h: sd, buf: buf_new(4 * sd * sd)} in
+        let pic = uir_fill(pic0, 0, 0, sd, sd, uir_white()) in
+        let q = qr.qr_encode(text) in
+        let m = if q.ok then sd / (q.size + 8) else 0 in
+        let off = if q.ok then (sd - m * q.size) / 2 else 0 in
+        let drawn = if m < 1 then pic else seq_fold(seq_range(0, q.size * q.size), pic, fn(c, i) => if qr.qr_dark(q, i % q.size, i / q.size) then uir_fill(c, off + m * (i % q.size), off + m * (i / q.size), m, m, 0) else c) in
+        let cc = if count(ui.cache) >= uir_cache_max() then seq_drop(ui.cache, 1) else ui.cache in
+        {ui: {ui with cache: seq_concat(cc, [{k: key, pic: drawn}])}, pic: drawn}
+
+priv fn masked(t) = utf8_fold(t, "", fn(acc, cp) => acc + "*")
+
+priv fn draw_text(st, render, text, pt, fg, bg, x, y, w, h, center) =
+    let r = uir_text_pic(st.ui, render, uir_font(), text, pt, fg, bg) in
+    let tx = if center then x + (w - (if r.pic.w > w then w else r.pic.w)) / 2 else x in
+    let ty = y + (h - r.pic.h) / 2 in
+    {ui: r.ui, c: uir_blit(st.c, r.pic, tx, ty, w)}
+
+# The little picture of a computer on its card: a screen on its stand, in colour when the computer can be reached.
+priv fn pc_picture(st, kind, x, y, w, h, s) =
+    let back = if kind == "pc_on" then 2248414 else if kind == "pc_off" then 7042446 else 4674921 in
+    let sw = sc(76, s) in
+    let sh = sc(46, s) in
+    let sx = x + (w - sw) / 2 in
+    let sy = y + sc(12, s) in
+    let b = sc(3, s) in
+    let c1 = uir_fill(st.c, x, y, w, h, back) in
+    let c2 = uir_fill(uir_fill(c1, sx, sy, sw, sh, uir_white()), sx + b, sy + b, sw - 2 * b, sh - 2 * b, back) in
+    let c3 = uir_fill(c2, x + w / 2 - sc(4, s), sy + sh, sc(8, s), sc(8, s), uir_white()) in
+    let c4 = uir_fill(c3, x + w / 2 - sc(16, s), sy + sh + sc(8, s), sc(32, s), sc(3, s), uir_white()) in
+    let d = sc(10, s) in
+    {ui: st.ui, c: uir_fill(c4, x + w - d - sc(8, s), y + sc(8, s), d, d, if kind == "pc_on" then 5025616 else if kind == "pc_off" then 16007990 else 12105912)}
+
+priv fn draw_one(st, k, s, render, surf) =
+    let x = sc(k.x, s) in
+    let y = sc(k.y, s) in
+    let w = sc(k.w, s) in
+    let h = sc(k.h, s) in
+    let hover = st.ui.hover == k.id and k.enabled in
+    let focus = st.ui.focus == k.id in
+    if k.kind == "title" then
+        draw_text(st, render, k.text, 16, uir_text(), surf, x, y, w, h, false)
+    else if k.kind == "heading" then
+        draw_text(st, render, k.text, 12, uir_text(), surf, x, y, w, h, false)
+    else if k.kind == "label" then
+        draw_text(st, render, k.text, 10, uir_text(), surf, x, y, w, h, false)
+    else if k.kind == "muted" then
+        draw_text(st, render, k.text, 9, uir_muted(), surf, x, y, w, h, false)
+    else if k.kind == "big" then
+        draw_text(st, render, k.text, 20, uir_accent(), surf, x, y, w, h, false)
+    else if k.kind == "sidebar" then
+        {ui: st.ui, c: uir_fill(st.c, x, y, w, h, uir_sidebar())}
+    else if k.kind == "card" then
+        {ui: st.ui, c: uir_frame(uir_fill(st.c, x, y, w, h, uir_white()), x, y, w, h, 1, uir_border())}
+    else if k.kind == "logo" then
+        (let r = logo_pic(st.ui, w, surf) in {ui: r.ui, c: uir_blit(st.c, r.pic, x, y, w)})
+    else if k.kind == "qr" then
+        (let r = uir_qr_pic(st.ui, k.text, if w < h then w else h) in {ui: r.ui, c: uir_blit(st.c, r.pic, x, y, w)})
+    else if k.kind == "side_title" then
+        draw_text(st, render, k.text, 14, uir_white(), surf, x, y, w, h, false)
+    else if k.kind == "side_label" then
+        draw_text(st, render, k.text, 9, uir_side_text(), surf, x, y, w, h, false)
+    else if k.kind == "nav" then
+        let bg = if k.checked then uir_nav_on() else if hover then 2829162 else uir_sidebar() in
+        let c1 = uir_fill(st.c, x, y, w, h, bg) in
+        let c2 = if k.checked then uir_fill(c1, x, y, sc(4, s), h, 16498468) else c1 in
+        draw_text({st with c: c2}, render, k.text, 11, if k.checked then uir_white() else uir_side_text(), bg, x + sc(16, s), y, w - sc(20, s), h, false)
+    else if k.kind == "pc_on" or k.kind == "pc_off" or k.kind == "pc_unknown" then
+        pc_picture(st, k.kind, x, y, w, h, s)
+    else if k.kind == "pcname" then
+        draw_text(st, render, k.text, 11, uir_text(), surf, x, y, w, h, false)
+    else if k.kind == "pill_on" or k.kind == "pill_off" or k.kind == "pill_none" then
+        let col = if k.kind == "pill_on" then uir_ok() else if k.kind == "pill_off" then uir_off() else uir_muted() in
+        let dot = sc(10, s) in
+        let c1 = uir_fill(st.c, x, y + (h - dot) / 2, dot, dot, col) in
+        draw_text({st with c: c1}, render, k.text, 10, col, surf, x + dot + sc(8, s), y, w - dot - sc(8, s), h, false)
+    else if k.kind == "button" or k.kind == "default_button" then
+        let main = k.kind == "default_button" in
+        let bg = if not k.enabled then uir_button() else if main then (if hover then uir_accent_hover() else uir_accent()) else (if hover then uir_button_hover() else uir_button()) in
+        let fg = if not k.enabled then uir_muted() else if main then uir_white() else uir_text() in
+        let c1 = uir_frame(uir_fill(st.c, x, y, w, h, bg), x, y, w, h, 1, if focus then uir_accent() else uir_border()) in
+        draw_text({st with c: c1}, render, k.text, 10, fg, bg, x, y, w, h, true)
+    else if k.kind == "edit" or k.kind == "password" then
+        let shown = if k.kind == "password" then masked(k.text) else k.text in
+        let c1 = uir_frame(uir_fill(st.c, x, y, w, h, uir_white()), x, y, w, h, if focus then 2 else 1, if focus then uir_accent() else uir_border()) in
+        let t = draw_text({st with c: c1}, render, shown + (if focus then "|" else ""), 10, uir_text(), uir_white(), x + sc(8, s), y, w - sc(16, s), h, false) in
+        t
+    else if k.kind == "check" then
+        let b = sc(16, s) in
+        let by = y + (h - b) / 2 in
+        let c1 = uir_frame(uir_fill(st.c, x, by, b, b, if k.checked then uir_accent() else uir_white()), x, by, b, b, 1, if k.checked then uir_accent() else uir_border()) in
+        let c2 = if k.checked then uir_fill(c1, x + b / 4, by + b / 4, b / 2, b / 2, uir_white()) else c1 in
+        draw_text({st with c: c2}, render, k.text, 10, uir_text(), surf, x + b + sc(8, s), y, w - b - sc(8, s), h, false)
+    else if k.kind == "progress" then
+        let pct = if k.items == Nil then 0 else toint(seq_nth(k.items, 0)) in
+        let p = if pct < 0 then 0 else if pct > 100 then 100 else pct in
+        {ui: st.ui, c: uir_fill(uir_fill(st.c, x, y, w, h, uir_border()), x, y, w * p / 100, h, uir_accent())}
+    else if k.kind == "list" then
+        let rh = sc(24, s) in
+        let c1 = uir_frame(uir_fill(st.c, x, y, w, h, uir_white()), x, y, w, h, 1, uir_border()) in
+        let rows = seq_take(k.items, (h - 2) / rh) in
+        seq_fold(seq_range(0, count(rows)), {ui: st.ui, c: c1}, fn(acc, i) => draw_text(acc, render, seq_nth(rows, i), 10, uir_text(), uir_white(), x + sc(8, s), y + 1 + i * rh, w - sc(16, s), rh, false))
+    else
+        st
+
+fn uir_draw(screen, ui, s, render) =
+    let w = sc(screen.w, s) in
+    let h = sc(screen.h, s) in
+    let r = seq_fold(screen.controls, {ui: ui, c: uir_canvas(w, h, uir_bg())}, fn(acc, k) => draw_one(acc, k, s, render, uir_surface(screen, k))) in
+    {ui: r.ui, w: w, h: h, buf: r.c.buf}
+
+# The scale (percent) that makes the whole screen fit a window of cw x ch pixels, keeping its proportions (a maximized
+# or resized window), between half and twice the monitor's own scale; a window with no size yet keeps the monitor's.
+fn uir_fit(screen, base, cw, ch) =
+    if cw <= 0 or ch <= 0 then
+        base
+    else
+        let a = cw * 100 / screen.w in
+        let b = ch * 100 / screen.h in
+        let f = if a < b then a else b in
+        if f < base / 2 then
+            base / 2
+        else if f > base * 2 then
+            base * 2
+        else
+            f
+
+# What one picture of the screen depends on besides its controls: when it changes, the cached texts are drawn again.
+fn uir_fit_key(cw, ch) = str(cw) + "x" + str(ch)
+
+fn test_uir_fit() =
+    let m = uim_main(uim_main_new("pc", "1", "pw", "online")) in
+    uir_fit(m, 100, 900, 600) == 100 and uir_fit(m, 125, 1125, 750) == 125 and uir_fit(m, 100, 1920, 1017) == 169 and uir_fit(m, 100, 900, 2000) == 100 and uir_fit(m, 100, 0, 0) == 100 and uir_fit(m, 100, 100, 100) == 50 and uir_fit(m, 100, 9000, 9000) == 200 and uir_fit_key(1, 2) != uir_fit_key(2, 1)
+
+# ---- Input
+
+fn uir_hit(screen, x, y, s) = seq_fold(screen.controls, "", fn(acc, k) => if takes_input(k.kind) and k.enabled and x >= sc(k.x, s) and x < sc(k.x + k.w, s) and y >= sc(k.y, s) and y < sc(k.y + k.h, s) then k.id else acc)
+
+priv fn ev(kind, id, text, on, index) = {kind: kind, id: id, text: text, on: on, index: index}
+
+priv fn editable(screen, id) = let k = uim_control(screen, id) in k.kind == "edit" or k.kind == "password"
+
+priv fn drop_last(t) = let n = utf8_len(t) in if n == 0 then t else utf8_slice(t, 0, n - 1)
+
+priv fn edit_ids(screen) = seq_map(seq_filter(screen.controls, fn(k) => (k.kind == "edit" or k.kind == "password") and k.enabled), fn(k) => k.id)
+
+priv fn next_focus(screen, cur) =
+    let ids = edit_ids(screen) in
+    let i = seq_fold(seq_range(0, count(ids)), 0 - 1, fn(acc, j) => if seq_nth(ids, j) == cur then j else acc) in
+    if ids == Nil then "" else seq_nth(ids, (i + 1) % count(ids))
+
+priv fn default_id(screen) = seq_fold(screen.controls, "", fn(acc, k) => if k.kind == "default_button" and k.enabled then k.id else acc)
+
+priv fn release(screen, acc, e, s) =
+    let id = uir_hit(screen, e.x, e.y, s) in
+    let k = uim_control(screen, id) in
+    let ui = {acc.ui with pressed: ""} in
+    if id == "" or id != acc.ui.pressed then
+        {acc with ui: ui}
+    else if k.kind == "check" then
+        {ui: ui, out: seq_concat(acc.out, [ev("check", id, "", not k.checked, 0)])}
+    else if k.kind == "list" then
+        {ui: ui, out: seq_concat(acc.out, [ev("select", id, "", false, (e.y - sc(k.y, s) - 1) / sc(24, s))])}
+    else if k.kind == "button" or k.kind == "default_button" or k.kind == "nav" then
+        {ui: ui, out: seq_concat(acc.out, [ev("click", id, "", false, 0)])}
+    else
+        {acc with ui: ui}
+
+priv fn typed(screen, acc, code, paste) =
+    let f = acc.ui.focus in
+    let cur = (uim_control(screen, f)).text in
+    if code == 9 then
+        {acc with ui: {acc.ui with focus: next_focus(screen, f)}}
+    else if code == 13 then
+        (let d = default_id(screen) in if d == "" then acc else {acc with out: seq_concat(acc.out, [ev("click", d, "", false, 0)])})
+    else if code == 27 then
+        {acc with out: seq_concat(acc.out, [ev("close", "", "", false, 0)])}
+    else if not editable(screen, f) then
+        acc
+    else if code == 8 then
+        {acc with out: seq_concat(acc.out, [ev("text", f, drop_last(cur), false, 0)])}
+    else if code == 22 then
+        {acc with out: seq_concat(acc.out, [ev("text", f, cur + paste(), false, 0)])}
+    else if code >= 32 and code != 127 and (code < 55296 or code > 57343) then
+        {acc with out: seq_concat(acc.out, [ev("text", f, cur + utf8_encode_cp(code), false, 0)])}
+    else
+        acc
+
+priv fn one(screen, acc, e, s, paste) =
+    if e.kind == "quit" then
+        {acc with out: seq_concat(acc.out, [ev("close", "", "", false, 0)])}
+    else if e.kind == "mouse_move" then
+        {acc with ui: {acc.ui with hover: uir_hit(screen, e.x, e.y, s)}}
+    else if e.kind == "button_down" and e.button == 1 then
+        (let id = uir_hit(screen, e.x, e.y, s) in {acc with ui: {acc.ui with pressed: id, focus: if editable(screen, id) then id else acc.ui.focus}})
+    else if e.kind == "button_up" and e.button == 1 then
+        release(screen, acc, e, s)
+    else if e.kind == "char" then
+        typed(screen, acc, e.key, paste)
+    else
+        acc
+
+# The events are applied one by one to a screen that does not change in between (the caller redraws after).
+fn uir_input(screen, ui, evs, s, paste) = seq_fold(evs, {ui: ui, out: Nil}, fn(acc, e) => one(screen, acc, e, s, paste))
+
+# ---- Tests
+
+priv fn fake_render(text, font, pt, color) =
+    let w = 6 * count(text) in
+    let h = 10 in
+    let b = buf_new(4 * w * h) in
+    let z = seq_fold(seq_range(0, w * h), 0, fn(acc, i) => buf_set(b, 4 * i + 3, 255)) in
+    {w: w, h: h, bgra: b}
+
+priv fn pix(r, x, y) =
+    let o = 4 * (y * r.w + x) in
+    buf_get(r.buf, o) + 256 * buf_get(r.buf, o + 1) + 65536 * buf_get(r.buf, o + 2)
+
+priv fn wev(kind, x, y, key, button) = {kind: kind, x: x, y: y, key: key, button: button}
+
+fn test_uir_canvas() =
+    let c = uir_fill(uir_canvas(10, 4, 255), 2, 1, 3, 2, 65280) in
+    let r = {w: c.w, buf: c.buf} in
+    pix(r, 0, 0) == 255 and pix(r, 2, 1) == 65280 and pix(r, 4, 2) == 65280 and pix(r, 5, 1) == 255 and pix(r, 2, 3) == 255 and buf_len(c.buf) == 160 and pix(uir_fill(uir_canvas(3, 3, 0), 0 - 5, 0 - 5, 6, 6, 7), 0, 0) == 7
+
+# The installer screen draws at 100 % and 150 %; the default button is accent blue, text is cached once per string.
+fn test_uir_draw() =
+    let sc0 = uim_installer(uim_installer_new()) in
+    let a = uir_draw(sc0, uir_new(), 100, fake_render) in
+    let b = uir_draw(sc0, a.ui, 150, fake_render) in
+    let k = uim_control(sc0, "install") in
+    a.w == 480 and a.h == 290 and b.w == 720 and pix({w: a.w, buf: a.buf}, k.x + 3, k.y + 3) == uir_accent() and count(a.ui.cache) > 0 and buf_len(a.buf) == 4 * 480 * 290
+
+# Click = press and release on the same control; a check toggles; Enter clicks the default button; typing edits the
+# focused field (Backspace, paste with Ctrl+V, accented letters as UTF-8); Esc and the close box close.
+fn test_uir_input() =
+    let st = uim_installer_new() in
+    let s0 = uim_installer(st) in
+    let i = uim_control(s0, "install") in
+    let c = uim_control(s0, "desktop") in
+    let clicks = uir_input(s0, uir_new(), [wev("button_down", i.x + 5, i.y + 5, 0, 1), wev("button_up", i.x + 5, i.y + 5, 0, 1), wev("button_down", c.x + 2, c.y + 5, 0, 1), wev("button_up", c.x + 2, c.y + 5, 0, 1), wev("char", 0, 0, 13, 0), wev("char", 0, 0, 27, 0)], 100, fn() => "") in
+    let m = uim_main(uim_main_new("pc", "pc.lume", "pw", "online")) in
+    let t = uim_control(m, "target") in
+    let typing = uir_input(m, uir_new(), [wev("button_down", t.x + 4, t.y + 4, 0, 1), wev("button_up", t.x + 4, t.y + 4, 0, 1), wev("char", 0, 0, 233, 0)], 100, fn() => "") in
+    let m2 = uim_main({(uim_main_new("pc", "pc.lume", "pw", "online")) with target: "ab"}) in
+    let edit = uir_input(m2, {(uir_new()) with focus: "target"}, [wev("char", 0, 0, 8, 0), wev("char", 0, 0, 22, 0)], 100, fn() => "xyz") in
+    let missed = uir_input(s0, uir_new(), [wev("button_down", i.x + 5, i.y + 5, 0, 1), wev("button_up", 1, 1, 0, 1)], 100, fn() => "") in
+    seq_map(clicks.out, fn(e) => e.kind + ":" + e.id) == ["click:install", "check:desktop", "click:install", "close:"] and not (seq_nth(clicks.out, 1)).on and typing.ui.focus == "target" and (seq_nth(typing.out, 0)).text == "\xc3\xa9" and seq_map(edit.out, fn(e) => e.text) == ["a", "abxyz"] and missed.out == Nil
+
+fn test_uir_hit_scaled() =
+    let m = uim_main(uim_main_new("pc", "pc.lume", "pw", "online")) in
+    let k = uim_control(m, "copy_pw") in
+    uir_hit(m, sc(k.x + 2, 150), sc(k.y + 2, 150), 150) == "copy_pw" and uir_hit(m, 1, 1, 100) == "" and uir_hit(m, (uim_control(m, "me_name")).x + 2, (uim_control(m, "me_name")).y + 2, 100) == ""

@@ -1,0 +1,168 @@
+# audio_link.src — the sound of the other computer in a session
+#
+# The viewer asks with AudioControl (envelope 73): on, channels (2 = stereo, 6 = 5.1), mute_host (the speakers of the
+# agent go silent while the session lasts and come back as they were at the end) and opus (the viewer can decode
+# Opus). The agent captures what it plays ("loopback", 48 kHz) and cuts it in 20 ms packets, sent on the video stream:
+#   - Opus (AudioFrame codec 0, as in the original spec) when both sides have libopus (std/opus through the
+#     camaleão) and the sound is stereo: 128 kbit/s, low delay, with Opus' own in-band FEC, so a lost packet is
+#     rebuilt from the next one (opus_decode_fec);
+#   - otherwise IMA ADPCM (codec 1, media/adpcm.src; also 5.1), each packet carrying the one before it (field 201),
+#     so a lost packet is played from the next one (redundancy as in RFC 2198).
+# The viewer plays them as they come and drops sound older than 300 ms, so the delay never grows.
+#
+# libopus is not part of Windows: opus.dll next to lumedesk.exe is loaded either signed in a folder only
+# administrators write (chameleon_c_open) or, when alk_opus_sha256() is set, only with that SHA-256
+# (chameleon_c_open_pinned). Without it everything goes in ADPCM.
+#
+#   agent:  alk_agent_off(), alk_agent_control(a, ctl, may_mute) -> a, alk_agent_turn(a, now_us) -> {a, frames},
+#           alk_agent_close(a) -> a
+#   viewer: alk_viewer_new(), alk_viewer_frame(v, body) -> v, alk_viewer_close(v) -> v, alk_opus_available()
+
+use seq
+use audio
+use opus
+use ../codec/protobuf
+use ../codec/session
+use ../media/adpcm
+use ../service/selfexe
+
+fn alk_rate() = 48000
+
+fn alk_packet_frames() = 960
+
+fn alk_queue_max_frames() = 14400
+
+law alk_packet_is_20ms() = alk_packet_frames() * 50 == alk_rate() and alk_queue_max_frames() <= adpcm.adp_frames_max() * 2
+
+fn alk_codec_opus() = 0
+
+fn alk_codec_adpcm() = 1
+
+fn alk_opus_bitrate() = 128000
+
+# The SHA-256 of the libopus build shipped with LumeDesk ("" = only a signed opus.dll is accepted).
+fn alk_opus_sha256() = ""
+
+priv fn pending_max(ch) = 2 * ch * alk_packet_frames() * 10
+
+fn alk_opus_path() =
+    let p = selfexe.sxe_path() in
+    let cut = seq_fold(seq_range(0, count(p)), 0 - 1, fn(acc, i) => if at(p, i) == "\\" or at(p, i) == "/" then i else acc) in
+    (if cut < 0 then "" else slice(p, 0, cut + 1)) + "opus.dll"
+
+fn alk_opus_lib() = if os_platform() != "windows" then {ok: 0, lib: 0, version: "", err: "windows only"} else if alk_opus_sha256() == "" then opus_lib_open(alk_opus_path()) else opus_lib_open_pinned(alk_opus_path(), alk_opus_sha256())
+
+fn alk_opus_available() = (alk_opus_lib()).ok == 1
+
+fn alk_agent_off() = {on: false, h: 0, ch: 2, seq: 0, prev: "", pend: "", mute_was: 0 - 1, opus: false, enc: {st: 0, ch: 0, f_encode: 0, f_ctl: 0, f_destroy: 0}}
+
+priv fn restore_mute(a) = if a.mute_was >= 0 then audio_set_mute(a.mute_was) else 0
+
+fn alk_agent_close(a) =
+    let z = if a.on then audio_capture_close(a.h) else 0 in
+    let e = if a.opus then opus_encoder_close(a.enc) else 0 in
+    let m = restore_mute(a) in
+    alk_agent_off()
+
+priv fn opus_start(a, want) =
+    if not want or a.ch != 2 then a
+    else
+        let l = alk_opus_lib() in
+        let e = if l.ok == 1 then opus_encoder_open(l.lib, alk_rate(), 2, "lowdelay") else {ok: 0, enc: a.enc, err: l.err} in
+        if e.ok != 1 then a
+        else
+            let s = opus_encoder_set(e.enc, "bitrate", alk_opus_bitrate()) + opus_encoder_set(e.enc, "fec", 1) + opus_encoder_set(e.enc, "packet_loss", 10) in
+            {a with opus: true, enc: e.enc}
+
+# ctl = {on, channels, mute_host, opus}; muting the agent's speakers needs a session that may control it (may_mute).
+fn alk_agent_control(a0, ctl, may_mute) =
+    let ch = if ctl.channels == 6 then 6 else 2 in
+    let a = if a0.on and (a0.ch != ch or a0.opus != (ctl.opus and ch == 2)) then alk_agent_close(a0) else if not ctl.on then alk_agent_close(a0) else a0 in
+    if not ctl.on then a
+    else
+        let o = if a.on then {ok: 1, h: a.h} else audio_capture_open("loopback", alk_rate(), ch) in
+        let mw = if ctl.mute_host and may_mute and a.mute_was < 0 then (let was = audio_get_mute() in let s = audio_set_mute(1) in was) else if not ctl.mute_host and a.mute_was >= 0 then (let r = audio_set_mute(a.mute_was) in 0 - 1) else a.mute_was in
+        if o.ok != 1 then {a with mute_was: mw}
+        else if a.on then {a with mute_was: mw}
+        else opus_start({a with on: true, h: o.h, ch: ch, mute_was: mw}, ctl.opus)
+
+fn alk_agent_turn(a, now_us) =
+    if not a.on then {a: a, frames: Nil}
+    else
+        let got = audio_capture_read(a.h, alk_queue_max_frames()) in
+        let p0 = a.pend + buf_to_str(got, 0, buf_len(got)) in
+        let p = if count(p0) > pending_max(a.ch) then slice(p0, count(p0) - pending_max(a.ch), count(p0)) else p0 in
+        cut(a, p, now_us, Nil)
+
+priv fn code(a, pcm) =
+    if a.opus then (let b = opus_encode(a.enc, pcm, alk_packet_frames()) in let keep = buf_len(pcm) in buf_to_str(b, 0, buf_len(b)))
+    else adpcm.adp_encode(pcm, a.ch)
+
+priv fn cut(a, p, now_us, acc) =
+    let size = 2 * a.ch * alk_packet_frames() in
+    if count(p) < size then {a: {a with pend: p}, frames: acc}
+    else
+        let data = code(a, buf_from_str(slice(p, 0, size))) in
+        let sq = a.seq + 1 in
+        let body = ses_e_audio_frame_ext({sequence: sq, captured_at_micros: now_us, sample_rate: alk_rate(), channels: a.ch, opus_data: data, codec: if a.opus then alk_codec_opus() else alk_codec_adpcm(), previous: if a.opus then "" else a.prev, frames: alk_packet_frames()}) in
+        if data == "" then cut(a, slice(p, size, count(p)), now_us, acc)
+        else cut({a with seq: sq, prev: data}, slice(p, size, count(p)), now_us, seq_concat(acc, [body]))
+
+# ---- Viewer
+
+fn alk_viewer_new() = {h: 0, ch: 0, rate: 0, last: 0 - 1, codec: 0 - 1, dec: {st: 0, ch: 0, f_decode: 0, f_destroy: 0}}
+
+fn alk_viewer_close(v) =
+    let z = if v.ch > 0 then audio_play_close(v.h) else 0 in
+    let d = if v.dec.st != 0 then opus_decoder_close(v.dec) else 0 in
+    alk_viewer_new()
+
+# An Opus sender of the original spec leaves field 202 empty: 20 ms at its rate.
+fn alk_frames_of(f) = if f.frames > 0 then f.frames else f.sample_rate / 50
+
+fn alk_frame_ok(f) =
+    let n = alk_frames_of(f) in
+    f.sample_rate >= 8000 and f.sample_rate <= 96000 and n >= 1 and n <= adpcm.adp_frames_max() and ((f.codec == alk_codec_adpcm() and f.channels >= 1 and f.channels <= adpcm.adp_channels_max()) or (f.codec == alk_codec_opus() and f.channels >= 1 and f.channels <= 2 and count(f.opus_data) <= 4000))
+
+priv fn submit(v, pcm, rate) = if buf_len(pcm) == 0 or audio_play_queued(v.h) > rate * 3 / 10 then 0 else audio_play_write(v.h, pcm)
+
+priv fn play_adpcm(v, data, f) = let d = adpcm.adp_decode(data, f.channels, alk_frames_of(f)) in if d.ok then submit(v, d.pcm, f.sample_rate) else 0
+
+priv fn play_opus(v, f, lost_one) =
+    let pk = buf_from_str(f.opus_data) in
+    let n = alk_frames_of(f) in
+    let z = if lost_one then submit(v, opus_decode_fec(v.dec, pk, n), f.sample_rate) else 0 in
+    submit(v, opus_decode(v.dec, pk, n), f.sample_rate)
+
+# Opens (or reopens, when the format changes) the player and, for Opus, the decoder.
+priv fn ready(v0, f) =
+    if v0.ch == f.channels and v0.rate == f.sample_rate and v0.codec == f.codec then v0
+    else
+        let c = alk_viewer_close(v0) in
+        let l = if f.codec == alk_codec_opus() then alk_opus_lib() else {ok: 0, lib: 0, version: "", err: ""} in
+        let d = if f.codec == alk_codec_opus() and l.ok == 1 then opus_decoder_open(l.lib, f.sample_rate, f.channels) else {ok: 0, dec: c.dec, err: ""} in
+        if f.codec == alk_codec_opus() and d.ok != 1 then c
+        else
+            let o = audio_play_open(f.sample_rate, f.channels) in
+            if o.ok == 1 then {h: o.h, ch: f.channels, rate: f.sample_rate, last: v0.last, codec: f.codec, dec: d.dec} else (let x = if d.ok == 1 then opus_decoder_close(d.dec) else 0 in c)
+
+fn alk_viewer_frame(v0, body) =
+    let f = ses_d_audio_frame_ext(pb_open(body)) in
+    if not alk_frame_ok(f) or f.sequence <= v0.last then v0
+    else
+        let v1 = ready(v0, f) in
+        if v1.ch == 0 then v1
+        else
+            let lost_one = v1.last >= 0 and f.sequence == v1.last + 2 in
+            let z = if f.codec == alk_codec_opus() then play_opus(v1, f, lost_one) else (let y = if lost_one and f.previous != "" then play_adpcm(v1, f.previous, f) else 0 in play_adpcm(v1, f.opus_data, f)) in
+            {v1 with last: f.sequence}
+
+fn test_alk_frames() =
+    let a = {(alk_agent_off()) with on: true, ch: 2} in
+    let pcm = oct_zeros_alk(2 * 2 * alk_packet_frames() * 2 + 10) in
+    let r = cut(a, pcm, 7, Nil) in
+    let f2 = ses_d_audio_frame_ext(pb_open(seq_nth(r.frames, 1))) in
+    let legacy = {f2 with codec: 0, frames: 0, opus_data: "x"} in
+    count(r.frames) == 2 and count(r.a.pend) == 10 and f2.sequence == 2 and f2.previous != "" and alk_frame_ok(f2) and not alk_frame_ok({f2 with channels: 9}) and r.a.seq == 2 and alk_frames_of(legacy) == 960 and alk_frame_ok(legacy) and not alk_frame_ok({legacy with channels: 6})
+
+priv fn oct_zeros_alk(n) = buf_to_str(buf_new(n), 0, n)

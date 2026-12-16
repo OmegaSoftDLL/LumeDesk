@@ -1,0 +1,240 @@
+# viewer_io.src — the client session over the network
+#
+#   io_open_lan(destination, fingerprint, now_ms) -> {ok, err, t}
+#       QUIC straight to the agent (LAN mode), pinning the SHA-256 fingerprint of its certificate
+#   io_open_mesh(cfg, mesh_target(cfg.target), id, now_ms) -> {ok, err, t, fqdn}
+#       joins the mesh (cfg: {server_pub, server, preauth, hostname, bind, relay_only, target}), resolves the target
+#       (mesh name, mesh address or a nine-digit QuickSupport ID) within 15 s and opens QUIC over the mesh
+#   io_start(t, ops, vw) -> {ok, err, s}       opens the control stream and sends Hello
+#   io_turn(s, ops, wait_ms, now_ms, clock_us) -> {s, ev}
+#       one turn: network, control stream, video stream, decode queue, ping and pointer tick
+#   io_input(s, ops, out) -> s                 writes what viewer_key / viewer_move / ... produced
+#   io_close(s, ops) -> 0                      closes with code 0 and reason "done" (02 §4.3)
+# io_ops_lan() / io_ops_mesh() give the transport functions {cxn, swap, step, shut} of each mode.
+# The events are the viewer.src events plus {type_tag: "ended"} when the QUIC connection closes.
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../codec/strings
+use ../identity/identity
+use ../identity/quicksupport
+use ../mesh/node
+use ../mesh/socket
+use ../control/client
+use ../quic/connection
+use ../quic/over_mesh
+use ../quic/lan
+use ../quic/x509
+use viewer
+use transfer_io
+use ../identity/storage
+use ../codec/wire
+
+fn resolve_timeout_ms() = 15000
+
+fn resolve_every_ms() = 200
+
+fn lookup_every_ms() = 500
+
+fn connect_timeout_ms() = 10000
+
+fn agent_port() = 7070
+
+law resolve_15s(x: int) = resolve_timeout_ms() == 15000
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+# ---- Target and fingerprint (11 §4.5 step 5; 02 §4.7)
+
+# The target words joined by one space: a QuickSupport ID (9 digits, spaces or dashes allowed), else a single
+# mesh name or address (8 digits are a name).
+fn mesh_target(t) =
+    let q = quicksupport.quicksupport_parse(t) in
+    if q.ok then
+        {ok: true, err: "", qs: true, id: q.v, name: ""}
+    else if seq_any(seq_range(0, count(t)), fn(i) => at(t, i) == " " or at(t, i) == chr(9)) == 1 then
+        {ok: false, err: "`" + t + "` is neither a nine-digit QuickSupport ID nor a single mesh name or address", qs: false, id: 0, name: ""}
+    else
+        {ok: true, err: "", qs: false, id: 0, name: t}
+
+# ---- Transports
+
+fn io_ops_lan() = {cxn: fn(t) => t.c, swap: fn(t, c) => {t with c: c}, step: fn(t, wait) => lan.cli_step(t, wait), shut: fn(t) => lan.cli_close(t)}
+
+# The SHA-256 of the certificate the agent presented on a LAN connection (trust on first use, 04 §4.9).
+fn io_peer_fp(t) = connection.connection_peer_fp(t.c)
+
+fn io_ops_mesh() = {cxn: fn(t) => over_mesh.cxn(t.qm, t.key), swap: fn(t, c) => {t with qm: over_mesh.swap(t.qm, t.key, c)}, step: fn(t, wait) => let p = over_mesh.over_mesh_step(t.qm, t.node, wait) in {t with qm: p.qm, node: p.node}, shut: fn(t) => node.node_shut(t.node)}
+
+# Steps until the QUIC handshake finishes, the connection closes or the deadline passes.
+priv fn until_ready(t, ops, deadline) =
+    let c = (ops.cxn)(t) in
+    if c.ready or c.closed or now_ms() >= deadline then
+        {ok: c.ready and not c.closed, t: t}
+    else
+        until_ready((ops.step)(t, 20), ops, deadline)
+
+fn io_open_lan(destination, fingerprint, now) =
+    let a = lan.lan_client(destination, fingerprint, now) in
+    if not a.ok then
+        {ok: false, err: "failed to connect to agent: " + a.err, t: a.cli}
+    else
+        let r = until_ready(a.cli, io_ops_lan(), now_ms() + connect_timeout_ms()) in
+        if r.ok then
+            {ok: true, err: "", t: r.t}
+        else
+            (let z = lan.cli_close(r.t) in {ok: false, err: "failed to connect to agent: the QUIC handshake did not finish (wrong address or fingerprint?)", t: r.t})
+
+# A mesh name or address: the netmap is read every 200 ms until the peer shows up.
+priv fn wait_name(n, name, deadline) =
+    let f = socket.resolve_peer(n.ms, name) in
+    if f.found or now_ms() >= deadline then
+        {found: f.found, node: n, peer: f.mesh_peer}
+    else
+        wait_name(node.step(n, resolve_every_ms()), name, deadline)
+
+# A QuickSupport ID: asks the coordinator every 500 ms (10 §4.2) until the answer names an online host.
+priv fn wait_qs(n, qs, tag, next_ask, deadline) =
+    let e = node.events_app(n) in
+    let hit = seq_fold(e.xs, {found: false, peer: client.peer_empty()}, fn(acc, x) => if not acc.found and x.type_tag == "consulta" and x.has then {found: true, peer: x.peer} else acc) in
+    if hit.found then
+        {found: true, node: e.node, peer: hit.peer}
+    else if now_ms() >= deadline then
+        {found: false, node: e.node, peer: hit.peer}
+    else if now_ms() >= next_ask then
+        let a = node.node_lookup_qs(e.node, tag, qs) in
+        wait_qs(node.step(a.node, 50), qs, tag + 1, now_ms() + lookup_every_ms(), deadline)
+    else
+        wait_qs(node.step(e.node, 50), qs, tag, next_ask, deadline)
+
+priv fn io_retry_v6(q0, nd, ip6) =
+    let c = over_mesh.over_mesh_connect(q0, nd, address.address_socket(ip6, agent_port()), now_ms()) in
+    if not c.ok then {ok: false, t: {qm: q0, node: nd, key: ""}}
+    else until_ready({qm: c.qm, node: nd, key: c.key}, io_ops_mesh(), now_ms() + connect_timeout_ms())
+
+# tg = mesh_target(cfg.target), checked by the caller before any network (11 §4.5 step 5).
+fn io_open_mesh(cfg, tg, id, now) =
+        # Request 66: a computer by name is reached with the last map when the coordinator is down (a support ID
+        # always needs the coordinator to be looked up).
+        let m = node.open_mesh_cached(id, cfg.server_pub, cfg.server, client.config(cfg.preauth, cfg.hostname, Nil), cfg.bind, cfg.relay_only, if tg.qs then "" else io_netmap_cache()) in
+        if not m.ok then
+            {ok: false, err: "failed to join the mesh: " + m.err, t: {qm: (over_mesh.over_mesh_new(id)).qm, node: m.node, key: ""}, fqdn: ""}
+        else
+            let deadline = now_ms() + resolve_timeout_ms() in
+            let w = if tg.qs then wait_qs(m.node, tg.id, 1, 0, deadline) else wait_name(m.node, tg.name, deadline) in
+            let q0 = (over_mesh.over_mesh_new(id)).qm in
+            if not w.found then
+                {ok: false, err: "failed to connect to " + cfg.target + " through the mesh: " + (if tg.qs then "no QuickSupport host with ID " + str(tg.id) + " is online in this tenant" else "no agent named `" + tg.name + "` is enrolled in this tenant"), t: {qm: q0, node: w.node, key: ""}, fqdn: ""}
+            else
+                let c = over_mesh.over_mesh_connect(q0, w.node, address.address_socket(w.peer.ipv4, agent_port()), now_ms()) in
+                if not c.ok then
+                    {ok: false, err: "failed to connect to " + cfg.target + " through the mesh: " + c.err, t: {qm: q0, node: w.node, key: ""}, fqdn: w.peer.fqdn}
+                else
+                    let r0 = until_ready({qm: c.qm, node: w.node, key: c.key}, io_ops_mesh(), now_ms() + connect_timeout_ms()) in
+                    # Item 14: when the mesh IPv4 does not answer, the peer's mesh IPv6 is tried once before giving up.
+                    let r = if r0.ok or w.peer.ipv6.v != 6 then r0 else io_retry_v6(q0, r0.t.node, w.peer.ipv6) in
+                    {ok: r.ok, err: if r.ok then "" else "failed to connect to " + cfg.target + " through the mesh: the QUIC handshake did not finish", t: r.t, fqdn: w.peer.fqdn}
+
+# ---- The session loop
+
+fn io_start(t, ops, vw) =
+    let a = connection.open((ops.cxn)(t), true) in
+    if not a.ok then
+        {ok: false, err: "could not open the control stream", s: {t: t, vw: vw, ctrl: 0 - 1, video: Nil, done: true, xf: transfer_io.xfer_new("", Nil)}}
+    else
+        let w = connection.connection_write(a.c, a.id, viewer.viewer_hello(vw), false) in
+        {ok: w.ok, err: if w.ok then "" else "could not send Hello", s: {t: (ops.swap)(t, w.c), vw: vw, ctrl: a.id, video: Nil, done: false, xf: transfer_io.xfer_new("", Nil)}}
+
+# Files (04 §4.5.4): where incoming files go ("" refuses them) and the --send-file list, sent once the agent
+# accepted the session. Each transfer reports a line as an event {type_tag: "log", text}.
+fn io_files(s, dir, paths) = {s with xf: transfer_io.xfer_new(dir, paths)}
+
+fn io_send_file(s, path) = {s with xf: transfer_io.xfer_queue(s.xf, path)}
+
+priv fn log_ev(t) = {type_tag: "log", text: t, n: 0, frame: {w: 0, h: 0, y: "", u: "", v: ""}}
+
+# Bidirectional streams other than control, in either direction, are file transfers; they start after HelloAck.
+priv fn files_turn(xf, c, ctrl, xs, active, now) =
+    if not active then
+        {xf: xf, c: c, ev: Nil}
+    else
+        let ids = seq_fold(xs, Nil, fn(acc, e) => if (e.type_tag == "stream" or e.type_tag == "legivel") and bit_and(e.id, 2) == 0 and e.id != ctrl and seq_any(acc, fn(i) => i == e.id) == 0 then seq_concat(acc, [e.id]) else acc) in
+        let s = seq_fold(ids, {x: xf, c: c}, fn(acc, id) => transfer_io.xfer_stream(acc.x, acc.c, id)) in
+        let p = transfer_io.xfer_pump(s.x, s.c, now * 1000) in
+        let l = transfer_io.xfer_log(p.x) in
+        {xf: l.x, c: p.c, ev: seq_map(l.xs, fn(t) => log_ev(t))}
+
+priv fn joined(xs) = seq_fold(xs, "", fn(acc, b) => acc + b)
+
+# Agent-initiated unidirectional streams (id % 4 == 3) carry the video (02 §3.2).
+priv fn video_ids(known, xs) = seq_fold(xs, known, fn(acc, e) => if (e.type_tag == "stream" or e.type_tag == "legivel") and bit_and(e.id, 3) == 3 and seq_any(acc, fn(i) => i == e.id) == 0 then seq_concat(acc, [e.id]) else acc)
+
+priv fn add(acc, r) = {vw: r.st, send: seq_concat(acc.send, r.send), ev: seq_concat(acc.ev, r.ev)}
+
+# At most io_decode_budget_us() of decoding per turn, so each picture is drawn soon instead of all of a slow queue at once.
+priv fn io_decode_budget_us() = 20000
+
+priv fn decode_some(acc, now, clock_us, until) =
+    if viewer.viewer_pending(acc.vw) == 0 then
+        acc
+    else
+        let a = add(acc, viewer.viewer_decode(acc.vw, now, clock_us)) in
+        if clock_us() >= until then a else decode_some(a, now, clock_us, until)
+
+fn io_turn(s, ops, wait, now, clock_us) =
+    if s.done then
+        {s: s, ev: Nil}
+    else
+        let t1 = (ops.step)(s.t, if viewer.viewer_pending(s.vw) > 0 then 0 else wait) in
+        let e = connection.event_list((ops.cxn)(t1)) in
+        let ids = video_ids(s.video, e.xs) in
+        let v = seq_fold(ids, {c: e.c, acc: {vw: s.vw, send: Nil, ev: Nil}}, fn(st, id) => let l = connection.parse(st.c, id) in let a1 = add(st.acc, viewer.viewer_video(st.acc.vw, l.data_bytes, now)) in {c: l.c, acc: if l.fin then add(a1, viewer.viewer_video_closed(a1.vw)) else a1}) in
+        let l = connection.parse(v.c, s.ctrl) in
+        let a2 = add(v.acc, viewer.viewer_control(v.acc.vw, l.data_bytes, now)) in
+        let a3 = if l.fin then add(a2, viewer.viewer_control_closed(a2.vw)) else a2 in
+        let d = decode_some(a3, now, clock_us, clock_us() + io_decode_budget_us()) in
+        let a4 = add(d, viewer.viewer_tick(d.vw, now)) in
+        let closed = seq_any(e.xs, fn(x) => x.type_tag == "fechado") == 1 or l.c.closed in
+        let a5 = if closed and not a4.vw.ended then add(a4, viewer.viewer_connection_lost(a4.vw)) else a4 in
+        let bytes = joined(a5.send) in
+        let w = if bytes != "" and not l.c.closing then (connection.connection_write(l.c, s.ctrl, bytes, false)).c else l.c in
+        let fx = files_turn(s.xf, w, s.ctrl, e.xs, a5.vw.phase == "active" and not a5.vw.ended and not w.closing, now) in
+        {s: {s with t: (ops.swap)(t1, fx.c), vw: a5.vw, video: ids, done: a5.vw.ended, xf: fx.xf}, ev: seq_concat(a5.ev, fx.ev)}
+
+# Window input: the frames viewer_key / viewer_move / viewer_button / ... returned.
+fn io_input(s, ops, out) =
+    let c = (ops.cxn)(s.t) in
+    let bytes = joined(out.send) in
+    let w = if bytes != "" and not c.closing then (connection.connection_write(c, s.ctrl, bytes, false)).c else c in
+    {s with t: (ops.swap)(s.t, w), vw: out.st}
+
+priv fn drain_close(t, ops, deadline) =
+    if now_ms() >= deadline or ((ops.cxn)(t)).closed then
+        t
+    else
+        drain_close((ops.step)(t, 20), ops, deadline)
+
+fn io_close(s, ops) =
+    let t = (ops.swap)(s.t, connection.connection_shut((ops.cxn)(s.t), 0, "done")) in
+    let f = drain_close(t, ops, now_ms() + 300) in
+    (ops.shut)(f)
+
+# ---- Tests
+
+fn test_vio_target() =
+    let a = mesh_target("123 456 789") in
+    let b = mesh_target("office-pc.lume") in
+    let c = mesh_target("12345678") in
+    let d = mesh_target("office pc") in
+    a.ok and a.qs and a.id == 123456789 and b.ok and not b.qs and b.name == "office-pc.lume" and c.ok and not c.qs and not d.ok and d.err == "`office pc` is neither a nine-digit QuickSupport ID nor a single mesh name or address"
+
+fn test_vio_fingerprint() =
+    let hex = oct_to_hex(oct_repeat(171, 32)) in
+    let colons = seq_fold(seq_range(0, 32), "", fn(acc, i) => acc + (if i > 0 then ":" else "") + slice(hex, 2 * i, 2 * i + 2)) in
+    (x509.read_fingerprint(colons)).fp == oct_repeat(171, 32) and (x509.read_fingerprint(strings.uppercase(hex))).ok and not (x509.read_fingerprint(slice(hex, 0, 62))).ok and not (x509.read_fingerprint("zz" + slice(hex, 2, 64))).ok
+
+# Request 66: the client's last network map, in the configuration folder (private file).
+fn io_netmap_cache() =
+    let b = storage.base_config() in
+    if b.ok then storage.join_path(storage.join_path(b.base, wire.dir_config()), "netmap-client.cache") else ""

@@ -1,0 +1,299 @@
+# proc_linux.src — coleta de inventário no Linux
+#
+#   memoria(meminfo) -> {total, usada}            bytes; usada = total - MemAvailable
+#   amostra_cpu(stat) -> {ocioso, total} ; uso_cpu(a, b) -> 0..100 (delta entre duas leituras)
+#   modelo_cpu(cpuinfo) ; processadores(cpuinfo) ; uptime(texto) ; os_release(texto) -> {nome, versao}
+#   usuarios_utmp(bytes) -> [usuario]             registros USER_PROCESS do /run/utmp (console primeiro)
+#   coletar(motivo, versao, anterior) -> {rel, amostra}   lê /proc, /etc/os-release, /run/utmp e uname
+#
+# Melhorias sobre o Rust:
+#   - current_user vem do utmp (quem está logado no console ou numa sessão), não do $USER do agente, que como
+#     serviço seria sempre root; sem sessão, cai no $USER/$LOGNAME.
+#   - o uso de CPU é o delta desde a coleta anterior (como o Rust), e na primeira coleta duas leituras com 200 ms.
+#   - arquivos lidos têm teto de tamanho (/run/utmp até 1 MiB): nada é lido sem limite.
+#   discos(mounts, statvfs) -> [{name, filesystem, total_bytes, used_bytes}]   pontos de /proc/mounts com statvfs
+#   proc_interfaces(lista) -> [{name, mac_address, addresses}]                      de net_interfaces (sysinfo)
+
+use seq
+use fs
+use sysinfo
+use ../codec/octets
+use ../codec/strings
+use agent
+
+fn max_utmp() = 1048576
+
+fn size_utmp() = 384
+
+# O registro i do utmp vai de i*384 a (i+1)*384: sempre dentro de count(b) quando i < count(b)/384.
+law registration_utmp_within(i: int, n: int) = if i >= 0 and i < n then i * 384 + 384 <= n * 384 else 1 == 1
+
+# ---- Texto
+
+priv fn lines(t) = lines_go(t, 0, 0, Nil)
+
+priv fn lines_go(t, ini, i, acc) =
+    if i >= count(t) then
+        seq_rev(if ini < count(t) then Cons(slice(t, ini, count(t)), acc) else acc)
+    else if at(t, i) == "\n" then
+        lines_go(t, i + 1, i + 1, Cons(slice(t, ini, i), acc))
+    else
+        lines_go(t, ini, i + 1, acc)
+
+priv fn starts(t, p) = count(t) >= count(p) and slice(t, 0, count(p)) == p
+
+priv fn words(t) = seq_filter(words_go(t, 0, 0, Nil), fn(x) => x != "")
+
+priv fn white(c) = c == " " or c == "\t"
+
+fn words_go(t, ini, i, acc) =
+    if i >= count(t) then
+        seq_rev(Cons(slice(t, ini, count(t)), acc))
+    else if white(at(t, i)) then
+        words_go(t, i + 1, i + 1, Cons(slice(t, ini, i), acc))
+    else
+        words_go(t, ini, i + 1, acc)
+
+priv fn digits(s) = count(s) > 0 and count(s) <= 18 and seq_all(seq_range(0, count(s)), fn(i) => let c = ord(at(s, i)) in c >= 48 and c <= 57) == 1
+
+priv fn whole(s) = if digits(s) then toint(s) else 0
+
+# ---- /proc/meminfo
+
+fn kb(t, key) =
+    let l = seq_filter(lines(t), fn(x) => starts(x, key)) in
+    if l == Nil then 0 - 1 else let p = words(seq_nth(l, 0)) in if count(p) >= 2 and digits(seq_nth(p, 1)) then toint(seq_nth(p, 1)) * 1024 else 0 - 1
+
+priv fn memory(t) =
+    let total = kb(t, "MemTotal:") in
+    let disp = kb(t, "MemAvailable:") in
+    let free = if disp >= 0 then disp else (if kb(t, "MemFree:") < 0 then 0 else kb(t, "MemFree:")) + (if kb(t, "Buffers:") < 0 then 0 else kb(t, "Buffers:")) + (if kb(t, "Cached:") < 0 then 0 else kb(t, "Cached:")) in
+    let tot = if total < 0 then 0 else total in
+    {total: tot, in_use: if free >= tot then 0 else tot - free}
+
+# ---- /proc/stat (linha "cpu ")
+
+fn sample_cpu(t) =
+    let l = seq_filter(lines(t), fn(x) => starts(x, "cpu ")) in
+    if l == Nil then
+        {idle: 0, total: 0 - 1}
+    else
+        let ns = seq_map(seq_drop(words(seq_nth(l, 0)), 1), fn(x) => whole(x)) in
+        let total = seq_fold(seq_take(ns, 8), 0, fn(a, x) => a + x) in
+        let idle = (if count(ns) > 3 then seq_nth(ns, 3) else 0) + (if count(ns) > 4 then seq_nth(ns, 4) else 0) in
+        {idle: idle, total: total}
+
+fn usage_cpu(a, b) =
+    let dt = b.total - a.total in
+    let di = b.idle - a.idle in
+    if a.total < 0 or b.total < 0 or dt <= 0 then 0 else agent.percentage(dt - di, dt)
+
+# ---- /proc/cpuinfo, /proc/uptime, /etc/os-release
+
+fn value_of(l) = let k = pos(l, ":", 0) in if k < 0 then "" else strings.trim(slice(l, k + 1, count(l)))
+
+priv fn pos(t, c, i) = if i >= count(t) then 0 - 1 else if at(t, i) == c then i else pos(t, c, i + 1)
+
+fn model_cpu(t) =
+    let ms = seq_filter(lines(t), fn(x) => starts(x, "model name") or starts(x, "Model") or starts(x, "Hardware")) in
+    if ms == Nil then "" else value_of(seq_nth(ms, 0))
+
+fn processors(t) = let n = count(seq_filter(lines(t), fn(x) => starts(x, "processor"))) in if n < 1 then 1 else n
+
+# Parte inteira do primeiro número ("83.53 1101.40" -> 83).
+fn uptime(t) =
+    let p = words(strings.trim(t)) in
+    if p == Nil then 0 else let w = seq_nth(p, 0) in let k = pos(w, ".", 0) in whole(if k < 0 then w else slice(w, 0, k))
+
+fn no_quotes(v) =
+    if count(v) >= 2 and (at(v, 0) == "\"" or at(v, 0) == "'") and at(v, count(v) - 1) == at(v, 0) then
+        slice(v, 1, count(v) - 1)
+    else
+        v
+
+fn key_os(t, k) =
+    let l = seq_filter(lines(t), fn(x) => starts(x, k + "=")) in
+    if l == Nil then "" else no_quotes(strings.trim(slice(seq_nth(l, 0), count(k) + 1, count(seq_nth(l, 0)))))
+
+fn os_release(t) = {display_name: if key_os(t, "PRETTY_NAME") != "" then key_os(t, "PRETTY_NAME") else key_os(t, "NAME"), version: key_os(t, "VERSION_ID")}
+
+# ---- utmp (glibc: registros de 384 bytes; ut_type LE em 0, ut_line em 8..40, ut_user em 44..76)
+
+fn text_c(b) = let k = pos(b, "\0", 0) in if k < 0 then b else slice(b, 0, k)
+
+priv fn utmp_entry(b, i) =
+    let r = slice(b, i * size_utmp(), (i + 1) * size_utmp()) in
+    {type_tag: ord(at(r, 0)) + 256 * ord(at(r, 1)), line: text_c(slice(r, 8, 40)), user_name: text_c(slice(r, 44, 76))}
+
+fn proc_console(l) = starts(l, "tty") or starts(l, ":") or l == "console" or starts(l, "seat")
+
+fn no_repeat(xs) = seq_fold(xs, Nil, fn(acc, x) => if seq_any(acc, fn(y) => y == x) == 1 then acc else seq_concat(acc, [x]))
+
+fn users_utmp(b) =
+    let n = count(b) / size_utmp() in
+    let rs = seq_filter(seq_map(seq_range(0, n), fn(i) => utmp_entry(b, i)), fn(r) => r.type_tag == 7 and r.user_name != "") in
+    no_repeat(seq_concat(seq_map(seq_filter(rs, fn(r) => proc_console(r.line)), fn(r) => r.user_name), seq_map(rs, fn(r) => r.user_name)))
+
+# ---- Discos (§4.2 passo 4): /proc/mounts + fs_statvfs
+
+# Sistemas de arquivos virtuais ou de sistema, fora do inventário de discos.
+fn virtual_list() = ["proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2", "securityfs", "pstore", "debugfs", "tracefs", "mqueue", "hugetlbfs", "fusectl", "configfs", "bpf", "autofs", "binfmt_misc", "nsfs", "rpc_pipefs", "ramfs", "efivarfs", "squashfs", "overlay", "selinuxfs", "fuse.gvfsd-fuse", "fuse.portal", "none"]
+
+fn virtual(t) = seq_any(virtual_list(), fn(v) => v == t) == 1
+
+fn oct3(s, i) = (ord(at(s, i)) - 48) * 64 + (ord(at(s, i + 1)) - 48) * 8 + (ord(at(s, i + 2)) - 48)
+
+fn is_oct(c) = c >= 48 and c <= 55
+
+# /proc/mounts escapa espaço, tab, \n e barra invertida como \ooo.
+fn unescape(s) = unesc_go(s, 0, 0, Nil)
+
+fn unesc_go(s, ini, i, acc) =
+    if i >= count(s) then
+        oct_unite(seq_rev(Cons(slice(s, ini, count(s)), acc)))
+    else if at(s, i) == "\\" and i + 3 < count(s) and is_oct(ord(at(s, i + 1))) and is_oct(ord(at(s, i + 2))) and is_oct(ord(at(s, i + 3))) then
+        unesc_go(s, i + 4, i + 4, Cons(chr(oct3(s, i + 1)), Cons(slice(s, ini, i), acc)))
+    else
+        unesc_go(s, ini, i + 1, acc)
+
+fn mounts(t) = seq_filter(seq_map(lines(t), fn(l) => let p = words(l) in if count(p) >= 3 then {dot: unescape(seq_nth(p, 1)), type_tag: seq_nth(p, 2)} else {dot: "", type_tag: "none"}), fn(m) => m.dot != "" and not virtual(m.type_tag))
+
+fn used(total, free_user) = if free_user >= total then 0 else total - free_user
+
+# statvfs_de: função caminho -> {ok, total_bytes, free_bytes, available_bytes, type}. Total 0 sai; ponto repetido:
+# o primeiro vence; ordenado pelo nome.
+priv fn disks(t, statvfs_of) =
+    let ms = mounts(t) in
+    let ds = seq_fold(ms, Nil, fn(acc, m) => if seq_any(acc, fn(d) => d.name == m.dot) == 1 then acc else let v = statvfs_of(m.dot) in if v.ok != 1 or v.total_bytes <= 0 then acc else seq_concat(acc, [{name: m.dot, filesystem: m.type_tag, total_bytes: v.total_bytes, used_bytes: used(v.total_bytes, v.available_bytes)}])) in
+    sort_per_name(ds)
+
+fn sort_per_name(xs) = seq_fold(xs, Nil, fn(acc, x) => insert_name(x, acc))
+
+fn insert_name(x, xs) = match xs
+    Nil        => [x]
+    Cons(h, t) => if smaller(x.name, h.name) then Cons(x, xs) else Cons(h, insert_name(x, t))
+
+# ---- Interfaces (§4.2 passo 5): net_interfaces (sem loopback)
+
+fn ip_outside(ip) = ip == "" or ip == "0.0.0.0" or ip == "::" or ip == "::1" or starts(ip, "127.")
+
+fn mac_null(m) = m == "" or seq_all(seq_range(0, count(m)), fn(i) => at(m, i) == "0" or at(m, i) == ":") == 1
+
+# Endereços "ip/prefixo" sem loopback e não especificado, ordenados; interfaces sem endereço saem; ordem pelo nome.
+fn proc_interfaces(ifs) =
+    let xs = seq_map(ifs, fn(f) => {name: f.name, mac_address: if mac_null(f.mac) then "" else f.mac, addresses: sort(seq_map(seq_filter(f.addresses, fn(a) => not ip_outside(a.ip)), fn(a) => a.ip + "/" + str(a.prefix)))}) in
+    sort_per_name(seq_filter(xs, fn(x) => x.addresses != Nil))
+
+# ---- Coleta deste host
+
+priv fn parse(path) = if fs_path_exists(path) == 1 then fs_read_file(path) else ""
+
+fn read_limited(path, max) =
+    if fs_path_exists(path) == 0 then
+        ""
+    else if fs_size(path) > max then
+        ""
+    else
+        fs_read_file(path)
+
+fn user_current() =
+    let u = users_utmp(read_limited("/run/utmp", max_utmp())) in
+    if u != Nil then
+        seq_nth(u, 0)
+    else if os_getenv("USER") != "" then
+        os_getenv("USER")
+    else
+        os_getenv("LOGNAME")
+
+priv fn sort(xs) = seq_fold(xs, Nil, fn(acc, x) => insert(x, acc))
+
+priv fn insert(x, xs) = match xs
+    Nil        => [x]
+    Cons(h, t) => if smaller(x, h) then Cons(x, xs) else Cons(h, insert(x, t))
+
+priv fn smaller(a, b) = smaller_go(a, b, 0)
+
+priv fn smaller_go(a, b, i) =
+    if i >= count(a) then
+        i < count(b)
+    else if i >= count(b) then
+        false
+    else if ord(at(a, i)) != ord(at(b, i)) then
+        ord(at(a, i)) < ord(at(b, i))
+    else
+        smaller_go(a, b, i + 1)
+
+# Nomes distintos, ordenados (comm de cada /proc/<pid>; processos que somem no meio dão "" e saem).
+priv fn processes() =
+    let pids = seq_filter(lines(fs_read_dir("/proc")), fn(x) => digits(x)) in
+    no_repeat(sort(seq_filter(seq_map(pids, fn(p) => strings.trim(agent.utf8_lossy(parse("/proc/" + p + "/comm")))), fn(n) => n != "")))
+
+fn arch_64(a) = a == "x86_64" or a == "aarch64" or a == "riscv64" or a == "ppc64le" or a == "s390x" or a == "loongarch64"
+
+fn wu_empty() = {pending_security_updates: 0, pending_optional_updates: 0, reboot_required: false, last_scan_unix_secs: 0, reboot_reasons: Nil, scanned: false}
+
+fn sample_current() = sample_cpu(parse("/proc/stat"))
+
+fn collect(cause, version, previous) =
+    let a0 = if previous.total < 0 then let x = sample_current() in let z = os_sleep_ms(200) in x else previous in
+    let a1 = sample_current() in
+    let cpuinfo = parse("/proc/cpuinfo") in
+    let m = memory(parse("/proc/meminfo")) in
+    let os = os_release(parse("/etc/os-release")) in
+    let afile = str(os_uname_field(4)) in
+    {rel: {reason: cause, collected_at_unix_secs: os_unix_time(), hostname: str(os_uname_field(1)), platform: "Linux", os_description: if os.display_name != "" then os.display_name else "Linux", os_version: os.version, os_build: str(os_uname_field(2)), architecture: afile, is_64_bit: arch_64(afile), cpu_model: model_cpu(cpuinfo), processor_count: processors(cpuinfo), cpu_utilization_pct: usage_cpu(a0, a1), total_memory_bytes: m.total, used_memory_bytes: m.in_use, drives: disks(parse("/proc/mounts"), fn(p) => fs_statvfs(p)), nics: proc_interfaces(net_interfaces()), current_user: user_current(), uptime_secs: uptime(parse("/proc/uptime")), agent_version: version, has_windows_update: false, windows_update: wu_empty(), running_processes: processes(), running_services: Nil, security: ""}, sample: a1}
+
+# ---- Testes
+
+fn meminfo_vec() = "MemTotal:       16000000 kB\nMemFree:         2000000 kB\nMemAvailable:    6000000 kB\nBuffers:          100000 kB\nCached:          3000000 kB\n"
+
+fn test_prl_memory() =
+    let m = memory(meminfo_vec()) in
+    let no_avail = memory("MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 50 kB\nCached: 250 kB\n") in
+    m.total == 16000000 * 1024 and m.in_use == 10000000 * 1024 and no_avail.in_use == 600 * 1024 and (memory("")).total == 0 and (memory("MemTotal: 10 kB\nMemAvailable: 99 kB\n")).in_use == 0
+
+# Uso de CPU entre duas leituras: (Δtotal - Δocioso) / Δtotal, ocioso = idle + iowait.
+fn test_prl_cpu() =
+    let a = sample_cpu("cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 2 3 4\n") in
+    let b = sample_cpu("cpu  200 0 200 1300 300 0 0 0 0 0\n") in
+    a.total == 1000 and a.idle == 800 and usage_cpu(a, b) == 20 and usage_cpu(b, b) == 0 and usage_cpu(sample_cpu("lixo"), b) == 0
+
+fn test_prl_cpuinfo_uptime_os() =
+    let ci = "processor\t: 0\nmodel name\t: Intel(R) Core(TM) i7  \nprocessor\t: 1\nmodel name\t: Intel(R) Core(TM) i7\n" in
+    let os = os_release("NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n") in
+    model_cpu(ci) == "Intel(R) Core(TM) i7" and processors(ci) == 2 and processors("") == 1 and uptime("83.53 1101.40\n") == 83 and uptime("12 5") == 12 and uptime("") == 0 and os.display_name == "Ubuntu 24.04.1 LTS" and os.version == "24.04" and (os_release("NAME='Alpine'\n")).display_name == "Alpine"
+
+priv fn reg(type_tag, line, user_name) = chr(type_tag) + "\0\0\0" + "\0\0\0\0" + line + oct_repeat(0, 32 - count(line)) + "\0\0\0\0" + user_name + oct_repeat(0, 32 - count(user_name)) + oct_repeat(0, 384 - 76)
+
+# utmp: só USER_PROCESS (7); quem está no console vem primeiro; sem repetição; registro incompleto ignorado.
+fn test_prl_utmp() =
+    let b = reg(2, "~", "reboot") + reg(7, "pts/0", "bia") + reg(7, "tty1", "ana") + reg(8, "pts/1", "morto") + reg(7, "pts/2", "bia") + "\x07\0" in
+    users_utmp(b) == ["ana", "bia"] and users_utmp("") == Nil and count(reg(7, "a", "b")) == 384
+
+# 2 (parte Linux): coleta deste host com hostname, arquitetura, processadores, memória, CPU e processos.
+# Linux only: it reads /proc (Windows collects through windows_inventory.src, tested there).
+fn test_prl_collection_this_host() = os_platform() != "linux" or prl_collection_checks()
+
+priv fn prl_collection_checks() =
+    let c = collect(1, "0.1.0", {idle: 0, total: 0 - 1}) in
+    let r = c.rel in
+    let me = strings.trim(parse("/proc/self/comm")) in
+    r.reason == 1 and r.agent_version == "0.1.0" and r.hostname != "" and r.architecture != "" and r.processor_count > 0 and r.total_memory_bytes > 0 and r.used_memory_bytes <= r.total_memory_bytes and r.cpu_utilization_pct <= 100 and r.running_processes != Nil and sort(r.running_processes) == r.running_processes and no_repeat(r.running_processes) == r.running_processes and seq_any(r.running_processes, fn(p) => p == me) == 1 and r.platform == "Linux" and c.sample.total > 0 and r.drives != Nil and seq_all(r.drives, fn(d) => d.used_bytes <= d.total_bytes) == 1 and r.nics != Nil
+
+# Discos: virtuais fora, escape \040 desfeito, total 0 fora, repetido fora, used = total - disponível, por nome.
+fn test_prl_disks() =
+    let m = "proc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\n/dev/sdb1 /mnt/meus\\040dados ext4 rw 0 0\n/dev/sda1 / ext4 rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/sdc1 /vazio xfs rw 0 0\n/dev/sda1 / ext4 rw 0 0\n" in
+    let sv = fn(p) => if p == "/" then
+            {ok: 1, total_bytes: 1000, free_bytes: 300, available_bytes: 250, type: "ext4"}
+        else if p == "/mnt/meus dados" then
+            {ok: 1, total_bytes: 50, free_bytes: 60, available_bytes: 60, type: "ext4"}
+        else
+            {ok: 1, total_bytes: 0, free_bytes: 0, available_bytes: 0, type: "xfs"} in
+    let ds = disks(m, sv) in
+    seq_map(ds, fn(d) => d.name) == ["/", "/mnt/meus dados"] and (seq_nth(ds, 0)).used_bytes == 750 and (seq_nth(ds, 1)).used_bytes == 0 and (seq_nth(ds, 0)).filesystem == "ext4" and unescape("a\\040b\\134c") == "a b\\c" and unescape("x\\04") == "x\\04"
+
+# Interfaces: loopback e não especificado fora, MAC nulo vira "", sem endereço sai, endereços e nomes ordenados.
+fn test_prl_interfaces() =
+    let ifs = [{name: "wlan0", mac: "aa:bb:cc:dd:ee:ff", up: 1, addresses: [{ip: "fe80::1", prefix: 64, family: 6}, {ip: "192.168.1.10", prefix: 24, family: 4}]}, {name: "docker0", mac: "00:00:00:00:00:00", up: 0, addresses: [{ip: "172.17.0.1", prefix: 16, family: 4}]}, {name: "tun0", mac: "", up: 1, addresses: [{ip: "0.0.0.0", prefix: 0, family: 4}]}] in
+    let r = proc_interfaces(ifs) in
+    seq_map(r, fn(x) => x.name) == ["docker0", "wlan0"] and (seq_nth(r, 0)).mac_address == "" and (seq_nth(r, 1)).addresses == ["192.168.1.10/24", "fe80::1/64"] and (seq_nth(r, 1)).mac_address == "aa:bb:cc:dd:ee:ff"

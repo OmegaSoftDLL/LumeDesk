@@ -1,0 +1,128 @@
+# wg_nat.src — address translation for the phones of the WireGuard gateway (item 78), without I/O
+#
+# A phone (vpn/wireguard.src) has an address of the gateway's own phone range, which no filter of the network
+# knows. Its packets to the network leave with the gateway's mesh address and a port (or ICMP echo id) of
+# wgn_first()..wgn_last(), so every filter treats the phone as the computer that added it; the answers come back
+# to that port and are rewritten to the phone. The table is bounded (wgn_max() flows, the oldest idle one gives
+# way) and forgets idle flows (TCP after wgn_tcp_idle_ms(), UDP and ICMP after wgn_udp_idle_ms()). Only whole
+# IPv4 TCP, UDP and ICMP echo packets are translated; fragments and anything else are dropped.
+#
+#   wgn_new() -> t
+#   wgn_out(t, pkt, gw, now_ms) -> {t, pkt, why}    gw = the gateway's IPv4 (4 bytes); pkt "" when dropped
+#   wgn_in(t, pkt, now_ms) -> {t, hit, pkt}          hit = the packet answers a phone's flow (pkt rewritten for it)
+
+use seq
+use map
+use ../codec/octets
+
+fn wgn_first() = 61000
+
+fn wgn_last() = 64999
+
+fn wgn_max() = 4000
+
+fn wgn_tcp_idle_ms() = 3600000
+
+fn wgn_udp_idle_ms() = 120000
+
+law wgn_ports_cover_table() = wgn_last() - wgn_first() + 1 >= wgn_max() and wgn_first() > 49151
+
+fn wgn_new() = {out: map_new(), back: map_new(), next: wgn_first()}
+
+priv fn be16(n) = chr(bit_and(n / 256, 255)) + chr(bit_and(n, 255))
+
+priv fn u16(s, i) = ord(at(s, i)) * 256 + ord(at(s, i + 1))
+
+# Internet checksum of s[a..b) (b - a even or odd), folded, not inverted.
+priv fn sum16(s, a, b, acc) = if a >= b then acc else if a + 1 == b then acc + ord(at(s, a)) * 256 else sum16(s, a + 2, b, acc + u16(s, a))
+
+priv fn fold(x) = if x > 65535 then fold(bit_and(x, 65535) + x / 65536) else x
+
+priv fn csum(x) = bit_xor(fold(x), 65535)
+
+priv fn put16(s, i, v) = slice(s, 0, i) + be16(v) + slice(s, i + 2, count(s))
+
+# Header checksum, then the TCP/UDP (pseudo-header) or ICMP checksum, all recomputed.
+fn wgn_fix(pkt) =
+    let ihl = 4 * bit_and(ord(at(pkt, 0)), 15) in
+    let h0 = put16(pkt, 10, 0) in
+    let h1 = put16(h0, 10, csum(sum16(h0, 0, ihl, 0))) in
+    let proto = ord(at(pkt, 9)) in
+    let n = count(pkt) - ihl in
+    let at_ck = if proto == 6 then ihl + 16 else if proto == 17 then ihl + 6 else ihl + 2 in
+    let z = put16(h1, at_ck, 0) in
+    let pseudo = if proto == 1 then 0 else sum16(z, 12, 20, 0) + proto + n in
+    let c = csum(sum16(z, ihl, count(z), pseudo)) in
+    put16(z, at_ck, if proto == 17 and c == 0 then 65535 else c)
+
+priv fn parse(pkt) =
+    let bad = {ok: false, ihl: 0, proto: 0, sport: 0, dport: 0, icmp: false} in
+    if count(pkt) < 20 or bit_shr(ord(at(pkt, 0)), 4) != 4 then bad
+    else
+        let ihl = 4 * bit_and(ord(at(pkt, 0)), 15) in
+        let proto = ord(at(pkt, 9)) in
+        let frag = bit_and(u16(pkt, 6), 16383) != 0 in
+        if ihl < 20 or u16(pkt, 2) != count(pkt) or frag then bad
+        else if (proto == 6 and count(pkt) >= ihl + 20) or (proto == 17 and count(pkt) >= ihl + 8) then {ok: true, ihl: ihl, proto: proto, sport: u16(pkt, ihl), dport: u16(pkt, ihl + 2), icmp: false}
+        else if proto == 1 and count(pkt) >= ihl + 8 and (ord(at(pkt, ihl)) == 8 or ord(at(pkt, ihl)) == 0) then {ok: true, ihl: ihl, proto: 1, sport: u16(pkt, ihl + 4), dport: 0, icmp: true}
+        else bad
+
+priv fn idle(proto) = if proto == 6 then wgn_tcp_idle_ms() else wgn_udp_idle_ms()
+
+# The next free translated port, skipping live ones (at most one pass over the range).
+priv fn free_port(t, p, left) =
+    if left <= 0 then 0 - 1
+    else if map_has(t.back, str(p)) == 0 then p
+    else free_port(t, if p >= wgn_last() then wgn_first() else p + 1, left - 1)
+
+priv fn expire(t, now) =
+    let live = map_fold(t.back, map_new(), fn(acc, k, e) => if now - e.at > idle(e.proto) then acc else map_put(acc, k, e)) in
+    {t with back: live, out: map_fold(t.out, map_new(), fn(acc, k, port) => if map_has(live, str(port)) == 1 then map_put(acc, k, port) else acc)}
+
+fn wgn_out(t0, pkt, gw, now) =
+    let p = parse(pkt) in
+    if not p.ok then {t: t0, pkt: "", why: "not_translatable"}
+    else
+        let key = str(p.proto) + "|" + oct_to_hex(slice(pkt, 12, 20)) + "|" + str(p.sport) + "|" + str(p.dport) in
+        let t1 = if map_size(t0.back) >= wgn_max() then expire(t0, now) else t0 in
+        let known = map_get_or(t1.out, key, 0 - 1) in
+        let port = if known >= 0 then known else free_port(t1, t1.next, wgn_last() - wgn_first() + 1) in
+        if port < 0 or (known < 0 and map_size(t1.back) >= wgn_max()) then {t: t1, pkt: "", why: "table_full"}
+        else
+            let e = {proto: p.proto, phone: slice(pkt, 12, 16), port: p.sport, remote: slice(pkt, 16, 20), rport: p.dport, at: now} in
+            let t2 = {out: map_put(t1.out, key, port), back: map_put(t1.back, str(port), e), next: if known >= 0 then t1.next else (if port >= wgn_last() then wgn_first() else port + 1)} in
+            let r0 = slice(pkt, 0, 12) + gw + slice(pkt, 16, count(pkt)) in
+            let r1 = if p.icmp then put16(r0, p.ihl + 4, port) else put16(r0, p.ihl, port) in
+            {t: t2, pkt: wgn_fix(r1), why: ""}
+
+fn wgn_in(t, pkt, now) =
+    let p = parse(pkt) in
+    let port = if p.icmp then p.sport else p.dport in
+    let e = map_get_or(t.back, str(port), {proto: 0 - 1, phone: "", port: 0, remote: "", rport: 0, at: 0}) in
+    if not p.ok or e.proto != p.proto or e.remote != slice(pkt, 12, 16) or (not p.icmp and e.rport != p.sport) or now - e.at > idle(e.proto) then {t: t, hit: false, pkt: ""}
+    else
+        let r0 = slice(pkt, 0, 16) + e.phone + slice(pkt, 20, count(pkt)) in
+        let r1 = if p.icmp then put16(r0, p.ihl + 4, e.port) else put16(r0, p.ihl + 2, e.port) in
+        {t: {t with back: map_put(t.back, str(port), {e with at: now})}, hit: true, pkt: wgn_fix(r1)}
+
+# ---- Tests
+
+priv fn udp_pkt(src, dst, sport, dport, payload) =
+    let n = 28 + count(payload) in
+    wgn_fix("\x45\0" + be16(n) + "\0\x01\0\0\x40\x11\0\0" + src + dst + be16(sport) + be16(dport) + be16(8 + count(payload)) + "\0\0" + payload)
+
+fn test_wgn_round_trip() =
+    let phone = "\x0a\xd3\0\x02" in
+    let gw = "\xc6\x13\0\x01" in
+    let srv = "\xc6\x13\0\x07" in
+    let o = wgn_out(wgn_new(), udp_pkt(phone, srv, 40000, 53, "q"), gw, 1000) in
+    let reply = udp_pkt(srv, gw, 53, wgn_first(), "a") in
+    let i = wgn_in(o.t, reply, 2000) in
+    let stray = wgn_in(o.t, udp_pkt("\xc6\x13\0\x09", gw, 53, wgn_first(), "x"), 2000) in
+    let late = wgn_in(o.t, reply, 1000 + wgn_udp_idle_ms() + 1) in
+    slice(o.pkt, 12, 16) == gw and u16(o.pkt, 20) == wgn_first() and wgn_fix(o.pkt) == o.pkt and i.hit and slice(i.pkt, 16, 20) == phone and u16(i.pkt, 22) == 40000 and i.pkt == udp_pkt(srv, phone, 53, 40000, "a") and not stray.hit and not late.hit
+
+# RFC 1071 example: the checksum of a header with a correct checksum sums to 0xffff.
+fn test_wgn_checksum() =
+    let h = wgn_fix("\x45\0\0\x1c\0\x01\0\0\x40\x11\0\0\x0a\0\0\x01\x0a\0\0\x02\x30\x39\0\x35\0\x08\0\0") in
+    fold(sum16(h, 0, 20, 0)) == 65535 and (wgn_out(wgn_new(), "\x45\0\0\x14" + oct_repeat(0, 16), "\x64\x40\0\x01", 0)).pkt == ""

@@ -1,0 +1,113 @@
+# consentimento.src — consentimento do QuickSupport, sem I/O
+#
+#   politica_padrao(timeout_s) ; efetivos(pol) = OR das quatro camadas
+#   avaliar(m, operador, canal, estado, agora_s) -> {m, decisao}   canal: "desktop" | "terminal" | "files"
+#       estado: {usuario_logado, sessao_travada}; decisao: {k: "imediato"} | {k: "perguntar", timeout_s}
+#   responder(m, operador, aceito, graca, agora_s) -> {m, decisao}  {k: "aceito", graca} | {k: "recusado"}
+#   prazo_esgotado(m) -> {k: "esgotado", auto_aceito}
+#   operador_de(device_id_texto) -> {ok, id}
+#
+# Melhorias sobre o Rust:
+#   - §9 item 4: a carência de 5 min vale só para operador com DeviceId (chave válida). Sem DeviceId não há operador,
+#     a carência não é gravada e cada sessão pergunta (o Rust usava o nome declarado, que é falsificável).
+#   - §9 item 3: o estado do host (usuário logado, sessão travada) vem do chamador; nada de estado fixo.
+
+use seq
+
+fn desktop_notify() = 1
+
+fn terminal_notify() = 2
+
+fn files_notify() = 4
+
+fn desktop_prompt() = 8
+
+fn terminal_prompt() = 16
+
+fn files_prompt() = 32
+
+fn privacy_bar() = 64
+
+fn all_prompts() = 56
+
+priv fn timeout_default_s() = 30
+
+fn grace_s() = 300
+
+fn consent_policy_default(t) = {tenant: 0, group: 0, machine: bit_or(desktop_prompt(), privacy_bar()), user_name: 0, timeout_s: t, auto_timeout: false, auto_no_user: false, auto_locked: false}
+
+priv fn effective(p) = bit_or(bit_or(p.tenant, p.group), bit_or(p.machine, p.user_name))
+
+fn consent_new(pol) = {pol: pol, grace: Nil}
+
+fn required(channel) =
+    if channel == "desktop" then
+        desktop_prompt()
+    else if channel == "terminal" then
+        terminal_prompt()
+    else
+        files_prompt()
+
+fn timeout_min(t)
+  ensures result >= 1
+= if t < 1 then 1 else t
+
+law timeout_to_least_one(t: int) = timeout_min(t) >= 1
+
+fn grace_of(m, op) = seq_fold(m.grace, {has: false, since: 0}, fn(acc, g) => if g.op == op then {has: true, since: g.since} else acc)
+
+fn no_grace(m, op) = {m with grace: seq_filter(m.grace, fn(g) => g.op != op)}
+
+fn evaluate(m0, op, channel, est, now) =
+    let g = grace_of(m0, op) in
+    let valid_for = op != "" and g.has and now - g.since < grace_s() in
+    let m = if g.has and not valid_for then no_grace(m0, op) else m0 in
+    let fl = if valid_for then bit_and(effective(m.pol), bit_xor(0 - 1, all_prompts())) else effective(m.pol) in
+    if bit_and(fl, required(channel)) == 0 then
+        {m: m, decision: {k: "imediato", timeout_s: 0}}
+    else if not est.user_logged_in and m.pol.auto_no_user then
+        {m: m, decision: {k: "imediato", timeout_s: 0}}
+    else if est.user_logged_in and est.session_frozen and m.pol.auto_locked then
+        {m: m, decision: {k: "imediato", timeout_s: 0}}
+    else
+        {m: m, decision: {k: "perguntar", timeout_s: timeout_min(m.pol.timeout_s)}}
+
+fn consent_respond(m, op, was_accepted, grace, now) =
+    if was_accepted then
+        {m: if grace and op != "" then {(no_grace(m, op)) with grace: seq_concat((no_grace(m, op)).grace, [{op: op, since: now}])} else m, decision: {k: "aceito", grace: grace and op != ""}}
+    else
+        {m: no_grace(m, op), decision: {k: "recusado", grace: false}}
+
+fn deadline_exhausted(m) = {k: "esgotado", auto_accepted: m.pol.auto_timeout}
+
+# Operador = DeviceId textual do técnico; sem chave válida, nenhum (sem carência).
+fn operator_of(did) = if did == "" then {ok: false, id: ""} else {ok: true, id: did}
+
+# ---- Testes
+
+priv fn logged_in() = {user_logged_in: true, session_frozen: false}
+
+# 8: sem usuário + auto_sem_usuario -> imediato; com usuário -> perguntar 30 s; aceite com carência -> terminal em
+# +120 s imediato; em +301 s volta a perguntar.
+fn test_cns_layers_and_grace() =
+    let pol = {(consent_policy_default(30)) with auto_no_user: true, machine: all_prompts()} in
+    let m = consent_new(pol) in
+    let a = evaluate(m, "dev1", "desktop", {user_logged_in: false, session_frozen: false}, 0) in
+    let b = evaluate(m, "dev1", "desktop", logged_in(), 0) in
+    let r = consent_respond(m, "dev1", true, true, 0) in
+    let c = evaluate(r.m, "dev1", "terminal", logged_in(), 120) in
+    let d = evaluate(r.m, "dev1", "terminal", logged_in(), 301) in
+    a.decision.k == "imediato" and b.decision == {k: "perguntar", timeout_s: 30} and r.decision == {k: "aceito", grace: true} and c.decision.k == "imediato" and d.decision.k == "perguntar" and d.m.grace == Nil
+
+# Padrão: só desktop pergunta; recusa apaga a carência; travada com auto_travada; prazo esgotado.
+fn test_cns_default_and_reject() =
+    let m = consent_new(consent_policy_default(0)) in
+    let r = consent_respond((consent_respond(m, "d", true, true, 0)).m, "d", false, false, 10) in
+    (evaluate(m, "d", "files", logged_in(), 0)).decision.k == "imediato" and (evaluate(m, "d", "desktop", logged_in(), 0)).decision == {k: "perguntar", timeout_s: 1} and r.m.grace == Nil and r.decision.k == "recusado" and (evaluate(consent_new({(consent_policy_default(30)) with auto_locked: true}), "d", "desktop", {user_logged_in: true, session_frozen: true}, 0)).decision.k == "imediato" and not (deadline_exhausted(m)).auto_accepted and effective(consent_policy_default(30)) == 72
+
+# §9 item 4: sem DeviceId não há carência (nome declarado não serve de operador).
+fn test_cns_no_device_id() =
+    let m = consent_new(consent_policy_default(30)) in
+    let r = consent_respond(m, "", true, true, 0) in
+    let after = evaluate(r.m, "", "desktop", logged_in(), 10) in
+    not (operator_of("")).ok and r.decision == {k: "aceito", grace: false} and r.m.grace == Nil and after.decision.k == "perguntar"

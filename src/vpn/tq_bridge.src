@@ -1,0 +1,208 @@
+# tq_bridge.src — a TCP connection on the adapter joined to a tcpq stream
+#
+# Front (the node where the connection starts): a program's SYN to a computer of the network is not sent into the
+# tunnel; the node keeps it (utcp_listen) and opens a stream to the node the packet would have gone to, carrying
+# "who and where" (source, source port, destination, destination port). Back (that node): the destination is checked
+# with the data plane as if the SYN itself had arrived (packet filter, spoofing, routes); if it passes, the node opens
+# the connection on its own adapter with the front's addresses (utcp_connect_from), so the program there sees the
+# same client address and the system's firewall still applies; then it answers the stream. Only then the front
+# answers the program's SYN (SYN+ACK), or refuses it (RST), as the real destination did. From there the bytes move
+# both ways and the FINs and resets follow.
+#
+#   tqb_new() -> b
+#   tqb_take(b, pkt, now) -> {b, hit, tun: [{key, pkt}]}      a packet read from the adapter that belongs to us
+#   tqb_front(b, syn, key, dst, dport, now, sid, iss) -> {ok, b}   dst/dport: where the data plane sends it
+#   tqb_frame(b, key, frame, now) -> {b, opens: [{id, key, src, sport, dst, dport}]}
+#   tqb_start(b, o, allowed, now, iss) -> {b, tun: [{key, pkt}]}   o = one of the opens
+#   tqb_turn(b, now) -> {b, tun: [{key, pkt}], frames: [{key, frame}]}
+#   tqb_syn(src, sport, dst, dport) -> pkt   the SYN the back side checks with the data plane
+#   tqb_carrier(src, dst, frame) -> pkt      tqb_unwrap(pkt) -> {ok, frame}   frames as UDP to tcpq.tq_port()
+#
+# tun entries with key "" go to the adapter as they are (the front's answers to its own program); the others came
+# from the back side and must pass vpn_plane.plane_in(v, key, pkt) first, like any packet from that peer.
+
+use seq
+use map
+use ../codec/octets
+use utcp
+use tcpq
+use wg_nat
+
+fn tqb_new() = {u: utcp.utcp_new(), q: tcpq.tq_new(), links: map_new()}
+
+priv fn be16(n) = chr(bit_and(n / 256, 255)) + chr(bit_and(n, 255))
+
+priv fn none_link() = {role: "", key: "", uid: "", qid: "", up: "", down: "", answered: false, up_eof: false, down_eof: false, up_shut: false, down_shut: false}
+
+fn tqb_syn(src, sport, dst, dport) = wg_nat.wgn_fix("\x45\0\0\x28\0\0\x40\0\x40\x06\0\0" + src + dst + be16(sport) + be16(dport) + "\0\0\0\0\0\0\0\0\x50\x02\xff\xff\0\0\0\0")
+
+fn tqb_carrier(src, dst, frame) = wg_nat.wgn_fix("\x45\0" + be16(28 + count(frame)) + "\0\0\x40\0\x40\x11\0\0" + src + dst + be16(tcpq.tq_port()) + be16(tcpq.tq_port()) + be16(8 + count(frame)) + "\0\0" + frame)
+
+fn tqb_unwrap(pkt) =
+    if count(pkt) < 28 or bit_shr(ord(at(pkt, 0)), 4) != 4 or ord(at(pkt, 9)) != 17 then {ok: false, frame: ""}
+    else
+        let ihl = 4 * bit_and(ord(at(pkt, 0)), 15) in
+        let total = ord(at(pkt, 2)) * 256 + ord(at(pkt, 3)) in
+        let dport = if ihl + 8 <= count(pkt) then ord(at(pkt, ihl + 2)) * 256 + ord(at(pkt, ihl + 3)) else 0 in
+        if ihl < 20 or total > count(pkt) or total < ihl + 8 or dport != tcpq.tq_port() then {ok: false, frame: ""}
+        else {ok: true, frame: slice(pkt, ihl + 8, total)}
+
+priv fn link_of(b, uid) = map_get_or(b.links, uid, none_link())
+
+priv fn qlink(b, qid) = map_fold(b.links, "", fn(acc, k, l) => if acc == "" and l.qid == qid then k else acc)
+
+# The connection a packet the adapter sent belongs to (its destination is our local side).
+fn tqb_take(b, pkt, now) =
+    let r = utcp.utcp_input(b.u, pkt, now) in
+    if not r.hit then {b: b, hit: false, tun: Nil}
+    else {b: {b with u: r.t}, hit: true, tun: tag(b, r.pkts)}
+
+# The key of each packet our utcp made: "" for the front's, the peer for the back's.
+priv fn tag(b, pkts) = seq_map(pkts, fn(p) => let h = utcp.utcp_head(p) in let l = link_of(b, utcp.utcp_key(h.src, h.sport, h.dst, h.dport)) in {key: if l.role == "back" then l.key else "", pkt: p})
+
+fn tqb_front(b, syn, key, dst, dport, now, sid, iss) =
+    let h = utcp.utcp_head(syn) in
+    if not h.ok or count(dst) != 4 or dport < 1 or dport > 65535 then {ok: false, b: b}
+    else
+        let l = utcp.utcp_listen(b.u, syn, now, iss) in
+        if not l.ok then {ok: false, b: b}
+        else
+            let o = tcpq.tq_open(b.q, key, sid, h.src + be16(h.sport) + dst + be16(dport), now) in
+            if not o.ok then {ok: false, b: {b with u: (utcp.utcp_refuse(l.t, l.id)).t}}
+            else {ok: true, b: {u: l.t, q: o.t, links: map_put(b.links, l.id, {(none_link()) with role: "front", key: key, uid: l.id, qid: o.id})}}
+
+fn tqb_frame(b, key, frame, now) =
+    let r = tcpq.tq_input(b.q, key, frame, now) in
+    let ok = seq_filter(r.opened, fn(o) => count(o.hello) == 12) in
+    let bad = seq_filter(r.opened, fn(o) => count(o.hello) != 12) in
+    let q2 = seq_fold(bad, r.t, fn(acc, o) => tcpq.tq_reset(acc, o.id)) in
+    {b: {b with q: q2}, opens: seq_map(ok, fn(o) => {id: o.id, key: o.key, src: slice(o.hello, 0, 4), sport: oct_read_be(o.hello, 4, 2), dst: slice(o.hello, 6, 10), dport: oct_read_be(o.hello, 10, 2)})}
+
+fn tqb_start(b, o, allowed, now, iss) =
+    let refuse = {b: {b with q: tcpq.tq_close(tcpq.tq_answer(b.q, o.id, false), o.id)}, tun: Nil} in
+    if not allowed then refuse
+    else
+        let c = utcp.utcp_connect_from(b.u, o.src, o.sport, o.dst, o.dport, now, iss) in
+        if not c.ok then refuse
+        else {b: {b with u: c.t, links: map_put(b.links, c.id, {(none_link()) with role: "back", key: o.key, uid: c.id, qid: o.id})}, tun: seq_map(c.pkts, fn(p) => {key: o.key, pkt: p})}
+
+# One link per turn: the answer, then the bytes both ways (bounded by what each side takes), then the ends.
+priv fn step(b, l, now) =
+    let ust = utcp.utcp_state(b.u, l.uid) in
+    let qst = tcpq.tq_state(b.q, l.qid) in
+    if l.role == "front" and ust == "syn_wait" then
+        let r = tcpq.tq_reply(b.q, l.qid) in
+        if qst == "dead" or qst == "gone" or (r.got and not r.ok) then
+            (let f = utcp.utcp_refuse(b.u, l.uid) in {b: {b with u: f.t, q: tcpq.tq_reset(b.q, l.qid)}, l: {l with role: ""}, pkts: f.pkts})
+        else if r.got then
+            (let a = utcp.utcp_accept(b.u, l.uid, now) in {b: {b with u: a.t}, l: l, pkts: a.pkts})
+        else {b: b, l: l, pkts: Nil}
+    else if l.role == "back" and ust == "syn_sent" then
+        (if qst == "dead" or qst == "gone" then {b: {b with u: utcp.utcp_close(b.u, l.uid)}, l: {l with role: ""}, pkts: Nil} else {b: b, l: l, pkts: Nil})
+    else if l.role == "back" and not l.answered and ust != "est" then
+        {b: {b with q: tcpq.tq_close(tcpq.tq_answer(b.q, l.qid, false), l.qid), u: (utcp.utcp_read(b.u, l.uid)).t}, l: {l with role: ""}, pkts: Nil}
+    else
+        let b0 = if l.role == "back" and not l.answered then {b with q: tcpq.tq_answer(b.q, l.qid, true)} else b in
+        pipe(b0, {l with answered: true}, now)
+
+priv fn pipe(b, l, now) =
+    # program -> stream
+    let ur = if l.up == "" and not l.up_eof then utcp.utcp_read(b.u, l.uid) else {t: b.u, data: "", eof: false, dead: false} in
+    let up0 = l.up + ur.data in
+    let w = if up0 == "" then {t: b.q, took: 0} else tcpq.tq_write(b.q, l.qid, up0) in
+    let up_eof = l.up_eof or ur.eof in
+    let up_shut = up_eof and count(up0) == w.took in
+    let q1 = if up_shut and not l.up_shut then tcpq.tq_close(w.t, l.qid) else w.t in
+    # stream -> program
+    let qr = if l.down == "" and not l.down_eof then tcpq.tq_read(q1, l.qid, utcp.utcp_max_buf()) else {t: q1, data: "", eof: false, dead: false} in
+    let down0 = l.down + qr.data in
+    let uw = if down0 == "" then {t: ur.t, took: 0} else utcp.utcp_write(ur.t, l.uid, down0) in
+    let down_eof = l.down_eof or qr.eof in
+    let down_shut = down_eof and count(down0) == uw.took in
+    let u1 = if down_shut and not l.down_shut then utcp.utcp_close(uw.t, l.uid) else uw.t in
+    let l2 = {l with up: slice(up0, w.took, count(up0)), down: slice(down0, uw.took, count(down0)), up_eof: up_eof, down_eof: down_eof, up_shut: l.up_shut or up_shut, down_shut: l.down_shut or down_shut} in
+    if ur.dead then {b: {b with u: u1, q: tcpq.tq_reset(qr.t, l.qid)}, l: {l2 with role: ""}, pkts: Nil}
+    else if qr.dead then
+        (let f = utcp.utcp_refuse(u1, l.uid) in {b: {b with u: f.t, q: qr.t}, l: {l2 with role: ""}, pkts: f.pkts})
+    else
+        let finished = up_eof and down_eof and l2.up == "" and l2.down == "" and utcp.utcp_state(u1, l.uid) == "gone" in
+        {b: {b with u: u1, q: qr.t}, l: if finished then {l2 with role: ""} else l2, pkts: Nil}
+
+fn tqb_turn(b0, now) =
+    let s = map_fold(b0.links, {b: b0, pkts: Nil}, fn(acc, uid, l) =>
+        let r = step(acc.b, l, now) in
+        let keyed = seq_map(r.pkts, fn(p) => {key: if l.role == "back" then l.key else "", pkt: p}) in
+        {b: {r.b with links: if r.l.role == "" then map_remove(r.b.links, uid) else map_put(r.b.links, uid, r.l)}, pkts: seq_concat(acc.pkts, keyed)}) in
+    let tu = utcp.utcp_tick(s.b.u, now) in
+    let b1 = {s.b with u: tu.t} in
+    let tq = tcpq.tq_tick(b1.q, now) in
+    {b: {b1 with q: tq.t}, tun: seq_concat(s.pkts, tag(b1, tu.pkts)), frames: tq.out}
+
+# ---- Test: a program on node A talks to a server behind node B over a channel that loses frames.
+#
+# A's system is played by a utcp table (the program's TCP), B's by another one that accepts every SYN it sees.
+
+priv fn ip_a() = "\xc6\x13\0\x05"
+
+priv fn ip_b() = "\xc6\x13\0\x09"
+
+priv fn frames_to(b, xs, key, now, k) = seq_fold(xs, {b: b, opens: Nil, n: k}, fn(acc, f) => if acc.n % 4 == 1 then {acc with n: acc.n + 1} else (let r = tqb_frame(acc.b, key, f.frame, now) in {b: r.b, opens: seq_concat(acc.opens, r.opens), n: acc.n + 1}))
+
+# B's system: every packet the bridge writes to its adapter; a SYN is accepted at once.
+priv fn server_in(srv, pkts, now) = seq_fold(pkts, {t: srv, out: Nil}, fn(acc, e) =>
+    let h = utcp.utcp_head(e.pkt) in
+    if h.ok and bit_and(h.flags, 18) == 2 then (let l = utcp.utcp_listen(acc.t, e.pkt, now, 4242) in let a = utcp.utcp_accept(l.t, l.id, now) in {t: a.t, out: seq_concat(acc.out, a.pkts)})
+    else (let r = utcp.utcp_input(acc.t, e.pkt, now) in {t: r.t, out: seq_concat(acc.out, r.pkts)}))
+
+priv fn app_in(app, pkts, now) = seq_fold(pkts, {t: app, out: Nil}, fn(acc, e) => let r = utcp.utcp_input(acc.t, e.pkt, now) in {t: r.t, out: seq_concat(acc.out, r.pkts)})
+
+priv fn to_bridge(b, pkts, now) = seq_fold(pkts, {b: b, tun: Nil}, fn(acc, p) => let r = tqb_take(acc.b, p, now) in {b: r.b, tun: seq_concat(acc.tun, r.tun)})
+
+priv fn world(st, now, k) =
+    if k >= 300 or st.done then st
+    else
+        # A: the program's packets into the front bridge, the bridge's turn, its answers to the program.
+        let ta = utcp.utcp_tick(st.app, now) in
+        let fa = to_bridge(st.a, seq_concat(st.app_out, ta.pkts), now) in
+        let ra = tqb_turn(fa.b, now) in
+        let ai = app_in(ta.t, seq_concat(fa.tun, ra.tun), now) in
+        # B: frames in (one in four lost), new streams started, its turn, its system.
+        let fb = frames_to(st.b, ra.frames, "A", now, k) in
+        let sb = seq_fold(fb.opens, {b: fb.b, tun: Nil}, fn(acc, o) => let r = tqb_start(acc.b, o, o.dport == 80, now, 777) in {b: r.b, tun: seq_concat(acc.tun, r.tun)}) in
+        let rb = tqb_turn(sb.b, now) in
+        let si = server_in(st.srv, seq_concat(st.srv_in, seq_concat(sb.tun, rb.tun)), now) in
+        let ts = utcp.utcp_tick(si.t, now) in
+        let bb = to_bridge(rb.b, seq_concat(si.out, ts.pkts), now) in
+        let fa2 = frames_to(ra.b, rb.frames, "B", now, k + 1) in
+        # The server echoes what it reads, upper-cased by nothing: it answers "pong:" + what came, then closes.
+        let sk = map_fold(ts.t.conns, "", fn(acc, kk, c) => if acc == "" then kk else acc) in
+        let srd = if sk == "" then {t: ts.t, data: "", eof: false, dead: false} else utcp.utcp_read(ts.t, sk) in
+        let srv2 = if srd.data != "" then utcp.utcp_close((utcp.utcp_write(srd.t, sk, "pong:" + srd.data)).t, sk) else srd.t in
+        let ard = utcp.utcp_read(ai.t, st.cid) in
+        let got = st.got + ard.data in
+        world({st with app: ai.t, app_out: ai.out, a: fa2.b, b: bb.b, srv: srv2, srv_in: bb.tun, got: got, done: ard.eof or ard.dead, dead: ard.dead, k: k}, now + 20, k + 1)
+
+fn test_tqb_end_to_end() =
+    let app0 = utcp.utcp_connect_from(utcp.utcp_new(), ip_a(), 5555, ip_b(), 80, 0, 100) in
+    let syn = seq_nth(app0.pkts, 0) in
+    let f = tqb_front(tqb_new(), syn, "B", ip_b(), 80, 0, 31, 900) in
+    let dup = tqb_take(f.b, syn, 0) in
+    let w = (utcp.utcp_write(app0.t, app0.id, "ping")).t in
+    let st = world({app: w, app_out: Nil, cid: app0.id, a: dup.b, b: tqb_new(), srv: utcp.utcp_new(), srv_in: Nil, got: "", done: false, dead: false, k: 0}, 10, 0) in
+    f.ok and dup.hit and dup.tun == Nil and st.got == "pong:ping" and not st.dead
+
+# A destination the back side does not allow: the program sees the connection refused.
+fn test_tqb_refused() =
+    let app0 = utcp.utcp_connect_from(utcp.utcp_new(), ip_a(), 5556, ip_b(), 22, 0, 100) in
+    let f = tqb_front(tqb_new(), seq_nth(app0.pkts, 0), "B", ip_b(), 22, 0, 32, 900) in
+    let st = world({app: app0.t, app_out: Nil, cid: app0.id, a: f.b, b: tqb_new(), srv: utcp.utcp_new(), srv_in: Nil, got: "", done: false, dead: false, k: 0}, 10, 0) in
+    f.ok and st.dead and st.got == ""
+
+fn test_tqb_wrappers() =
+    let c = tqb_carrier(ip_a(), ip_b(), "LDTQxyz") in
+    let u = tqb_unwrap(c) in
+    let s = tqb_syn(ip_a(), 1234, ip_b(), 443) in
+    let h = utcp.utcp_head(s) in
+    u.ok and u.frame == "LDTQxyz" and not (tqb_unwrap(s)).ok and h.ok and h.flags == 2 and h.sport == 1234 and h.dport == 443 and h.src == ip_a()
+
+law tqb_hello_size() = 4 + 2 + 4 + 2 == 12

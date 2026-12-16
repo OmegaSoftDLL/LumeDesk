@@ -1,0 +1,236 @@
+# panel_server.src — the operator panel over HTTPS, inside lumedesk-server
+#
+#   panel_open(cfg) -> {ok, err, p}        cfg = {ip, port, users (panel_auth), chain, p256, hosts}
+#   panel_step(p, csrv, wait_ms) -> {p, csrv}       one turn: accept, TLS, one request per connection, reply
+#   panel_close(p) -> 0
+#
+# csrv is the coordinator server record (coordinator/server.src): the panel reads and changes the same state the
+# admin API uses ({token, rmm, links, key_links, c}) and pushes netmap changes with server.distribute; its audit
+# lines go to the coordinator journal. Only HTTPS (TLS 1.3 of gateway/web_tls.src): a plain-HTTP client gets a TLS
+# alert. One request per connection (Connection: close), 10 s to send it, at most max_conns() connections (the oldest
+# waiting one leaves), Host must be one of the allowed names. No randomness from the system = no connection.
+
+use seq
+use map
+use netctl
+use ../codec/octets
+use ../crypto/crypto
+use ../gateway/web_tls
+use ../gateway/http_security
+use ../coordinator/server
+use ../rmm/admin
+use panel_auth
+use panel_http
+use ../coordinator/fetcher
+use ../codec/address
+use ../vpn/routes
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+fn deadline_request_ms() = 10000
+
+priv fn max_conns() = 32
+
+priv fn max_out() = 1048576
+
+law conns_limited(n: int) = if n >= 0 and n < 32 then n + 1 <= max_conns() else 1 == 1
+
+priv fn conn_new(fd, now) = {fd: fd, buf: "", pend: "", out: false, deadline: now + deadline_request_ms(), close_after: false, start: now, tls: web_tls.web_tls_new(Nil, "", oct_repeat(0, 32), oct_repeat(0, 32))}
+
+fn p_empty(cfg) = {cfg: cfg, lfd: 0 - 1, ep: 0 - 1, conns: map_new(), ps: {users_file: cfg.users_file, invites: map_new(), users: cfg.users, auth: panel_auth.auth_new(), oidc: cfg.oidc, audit_tail: fn() => panel_audit_tail(cfg.audit), policy_file: cfg.policy, idp: cfg.idp, plugins: cfg.plugins}, next_sweep: 0, oidc_jobs: Nil}
+
+# 16 §5: the audit page shows the end of the coordinator's audit log (at most audit_tail_bytes(), whole lines,
+# newest last); "" without --audit-log. The size is found with fs_read_byte (no size builtin): doubling, then halving.
+fn audit_tail_bytes() = 65536
+
+priv fn size_hi(p, n) = if n > 4611686018427387903 / 2 or fs_read_byte(p, n) < 0 then n else size_hi(p, n * 2)
+
+priv fn size_bisect(p, lo, hi) =
+    if hi - lo <= 1 then
+        hi
+    else
+        let m = lo + (hi - lo) / 2 in
+        if fs_read_byte(p, m) >= 0 then
+            size_bisect(p, m, hi)
+        else
+            size_bisect(p, lo, m)
+
+fn panel_file_size(p) = if fs_read_byte(p, 0) < 0 then 0 else size_bisect(p, 0, size_hi(p, 1))
+
+fn panel_audit_tail(path) =
+    if path == "" then "" else
+    let n = panel_file_size(path) in
+    let off = if n > audit_tail_bytes() then n - audit_tail_bytes() else 0 in
+    let t = fs_read_range(path, off, audit_tail_bytes()) in
+    if off == 0 then t else (let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == chr(10) then i else acc) in if k < 0 then "" else slice(t, k + 1, count(t)))
+
+# An unused panel (lumedesk-server without --panel-listen), so the loop keeps one shape.
+fn panel_none() = p_empty({users_file: "", allow: Nil, ip: "", port: 0, users: Nil, chain: Nil, p256: "", hosts: Nil, oidc: panel_http.oidc_off(), fetch_exe: "", fetch_dir: "", audit: "", alts: Nil, policy: "", idp: panel_http.phttp_idp_off(), plugins: Nil})
+
+fn panel_open(cfg) =
+    let lfd = net_tcp_listen_addr(cfg.ip, cfg.port) in
+    if lfd < 0 then
+        {ok: false, err: "cannot listen on the panel address", p: p_empty(cfg)}
+    else
+        let nb = net_set_nonblocking(lfd, 1) in
+        let ep = epoll_create_fd() in
+        let a = epoll_add(ep, lfd, lfd, epoll_in()) in
+        {ok: true, err: "", p: {(p_empty(cfg)) with lfd: lfd, ep: ep}}
+
+priv fn find(p, fd) =
+    if map_has(p.conns, fd) == 1 then
+        {found: true, x: map_get_or(p.conns, fd, conn_new(0 - 1, 0))}
+    else
+        {found: false, x: conn_new(0 - 1, 0)}
+
+priv fn swap(p, x) = {p with conns: map_put(p.conns, x.fd, x)}
+
+priv fn close_conn(p, x) =
+    let a = epoll_del(p.ep, x.fd) in
+    let b = net_close(x.fd) in
+    {p with conns: map_remove(p.conns, x.fd)}
+
+priv fn send_raw(p, x, bytes) =
+    let all = x.pend + bytes in
+    if all == "" then
+        (if x.close_after then close_conn(p, x) else swap(p, x))
+    else
+        let k = net_send_some(x.fd, all) in
+        if k < 0 then
+            close_conn(p, x)
+        else
+            let rest = oct_drop(all, k) in
+            if count(rest) > max_out() then
+                close_conn(p, x)
+            else
+                let wants = rest != "" in
+                let m = if wants != x.out then epoll_mod(p.ep, x.fd, x.fd, if wants then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+                let x2 = {x with pend: rest, out: wants} in
+                if not wants and x.close_after then close_conn(p, x2) else swap(p, x2)
+
+# The last text of the connection, then close_notify; it closes when the output drains.
+priv fn finish(p, x, reply) =
+    let e = web_tls.web_tls_send(x.tls, reply) in
+    let f = web_tls.web_tls_shut(e.st) in
+    send_raw(p, {x with tls: f.st, close_after: true}, e.output + f.output)
+
+priv fn admin_view(csrv) = {clients: Nil, ro_token: "", token: csrv.cfg.admin_token, rmm: csrv.rmm, links: csrv.links, key_links: csrv.key_links, c: csrv.c, slog: csrv.slog, ends: Nil}
+
+priv fn host_ok(p, r) =
+    let h = seq_fold(r.headers, "", fn(acc, x) => if acc == "" and x.display_name == "host" then x.v else acc) in
+    http_security.host_allowed(h, p.cfg.hosts)
+
+priv fn request(p, csrv, x) =
+    let q = panel_http.panel_read(x.buf) in
+    if q.type_tag == "more" then
+        {p: swap(p, x), csrv: csrv}
+    else if q.type_tag == "error" then
+        {p: finish(p, x, panel_http.panel_error(q.status, q.cause)), csrv: csrv}
+    else if not host_ok(p, q.r) then
+        {p: finish(p, x, panel_http.panel_error(421, "host not allowed")), csrv: csrv}
+    else if csrv.cfg.admin_token == "" then
+        {p: finish(p, x, panel_http.panel_error(503, "the panel needs the admin API token (--admin-token or --admin-token-file)")), csrv: csrv}
+    else
+        let al = crypto.random(64 + admin.random_bytes()) in
+        if not al.ok then
+            {p: finish(p, x, panel_http.panel_error(503, "no randomness")), csrv: csrv}
+        else
+            let s = panel_http.panel_serve(p.ps, admin_view(csrv), q.r, os_unix_time() * 1000, al.data_bytes) in
+            let c1 = server.coord_srv_ends({csrv with rmm: s.st.rmm, links: s.st.links, c: s.st.c, state_dirty: csrv.state_dirty or s.changed}, s.st.ends) in
+            let c2 = seq_fold(s.audit, c1, fn(acc, a) => server.do_audit(acc, a.kind, a.outcome, "", a.detail)) in
+            let c3 = if s.changed then server.distribute(c2) else c2 in
+            if s.fetch.has then
+                let r8 = crypto.random(8) in
+                let j = fetcher.fetch_start(p.cfg.fetch_exe, p.cfg.fetch_dir, s.fetch.req, if r8.ok then r8.data_bytes else "", now_ms()) in
+                if not j.ok or not r8.ok then {p: finish({p with ps: s.ps}, x, panel_http.panel_error(503, "cannot reach the identity provider")), csrv: c3}
+                else {p: swap({p with ps: s.ps, oidc_jobs: seq_concat(p.oidc_jobs, [{fd: x.fd, job: j.job, nonce: s.fetch.nonce}])}, {x with close_after: false, deadline: now_ms() + 30000}), csrv: c3}
+            else
+                {p: finish({p with ps: s.ps}, x, s.reply), csrv: c3}
+
+priv fn parse(p, csrv, x) =
+    let r = net_recv_some(x.fd, 65536) in
+    if r.n > 0 then
+        let t = web_tls.web_tls_recv(x.tls, r.data) in
+        if t.alert != 0 or t.st.phase == "erro" or t.st.phase == "fechado" then
+            {p: send_raw(p, {x with tls: t.st, close_after: true}, t.output), csrv: csrv}
+        else
+            let p1 = if t.output != "" then send_raw(p, {x with tls: t.st}, t.output) else swap(p, {x with tls: t.st}) in
+            let c = find(p1, x.fd) in
+            if not c.found or c.x.close_after then {p: p1, csrv: csrv}
+            else if count(c.x.buf) + count(t.data_bytes) > 16384 then {p: finish(p1, c.x, panel_http.panel_error(413, "request too large")), csrv: csrv}
+            else if t.data_bytes == "" then {p: p1, csrv: csrv}
+            else request(p1, csrv, {c.x with buf: c.x.buf + t.data_bytes})
+    else if r.n == 0 - 2 then
+        {p: p, csrv: csrv}
+    else
+        {p: close_conn(p, x), csrv: csrv}
+
+priv fn oldest(p) = map_fold(p.conns, {found: false, x: conn_new(0 - 1, 0)}, fn(acc, fd, x) => if not x.close_after and (not acc.found or x.start < acc.x.start) then {found: true, x: x} else acc)
+
+# Item 92 (address limits for the panel): with --panel-allow only those networks reach the panel; the others are
+# closed before TLS. Empty list = everyone (the login and its lockout still apply). An IPv4-mapped IPv6 peer
+# (::ffff:a.b.c.d, the dual-stack socket) is matched as IPv4.
+fn panel_srv_allowed(allow, who) =
+    let t = if count(who) > 7 and slice(who, 0, 7) == "::ffff:" and seq_any(seq_range(7, count(who)), fn(i) => at(who, i) == ".") == 1 then slice(who, 7, count(who)) else who in
+    let a = address.read_ip(t) in
+    allow == Nil or (a.ok and seq_any(allow, fn(c) => routes.cidr_contains(c, a.ip)) == 1)
+
+fn test_panel_srv_allowed() =
+    let al = [(routes.cidr_parse("203.0.113.0/24")).c, (routes.cidr_parse("2001:db8::/32")).c] in
+    panel_srv_allowed(Nil, "1.2.3.4") and panel_srv_allowed(al, "203.0.113.9") and panel_srv_allowed(al, "::ffff:203.0.113.9") and panel_srv_allowed(al, "2001:db8::5") and not panel_srv_allowed(al, "198.51.100.1") and not panel_srv_allowed(al, "")
+
+priv fn accept(p) =
+    let fd = net_tcp_accept(p.lfd) in
+    let who = net_last_peer_ip() in
+    if fd < 0 then
+        p
+    else if not panel_srv_allowed(p.cfg.allow, who) then
+        (let z = net_close(fd) in p)
+    else
+        let v = if map_size(p.conns) < max_conns() then {found: false, x: conn_new(0 - 1, 0)} else oldest(p) in
+        let al = crypto.random(64) in
+        if (map_size(p.conns) >= max_conns() and not v.found) or not al.ok then
+            (let z = net_close(fd) in p)
+        else
+            let p0 = if v.found then close_conn(p, v.x) else p in
+            let nb = net_set_nonblocking(fd, 1) in
+            let a = epoll_add(p0.ep, fd, fd, epoll_in()) in
+            swap(p0, {(conn_new(fd, now_ms())) with tls: web_tls.web_tls_with_names(web_tls.web_tls_new(p0.cfg.chain, p0.cfg.p256, slice(al.data_bytes, 0, 32), slice(al.data_bytes, 32, 64)), p0.cfg.alts)})
+
+priv fn event(p, csrv, fd, evs) =
+    let a = find(p, fd) in
+    if not a.found then {p: p, csrv: csrv}
+    else if bit_and(evs, epoll_in()) != 0 then parse(p, csrv, a.x)
+    else if bit_and(evs, bit_or(epoll_err(), epoll_hup())) != 0 then {p: close_conn(p, a.x), csrv: csrv}
+    else if bit_and(evs, epoll_out()) != 0 then {p: send_raw(p, a.x, ""), csrv: csrv}
+    else {p: p, csrv: csrv}
+
+# Connections that did not send their request in time leave; expired sessions are swept every minute.
+priv fn timers(p, now) =
+    let p1 = map_fold(p.conns, p, fn(acc, fd, x) => if not x.close_after and now >= x.deadline then close_conn(acc, x) else acc) in
+    if now < p1.next_sweep then p1 else {p1 with next_sweep: now + 60000, ps: {p1.ps with auth: panel_auth.auth_sweep(p1.ps.auth, os_unix_time() * 1000)}}
+
+# Sign-in callbacks waiting for the identity provider: when the fetch helper answers, the browser gets its reply.
+priv fn oidc_poll(p, csrv) =
+    seq_fold(p.oidc_jobs, {p: {p with oidc_jobs: Nil}, csrv: csrv}, fn(acc, o) => let st = fetcher.fetch_step(o.job, now_ms()) in let c = find(acc.p, o.fd) in if not st.done then {acc with p: {acc.p with oidc_jobs: seq_concat(acc.p.oidc_jobs, [{o with job: st.job}])}} else if not c.found then acc else let al = crypto.random(64) in let f = panel_http.oidc_finish(acc.p.ps, st.result, o.nonce, os_unix_time() * 1000, if al.ok then al.data_bytes else "") in {p: finish({acc.p with ps: f.ps}, c.x, f.reply), csrv: seq_fold(f.audit, acc.csrv, fn(cs, a) => server.do_audit(cs, a.kind, a.outcome, "", a.detail))})
+
+fn panel_step(p, csrv, wait) =
+    let w = epoll_wait_ev(p.ep, wait) in
+    let r = if w.tag < 0 then {p: p, csrv: csrv} else if w.tag == p.lfd then {p: accept(p), csrv: csrv} else event(p, csrv, w.tag, w.events) in
+    let o = if r.p.oidc_jobs == Nil then r else oidc_poll(r.p, r.csrv) in
+    {p: timers(o.p, now_ms()), csrv: o.csrv}
+
+fn panel_close(p) = map_fold(p.conns, 0, fn(acc, fd, x) => acc + net_close(fd)) + net_close(p.lfd) + net_close(p.ep)
+
+fn test_psrv_refuses_bad_address() = not (panel_open({users_file: "", allow: Nil, ip: "127.0.0.1", port: 0 - 5, users: Nil, chain: Nil, p256: "", hosts: Nil, oidc: panel_http.oidc_off(), fetch_exe: "", fetch_dir: "", audit: "", alts: Nil, policy: "", idp: panel_http.phttp_idp_off(), plugins: Nil})).ok
+
+# The audit tail: exact size by probing, whole lines only, at most audit_tail_bytes(), "" without a path.
+fn test_psrv_audit_tail() =
+    let p = ".tmp_psrv_audit_" + str(os_getpid()) + ".jsonl" in
+    let line = "{\"timestamp_ms\":1,\"kind\":\"policy_loaded\"}" + chr(10) in
+    let big = seq_fold(seq_range(0, 2000), "", fn(acc, i) => acc + line) in
+    let w = fs_write_sync(p, big + "{\"last\":1}" + chr(10)) in
+    let t = panel_audit_tail(p) in
+    let n = panel_file_size(p) in
+    let z = fs_remove(p) in
+    w == 1 and n == count(big) + 11 and count(t) <= audit_tail_bytes() and slice(t, 0, 1) == "{" and slice(t, count(t) - 11, count(t)) == "{\"last\":1}" + chr(10) and panel_audit_tail("") == "" and panel_file_size(p) == 0

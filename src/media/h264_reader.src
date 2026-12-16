@@ -1,0 +1,944 @@
+# h264_leitor.src — decodificador H.264 Constrained Baseline em Lume (ITU-T H.264 §7.3, §7.4, §8.3, §8.4, §8.5, §8.7)
+#
+#   novo() / novo_limitado(max_w, max_h) -> st      (o teto vem do tamanho de tela negociado)
+#   decodificar(st, annexb) -> {ok, err, st, quadro}  uma unidade de acesso por chamada;
+#                              quadro = {w, h, y, u, v} (I420 recortado) ou w = 0 se não houve fatia
+#   ler_sps(rbsp) / ler_pps(rbsp) / ler_cabecalho(rbsp, tipo_nal, ref_idc, spss, ppss) -> {ok, err, ...}
+# Lê qualquer SPS/PPS/cabeçalho de fatia Baseline/Main de quadros (frame_mbs_only) com CAVLC e um grupo de fatias.
+# Conjuntos de parâmetros em tabelas por id; o SPS ativo só troca em IDR; fatias em ordem cobrindo a figura toda;
+# frame_num conferido (quadro perdido vira erro e o cliente pede IDR). Qualquer erro descarta a referência.
+# Macroblocos: Intra4x4, Intra16x16 e I_PCM (fatias I e P); P_Skip, P_L0_16x16, 16x8, 8x16, P_8x8 e P_8x8ref0 com
+# sub-partições 8x8/8x4/4x8/4x4 (h264_inter: vetores previstos, luma em 1/4 e croma em 1/8 de amostra). Uma só
+# referência ativa por quadro P (mais que isso: "referencias_multiplas_nao_suportadas"). Filtro de desbloqueio com
+# idc 0, 1 e 2 (h264_filtro).
+# Limites conferidos antes de alocar: até 512 x 512 macroblocos (8192 px) e no máximo 139 264 (MaxFS do nível 6.2);
+# toda leitura de bits respeita o fim do RBSP; amostras PCM só são lidas se os 384 bytes existem.
+
+use bits
+use seq
+use h264
+use h264_residual
+use h264_filter
+use h264_inter
+
+fn max_mbs_side() = 512
+
+fn max_mbs() = 139264
+
+# Estado entre unidades de acesso:
+#   spss / ppss  tabelas de conjuntos de parâmetros por id (até 32 SPS e 256 PPS, §7.4.2.1.1 e §7.4.2.2)
+#   ativo        SPS ativo; só troca numa figura IDR (§7.4.1.2.1)
+#   ref, ref_*   última figura de referência (nal_ref_idc != 0) e o frame_num dela (PrevRefFrameNum, §7.4.3)
+#   lim_mbw/mbh  teto de macroblocos por lado; SPS maior é recusado antes de qualquer alocação
+fn decoder_new() = new_limited(16 * max_mbs_side(), 16 * max_mbs_side())
+
+# Teto pelo tamanho negociado da tela (px): um par malicioso não força alocar mais que isso.
+fn new_limited(max_w, max_h) = {spss: [], ppss: [], active: {ok: false}, ref: false, ref_y: "", ref_u: "", ref_v: "", ref_fn: 0, lim_mbw: limit_mbs(max_w), lim_mbh: limit_mbs(max_h), tab: h264_residual.tables()}
+
+fn limit_mbs(px) = if px <= 16 then 1 else if px >= 16 * max_mbs_side() then max_mbs_side() else (px + 15) / 16
+
+priv fn error_info(e) = {ok: false, err: e}
+
+fn search(l, id) = match l
+    Nil        => {ok: false}
+    Cons(e, r) => if e.id == id then e.v else search(r, id)
+
+priv fn no_id(l, id) = match l
+    Nil        => Nil
+    Cons(e, r) => if e.id == id then r else Cons(e, no_id(r, id))
+
+priv fn keeps(l, id, v) = Cons({id: id, v: v}, no_id(l, id))
+
+priv fn pow2(n) = if n <= 0 then 1 else if n < 63 then bit_shl(1, n) else 2 * pow2(n - 1)
+
+# Leitor sequencial: {b, total, p, ok}. Cada passo devolve {v, r} e marca ok = false em erro (o resto vira 0).
+priv fn reader(s) = {b: buf_from_str(s), total: 8 * count(s), p: 0, ok: true}
+
+fn u(r, n) =
+    if not r.ok then
+        {v: 0, r: r}
+    else
+        let x = bits.bits_parse(r.b, r.total, r.p, n) in
+        {v: x.v, r: {r with p: x.p, ok: x.ok}}
+
+priv fn ue(r) =
+    if not r.ok then
+        {v: 0, r: r}
+    else
+        let x = bits.read_ue(r.b, r.total, r.p) in
+        {v: x.v, r: {r with p: x.p, ok: x.ok}}
+
+priv fn when(r) =
+    if not r.ok then
+        {v: 0, r: r}
+    else
+        let x = bits.read_when(r.b, r.total, r.p) in
+        {v: x.v, r: {r with p: x.p, ok: x.ok}}
+
+# ue com teto: acima vira erro.
+fn ue_until(r, ceiling) = let x = ue(r) in if x.v > ceiling or x.v < 0 then {v: 0, r: {x.r with ok: false}} else x
+
+# Posição do bit de parada do RBSP (último bit 1); -1 se não houver.
+fn last_one(b, n) =
+    if n <= 0 then
+        0 - 1
+    else
+        let c = buf_get(b, n - 1) in
+        if c == 0 then
+            last_one(b, n - 1)
+        else
+            8 * (n - 1) + 7 - zeros_low(c, 0)
+
+fn zeros_low(c, k) = if bit_and(c, 1) == 1 then k else zeros_low(bit_shr(c, 1), k + 1)
+
+fn more_data(r, end) = r.p < end
+
+# ---- SPS (§7.3.2.1.1)
+
+fn profile_high(p) = seq_any([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135], fn(x) => x == p)
+
+fn skips_when(r, n) = if n <= 0 or not r.ok then r else skips_when((when(r)).r, n - 1)
+
+fn read_sps(s) =
+    let a = u(reader(s), 8) in
+    let c = u(a.r, 8) in
+    let l = u(c.r, 8) in
+    let id = ue_until(l.r, 31) in
+    if profile_high(a.v) then
+        error_info("perfil_nao_suportado")
+    else
+        let fnum = ue_until(id.r, 12) in
+        let poc = ue_until(fnum.r, 2) in
+        let lsb = if poc.v == 0 then ue_until(poc.r, 12) else {v: 0, r: poc.r} in
+        let r1 = if poc.v == 1 then (let z = u(lsb.r, 1) in let cycle = ue_until(skips_when(z.r, 2), 255) in skips_when(cycle.r, cycle.v)) else lsb.r in
+        let nref = ue_until(r1, 16) in
+        let gaps = u(nref.r, 1) in
+        let w = ue_until(gaps.r, max_mbs_side() - 1) in
+        let h = ue_until(w.r, max_mbs_side() - 1) in
+        let fmo = u(h.r, 1) in
+        let d8 = u(fmo.r, 1) in
+        let cf = u(d8.r, 1) in
+        let cl = if cf.v == 1 then ue(cf.r) else {v: 0, r: cf.r} in
+        let cr = if cf.v == 1 then ue(cl.r) else {v: 0, r: cl.r} in
+        let ct = if cf.v == 1 then ue(cr.r) else {v: 0, r: cr.r} in
+        let cb = if cf.v == 1 then ue(ct.r) else {v: 0, r: ct.r} in
+        let mbw = w.v + 1 in
+        let mbh = h.v + 1 in
+        if not cb.r.ok then
+            error_info("sps_invalido")
+        else if fmo.v != 1 then
+            error_info("entrelacado_nao_suportado")
+        else if mbw * mbh > max_mbs() then
+            error_info("dimensoes_grandes")
+        else if 2 * (cl.v + cr.v) >= 16 * mbw or 2 * (ct.v + cb.v) >= 16 * mbh then
+            error_info("corte_invalido")
+        else
+            {ok: true, err: "", profile: a.v, level: l.v, id: id.v, holes: gaps.v, log2_fn: fnum.v + 4, poc: poc.v, log2_lsb: lsb.v + 4, poc_zero: (if poc.v == 1 then (u(lsb.r, 1)).v else 0), mbw: mbw, mbh: mbh, x0: 2 * cl.v, y0: 2 * ct.v, w: 16 * mbw - 2 * (cl.v + cr.v), h: 16 * mbh - 2 * (ct.v + cb.v)}
+
+# ---- PPS (§7.3.2.2)
+
+fn read_pps(s) =
+    let id = ue_until(reader(s), 255) in
+    let sid = ue_until(id.r, 31) in
+    let inp = u(sid.r, 1) in
+    let bf = u(inp.r, 1) in
+    let gr = ue(bf.r) in
+    let l0 = ue_until(gr.r, 31) in
+    let l1 = ue_until(l0.r, 31) in
+    let wp = u(l1.r, 1) in
+    let wb = u(wp.r, 2) in
+    let qp = when(wb.r) in
+    let qs = when(qp.r) in
+    let cq = when(qs.r) in
+    let dbc = u(cq.r, 1) in
+    let ci = u(dbc.r, 1) in
+    let rp = u(ci.r, 1) in
+    if not rp.r.ok then
+        error_info("pps_invalido")
+    else if inp.v != 0 then
+        error_info("cabac_nao_suportado")
+    else if gr.v != 0 then
+        error_info("grupos_de_fatias_nao_suportados")
+    else if qp.v < 0 - 26 or qp.v > 25 or qs.v < 0 - 26 or qs.v > 25 or cq.v < 0 - 12 or cq.v > 12 then
+        error_info("pps_invalido")
+    else
+        {ok: true, err: "", id: id.v, sps_id: sid.v, field_bottom: bf.v, l0: l0.v + 1, weight: wp.v, qp: 26 + qp.v, chroma_qp: cq.v, deblocking: dbc.v, restricted: ci.v, redundant: rp.v}
+
+# ---- Cabeçalho de fatia (§7.3.3)
+
+# O leitor guarda uma só referência (a última de nal_ref_idc != 0). Por isso recusa o que mudaria a figura apontada
+# por refIdx 0: reordenação da lista (§7.3.3.1) e marcação adaptativa MMCO (§7.3.3.3). Recusar é melhor que
+# mostrar imagem errada: o cliente pede um IDR.
+priv fn read_header(s, kind_nal, ref_idc, spss, ppss) =
+    let r0 = reader(s) in
+    let fm = ue(r0) in
+    let ty = ue_until(fm.r, 9) in
+    let pid = ue_until(ty.r, 255) in
+    let pps = search(ppss, pid.v) in
+    let sps = if pps.ok then search(spss, pps.sps_id) else {ok: false} in
+    if not pid.r.ok then
+        error_info("fatia_invalida")
+    else if not pps.ok or not sps.ok then
+        error_info("sem_parametros")
+    else
+        body_header(pid.r, fm.v, ty.v, pid.v, kind_nal, ref_idc, sps, pps)
+
+fn body_header(pid_r, first, kind_slice_part, pps_id, kind_nal, ref_idc, sps, pps) =
+    let fnum = u(pid_r, sps.log2_fn) in
+    let idr = kind_nal == 5 in
+    let iid = if idr then ue_until(fnum.r, 65535) else {v: 0, r: fnum.r} in
+    let lsb = if sps.poc == 0 then u(iid.r, sps.log2_lsb) else {v: 0, r: iid.r} in
+    let r1 = if sps.poc == 0 and pps.field_bottom == 1 then (when(lsb.r)).r else lsb.r in
+    let r2 = if sps.poc == 1 and sps.poc_zero == 0 then (let d = when(r1) in if pps.field_bottom == 1 then (when(d.r)).r else d.r) else r1 in
+    let r3 = if pps.redundant == 1 then (ue(r2)).r else r2 in
+    let st = kind_slice_part % 5 in
+    let ov = if st == 0 then u(r3, 1) else {v: 0, r: r3} in
+    let nr = if ov.v == 1 then ue_until(ov.r, 31) else {v: pps.l0 - 1, r: ov.r} in
+    let mod = if st == 0 then u(nr.r, 1) else {v: 0, r: nr.r} in
+    let lt = if ref_idc != 0 and idr then u((u(mod.r, 1)).r, 1) else {v: 0, r: mod.r} in
+    let ad = if ref_idc != 0 and not idr then u(lt.r, 1) else {v: 0, r: lt.r} in
+    let dq = when(ad.r) in
+    let db = if pps.deblocking == 1 then ue_until(dq.r, 2) else {v: 0, r: dq.r} in
+    let alpha = if db.v != 1 then when(db.r) else {v: 0, r: db.r} in
+    let beta = if db.v != 1 then when(alpha.r) else {v: 0, r: alpha.r} in
+    let qp = pps.qp + dq.v in
+    if not mod.r.ok then
+        error_info("fatia_invalida")
+    else if st != 0 and st != 2 then
+        error_info("fatia_nao_suportada")
+    else if mod.v == 1 then
+        error_info("reordenacao_nao_suportada")
+    else if ad.v == 1 then
+        error_info("marcacao_nao_suportada")
+    else if not beta.r.ok or qp < 0 or qp > 51 or alpha.v < 0 - 6 or alpha.v > 6 or beta.v < 0 - 6 or beta.v > 6 then
+        error_info("fatia_invalida")
+    else if st == 0 and pps.weight == 1 then
+        error_info("predicao_ponderada_nao_suportada")
+    else if st == 0 and nr.v != 0 then
+        error_info("referencias_multiplas_nao_suportadas")
+    else if first >= sps.mbw * sps.mbh then
+        error_info("fatia_invalida")
+    else
+        {ok: true, err: "", first: first, type_tag: st, idr: idr, frame_num: fnum.v, idr_id: iid.v, qp: qp, pps_id: pps_id, sps: sps, pps: pps, idc: db.v, alpha: alpha.v, beta: beta.v, r: beta.r}
+
+# ---- Macroblocos
+#
+# Contexto da fatia fc = {fig, primeiro, restrita, croma_qp, tab}. A figura de trabalho fig = {mbw, mbh, y, u, v, nz,
+# tipo}: nz guarda o TotalCoeff de cada bloco 4x4 (24 por macrobloco: 16 de luma em ordem raster, 4 de Cb, 4 de Cr)
+# para o nC dos vizinhos (§9.2.1); tipo marca 1 = Intra16x16/PCM, 3 = Intra4x4, 2 = inter (constrained_intra_pred); m4 guarda os modos Intra4x4.
+
+fn writes_lines(dst, o, step, src, host_os, wid, n) =
+    if n <= 0 then
+        dst
+    else
+        let q = buf_copy(dst, o, src, host_os, wid) in
+        writes_lines(dst, o + step, step, src, host_os + wid, wid, n - 1)
+
+fn mark_nz(fig, mb, v) = h264_residual.fills(fig.nz, 24 * mb, 24, v)
+
+# I_PCM: alinha e copia 384 bytes do RBSP para o macrobloco mb. Todos os blocos contam 16 coeficientes (§9.2.1).
+priv fn pcm(r, fig, mb) =
+    let p = bits.align(r.p) in
+    let o = bit_shr(p, 3) in
+    let pw = 16 * fig.mbw in
+    let cw = pw / 2 in
+    let mbx = mb % fig.mbw in
+    let mby = mb / fig.mbw in
+    # Defesa em profundidade: além de mb < total, a última linha escrita cabe em cada plano.
+    if p + 8 * 384 > r.total or mb < 0 or mby >= fig.mbh or (16 * mby + 15) * pw + 16 * mbx + 16 > buf_len(fig.y) or (8 * mby + 7) * cw + 8 * mbx + 8 > buf_len(fig.u) or (8 * mby + 7) * cw + 8 * mbx + 8 > buf_len(fig.v) then
+        {r with ok: false}
+    else
+        let q1 = writes_lines(fig.y, 16 * mby * pw + 16 * mbx, pw, r.b, o, 16, 16) in
+        let q2 = writes_lines(fig.u, 8 * mby * cw + 8 * mbx, cw, r.b, o + 256, 8, 8) in
+        let q3 = writes_lines(fig.v, 8 * mby * cw + 8 * mbx, cw, r.b, o + 320, 8, 8) in
+        let q4 = mark_nz(fig, mb, 16) in
+        let q5 = buf_set(fig.type_tag, mb, 1) in
+        {r with p: p + 8 * 384}
+
+# A vizinhança normativa (nC, disponibilidade, previsão de modo) fica em h264_residuo, comum ao codificador.
+# A block without coefficients is Nil (h264_residual.read_block_nil): building 15 or 16 zeros per block was most of the
+# time of a picture.
+fn zeros15() = Nil
+
+# AC de luma (Intra16x16ACLevel) nos 16 blocos, na ordem de blk; guarda o TotalCoeff na posição raster.
+fn read_ac_luma(fc, r, mb, blk, acc) =
+    if blk >= 16 then
+        {ok: true, r: r, l: seq_rev(acc)}
+    else
+        let bx = h264_residual.blk_x(blk) / 4 in
+        let by = h264_residual.blk_y(blk) / 4 in
+        let x = h264_residual.read_block_nil(fc.tab, r.b, r.total, r.p, 15, h264_residual.nc_of(fc, mb, 0, bx, by)) in
+        if not x.ok then
+            {ok: false, r: r, l: acc}
+        else
+            let q = buf_set(fc.fig.nz, 24 * mb + 4 * by + bx, x.tc) in
+            read_ac_luma(fc, {r with p: x.p}, mb, blk + 1, Cons(x.c, acc))
+
+fn read_ac_chroma(fc, r, mb, comp, k, acc) =
+    if k >= 4 then
+        {ok: true, r: r, l: acc}
+    else
+        let x = h264_residual.read_block_nil(fc.tab, r.b, r.total, r.p, 15, h264_residual.nc_of(fc, mb, comp, k % 2, k / 2)) in
+        if not x.ok then
+            {ok: false, r: r, l: acc}
+        else
+            let q = buf_set(fc.fig.nz, 24 * mb + 12 + 4 * comp + k, x.tc) in
+            read_ac_chroma(fc, {r with p: x.p}, mb, comp, k + 1, seq_concat(acc, [x.c]))
+
+fn four_zeros15() = [zeros15(), zeros15(), zeros15(), zeros15()]
+
+fn sixteen_zeros15() = seq_concat(seq_concat(four_zeros15(), four_zeros15()), seq_concat(four_zeros15(), four_zeros15()))
+
+# Intra16x16 (§7.3.5, §8.3.3, §8.5.2). t = mb_type da fatia I (1..24). Devolve o QP do macrobloco.
+fn mb_i16(fc, r0, mb, t, qp_prev) =
+    let fig = fc.fig in
+    let mode = (t - 1) % 4 in
+    let cbpc = (t - 1) / 4 % 3 in
+    let cbpl = t >= 13 in
+    let cm = ue_until(r0, 3) in
+    let dq = when(cm.r) in
+    let disp = h264_residual.disp_intra(fc, mb) in
+    if not dq.r.ok or dq.v < 0 - 26 or dq.v > 25 then
+        {ok: false, err: "fatia_invalida", r: r0, qp: qp_prev}
+    else if not h264_residual.mode16_valid(mode, disp) or not h264_residual.mode_chroma_valid(cm.v, disp) then
+        {ok: false, err: "predicao_invalida", r: r0, qp: qp_prev}
+    else
+        let qp = (qp_prev + dq.v + 52) % 52 in
+        let dc = h264_residual.read_block(fc.tab, dq.r.b, dq.r.total, dq.r.p, 16, h264_residual.nc_of(fc, mb, 0, 0, 0)) in
+        let r1 = {dq.r with p: dc.p} in
+        let acl = if not dc.ok then {ok: false, r: r1, l: []} else if cbpl then read_ac_luma(fc, r1, mb, 0, []) else {ok: true, r: r1, l: sixteen_zeros15()} in
+        let cr = if not acl.ok then {ok: false} else read_chroma(fc, acl.r, mb, cbpc) in
+        if not cr.ok then
+            {ok: false, err: "fatia_invalida", r: r0, qp: qp_prev}
+        else
+            let pw = 16 * fig.mbw in
+            let x0 = 16 * (mb % fig.mbw) in
+            let y0 = 16 * (mb / fig.mbw) in
+            let q1 = h264_residual.rebuilds_luma(fig.y, pw, x0, y0, h264_residual.pred16(fig.y, pw, x0, y0, mode, disp), dc.c, acl.l, qp) in
+            let q2 = rec_chroma(fc, mb, cm.v, disp, cr, qp) in
+            let q4 = buf_set(fig.type_tag, mb, 1) in
+            {ok: true, err: "", r: cr.r, qp: qp}
+
+# Resíduo de croma comum aos intra: DC de Cb e Cr se cbp de croma >= 1, AC se = 2 (§7.3.5.3).
+fn read_chroma(fc, r, mb, cbpc) =
+    let dcb = if cbpc == 0 then {ok: true, p: r.p, c: [0, 0, 0, 0]} else h264_residual.read_block(fc.tab, r.b, r.total, r.p, 4, 0 - 1) in
+    let dcr = if not dcb.ok or cbpc == 0 then {ok: dcb.ok, p: dcb.p, c: [0, 0, 0, 0]} else h264_residual.read_block(fc.tab, r.b, r.total, dcb.p, 4, 0 - 1) in
+    let r2 = {r with p: dcr.p} in
+    let acb = if not dcr.ok then {ok: false, r: r2, l: []} else if cbpc == 2 then read_ac_chroma(fc, r2, mb, 1, 0, []) else {ok: true, r: r2, l: four_zeros15()} in
+    let acr = if not acb.ok then {ok: false, r: r2, l: []} else if cbpc == 2 then read_ac_chroma(fc, acb.r, mb, 2, 0, []) else {ok: true, r: acb.r, l: four_zeros15()} in
+    {ok: acr.ok, r: acr.r, dcb: dcb.c, dcr: dcr.c, acb: acb.l, acr: acr.l}
+
+fn rec_chroma(fc, mb, mode, disp, cr, qp) =
+    let fig = fc.fig in
+    let cw = 8 * fig.mbw in
+    let x0 = 8 * (mb % fig.mbw) in
+    let y0 = 8 * (mb / fig.mbw) in
+    let qpc = h264_residual.qp_chroma(qp, fc.chroma_qp) in
+    let q2 = h264_residual.rebuilds_chroma(fig.u, cw, x0, y0, h264_residual.pred_chroma(fig.u, cw, x0, y0, mode, disp), cr.dcb, cr.acb, qpc) in
+    h264_residual.rebuilds_chroma(fig.v, cw, x0, y0, h264_residual.pred_chroma(fig.v, cw, x0, y0, mode, disp), cr.dcr, cr.acr, qpc)
+
+# ---- Intra4x4 (§7.3.5.1, §8.3.1)
+
+fn read_modes4(fc, r, mb, blk) =
+    if blk >= 16 then
+        {ok: true, r: r}
+    else
+        let bx = h264_residual.blk_x(blk) / 4 in
+        let by = h264_residual.blk_y(blk) / 4 in
+        let f = u(r, 1) in
+        let rem = if f.v == 1 then {v: 0, r: f.r} else u(f.r, 3) in
+        let prev = h264_residual.mode_predicted(fc, mb, bx, by) in
+        let m = if f.v == 1 then prev else if rem.v < prev then rem.v else rem.v + 1 in
+        if not rem.r.ok then
+            {ok: false, r: r}
+        else if not h264_residual.mode4_valid(m, h264_residual.disp_block4(fc, mb, bx, by)) then
+            {ok: false, r: {rem.r with ok: false}, err: "predicao_invalida"}
+        else
+            let q = buf_set(fc.fig.m4, 16 * mb + 4 * by + bx, m) in
+            read_modes4(fc, rem.r, mb, blk + 1)
+
+fn read_luma4(fc, r, mb, cbpl, blk, acc) =
+    if blk >= 16 then
+        {ok: true, r: r, l: seq_rev(acc)}
+    else
+        let bx = h264_residual.blk_x(blk) / 4 in
+        let by = h264_residual.blk_y(blk) / 4 in
+        if bit_and(bit_shr(cbpl, blk / 4), 1) == 0 then
+            (let q = buf_set(fc.fig.nz, 24 * mb + 4 * by + bx, 0) in read_luma4(fc, r, mb, cbpl, blk + 1, Cons(Nil, acc)))
+        else
+            let x = h264_residual.read_block_nil(fc.tab, r.b, r.total, r.p, 16, h264_residual.nc_of(fc, mb, 0, bx, by)) in
+            if not x.ok then
+                {ok: false, r: r, l: acc}
+            else
+                let q = buf_set(fc.fig.nz, 24 * mb + 4 * by + bx, x.tc) in
+                read_luma4(fc, {r with p: x.p}, mb, cbpl, blk + 1, Cons(x.c, acc))
+
+fn rec_luma4(fc, mb, blocks, blk, qp) = match blocks
+    Nil => true
+    Cons(c16, resto) =>
+        let fig = fc.fig in
+        let pw = 16 * fig.mbw in
+        let bx = h264_residual.blk_x(blk) / 4 in
+        let by = h264_residual.blk_y(blk) / 4 in
+        let x = 16 * (mb % fig.mbw) + 4 * bx in
+        let y = 16 * (mb / fig.mbw) + 4 * by in
+        let pred = h264_residual.pred4_buf(fig.y, pw, x, y, buf_get(fig.m4, 16 * mb + 4 * by + bx), h264_residual.disp_block4(fc, mb, bx, by)) in
+        let q = if c16 == Nil then writes_lines(fig.y, y * pw + x, pw, pred, 0, 4, 4) else h264_residual.rebuilds_4x4(fig.y, pw, x, y, pred, c16, qp) in
+        rec_luma4(fc, mb, resto, blk + 1, qp)
+
+fn mb_i4(fc, r0, mb, qp_prev) =
+    let md = read_modes4(fc, r0, mb, 0) in
+    let cm = ue_until(md.r, 3) in
+    let cb = ue_until(cm.r, 47) in
+    let cbp = h264_residual.cbp_intra(cb.v) in
+    let dq = if cbp > 0 then when(cb.r) else {v: 0, r: cb.r} in
+    let disp = h264_residual.disp_intra(fc, mb) in
+    if not md.ok then
+        {ok: false, err: if md.r.ok then "fatia_invalida" else "predicao_invalida", r: r0, qp: qp_prev}
+    else if not dq.r.ok or dq.v < 0 - 26 or dq.v > 25 then
+        {ok: false, err: "fatia_invalida", r: r0, qp: qp_prev}
+    else if not h264_residual.mode_chroma_valid(cm.v, disp) then
+        {ok: false, err: "predicao_invalida", r: r0, qp: qp_prev}
+    else
+        let qp = (qp_prev + dq.v + 52) % 52 in
+        let lu = read_luma4(fc, dq.r, mb, cbp % 16, 0, []) in
+        let cr = if not lu.ok then {ok: false} else read_chroma(fc, lu.r, mb, cbp / 16) in
+        if not cr.ok then
+            {ok: false, err: "fatia_invalida", r: r0, qp: qp_prev}
+        else
+            let q0 = buf_set(fc.fig.type_tag, mb, 3) in
+            let q1 = rec_luma4(fc, mb, lu.l, 0, qp) in
+            let q2 = rec_chroma(fc, mb, cm.v, disp, cr, qp) in
+            {ok: true, err: "", r: cr.r, qp: qp}
+
+# Macrobloco intra com mb_type da fatia I (t): 0 = I_NxN (Intra4x4), 1..24 = Intra16x16, 25 = I_PCM.
+# O I_PCM não tem mb_qp_delta: o QP previsto passa adiante (§7.4.5); o QP 0 do PCM só vale no desbloqueio.
+fn mb_intra(fc, r, mb, t, qp_prev) =
+    let m = mb_intra_of(fc, r, mb, t, qp_prev) in
+    let q = buf_set(fc.fig.qpf, mb, if t == 25 then 0 else m.qp) in
+    m
+
+# QP de desbloqueio do macrobloco (fig.qpf): QPY, ou 0 no I_PCM (§8.7.2.2).
+fn mb_intra_of(fc, r, mb, t, qp_prev) =
+    if t == 25 then
+        let r2 = pcm(r, fc.fig, mb) in
+        {ok: r2.ok, err: if r2.ok then "" else "fatia_invalida", r: r2, qp: qp_prev}
+    else if t >= 1 and t <= 24 then
+        mb_i16(fc, r, mb, t, qp_prev)
+    else if t == 0 then
+        mb_i4(fc, r, mb, qp_prev)
+    else
+        {ok: false, err: "mb_nao_suportado", r: r, qp: qp_prev}
+
+fn macroblocks_i(fc, r, end, mb, n, qp) =
+    if not r.ok or mb >= n then
+        {ok: false, err: "fatia_invalida"}
+    else
+        let t = ue_until(r, 25) in
+        if not t.r.ok then
+            {ok: false, err: "fatia_invalida"}
+        else
+            let m = mb_intra(fc, t.r, mb, t.v, qp) in
+            if not m.ok then {ok: false, err: m.err} else if more_data(m.r, end) then macroblocks_i(fc, m.r, end, mb + 1, n, m.qp) else {ok: true, err: "", next: mb + 1}
+
+# ---- Inter (§7.3.5.1, §7.3.5.2, §8.4): uma referência (refIdx 0), vetores previstos por h264_inter.
+
+# Copia as amostras previstas do macrobloco inteiro para a figura (P_Skip com vetor, sem resíduo).
+fn copy_pred(fig, pred, x0, y0) =
+    let pw = 16 * fig.mbw in
+    let cw = pw / 2 in
+    let q1 = writes_lines(fig.y, y0 * pw + x0, pw, pred.y, 0, 16, 16) in
+    let q2 = writes_lines(fig.u, y0 / 2 * cw + x0 / 2, cw, pred.u, 0, 8, 8) in
+    writes_lines(fig.v, y0 / 2 * cw + x0 / 2, cw, pred.v, 0, 8, 8)
+
+# P_Skip (§8.4.1.1): inter sem resíduo com o vetor previsto. Vetor zero não precisa de cópia: a figura P começa como
+# cópia da referência e o macrobloco ainda não foi tocado.
+fn skipped(fc, mb, k, qp) =
+    if k <= 0 then
+        true
+    else
+        let fig = fc.fig in
+        let v = h264_inter.mv_skipped(fc, mb) in
+        # After one skipped macroblock of vector zero every other one of the run has vector zero too (its left
+        # neighbour is that one, or it is at the left edge), and the picture already holds the reference and zeroed
+        # vectors: the rest of the run is only marked. A screen where little changes is almost all this.
+        if v.mx == 0 and v.my == 0 then
+            (let a = h264_residual.fill_run(fig.type_tag, mb, k, 2) in let b = h264_residual.fill_run(fig.qpf, mb, k, qp) in true)
+        else
+        let q = buf_set(fig.type_tag, mb, 2) in
+        let q2 = buf_set(fig.qpf, mb, qp) in
+        let q3 = h264_inter.mv_writes(fig, mb, 0, 0, 16, 16, v.mx, v.my) in
+        let x0 = 16 * (mb % fig.mbw) in
+        let y0 = 16 * (mb / fig.mbw) in
+        let q4 = copy_pred(fig, h264_inter.compensate(fc.ref, h264_inter.pred_new(), x0, y0, 0, 0, 16, 16, v.mx, v.my), x0, y0) in
+        skipped(fc, mb + 1, k - 1, qp)
+
+# Partições de luma {x, y, w, h} de cada mb_type inter (Tabela 7-13) e de cada sub_mb_type (Tabela 7-17).
+fn parts_mb(t) =
+    if t == 0 then
+        [{x: 0, y: 0, w: 16, h: 16}]
+    else if t == 1 then
+        [{x: 0, y: 0, w: 16, h: 8}, {x: 0, y: 8, w: 16, h: 8}]
+    else
+        [{x: 0, y: 0, w: 8, h: 16}, {x: 8, y: 0, w: 8, h: 16}]
+
+fn parts_sub(s, st) =
+    let x = 8 * (s % 2) in
+    let y = 8 * (s / 2) in
+    if st == 0 then
+        [{x: x, y: y, w: 8, h: 8}]
+    else if st == 1 then
+        [{x: x, y: y, w: 8, h: 4}, {x: x, y: y + 4, w: 8, h: 4}]
+    else if st == 2 then
+        [{x: x, y: y, w: 4, h: 8}, {x: x + 4, y: y, w: 4, h: 8}]
+    else
+        [{x: x, y: y, w: 4, h: 4}, {x: x + 4, y: y, w: 4, h: 4}, {x: x, y: y + 4, w: 4, h: 4}, {x: x + 4, y: y + 4, w: 4, h: 4}]
+
+# sub_mb_type dos quatro 8x8 (P_8x8 e P_8x8ref0; com uma referência não há ref_idx).
+fn kinds_sub(r, k, acc) =
+    if k >= 4 then
+        {ok: true, r: r, l: acc}
+    else
+        let s = ue_until(r, 3) in
+        if not s.r.ok then {ok: false, r: r, l: acc} else kinds_sub(s.r, k + 1, seq_concat(acc, parts_sub(k, s.v)))
+
+# mvd_l0 de cada partição, na ordem: vetor = previsto + mvd, dentro de [-32768, 32767]; gravado logo (as partições
+# seguintes preveem a partir dele) e compensado em pred.
+fn vectors(fc, r, mb, x0, y0, parts, pred) = match parts
+    Nil => {ok: true, r: r}
+    Cons(p, resto) =>
+        let dx = when(r) in
+        let dy = when(dx.r) in
+        let mvp = h264_inter.mv_predicted(fc, mb, p.x, p.y, p.w, p.h) in
+        let mx = mvp.mx + dx.v in
+        let my = mvp.my + dy.v in
+        if not dy.r.ok or not h264_inter.mv_range(dx.v) or not h264_inter.mv_range(dy.v) or not h264_inter.mv_range(mx) or not h264_inter.mv_range(my) then
+            {ok: false, r: r}
+        else
+            let q = h264_inter.mv_writes(fc.fig, mb, p.x, p.y, p.w, p.h, mx, my) in
+            let q2 = h264_inter.compensate(fc.ref, pred, x0, y0, p.x, p.y, p.w, p.h, mx, my) in
+            vectors(fc, dy.r, mb, x0, y0, resto, pred)
+
+# Luma inter: amostra = Clip1(pred + resíduo) por bloco 4x4; bloco sem coeficiente copia a predição.
+fn rec_inter_luma(fig, pred, x0, y0, blocks, blk, qp) = match blocks
+    Nil => true
+    Cons(c16, resto) =>
+        let pw = 16 * fig.mbw in
+        let bx = h264_residual.blk_x(blk) in
+        let by = h264_residual.blk_y(blk) in
+        let q = if h264_residual.any_nonzero(c16) then h264_residual.writes_4x4(fig.y, pw, x0 + bx, y0 + by, pred.y, 16, bx, by, h264_residual.residual_4x4_full(c16, qp)) else writes_lines_of(fig.y, (y0 + by) * pw + x0 + bx, pw, pred.y, 16 * by + bx, 16, 4, 4) in
+        rec_inter_luma(fig, pred, x0, y0, resto, blk + 1, qp)
+
+# Macrobloco inter da fatia P (t = mb_type 0..4).
+fn mb_inter(fc, r0, mb, t, qp_prev) =
+    let fig = fc.fig in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let q0 = buf_set(fig.type_tag, mb, 2) in
+    let ps = if t <= 2 then {ok: true, r: r0, l: parts_mb(t)} else kinds_sub(r0, 0, []) in
+    let pred = h264_inter.pred_new() in
+    let vs = if ps.ok then vectors(fc, ps.r, mb, x0, y0, ps.l, pred) else {ok: false, r: r0} in
+    let cb = if vs.ok then ue_until(vs.r, 47) else {v: 0, r: {r0 with ok: false}} in
+    let cbp = h264_residual.cbp_inter(cb.v) in
+    let dq = if cbp > 0 then when(cb.r) else {v: 0, r: cb.r} in
+    if not vs.ok or not dq.r.ok or dq.v < 0 - 26 or dq.v > 25 then
+        {ok: false, err: "fatia_invalida", r: r0, qp: qp_prev}
+    else
+        let qp = (qp_prev + dq.v + 52) % 52 in
+        let lu = read_luma4(fc, dq.r, mb, cbp % 16, 0, []) in
+        let cr = if not lu.ok then {ok: false} else read_chroma(fc, lu.r, mb, cbp / 16) in
+        if not cr.ok then
+            {ok: false, err: "fatia_invalida", r: r0, qp: qp_prev}
+        else
+            let cw = 8 * fig.mbw in
+            let qpc = h264_residual.qp_chroma(qp, fc.chroma_qp) in
+            let q1 = rec_inter_luma(fig, pred, x0, y0, lu.l, 0, qp) in
+            let q2 = h264_residual.rebuilds_chroma(fig.u, cw, x0 / 2, y0 / 2, pred.u, cr.dcb, cr.acb, qpc) in
+            let q3 = h264_residual.rebuilds_chroma(fig.v, cw, x0 / 2, y0 / 2, pred.v, cr.dcr, cr.acr, qpc) in
+            let q4 = buf_set(fig.qpf, mb, qp) in
+            {ok: true, err: "", r: cr.r, qp: qp}
+
+# Fatia P: mb_skip_run e depois um macrobloco; mb_type 0..4 inter, 5..30 intra.
+# Devolve prox = endereço seguinte ao último macrobloco da fatia (para conferir ordem e cobertura).
+fn macroblocks_p(fc, r, end, mb, n, qp) =
+    let run = ue(r) in
+    let mb2 = mb + run.v in
+    if not run.r.ok or mb2 > n then
+        {ok: false, err: "fatia_invalida"}
+    else
+        let q = skipped(fc, mb, run.v, qp) in
+        if not more_data(run.r, end) then
+            {ok: run.v > 0, err: if run.v > 0 then "" else "fatia_invalida", next: mb2}
+        else if mb2 >= n then
+            {ok: false, err: "fatia_invalida"}
+        else
+            let t = ue_until(run.r, 30) in
+            if not t.r.ok then
+                {ok: false, err: "fatia_invalida"}
+            else
+                let m = if t.v < 5 then mb_inter(fc, t.r, mb2, t.v, qp) else mb_intra(fc, t.r, mb2, t.v - 5, qp) in
+                if not m.ok then {ok: false, err: m.err} else if more_data(m.r, end) then macroblocks_p(fc, m.r, end, mb2 + 1, n, m.qp) else {ok: true, err: "", next: mb2 + 1}
+
+# ---- Unidade de acesso
+
+fn crops(b, pw, x0, y0, w, h) =
+    let dst = buf_new(w * h) in
+    buf_to_str(writes_lines_of(dst, 0, w, b, y0 * pw + x0, pw, w, h), 0, w * h)
+
+fn writes_lines_of(dst, o, step, src, host_os, sstep, wid, n) =
+    if n <= 0 then
+        dst
+    else
+        let q = buf_copy(dst, o, src, host_os, wid) in
+        writes_lines_of(dst, o + step, step, src, host_os + sstep, sstep, wid, n - 1)
+
+# Contexto da figura em montagem dentro de uma unidade de acesso.
+fn no_picture() = {had: false, next: 0, fig: {mbw: 0, mbh: 0, y: buf_new(1), u: buf_new(1), v: buf_new(1), nz: buf_new(1), type_tag: buf_new(1), m4: buf_new(1), qpf: buf_new(1), fpar: buf_new(h264_filter.fpar_size()), mv: buf_new(64)}, ref: no_planes(), sps: {ok: false}, pps_id: 0, idr: false, idr_id: 0, frame_num: 0, ref_idc: 0}
+
+# Planos de referência vazios (IDR e antes da primeira fatia).
+fn no_planes() = {y: buf_new(1), u: buf_new(1), v: buf_new(1), pw: 1, ph: 1}
+
+fn no_relay_frame() = {w: 0, h: 0, y: "", u: "", v: ""}
+
+fn no_ref(st) = {st with ref: false, ref_y: "", ref_u: "", ref_v: ""}
+
+priv fn fail(st, ctx, e) = {ok: false, err: e, st: st, ctx: ctx}
+
+# Regras de uma fatia contra a figura em montagem e o estado (§7.4.1.2.1, §7.4.1.2.4, §7.4.3):
+#   - uma chamada = uma unidade de acesso: fatia com first_mb = 0 depois de outra é uma segunda figura;
+#   - fatias da mesma figura concordam em IDR, PPS, frame_num, idr_pic_id, referência e SPS;
+#   - fatias em ordem e sem sobreposição (sem ASO; o Constrained Baseline e o Main não têm ASO);
+#   - IDR: só fatias I, frame_num 0, nal_ref_idc != 0;
+#   - não IDR: exige referência com o mesmo SPS ativo (o SPS só troca em IDR) e frame_num = PrevRefFrameNum + 1
+#     módulo MaxFrameNum; outro valor é quadro perdido, e o cliente pede um IDR.
+fn validates_slice_part(st, ctx, c, n) =
+    let idr = n.type_tag == 5 in
+    if ctx.had then
+        if c.first == 0 then
+            "mais_de_uma_figura"
+        else if idr != ctx.idr or c.pps_id != ctx.pps_id or c.frame_num != ctx.frame_num or c.idr_id != ctx.idr_id or (n.ref == 0) != (ctx.ref_idc == 0) or c.sps != ctx.sps then
+            "fatia_inconsistente"
+        else if c.first != ctx.next then
+            "fatia_fora_de_ordem"
+        else
+            ""
+    else if c.first != 0 then
+        "fatia_fora_de_ordem"
+    else if idr then
+        (if c.type_tag != 2 or c.frame_num != 0 or n.ref == 0 then "fatia_invalida" else "")
+    else if not st.ref then
+        "sem_referencia"
+    else if c.sps != st.active then
+        "parametros_trocados_sem_idr"
+    else if count(st.ref_y) != 256 * c.sps.mbw * c.sps.mbh or count(st.ref_u) != 64 * c.sps.mbw * c.sps.mbh or count(st.ref_v) != 64 * c.sps.mbw * c.sps.mbh then
+        "sem_referencia"
+    else if c.frame_num != (st.ref_fn + 1) % pow2(c.sps.log2_fn) then
+        "quadro_perdido"
+    else
+        ""
+
+# Primeira fatia: IDR começa de figura zerada; as demais, de cópia da referência (P_Skip só avança).
+priv fn starts(st, c, n) =
+    let s = c.sps in
+    let a = 256 * s.mbw * s.mbh in
+    let fig = if n.type_tag == 5 then {mbw: s.mbw, mbh: s.mbh, y: buf_new(a), u: buf_new(a / 4), v: buf_new(a / 4), nz: buf_new(24 * s.mbw * s.mbh), type_tag: buf_new(s.mbw * s.mbh), m4: buf_new(16 * s.mbw * s.mbh), qpf: buf_new(s.mbw * s.mbh), fpar: buf_new(h264_filter.fpar_size() * s.mbw * s.mbh), mv: buf_new(64 * s.mbw * s.mbh)} else {mbw: s.mbw, mbh: s.mbh, y: buf_from_str(st.ref_y), u: buf_from_str(st.ref_u), v: buf_from_str(st.ref_v), nz: buf_new(24 * s.mbw * s.mbh), type_tag: buf_new(s.mbw * s.mbh), m4: buf_new(16 * s.mbw * s.mbh), qpf: buf_new(s.mbw * s.mbh), fpar: buf_new(h264_filter.fpar_size() * s.mbw * s.mbh), mv: buf_new(64 * s.mbw * s.mbh)} in
+    let ref = if n.type_tag == 5 then no_planes() else {y: buf_from_str(st.ref_y), u: buf_from_str(st.ref_u), v: buf_from_str(st.ref_v), pw: 16 * s.mbw, ph: 16 * s.mbh} in
+    {had: true, next: 0, fig: fig, ref: ref, sps: s, pps_id: c.pps_id, idr: n.type_tag == 5, idr_id: c.idr_id, frame_num: c.frame_num, ref_idc: n.ref}
+
+fn slice_part(st, resto, ctx, n) =
+    let c = read_header(n.rbsp, n.type_tag, n.ref, st.spss, st.ppss) in
+    if not c.ok then
+        fail(st, ctx, c.err)
+    else
+        let e = validates_slice_part(st, ctx, c, n) in
+        if e != "" then
+            fail(st, ctx, e)
+        else
+            let cx = if ctx.had then ctx else starts(st, c, n) in
+            let tot = c.sps.mbw * c.sps.mbh in
+            let end = last_one(c.r.b, count(n.rbsp)) in
+            let fc = {fig: cx.fig, ref: cx.ref, first: c.first, restricted: c.pps.restricted, chroma_qp: c.pps.chroma_qp, tab: st.tab} in
+            let m = if c.type_tag == 2 then macroblocks_i(fc, c.r, end, c.first, tot, c.qp) else macroblocks_p(fc, c.r, end, c.first, tot, c.qp) in
+            if not m.ok then fail(st, ctx, m.err) else (let q = h264_filter.params(cx.fig, c.first, m.next, c.idc, c.alpha, c.beta, c.pps.chroma_qp) in processes(st, resto, {cx with next: m.next}))
+
+fn keeps_sps(st, resto, ctx, s) =
+    if not s.ok then
+        fail(st, ctx, s.err)
+    else if s.mbw > st.lim_mbw or s.mbh > st.lim_mbh then
+        fail(st, ctx, "dimensoes_acima_do_limite")
+    else
+        processes({st with spss: keeps(st.spss, s.id, s)}, resto, ctx)
+
+fn keeps_pps(st, resto, ctx, p) =
+    if not p.ok then
+        fail(st, ctx, p.err)
+    else
+        processes({st with ppss: keeps(st.ppss, p.id, p)}, resto, ctx)
+
+# A figura em montagem guarda o SPS do começo dela: um SPS/PPS novo no meio só vale para a figura seguinte, e uma
+# fatia que resolva para outro SPS é "fatia_inconsistente".
+priv fn processes(st, l, ctx) = match l
+    Nil            => {ok: true, err: "", st: st, ctx: ctx}
+    Cons(n, resto) => if n.type_tag == 7 then
+            keeps_sps(st, resto, ctx, read_sps(n.rbsp))
+        else if n.type_tag == 8 then
+            keeps_pps(st, resto, ctx, read_pps(n.rbsp))
+        else if n.type_tag == 1 or n.type_tag == 5 then
+            slice_part(st, resto, ctx, n)
+        else
+            processes(st, resto, ctx)
+
+# Figura completa: o filtro de desbloqueio roda nela inteira (§8.7; macrobloco com idc 1 fica como está) antes de ela
+# ser mostrada; vira referência só se nal_ref_idc != 0 (§8.2.5); o SPS dela passa a ser o ativo.
+fn finishes(st, cx) =
+    let filtered = h264_filter.filter_by(cx.fig) in
+    let s = cx.sps in
+    let pw = 16 * s.mbw in
+    let a = 256 * s.mbw * s.mbh in
+    let relay_frame = {w: s.w, h: s.h, y: crops(cx.fig.y, pw, s.x0, s.y0, s.w, s.h), u: crops(cx.fig.u, pw / 2, s.x0 / 2, s.y0 / 2, s.w / 2, s.h / 2), v: crops(cx.fig.v, pw / 2, s.x0 / 2, s.y0 / 2, s.w / 2, s.h / 2)} in
+    let st2 = if cx.ref_idc == 0 then st else {st with ref: true, active: s, ref_fn: cx.frame_num, ref_y: buf_to_str(cx.fig.y, 0, a), ref_u: buf_to_str(cx.fig.u, 0, a / 4), ref_v: buf_to_str(cx.fig.v, 0, a / 4)} in
+    {ok: true, err: "", st: st2, relay_frame: relay_frame}
+
+# Qualquer erro descarta a referência (os quadros P seguintes seriam errados) e mantém as tabelas de parâmetros.
+fn decode_access_unit(st, annexb) =
+    let l = bits.nals(annexb) in
+    if not l.ok then
+        {ok: false, err: "nal_invalido", st: no_ref(st), relay_frame: no_relay_frame()}
+    else
+        let r = processes(st, l.list, no_picture()) in
+        if not r.ok then
+            {ok: false, err: r.err, st: no_ref(r.st), relay_frame: no_relay_frame()}
+        else if not r.ctx.had then
+            {ok: true, err: "", st: r.st, relay_frame: no_relay_frame()}
+        else if r.ctx.next != r.ctx.sps.mbw * r.ctx.sps.mbh then
+            {ok: false, err: "figura_incompleta", st: no_ref(r.st), relay_frame: no_relay_frame()}
+        else
+            finishes(r.st, r.ctx)
+
+law mbs_limited(w: int, h: int) = if w >= 1 and w <= 512 and h >= 1 and h <= 512 then w * h >= 1 else 1 == 1
+
+# ---- Testes: ida e volta com o codificador e recusas derivadas do §7.3
+
+priv fn repeats(s, n) = if n <= 0 then "" else s + repeats(s, n - 1)
+
+fn gradient_of(n, k, i, acc) = if i >= n then acc else gradient_of(n, k, i + 1, acc + chr(16 + (i + k) * 7 % 220))
+
+fn gradient(n, k) = gradient_of(n, k, 0, "")
+
+# Ida e volta sem perdas: IDR, quadro P com mudanças parciais, quadro igual (nada a decodificar) e corte 18x18.
+fn test_reader_round_trip() =
+    let e0 = h264.with_qp((h264.new(18, 18, 30)).st, 0) in
+    let y1 = gradient(324, 0) in
+    let u1 = gradient(81, 3) in
+    let v1 = gradient(81, 5) in
+    let a = h264.encode_planes(e0, y1, u1, v1) in
+    let d1 = decode_access_unit(decoder_new(), a.data_bytes) in
+    let y2 = slice(y1, 0, 300) + repeats(chr(200), 24) in
+    let b = h264.encode_planes(a.st, y2, u1, v1) in
+    let d2 = decode_access_unit(d1.st, b.data_bytes) in
+    let c = h264.encode_planes(b.st, y2, u1, v1) in
+    d1.ok and d1.relay_frame.w == 18 and d1.relay_frame.h == 18 and d1.relay_frame.y == y1 and d1.relay_frame.u == u1 and d1.relay_frame.v == v1 and b.ok and not b.key and d2.ok and d2.relay_frame.y == y2 and d2.relay_frame.u == u1 and c.data_bytes == "" and d1.st.active.level == 10
+
+# Leitura do SPS do codificador: 1080p, nível 4.2, corte inferior 8 linhas.
+fn test_reader_sps() =
+    let s = read_sps(h264.sps((h264.new(1920, 1080, 60)).st)) in
+    s.ok and s.profile == 66 and s.level == 42 and s.mbw == 120 and s.mbh == 68 and s.w == 1920 and s.h == 1080 and s.poc == 2 and s.log2_fn == 4
+
+fn test_reader_pps() =
+    let p = read_pps(h264.pps()) in
+    p.ok and p.qp == 26 and p.deblocking == 1 and p.l0 == 1 and (read_pps(bits.of_bits("11" + "1" + "0" + "1" + "1" + "1" + "0" + "00" + "1" + "1" + "1" + "1" + "0" + "0" + "1"))).err == "cabac_nao_suportado" and (read_pps(bits.of_bits("11" + "0" + "0" + "010" + "1" + "1" + "0" + "00" + "1" + "1" + "1" + "1" + "0" + "0" + "1"))).err == "grupos_de_fatias_nao_suportados" and (read_pps("\xce")).err == "pps_invalido"
+
+# Recusas: perfil High (100), entrelaçado, mais de 512 macroblocos de largura, corte que come o quadro inteiro.
+fn sps_bits(w_mbs, fmo, cutoff) = "01000010" + "11000000" + "00011110" + "1" + "1" + "011" + "010" + "0" + w_mbs + "1" + fmo + "1" + cutoff + "0" + "1"
+
+fn test_reader_sps_rejections() =
+    (read_sps("\x64\0\x28\x80")).err == "perfil_nao_suportado" and (read_sps(bits.of_bits(sps_bits("1", "0", "0")))).err == "entrelacado_nao_suportado" and (read_sps(bits.of_bits(sps_bits("00000000001000000001", "1", "0")))).err == "sps_invalido" and (read_sps(bits.of_bits(sps_bits("1", "1", "1" + "1" + "0001001" + "1" + "1")))).err == "corte_invalido" and (read_sps(bits.of_bits(sps_bits("1", "1", "0")))).ok and (read_sps("\x42")).err == "sps_invalido"
+
+# Fatia truncada no meio do PCM, P sem referência, fatia sem parâmetros e I_NxN truncado.
+fn test_reader_rejections() =
+    let e = h264.with_qp((h264.new(16, 16, 30)).st, 0) in
+    let a = h264.encode_planes(e, repeats(chr(90), 256), repeats(chr(128), 64), repeats(chr(128), 64)) in
+    let cutoff = slice(a.data_bytes, 0, count(a.data_bytes) - 100) in
+    let l = (bits.nals(a.data_bytes)).list in
+    let only_slice_part = bits.nal(5, 3, (seq_nth(l, 2)).rbsp) in
+    let param_sets = bits.nal(7, 3, (seq_nth(l, 0)).rbsp) + bits.nal(8, 3, (seq_nth(l, 1)).rbsp) in
+    let i16 = param_sets + bits.nal(5, 3, bits.of_bits("1" + "0001000" + "1" + "0000" + "1" + "00" + "1" + "010" + "1" + "1")) in
+    let p_only = bits.nal(1, 2, bits.of_bits("1" + "00110" + "1" + "0001" + "0" + "0" + "0" + "1" + "010" + "011" + "1")) in
+    (decode_access_unit(decoder_new(), cutoff)).err == "fatia_invalida" and (decode_access_unit(decoder_new(), only_slice_part)).err == "sem_parametros" and (decode_access_unit(decoder_new(), i16)).err == "fatia_invalida" and (decode_access_unit(decoder_new(), param_sets + p_only)).err == "sem_referencia" and (decode_access_unit(decoder_new(), "lixo")).err == "nal_invalido"
+
+# Quadro P só de P_Skip (skip_run cobre tudo) reproduz a referência.
+fn test_reader_skip_only() =
+    let e = h264.with_qp((h264.new(32, 16, 30)).st, 0) in
+    let a = h264.encode_planes(e, repeats(chr(77), 512), repeats(chr(128), 128), repeats(chr(129), 128)) in
+    let d1 = decode_access_unit(decoder_new(), a.data_bytes) in
+    let p = bits.nal(1, 2, bits.of_bits("1" + "00110" + "1" + "0001" + "0" + "0" + "0" + "1" + "010" + "011" + "1")) in
+    let d2 = decode_access_unit(d1.st, p) in
+    d2.ok and d2.relay_frame.y == repeats(chr(77), 512) and d2.relay_frame.v == repeats(chr(129), 128)
+
+# ---- Testes da revisão: cada defeito encontrado vira teste (bits dos cabeçalhos derivados à mão do §7.3.3)
+
+# Base 32x16 (2 macroblocos) decodificada: referência Y = 77, U = 128, V = 129, PrevRefFrameNum = 0.
+fn h264_base32() =
+    let a = h264.encode_planes(h264.with_qp((h264.new(32, 16, 30)).st, 0), repeats(chr(77), 512), repeats(chr(128), 128), repeats(chr(129), 128)) in
+    decode_access_unit(decoder_new(), a.data_bytes)
+
+# Cabeçalho de fatia P: first_mb, slice_type 5, pps_id, frame_num (4 bits), sem override, sem reordenação,
+# marcação (só se nal_ref_idc != 0), qp_delta e disable_deblocking_filter_idc.
+fn head_p(first, pps, fnum, marc, qpd, idc) = first + "00110" + pps + fnum + "0" + "0" + marc + qpd + idc
+
+fn slice_part_p(ref, bits_s) = bits.nal(1, ref, bits.of_bits(bits_s))
+
+# Ataque que derrubava o processo: referência 18x18, depois SPS/PPS de 50x34 e uma fatia P sem IDR.
+fn test_reader_sps_swap() =
+    let a18 = h264.encode_planes(h264.with_qp((h264.new(18, 18, 30)).st, 0), gradient(324, 1), gradient(81, 2), gradient(81, 3)) in
+    let d = decode_access_unit(decoder_new(), a18.data_bytes) in
+    let a50 = h264.encode_planes(h264.with_qp((h264.new(50, 34, 30)).st, 0), gradient(1700, 4), gradient(425, 5), gradient(425, 6)) in
+    let b50 = h264.encode_planes(a50.st, gradient(1700, 9), gradient(425, 5), gradient(425, 6)) in
+    let l = (bits.nals(a50.data_bytes)).list in
+    let attack = bits.nal(7, 3, (seq_nth(l, 0)).rbsp) + bits.nal(8, 3, (seq_nth(l, 1)).rbsp) + b50.data_bytes in
+    let x = decode_access_unit(d.st, attack) in
+    let y = decode_access_unit(decoder_new(), a18.data_bytes + attack) in
+    let z = decode_access_unit(x.st, a50.data_bytes) in
+    d.ok and not b50.key and x.err == "parametros_trocados_sem_idr" and y.err == "mais_de_uma_figura" and z.ok and z.relay_frame.w == 50 and z.relay_frame.y == gradient(1700, 4)
+
+# Figura sem referência (nal_ref_idc = 0) é mostrada mas não substitui a referência (§8.2.5).
+fn test_reader_non_reference() =
+    let a = h264.encode_planes(h264.with_qp((h264.new(16, 16, 30)).st, 0), repeats(chr(90), 256), repeats(chr(90), 64), repeats(chr(90), 64)) in
+    let d1 = decode_access_unit(decoder_new(), a.data_bytes) in
+    let pcm = bits.nal(1, 0, bits.of_bits(head_p("1", "1", "0001", "", "1", "010") + "1" + "000011111" + "00000") + repeats(chr(200), 384) + "\x80") in
+    let d2 = decode_access_unit(d1.st, pcm) in
+    let d3 = decode_access_unit(d2.st, slice_part_p(2, head_p("1", "1", "0001", "0", "1", "010") + "010" + "1")) in
+    d2.ok and d2.relay_frame.y == repeats(chr(200), 256) and d2.relay_frame.v == repeats(chr(200), 64) and d3.ok and d3.relay_frame.y == repeats(chr(90), 256)
+
+# frame_num fora da sequência é quadro perdido; depois disso não há referência até o próximo IDR.
+fn test_reader_lost_frame() =
+    let d = h264_base32() in
+    let x = decode_access_unit(d.st, slice_part_p(2, head_p("1", "1", "0010", "0", "1", "010") + "011" + "1")) in
+    let y = decode_access_unit(x.st, slice_part_p(2, head_p("1", "1", "0001", "0", "1", "010") + "011" + "1")) in
+    let z = decode_access_unit(d.st, slice_part_p(2, head_p("1", "1", "0001", "0", "1", "010") + "011" + "1")) in
+    x.err == "quadro_perdido" and y.err == "sem_referencia" and z.ok
+
+# Reordenação da lista e MMCO são recusados; desbloqueio com idc 2 (sem filtrar entre fatias) é aceito desde 21/11/2026 e,
+# como o idc 0 com alfa/beta 0, só com P_Skip de vetor zero dá bS 0 em toda borda, e o quadro sai igual à
+# referência.
+fn test_reader_header_rejections() =
+    let d = h264_base32() in
+    let reord = slice_part_p(2, "1" + "00110" + "1" + "0001" + "0" + "1" + "1" + "1" + "010" + "011" + "1") in
+    let mmco = slice_part_p(2, head_p("1", "1", "0001", "1", "1", "010") + "011" + "1") in
+    let filter = slice_part_p(2, head_p("1", "1", "0001", "0", "1", "011") + "1" + "1" + "011" + "1") in
+    let filter0 = decode_access_unit(d.st, slice_part_p(2, head_p("1", "1", "0001", "0", "1", "1") + "1" + "1" + "011" + "1")) in
+    let alpha7 = slice_part_p(2, head_p("1", "1", "0001", "0", "1", "1") + "0001110" + "1" + "011" + "1") in
+    let qp52 = slice_part_p(2, head_p("1", "1", "0001", "0", "00000110100", "010") + "011" + "1") in
+    (decode_access_unit(d.st, reord)).err == "reordenacao_nao_suportada" and (decode_access_unit(d.st, mmco)).err == "marcacao_nao_suportada" and (decode_access_unit(d.st, filter)).ok and (decode_access_unit(d.st, filter)).relay_frame.y == d.relay_frame.y and filter0.ok and filter0.relay_frame.y == d.relay_frame.y and filter0.relay_frame.u == d.relay_frame.u and (decode_access_unit(d.st, alpha7)).err == "fatia_invalida" and (decode_access_unit(d.st, qp52)).err == "fatia_invalida"
+
+# Cobertura: fatia que não fecha a figura, fatia fora de ordem, sobreposta e duas fatias corretas.
+fn test_reader_coverage() =
+    let d = h264_base32() in
+    let s0 = slice_part_p(2, head_p("1", "1", "0001", "0", "1", "010") + "010" + "1") in
+    let s1 = slice_part_p(2, head_p("010", "1", "0001", "0", "1", "010") + "010" + "1") in
+    let everything = slice_part_p(2, head_p("1", "1", "0001", "0", "1", "010") + "011" + "1") in
+    let other_fn = slice_part_p(2, head_p("010", "1", "0010", "0", "1", "010") + "010" + "1") in
+    let ok2 = decode_access_unit(d.st, s0 + s1) in
+    (decode_access_unit(d.st, s0)).err == "figura_incompleta" and (decode_access_unit(d.st, s1)).err == "fatia_fora_de_ordem" and (decode_access_unit(d.st, everything + s1)).err == "fatia_fora_de_ordem" and (decode_access_unit(d.st, s0 + s0)).err == "mais_de_uma_figura" and (decode_access_unit(d.st, s0 + other_fn)).err == "fatia_inconsistente" and ok2.ok and ok2.relay_frame.y == repeats(chr(77), 512)
+
+# Tabelas por id: PPS 1 → SPS 0 funciona; PPS inexistente ou que aponta SPS inexistente dá sem_parametros;
+# slice_qs fora de -26..25 é PPS inválido.
+fn pps_bits(id, sps, qs) = id + sps + "0" + "0" + "1" + "1" + "1" + "0" + "00" + "1" + qs + "1" + "1" + "0" + "0" + "1"
+
+fn test_reader_ids() =
+    let d = h264_base32() in
+    let pps1 = bits.nal(8, 3, bits.of_bits(pps_bits("010", "1", "1"))) in
+    let pps3 = bits.nal(8, 3, bits.of_bits(pps_bits("00100", "00100", "1"))) in
+    let com1 = decode_access_unit(d.st, pps1 + slice_part_p(2, head_p("1", "010", "0001", "0", "1", "010") + "011" + "1")) in
+    let sem2 = decode_access_unit(d.st, slice_part_p(2, head_p("1", "011", "0001", "0", "1", "010") + "011" + "1")) in
+    let no_sps = decode_access_unit(d.st, pps3 + slice_part_p(2, head_p("1", "00100", "0001", "0", "1", "010") + "011" + "1")) in
+    com1.ok and com1.relay_frame.u == repeats(chr(128), 128) and sem2.err == "sem_parametros" and no_sps.err == "sem_parametros" and (read_pps(bits.of_bits(pps_bits("1", "1", "00000110100")))).err == "pps_invalido"
+
+# Teto negociado: SPS de 1080p num leitor limitado a 320x240 é recusado antes de alocar.
+fn test_reader_limit() =
+    let s1080 = bits.nal(7, 3, h264.sps((h264.new(1920, 1080, 60)).st)) in
+    let s240 = bits.nal(7, 3, h264.sps((h264.new(320, 240, 30)).st)) in
+    let r = decode_access_unit(new_limited(320, 240), s240) in
+    (decode_access_unit(new_limited(320, 240), s1080)).err == "dimensoes_acima_do_limite" and r.ok and r.relay_frame.w == 0 and limit_mbs(1920) == 120 and limit_mbs(1) == 1 and limit_mbs(100000) == 512
+
+# ---- Compressão intra: a imagem do decodificador é bit a bit a reconstrução do codificador
+
+fn rec_code(st) =
+    let r = h264.reconstruction(st) in
+    {y: crops(buf_from_str(r.y), 16 * st.mbw, 0, 0, st.w, st.h), u: crops(buf_from_str(r.u), 8 * st.mbw, 0, 0, st.w / 2, st.h / 2), v: crops(buf_from_str(r.v), 8 * st.mbw, 0, 0, st.w / 2, st.h / 2)}
+
+fn equal_rec(d, st) =
+    let r = rec_code(st) in
+    d.ok and d.relay_frame.y == r.y and d.relay_frame.u == r.u and d.relay_frame.v == r.v
+
+# IDR e dois quadros P (mudança parcial e quadro igual) em QP 26, com corte 50x34.
+fn test_reader_intra_round_trip() =
+    let e0 = (h264.new(50, 34, 30)).st in
+    let a = h264.encode_planes(e0, gradient(1700, 0), gradient(425, 3), gradient(425, 5)) in
+    let d1 = decode_access_unit(decoder_new(), a.data_bytes) in
+    let y2 = slice(gradient(1700, 0), 0, 900) + gradient(800, 40) in
+    let b = h264.encode_planes(a.st, y2, gradient(425, 3), gradient(425, 5)) in
+    let d2 = decode_access_unit(d1.st, b.data_bytes) in
+    let c = h264.encode_planes(b.st, y2, gradient(425, 3), gradient(425, 5)) in
+    a.key and equal_rec(d1, a.st) and not b.key and equal_rec(d2, b.st) and c.data_bytes == "" and count(a.data_bytes) < 1700 + 850
+
+# Extremos de QP (1 e 51) e ruído: no QP 1 o intra passa do PCM e vira PCM; a reconstrução continua igual.
+fn noise_val_of(n, s, acc) =
+    if n <= 0 then
+        acc
+    else
+        noise_val_of(n - 1, (s *% 1103515245 +% 12345) % 2147483648, acc + chr(16 + s / 65536 % 220))
+
+fn test_reader_intra_extremes() =
+    let r1 = h264.encode_planes(h264.with_qp((h264.new(32, 32, 30)).st, 1), noise_val_of(1024, 7, ""), noise_val_of(256, 8, ""), noise_val_of(256, 9, "")) in
+    let r51 = h264.encode_planes(h264.with_qp((h264.new(32, 32, 30)).st, 51), noise_val_of(1024, 7, ""), noise_val_of(256, 8, ""), noise_val_of(256, 9, "")) in
+    let d1 = decode_access_unit(decoder_new(), r1.data_bytes) in
+    let d51 = decode_access_unit(decoder_new(), r51.data_bytes) in
+    equal_rec(d1, r1.st) and equal_rec(d51, r51.st) and d1.relay_frame.y == noise_val_of(1024, 7, "") and count(r51.data_bytes) < count(r1.data_bytes) and count(r1.data_bytes) <= 4 * 392 + 64
+
+# Mais de uma referência ativa (override com num_ref_idx_active_minus1 = 1) é recusada. P_L0_16x16 à mão: skip_run 0,
+# mb_type 0, mvd (0, 0), cbp 0 (codeNum 0) e skip_run 1 para o segundo macrobloco: sai igual à referência; com mvd x = 4
+# (se 4 = ue 7 = 0001000, uma amostra) numa figura uniforme também.
+fn test_reader_inter_header() =
+    let d = h264_base32() in
+    let two = slice_part_p(2, "1" + "00110" + "1" + "0001" + "1" + "010" + "0" + "0" + "1" + "010" + "011" + "1") in
+    let p16 = decode_access_unit(d.st, slice_part_p(2, head_p("1", "1", "0001", "0", "1", "010") + "1" + "1" + "1" + "1" + "1" + "010" + "1")) in
+    let p16b = decode_access_unit(d.st, slice_part_p(2, head_p("1", "1", "0001", "0", "1", "010") + "1" + "1" + "0001000" + "1" + "1" + "010" + "1")) in
+    (decode_access_unit(d.st, two)).err == "referencias_multiplas_nao_suportadas" and p16.ok and p16.relay_frame.y == d.relay_frame.y and p16.relay_frame.v == d.relay_frame.v and p16b.ok and p16b.relay_frame.y == d.relay_frame.y
+
+# Ida e volta inter: fundo em degradê e um bloco de ruído 12x12 que anda (5, 3) por quadro dentro e através dos
+# macroblocos (bordas de janela: partições e vetores), mais um degradê que desliza 1 amostra (vetor inteiro e P_Skip
+# com vetor herdado). Cada quadro decodificado é a reconstrução do codificador.
+fn paste_block(p, w, x, y, bl, i) =
+    if i >= 12 then
+        p
+    else
+        paste_block(slice(p, 0, (y + i) * w + x) + slice(bl, 12 * i, 12 * i + 12) + slice(p, (y + i) * w + x + 12, count(p)), w, x, y, bl, i + 1)
+
+fn frames_inter(st, dst, k, ok) =
+    if k >= 4 or not ok then
+        ok
+    else
+        let y = paste_block(gradient(3072, k), 64, 6 + 5 * k, 4 + 3 * k, noise_val_of(144, 9, ""), 0) in
+        let e = h264.encode_planes(st, y, gradient(768, 3), gradient(768, 5)) in
+        let d = decode_access_unit(dst, e.data_bytes) in
+        frames_inter(e.st, d.st, k + 1, e.ok and e.data_bytes != "" and equal_rec(d, e.st))
+
+fn test_reader_inter_round_trip() = frames_inter(h264.with_qp((h264.new(64, 48, 30)).st, 28), decoder_new(), 0, true)
+
+# Parallel slices (h264.with_threads): the same inter round trip with 3 slices coded by 3 worker processes; each
+# frame decodes to the encoder reconstruction, the IDR carries 3 IDR slice NALs and the pool closes.
+fn count_nals(s, i, t, acc) =
+    if i + 4 >= count(s) then
+        acc
+    else
+        count_nals(s, i + 1, t, if slice(s, i, i + 4) == "\0\0\0\x01" and bit_and(ord(at(s, i + 4)), 31) == t then acc + 1 else acc)
+
+fn test_reader_parallel_slices() =
+    let st = h264.with_threads(h264.with_qp((h264.new(64, 48, 30)).st, 28), 3) in
+    let ok = frames_inter(st, decoder_new(), 0, true) in
+    let e = h264.encode_planes(st, gradient(3072, 0), gradient(768, 3), gradient(768, 5)) in
+    let n5 = count_nals(e.data_bytes, 0, 5, 0) in
+    let d = decode_access_unit(decoder_new(), e.data_bytes) in
+    let c = h264.close_threads(st) in
+    ok and st.par.k == 3 and e.key and n5 == st.par.s and equal_rec(d, e.st) and c == 3

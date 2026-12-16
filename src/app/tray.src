@@ -1,0 +1,152 @@
+# tray.src — the LumeDesk icon next to the clock and the window's single instance
+#
+#   tray_msg() -> the message number the icon reports with     tray_event(e) -> "" | "open" | "menu"
+#   tray_items(paused, id) -> [{id, text}]                     tray_choice(n) -> "" | "open" | "connect" | "copy_id" |
+#                                                              "pause" | "settings" | "quit"
+#   tray_tip(status, id) -> the text shown over the icon
+#   tray_claim(want) -> bool      false = another window of this person is open and took the request (want: "show" |
+#                                 "tray"); true = this process is the one that stays
+#   tray_request() -> "" | "show" | "quit" | "ping"      what another process asked this window (read once)
+#   tray_ask(word)                              leaves a request for the window that is open
+#
+# The icon reports as WM_COMMAND (273) with the icon's id in wParam and the mouse message in lParam: the Lume's window
+# procedure records WM_COMMAND, and Explorer SENDS the icon's message, so one that only passes through the message
+# queue would be lost. The LumeDesk window has no native control,
+# so no other WM_COMMAND arrives.
+#
+# Single instance, by two files in the person's own LumeDesk folder (installer.ins_user_dir; nothing a different
+# account can reach, unlike a named pipe): window.pid names the open window; window.show is a request. The asker waits
+# until the window takes (removes) the request; if nobody does, the old pid is stale and the asker opens the window.
+
+use seq
+use winsys
+use sysinfo
+use installer
+
+fn tray_msg() = 273
+
+priv fn icon_id() = 1
+
+fn tray_event(e) =
+    if e.kind != "command" then
+        ""
+    else if e.id != icon_id() then
+        ""
+    else if e.hwnd == 514 or e.hwnd == 515 or e.hwnd == 1029 then
+        "open"
+    else if e.hwnd == 517 then
+        "menu"
+    else
+        ""
+
+fn tray_items(paused, id) =
+    let copy = if id == "" then Nil else [{id: 3, text: "Copy ID " + id}] in
+    seq_concat(seq_concat([{id: 1, text: "Open LumeDesk"}, {id: 2, text: "Connect to a computer..."}, {id: 6, text: "Settings"}, {id: 0, text: ""}], copy), [{id: 4, text: if paused then "Resume remote access" else "Pause remote access"}, {id: 0, text: ""}, {id: 5, text: "Close LumeDesk (remote access stays on)"}])
+
+fn tray_choice(n) =
+    if n == 1 then
+        "open"
+    else if n == 2 then
+        "connect"
+    else if n == 3 then
+        "copy_id"
+    else if n == 4 then
+        "pause"
+    else if n == 5 then
+        "quit"
+    else if n == 6 then
+        "settings"
+    else if n == 7 then
+        "end_sessions"
+    else
+        ""
+
+# Windows shows at most 127 characters.
+fn tray_tip(status, id) =
+    let t = "LumeDesk" + (if id != "" then " - ID " + id else "") + chr(10) + status in
+    if count(t) > 120 then
+        slice(t, 0, 120)
+    else
+        t
+
+priv fn tip_len(n: int) -> int
+  requires n >= 0
+  ensures result <= 120
+= if n > 120 then 120 else n
+
+law tray_tip_bounded(n: int) = if n >= 0 then tip_len(n) <= 120 else 1 == 1
+
+priv fn pid_file() = "window.pid"
+
+priv fn request_file() = "window.show"
+
+priv fn digits(s) = count(s) > 0 and count(s) <= 9 and seq_all(seq_range(0, count(s)), fn(i) => ord(at(s, i)) >= 48 and ord(at(s, i)) <= 57) == 1
+
+# The process number in window.pid, 0 when the file is missing or is not a number.
+fn tray_pid(text) = if digits(text) then toint(text) else 0
+
+# A request word, "" for anything else (the file is only a hint from another process of the same person).
+fn tray_word(text) = if text == "show" or text == "quit" or text == "ping" then text else ""
+
+fn tray_ask(word) = installer.ins_user_write(request_file(), word)
+
+fn tray_request() =
+    if fs_path_exists(installer.ins_user_path(request_file())) == 0 then
+        ""
+    else
+        let w = tray_word(installer.ins_user_read(request_file())) in
+        let z = fs_remove(installer.ins_user_path(request_file())) in
+        w
+
+priv fn taken(n) =
+    if fs_path_exists(installer.ins_user_path(request_file())) == 0 then
+        true
+    else if n <= 0 then
+        false
+    else
+        let z = os_sleep_ms(50) in
+        taken(n - 1)
+
+fn tray_claim(want) =
+    let pid = tray_pid(installer.ins_user_read(pid_file())) in
+    let alive = pid > 0 and pid != os_getpid() and process_session_id(pid) >= 0 in
+    if alive and tray_ask(if want == "tray" then "ping" else "show") and taken(60) then
+        false
+    else
+        let z = fs_remove(installer.ins_user_path(request_file())) in
+        let w = installer.ins_user_write(pid_file(), str(os_getpid())) in
+        true
+
+# ---- Tests
+
+fn test_tray_event() =
+    let e = fn(id, lp) => {kind: "command", id: id, code: 0, hwnd: lp} in
+    tray_event(e(1, 514)) == "open" and tray_event(e(1, 515)) == "open" and tray_event(e(1, 517)) == "menu" and tray_event(e(1, 512)) == "" and tray_event(e(2, 514)) == "" and tray_event({kind: "close_request", id: 0, code: 0, hwnd: 0}) == ""
+
+# Every choosable line of the menu has its own action; separators (id 0) choose nothing.
+fn test_tray_menu() =
+    let xs = tray_items(false, "123 456 789") in
+    let ids = seq_map(seq_filter(xs, fn(x) => x.text != ""), fn(x) => x.id) in
+    ids == [1, 2, 6, 3, 4, 5] and seq_all(ids, fn(i) => tray_choice(i) != "") == 1 and tray_choice(0) == "" and count(tray_items(true, "")) == count(xs) - 1 and seq_any(tray_items(true, ""), fn(x) => x.text == "Resume remote access") == 1
+
+fn test_tray_tip() = tray_tip("Ready", "123 456 789") == "LumeDesk - ID 123 456 789\nReady" and tray_tip("x", "") == "LumeDesk\nx" and count(tray_tip(seq_fold(seq_range(0, 300), "", fn(acc, i) => acc + "a"), "")) == 120
+
+fn test_tray_files() = tray_pid("1234") == 1234 and tray_pid("") == 0 and tray_pid("12x") == 0 and tray_pid("99999999999") == 0 and tray_word("show") == "show" and tray_word("quit") == "quit" and tray_word("ping") == "ping" and tray_word("format c:") == ""
+
+# Item 15 (recent connections in the icon's menu): the five computers connected to most recently, as menu ids
+# 100..104 (the main items use 0..7). Each entry is {id, text, target}.
+fn tray_recent(saved) =
+    let pick = seq_fold(saved, Nil, fn(acc, e) => tray_insert_last(e, acc)) in
+    let five = seq_take(pick, 5) in
+    seq_map(seq_range(0, count(five)), fn(i) => {id: 100 + i, text: (if (seq_nth(five, i)).name != "" then (seq_nth(five, i)).name else (seq_nth(five, i)).target), target: (seq_nth(five, i)).target})
+
+priv fn tray_insert_last(e, xs) = match xs
+    Nil => [e]
+    Cons(h, t) => if e.last >= h.last then Cons(e, xs) else Cons(h, tray_insert_last(e, t))
+
+fn tray_recent_target(recent, n) = seq_fold(recent, "", fn(acc, r) => if r.id == n then r.target else acc)
+
+fn test_tray_recent() =
+    let s = [{name: "a", target: "1", last: 5}, {name: "", target: "2", last: 9}, {name: "c", target: "3", last: 7}] in
+    let r = tray_recent(s) in
+    seq_map(r, fn(x) => x.text) == ["2", "c", "a"] and tray_recent_target(r, 101) == "3" and tray_recent_target(r, 99) == ""

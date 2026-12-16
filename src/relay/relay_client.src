@@ -1,0 +1,229 @@
+# cliente_relay.src — cliente do relay, sans-IO
+#
+# Uma sessão por relay. Grant = {address, exchange_key, ticket (120 bytes)},
+# vindo do coordenador (controle/cliente.src).
+#   iniciar(grant, agora)                      -> c   prazo de 10 s para TCP + login
+#   receber(c, id, bytes, agora)               -> {c, eventos, saida}
+#        fase 0: ServerKey (limite 64); a chave tem de ser a do grant; responde
+#                ClientInfo com o login selado sobre o desafio desta conexão;
+#        fase 1: ServerInfo (limite 16) com versão 3;
+#        fase 2: RecvPacket e PeerGone viram eventos; o resto é ignorado.
+#   enviar(c, chave_destino, pacote)           -> {ok, err, saida}  SendPacket
+#   relay_client_tick(c, agora) -> {c, eventos, saida}: prazo do login, ociosidade de 150 s e
+#        Ping a cada 60 s (payload = contador u64 BE a partir de 1).
+# Eventos: {tipo: "conectado" | "pacote" | "peer_gone" | "desconectado",
+# chave, pacote, motivo}. id = identidade do nó (troca e pub_troca).
+#
+# Back-off de reconexão: 1 s, dobra até 30 s; volta a 1 s quando a sessão
+# durou mais de 30 s.
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+use relay_frame
+use ticketing
+
+fn relay_client_deadline_conn_ms() = 10000
+
+priv fn idleness_ms() = 150000
+
+priv fn interval_ping_ms() = 60000
+
+fn backoff_min_ms() = 1000
+
+priv fn backoff_max_ms() = 30000
+
+fn session_long_ms() = 30000
+
+# ---- Contratos
+
+fn next_backoff(b)
+  requires b >= 1000 and b <= 30000
+  ensures result >= 1000 and result <= 30000
+= if b > 15000 then 30000 else b * 2
+
+law backoff_has_cap(b: int) = if b >= 1000 and b <= 15000 then b * 2 <= 30000 else 1 == 1
+
+# ---- Estado
+
+fn begin(grant, now) = {grant: grant, phase: 0, buf: "", deadline: now + relay_client_deadline_conn_ms(), start: now, last_rx: now, next_ping: 0, seq: 0, closed: false, cause: "", ping_at: 0, rtt_ms: 0 - 1}
+
+priv fn ev(type_tag) = {type_tag: type_tag, key: "", packet: "", cause: 0}
+
+fn ev_packet(k, p) = let e = ev("pacote") in {e with key: k, packet: p}
+
+fn ev_gone(k, m) = let e = ev("peer_gone") in {e with key: k, cause: m}
+
+fn ev_fall(cause) = let e = ev("desconectado") in {e with packet: cause}
+
+priv fn snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc(t, v))
+
+fn res(c) = {c: c, event_list: Nil, output: ""}
+
+priv fn shut(r, cause) =
+    let c = r.c in
+    {c: {c with closed: true, cause: cause, buf: ""}, event_list: snoc(r.event_list, ev_fall(cause)), output: r.output}
+
+fn max_allowed(phase) =
+    if phase == 0 then
+        relay_frame.limit_server_key()
+    else if phase == 1 then
+        relay_frame.limit_server_info()
+    else
+        relay_frame.max_body()
+
+priv fn bytes_of(f) = (relay_frame.encode(f)).bytes
+
+priv fn treat(r, id, f, now) =
+    let c = r.c in
+    if c.phase == 0 then
+        (if f.type_tag != relay_frame.t_server_key() then shut(r, "esperava_server_key") else if f.key != c.grant.exchange_key then shut(r, "chave_do_relay_divergente") else let t = ticketing.of_bytes(c.grant.ticket) in if not t.ok then shut(r, "ticket_invalido") else let s = ticketing.seal_login(id.exchange, id.pub_exchange, f.key, f.challenge, t.t) in if not s.ok then shut(r, s.err) else {r with c: {c with phase: 1}, output: r.output + bytes_of(relay_frame.client_info(id.pub_exchange, s.seal_tag))})
+    else if c.phase == 1 then
+        (if f.type_tag != relay_frame.t_server_info() then shut(r, "esperava_server_info") else if f.version != relay_frame.version_protocol() then shut(r, "versao_nao_suportada") else {r with c: {c with phase: 2, next_ping: now}, event_list: snoc(r.event_list, ev("conectado"))})
+    else if f.type_tag == relay_frame.t_pong() then
+        (if c.ping_at > 0 and f.data_bytes == oct_u64be(c.seq) and now >= c.ping_at then {r with c: {c with rtt_ms: now - c.ping_at, ping_at: 0}} else r)
+    else if f.type_tag == relay_frame.t_recv_packet() then
+        {r with event_list: snoc(r.event_list, ev_packet(f.key, f.packet))}
+    else if f.type_tag == relay_frame.t_peer_gone() then
+        {r with event_list: snoc(r.event_list, ev_gone(f.key, f.cause))}
+    else
+        r
+
+priv fn process_input(r, id, now) =
+    let c = r.c in
+    if c.closed then
+        r
+    else
+        let x = relay_frame.extract(c.buf, max_allowed(c.phase)) in
+        if x.st == 0 then
+            r
+        else if x.st == 2 then
+            shut(r, x.err)
+        else
+            process_input(treat({r with c: {c with buf: x.resto, last_rx: now}}, id, x.q, now), id, now)
+
+fn relay_client_recv(c, id, data_bytes, now) =
+    if c.closed then
+        res(c)
+    else
+        process_input(res({c with buf: c.buf + data_bytes}), id, now)
+
+fn relay_client_send(c, key, packet) =
+    if c.closed or c.phase != 2 then
+        {ok: false, err: "relay_indisponivel", output: ""}
+    else
+        let b = relay_frame.encode(relay_frame.send_packet(key, packet)) in
+        {ok: b.ok, err: b.err, output: b.bytes}
+
+fn relay_client_tick(c, now) =
+    if c.closed then
+        res(c)
+    else if c.phase < 2 and now >= c.deadline then
+        shut(res(c), "timeout")
+    else if c.phase == 2 and now - c.last_rx >= idleness_ms() then
+        shut(res(c), "ocioso")
+    else if c.phase == 2 and now >= c.next_ping then
+        (let s = c.seq +% 1 in {c: {c with seq: s, next_ping: now + interval_ping_ms(), ping_at: now}, event_list: Nil, output: bytes_of(relay_frame.ping(oct_u64be(s)))})
+    else
+        res(c)
+
+fn relay_client_next_tick(c) =
+    if c.phase < 2 then
+        c.deadline
+    else if c.next_ping < c.last_rx + idleness_ms() then
+        c.next_ping
+    else
+        c.last_rx + idleness_ms()
+
+# ---- Back-off
+
+# Depois de uma sessão que começou em inicio e caiu em agora. {espera, backoff}
+fn after_drop(backoff, start, now) =
+    let b = if now - start > session_long_ms() then backoff_min_ms() else backoff in
+    {wait: b, backoff: next_backoff(b)}
+
+# Grant novo para o mesmo relay, ou o antigo se o coordenador não oferece mais.
+fn choose_grant(grants, previous) = seq_fold(grants, previous, fn(acc, g) => if g.exchange_key == previous.exchange_key and acc == previous then g else acc)
+
+# ---- Testes: cliente contra o roteador do relay (roteador.src não é usado
+# aqui para não criar dependência circular; o servidor é montado com quadro e bilhete)
+
+priv fn kp(b) = let s = oct_repeat(b, 32) in {sec: s, pub: (crypto.x25519_public(s)).key}
+
+priv fn id_of(k) = {exchange: k.sec, pub_exchange: k.pub}
+
+priv fn rel() = kp(9)
+
+priv fn key_material() = oct_repeat(7, 32)
+
+priv fn grant_of(k, id) = {host_port: "relay.test:8443", exchange_key: rel().pub, ticket: ticketing.bytes(ticketing.do_emit(key_material(), oct_repeat(id, 16), k.pub, rel().pub, 1000000))}
+
+fn sk_frame(key, challenge) = bytes_of(relay_frame.server_key(key, challenge))
+
+priv fn relay_client_frames(b) =
+    let x = relay_frame.extract(b, relay_frame.max_body()) in
+    if x.st != 1 then
+        Nil
+    else
+        Cons(x.q, relay_client_frames(x.resto))
+
+priv fn kinds(es) = seq_map(es, fn(e) => e.type_tag)
+
+priv fn logged_in(t0) =
+    let k = kp(1) in
+    let c0 = begin(grant_of(k, 1), t0) in
+    let r1 = relay_client_recv(c0, id_of(k), sk_frame(rel().pub, oct_repeat(4, 16)), t0 + 1) in
+    let r2 = relay_client_recv(r1.c, id_of(k), bytes_of(relay_frame.server_info(3)), t0 + 2) in
+    {r1: r1, r2: r2}
+
+fn test_crl_login() = let l = logged_in(0) in let ci = relay_client_frames(l.r1.output) in let k = kp(1) in seq_len(ci) == 1 and (match ci
+    Cons(f, t) => f.type_tag == relay_frame.t_client_info() and f.key == k.pub and (ticketing.open_login(rel().sec, rel().pub, k.pub, oct_repeat(4, 16), f.sealed)).ok
+    Nil        => false) and l.r1.c.phase == 1 and l.r2.c.phase == 2 and kinds(l.r2.event_list) == ["conectado"]
+
+fn test_crl_rejections() =
+    let k = kp(1) in
+    let c0 = begin(grant_of(k, 1), 0) in
+    (relay_client_recv(c0, id_of(k), sk_frame(kp(8).pub, oct_repeat(4, 16)), 1)).c.cause == "chave_do_relay_divergente" and (relay_client_recv(c0, id_of(k), bytes_of(relay_frame.server_info(3)), 1)).c.cause == "esperava_server_key" and (relay_client_recv(c0, id_of(k), "\x01" + oct_u32be(65), 1)).c.cause == "pacote_grande_demais" and (relay_client_recv((logged_in(0)).r1.c, id_of(k), bytes_of(relay_frame.server_info(2)), 3)).c.cause == "versao_nao_suportada" and (relay_client_recv((logged_in(0)).r1.c, id_of(k), "\x03" + oct_u32be(17), 3)).c.cause == "pacote_grande_demais" and (relay_client_tick(c0, 9999)).c.closed == false and (relay_client_tick(c0, 10000)).c.cause == "timeout"
+
+fn test_crl_traffic() = let l = logged_in(0) in let k = kp(1) in let c = l.r2.c in let e = relay_client_send(c, kp(2).pub, "dados") in let r = relay_client_recv(c, id_of(k), bytes_of(relay_frame.recv_packet(kp(2).pub, "volta")) + bytes_of(relay_frame.peer_gone(kp(3).pub, 1)) + bytes_of(relay_frame.keep_alive()), 10) in e.ok and relay_client_frames(e.output) == [relay_frame.send_packet(kp(2).pub, "dados")] and kinds(r.event_list) == ["pacote", "peer_gone"] and (match r.event_list
+    Cons(a, Cons(b, t)) => a.key == kp(2).pub and a.packet == "volta" and b.key == kp(3).pub and b.cause == 1
+    _                   => false) and not (relay_client_send((logged_in(0)).r1.c, kp(2).pub, "x")).ok and (relay_client_send(c, kp(2).pub, oct_repeat(0, 65537))).err == "pacote_grande_demais" and (relay_client_recv(c, id_of(k), "\x09\x00\x00\x00\x00", 11)).c.cause == "tipo_desconhecido"
+
+# Login ends at t = 2: a first Ping right away (the RTT that picks the home relay, relay/region.src), then every
+# 60 s (60002, 120002); idle drop at 150002.
+fn test_crl_ping_and_idle() =
+    let c = (logged_in(0)).r2.c in
+    let f = relay_client_tick(c, 2) in
+    let p0 = relay_client_tick(f.c, 60001) in
+    let p1 = relay_client_tick(f.c, 60002) in
+    let p2 = relay_client_tick(p1.c, 120002) in
+    relay_client_frames(f.output) == [relay_frame.ping(oct_u64be(1))] and p0.output == "" and relay_client_frames(p1.output) == [relay_frame.ping(oct_u64be(2))] and relay_client_frames(p2.output) == [relay_frame.ping(oct_u64be(3))] and (relay_client_tick(c, 150001)).c.closed == false and (relay_client_tick(c, 150002)).c.cause == "ocioso" and relay_client_next_tick(c) == 2
+
+fn test_crl_backoff() =
+    let a = after_drop(1000, 0, 5000) in
+    let b = after_drop(a.backoff, 0, 5000) in
+    let c = after_drop(30000, 0, 5000) in
+    let d = after_drop(30000, 0, 30001) in
+    a.wait == 1000 and a.backoff == 2000 and b.wait == 2000 and c.wait == 30000 and c.backoff == 30000 and d.wait == 1000 and d.backoff == 2000
+
+fn test_crl_grant_new() =
+    let k = kp(1) in
+    let previous = grant_of(k, 1) in
+    let new = grant_of(k, 2) in
+    let other = {host_port: "x:1", exchange_key: kp(8).pub, ticket: ""} in
+    choose_grant([other, new], previous) == new and choose_grant([other], previous) == previous and choose_grant(Nil, previous) == previous
+
+# Round trip of the last answered Ping in ms (-1 before the first Pong): what the node feeds to relay/region.src.
+fn relay_client_rtt(c) = c.rtt_ms
+
+# NotePreferred (0x07): tells the relay this is (or is no longer) the node's home relay (05 §5).
+fn relay_client_note_preferred(on) = bytes_of(relay_frame.note_preferred(on))
+
+fn test_crl_rtt_from_pong() =
+    let c = (logged_in(0)).r2.c in
+    let p = relay_client_tick(c, 60002) in
+    let late = relay_client_recv(p.c, id_of(kp(1)), bytes_of(relay_frame.pong(oct_u64be(9))), 60020) in
+    let r = relay_client_recv(p.c, id_of(kp(1)), bytes_of(relay_frame.pong(oct_u64be(1))), 60039) in
+    relay_client_rtt(c) == 0 - 1 and relay_client_rtt(late.c) == 0 - 1 and relay_client_rtt(r.c) == 37 and relay_client_note_preferred(true) != ""

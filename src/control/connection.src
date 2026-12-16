@@ -1,0 +1,387 @@
+# conexao.src — a conexão TCP do plano de controle
+#
+# Liga o cliente sans-IO (cliente.src) a um socket TCP:
+#   conectar(id, servidor, endereco, cfg, ocioso_ms)
+#       -> {ok, err, code, message, con, insc, eventos}
+#      TCP, Noise IK, EnrollRequest e EnrollResponse dentro do prazo de 15 s
+#      (CONNECT_TIMEOUT). err "rejeitado" traz code e message do ControlError.
+#   passo(con, espera_max_ms) -> {con, eventos}
+#      espera dados até o próximo prazo do cliente (keepalive, ociosidade,
+#      pedidos pendentes), processa e escreve o que o cliente pedir.
+#   enviar(con, c) escreve o resultado de um comando do cliente
+#      (cliente.pedir_tickets(con.est, ...) etc.) -> {ok, err, con}
+#   fechar(con)
+#
+# endereco = "host:porta" ou "[ipv6]:porta". Nome de host é resolvido pelo
+# módulo dns do Lume. Um único laço lê e escreve, então frames nunca se
+# intercalam (06 §4.1 item 4).
+#
+# O connect TCP usa o que resta do prazo de 15 s (netctl do Lume, desde o
+# commit 90ccb78), e o socket recebe TCP_NODELAY, como no Rust (06 §4.1 item 1).
+
+use seq
+use dns
+use netctl
+use ../codec/octets
+use ../codec/address
+use ../codec/wire
+use ../identity/identity
+use ../noise/noise
+use ../codec/control
+use ../codec/protobuf
+use client
+use ../codec/dialer
+use ../codec/test_ports
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn size_msg2() = 176
+
+priv fn size_msg1() = 224
+
+priv fn block_read() = 65536
+
+# ---- Endereço do coordenador
+
+# {ok, host, porta}: "host:porta" ou "[ipv6]:porta" (endereco.src).
+priv fn split(a) = address.split_host_port(a)
+
+fn connect_tcp(host, port, ms) =
+    if (address.read_ip(host)).ok then
+        net_tcp_connect_addr_timeout(host, port, ms)
+    else
+        dns_tcp_connect_timeout(host, port, ms)
+
+# ---- E/S com prazo
+
+priv fn non_negative(ms)
+  ensures result >= 0
+= if ms < 0 then 0 else ms
+
+law deadline_after_of_now(t: int) = if t >= 0 and t <= 4611686018427387904 then t + 15000 > t else 1 == 1
+
+priv fn ready(ep, ms) = let ev = epoll_wait_one(ep, non_negative(ms)) in ev % 1000 == 7
+
+# Lê até ter n bytes ou o prazo vencer. {ok, err, buf}
+priv fn read_until(fd, ep, buf, n, deadline) =
+    if count(buf) >= n then
+        {ok: true, err: "", buf: buf}
+    else
+        let remains = deadline - now_ms() in
+        if remains <= 0 then
+            {ok: false, err: "timeout", buf: buf}
+        else if not ready(ep, remains) then
+            read_until(fd, ep, buf, n, deadline)
+        else
+            let b = net_recv_str(fd, block_read()) in
+            if b == "" then
+                {ok: false, err: "eof", buf: buf}
+            else
+                read_until(fd, ep, buf + b, n, deadline)
+
+# Longest a write may stay stuck after the handshake (a coordinator that stops reading): the same
+# 20 s WRITE_TIMEOUT the server uses (06 §4.1). Before that, the 15 s connect deadline applies.
+fn write_ms() = 20000
+
+# Writes everything within write_ms(); false when the peer stalls or fails.
+fn write_everything(fd, data_bytes) = dialer.write_until(fd, data_bytes, now_ms() + write_ms())
+
+# ---- Conexão
+
+fn cxn_empty() = {fd: 0 - 1, ep: 0 - 1, est: client.est_empty()}
+
+fn fail_con(e, code, msg) = {ok: false, err: e, code: code, message: msg, cxn: cxn_empty(), enr: client.enr_empty(), event_list: Nil}
+
+priv fn drop(fd, ep, e, code, msg) = let a = net_close(ep) in let b = net_close(fd) in fail_con(e, code, msg)
+
+fn wait_enrollment(fd, ep, session, buf, deadline, idle) =
+    let i = client.read_enrollment(session, buf, now_ms(), idle) in
+    if i.st == 1 then
+        {ok: true, err: "", code: 0, message: "", cxn: {fd: fd, ep: ep, est: i.est}, enr: i.enr, event_list: i.event_list}
+    else if i.st == 2 then
+        drop(fd, ep, i.err, i.code, i.message)
+    else
+        let r = read_until(fd, ep, buf, count(buf) + 1, deadline) in
+        if not r.ok then
+            drop(fd, ep, r.err, 0, "")
+        else
+            wait_enrollment(fd, ep, session, r.buf, deadline, idle)
+
+fn after_tcp(fd, id, server, cfg, deadline, idle) =
+    let ep = epoll_create_fd() in
+    let z = epoll_add_in(ep, fd, 7) in
+    let h = client.client_begin(id, server, cfg) in
+    if not h.ok then
+        drop(fd, ep, h.err, 0, "")
+    else if not dialer.write_until(fd, h.output, deadline) then
+        drop(fd, ep, "escrita_falhou", 0, "")
+    else
+        let r = read_until(fd, ep, "", size_msg2(), deadline) in
+        if not r.ok then
+            drop(fd, ep, r.err, 0, "")
+        else
+            let a = client.after_handshake(h.hs, oct_take(r.buf, size_msg2()), cfg) in
+            if not a.ok then
+                drop(fd, ep, a.err, 0, "")
+            else if not dialer.write_until(fd, a.output, deadline) then
+                drop(fd, ep, "escrita_falhou", 0, "")
+            else
+                wait_enrollment(fd, ep, a.session, oct_drop(r.buf, size_msg2()), deadline, idle)
+
+fn connect(id, server, ender, cfg, idle) =
+    let deadline = now_ms() + client.deadline_conn_ms() in
+    let s = split(ender) in
+    if not s.ok then
+        fail_con("endereco_invalido", 0, "")
+    else
+        let fd = connect_tcp(s.host, s.port, non_negative(deadline - now_ms())) in
+        if fd < 0 then
+            fail_con("conexao_recusada", 0, "")
+        else
+            let nd = net_tcp_nodelay(fd, 1) in
+            let nb = net_set_nonblocking(fd, 1) in
+            after_tcp(fd, id, server, cfg, deadline, idle)
+
+fn shut(cxn) = let a = net_close(cxn.ep) in let b = net_close(cxn.fd) in 0
+
+# ---- Accounts: a channel that does only AccountRequest/AccountResponse (330/331), without enrolling.
+# The Noise handshake is the usual one, so the coordinator knows the device key the SRP proofs are bound to.
+#   con_account_open(id, server, ender) -> {ok, err, ch}
+#   con_account_ask(ch, req) -> {ok, err, ch, resp}     req/resp as ctl_e_account_request / ctl_d_account_response
+#   con_account_close(ch)
+fn con_account_ms() = 20000
+
+fn con_account_none() = ctl_d_account_response(pb_open(""))
+
+priv fn ch_none() = {fd: 0 - 1, ep: 0 - 1, session: noise.session_empty(), buf: ""}
+
+fn con_account_open(id, server, ender) =
+    let deadline = now_ms() + client.deadline_conn_ms() in
+    let s = split(ender) in
+    if not s.ok then {ok: false, err: "invalid server address", ch: ch_none()}
+    else
+        let fd = connect_tcp(s.host, s.port, non_negative(deadline - now_ms())) in
+        if fd < 0 then {ok: false, err: "cannot reach the server", ch: ch_none()}
+        else
+            let nd = net_tcp_nodelay(fd, 1) in
+            let nb = net_set_nonblocking(fd, 1) in
+            let ep = epoll_create_fd() in
+            let z = epoll_add_in(ep, fd, 7) in
+            let h = client.client_begin(id, server, 0) in
+            if not h.ok or not dialer.write_until(fd, h.output, deadline) then (let q = drop(fd, ep, "", 0, "") in {ok: false, err: "the handshake failed", ch: ch_none()})
+            else
+                let r = read_until(fd, ep, "", size_msg2(), deadline) in
+                let c = if r.ok then noise.noise_finish(h.hs, oct_take(r.buf, size_msg2())) else {ok: false, err: r.err, session: noise.session_empty()} in
+                if not c.ok then (let q = drop(fd, ep, "", 0, "") in {ok: false, err: "the server key does not match (" + c.err + ")", ch: ch_none()})
+                else {ok: true, err: "", ch: {fd: fd, ep: ep, session: c.session, buf: oct_drop(r.buf, size_msg2())}}
+
+fn con_account_ask(ch, req) =
+    let w = noise.noise_write(ch.session, ctl_e_envelope(ctl_account_request(), ctl_e_account_request(req))) in
+    if not w.ok or not write_everything(ch.fd, w.frame) then {ok: false, err: "cannot write to the server", ch: ch, resp: con_account_none()}
+    else con_account_wait({ch with session: w.session}, now_ms() + con_account_ms())
+
+priv fn con_account_wait(ch, deadline) =
+    let f = read_frame(ch.fd, ch.ep, ch.buf, deadline) in
+    if not f.ok then {ok: false, err: "the server did not answer", ch: ch, resp: con_account_none()}
+    else
+        let l = noise.read_body(ch.session, f.msg_body) in
+        let e = if l.ok then ctl_d_envelope(l.text) else {ok: false, n: 0, msg_body: "", err: l.err} in
+        let ch1 = {ch with session: l.session, buf: f.resto} in
+        if not l.ok or not e.ok then {ok: false, err: "the answer could not be read", ch: ch1, resp: con_account_none()}
+        else if e.n == ctl_account_response() then {ok: true, err: "", ch: ch1, resp: ctl_d_account_response(pb_open(e.msg_body))}
+        else if e.n == ctl_error() then {ok: false, err: "the server refused: " + (ctl_d_error(pb_open(e.msg_body))).message, ch: ch1, resp: con_account_none()}
+        else con_account_wait(ch1, deadline)
+
+fn con_account_close(ch) = if ch.fd < 0 then 0 else (let a = net_close(ch.ep) in let b = net_close(ch.fd) in 0)
+
+fn event_fall(cxn, cause) =
+    let e = cxn.est in
+    {cxn: {cxn with est: {e with closed: true, cause: cause, buf: ""}}, event_list: [client.disconnected(cause)]}
+
+priv fn smaller(a, b) = if a < b then a else b
+
+fn write_e_follow(cxn, est, event_list, output) =
+    if write_everything(cxn.fd, output) then
+        {cxn: {cxn with est: est}, event_list: event_list}
+    else
+        let q = event_fall({cxn with est: est}, "escrita_falhou") in
+        {cxn: q.cxn, event_list: client.join(event_list, q.event_list)}
+
+fn connection_step(cxn, wait_max) =
+    if cxn.est.closed then
+        {cxn: cxn, event_list: Nil}
+    else
+        let t0 = now_ms() in
+        let max_allowed = smaller(wait_max, client.next_tick(cxn.est) - t0) in
+        if ready(cxn.ep, max_allowed) then
+            (let b = net_recv_str(cxn.fd, block_read()) in if b == "" then event_fall(cxn, "eof") else let r = client.client_recv(cxn.est, b, now_ms()) in let t = client.tick(r.est, now_ms()) in write_e_follow(cxn, t.est, client.join(r.event_list, t.event_list), r.output + t.output))
+        else
+            let t = client.tick(cxn.est, now_ms()) in
+            write_e_follow(cxn, t.est, t.event_list, t.output)
+
+fn send(cxn, c) =
+    if not c.ok then
+        {ok: false, err: c.err, cxn: {cxn with est: c.est}}
+    else if write_everything(cxn.fd, c.output) then
+        {ok: true, err: "", cxn: {cxn with est: c.est}}
+    else
+        {ok: false, err: "escrita_falhou", cxn: (event_fall({cxn with est: c.est}, "escrita_falhou")).cxn}
+
+# ---- Testes: coordenador de mentira num processo filho (fork), na interface local
+
+priv fn port_test(k) = test_ports.range(0) + k
+
+fn read_frame(fd, ep, buf, deadline) =
+    let x = client.client_extract(buf) in
+    if x.st == 1 then
+        {ok: true, msg_body: x.msg_body, resto: x.resto}
+    else if x.st == 2 then
+        {ok: false, msg_body: "", resto: ""}
+    else
+        let r = read_until(fd, ep, buf, count(buf) + 1, deadline) in
+        if not r.ok then
+            {ok: false, msg_body: "", resto: ""}
+        else
+            read_frame(fd, ep, r.buf, deadline)
+
+fn srv_write(fd, srv, n, msg_body) =
+    let w = noise.noise_write(srv, ctl_e_envelope(n, msg_body)) in
+    let z = write_everything(fd, w.frame) in
+    w.session
+
+# modo 1: inscreve, manda um NetmapBatch, responde um pedido de tickets e fecha.
+# modo 2: inscreve e fica mudo. modo 3: recusa a chave.
+fn srv_session(fd, ep, srv, resto, mode) =
+    let deadline = now_ms() + 5000 in
+    let f = read_frame(fd, ep, resto, deadline) in
+    if not f.ok then
+        1
+    else
+        let l = noise.read_body(srv, f.msg_body) in
+        let e = ctl_d_envelope(l.text) in
+        if e.n != ctl_enroll_request() then
+            2
+        else if mode == 3 then
+            (let s = srv_write(fd, l.session, ctl_error(), ctl_e_error({code: 2, message: "invalid pre-auth key"})) in 0)
+        else
+            let s1 = srv_write(fd, l.session, ctl_enroll_response(), client.client_reply(Nil, 0)) in
+            if mode == 2 then
+                os_sleep_ms(2500)
+            else
+                let s2 = srv_write(fd, s1, ctl_netmap_batch(), client.batch([ctl_delta_upsert(client.node_of(client.client_ide(11), "bob", 2))])) in
+                let g = read_frame(fd, ep, f.resto, now_ms() + 5000) in
+                let l2 = noise.read_body(l.session, g.msg_body) in
+                let e2 = ctl_d_envelope(l2.text) in
+                if e2.n != ctl_relay_ticket_request() then
+                    3
+                else
+                    let s3 = srv_write(fd, s2, ctl_relay_ticket_response(), ctl_e_relay_ticket_response({relays: [client.relay_test(6)]})) in
+                    0
+
+fn srv_serve(p, mode) =
+    let l = net_tcp_listen_addr("127.0.0.1", p) in
+    let fd = net_tcp_accept(l) in
+    let ep = epoll_create_fd() in
+    let z = epoll_add_in(ep, fd, 7) in
+    let m = read_until(fd, ep, "", size_msg1(), now_ms() + 5000) in
+    let a = noise.accept(client.srv_id(), wire.prologue_control(), oct_take(m.buf, size_msg1())) in
+    let rc = if not a.ok then 4 else if not write_everything(fd, a.msg2) then 5 else srv_session(fd, ep, a.session, oct_drop(m.buf, size_msg1()), mode) in
+    let c1 = net_close(fd) in
+    let c2 = net_close(l) in
+    rc
+
+priv fn with_server(p, mode, f) =
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => srv_serve(p, mode)))
+    else
+        let s = os_sleep_ms(150) in
+        let r = f(p) in
+        let w = os_waitpid(pid) in
+        r
+
+fn cfg() = client.cfg_test()
+
+fn pub_srv() = identity.public(client.srv_id())
+
+fn until_event(cxn, type_tag, n) =
+    if n == 0 then
+        {cxn: cxn, found: false, ev: client.ev("")}
+    else
+        let p = connection_step(cxn, 200) in
+        let w = client.pop(p.event_list, fn(e) => e.type_tag == type_tag, client.ev("")) in
+        if w.found then
+            {cxn: p.cxn, found: true, ev: w.x}
+        else
+            until_event(p.cxn, type_tag, n - 1)
+
+fn kinds_of(es) = client.kinds(es)
+
+fn fluxo_complete(p) =
+    let c = connect(client.cli_id(), pub_srv(), "127.0.0.1:" + str(p), cfg(), client.idleness_ms()) in
+    if not c.ok then
+        {ok: false, step: c.err}
+    else
+        let u = until_event(c.cxn, "upsert", 25) in
+        let pt = send(u.cxn, client.ask_tickets(u.cxn.est, 7, now_ms())) in
+        let t = until_event(pt.cxn, "tickets", 25) in
+        let d = until_event(t.cxn, "desconectado", 25) in
+        let z = shut(d.cxn) in
+        {ok: c.enr.self.fqdn == "alice-desk.lume" and u.found and u.ev.peer.fqdn == "bob.lume" and pt.ok and t.found and t.ev.tag == 7 and size_grants(t.ev.grants) == 1 and d.found and d.ev.cause == "eof", step: "fim"}
+
+fn size_grants(xs) = client.nbytes(xs)
+
+fn test_con_enrolls_and_receives() = (with_server(port_test(1), 1, fluxo_complete)).ok
+
+fn muted(p) =
+    let c = connect(client.cli_id(), pub_srv(), "127.0.0.1:" + str(p), cfg(), 1000) in
+    let d = until_event(c.cxn, "desconectado", 20) in
+    let z = shut(d.cxn) in
+    c.ok and d.found and d.ev.cause == "no control traffic for 1s"
+
+fn test_con_silent_coordinator() = with_server(port_test(2), 2, muted)
+
+priv fn rejects(p) =
+    let c = connect(client.cli_id(), pub_srv(), "127.0.0.1:" + str(p), cfg(), 1000) in
+    not c.ok and c.err == "rejeitado" and c.code == 2 and c.message == "invalid pre-auth key"
+
+fn test_con_key_rejected() = with_server(port_test(3), 3, rejects)
+
+priv fn key_wrong(p) =
+    let c = connect(client.cli_id(), identity.public(client.client_ide(20)), "127.0.0.1:" + str(p), cfg(), 1000) in
+    not c.ok and c.err == "eof"
+
+fn test_con_wrong_server_key() = with_server(port_test(4), 1, key_wrong)
+
+# Endereço que não responde (TEST-NET-1, RFC 5737): volta dentro do prazo de 15 s.
+fn test_con_silent_addr() =
+    let t0 = now_ms() in
+    let c = connect(client.cli_id(), pub_srv(), "192.0.2.1:9", cfg(), 1000) in
+    let dt = now_ms() - t0 in
+    c.err == "conexao_recusada" and dt <= 15500
+
+fn test_con_closed_port() = (connect(client.cli_id(), pub_srv(), "127.0.0.1:" + str(port_test(9)), cfg(), 1000)).err == "conexao_recusada"
+
+fn test_con_split() = split("coord.example:8080") == {ok: true, host: "coord.example", port: 8080} and split("[::1]:8080") == {ok: true, host: "::1", port: 8080} and split("10.0.0.1:443") == {ok: true, host: "10.0.0.1", port: 443} and not (split("coord")).ok and not (split(":80")).ok and not (split("h:0")).ok and not (split("h:70000")).ok and not (split("[::1]")).ok and not (split("[zz]:80")).ok and not (split("")).ok
+
+# A coordinator that accepts and never reads: the write gives up at its deadline instead of blocking
+# forever.
+fn test_con_write_stalled_peer() =
+    let p = port_test(5) in
+    let pid = os_fork() in
+    if pid == 0 then
+        (let gq = test_ports.guarded(fn() => 0) in let l = net_tcp_listen_addr("127.0.0.1", p) in let fd = net_tcp_accept(l) in let s = os_sleep_ms(3000) in let c = net_close(fd) in os_exit(0))
+    else
+        let s = os_sleep_ms(150) in
+        let fd = connect_tcp("127.0.0.1", p, 1000) in
+        let nb = net_set_nonblocking(fd, 1) in
+        let data = doubled("0123456789abcdef", 19) in
+        let t0 = now_ms() in
+        let ok = dialer.write_until(fd, data, t0 + 400) in
+        let dt = now_ms() - t0 in
+        let c = net_close(fd) in
+        let w = os_waitpid(pid) in
+        fd >= 0 and not ok and dt >= 400 and dt < 2000
+
+# s doubled n times (16 bytes doubled 19 times = 8 MiB), built quickly for the stalled-write test.
+fn doubled(s, n) = if n <= 0 then s else doubled(s + s, n - 1)

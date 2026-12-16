@@ -1,0 +1,289 @@
+# bilhete.src — ticket do relay, validação e login selado
+#
+# Ticket (120 bytes): id(16) ‖ chave do cliente(32) ‖ chave do relay(32) ‖
+# expira u64 BE(8) ‖ HMAC-SHA256(segredo de 32 bytes, bytes [0..88)).
+#
+# Validação (resgatar), nesta ordem, como no Rust:
+#   1. tira do cache de replay as entradas com expiração ≤ agora;
+#   2. chave do cliente ≠ apresentada  -> "chave_do_ticket_divergente"
+#   3. chave do relay ≠ a deste relay  -> "ticket_de_outro_relay"
+#   4. agora ≥ expira                  -> "ticket_expirado"
+#   5. HMAC diferente (tempo constante) -> "assinatura_do_ticket_invalida"
+#   6. id já resgatado                 -> "ticket_reutilizado"
+#
+# Login selado (ClientInfo):
+#   k     = SHA-256("lumedesk-relay-login-v1:" ‖ X25519(minha secreta, pública do outro))
+#   aad   = chave do cliente(32) ‖ chave do relay(32) ‖ desafio(16)
+#   selo  = nonce(12) ‖ ChaCha20-Poly1305_k(ticket(120) ‖ 0x03)      (149 bytes)
+# DH todo zero -> "prova_de_login_falhou"; versão ≠ 3 -> "versao_nao_suportada".
+#
+# ler_segredo(hex) aceita só 64 dígitos [0-9a-fA-F] (05 §9.3 item 10: o Rust
+# aceita "+" dentro de um par).
+
+use seq
+use ../codec/octets
+use ../codec/strings
+use ../codec/wire
+use ../crypto/crypto
+
+priv fn size_ticket() = 120
+
+fn size_seal_tag() = 149
+
+fn size_challenge() = 16
+
+priv fn version() = 3
+
+# ---- Contratos
+
+fn size_seal_tag_of(t)
+  requires t == 120
+  ensures result == 149
+= 12 + t + 1 + 16
+
+law ticket_within_of_deadline(now: int, exp: int) = if now >= 0 and exp > now then exp - now > 0 else 1 == 1
+
+# ---- u64 sem sinal
+
+priv fn smaller_u64(a, b) = if a >= 0 and b >= 0 or a < 0 and b < 0 then a < b else a >= 0
+
+# ---- Ticket
+
+priv fn ticket_empty() = {id: "", client: "", relay: "", expires: 0, mac: ""}
+
+priv fn input_mac(t) = t.id + t.client + t.relay + oct_u64be(t.expires)
+
+fn do_emit(key_material, id, client, relay, expires) =
+    let t = {id: id, client: client, relay: relay, expires: expires, mac: ""} in
+    {t with mac: crypto.crypto_hmac_sha256(key_material, input_mac(t))}
+
+fn do_emit_random(key_material, client, relay, expires) =
+    let i = crypto.random(16) in
+    if i.ok then
+        {ok: true, t: do_emit(key_material, i.data_bytes, client, relay, expires)}
+    else
+        {ok: false, t: ticket_empty()}
+
+fn bytes(t) = input_mac(t) + t.mac
+
+fn of_bytes(b) =
+    if count(b) != size_ticket() then
+        {ok: false, t: ticket_empty()}
+    else
+        {ok: true, t: {id: oct_slice_part(b, 0, 16), client: oct_slice_part(b, 16, 48), relay: oct_slice_part(b, 48, 80), expires: oct_read_be(b, 80, 8), mac: oct_slice_part(b, 88, 120)}}
+
+# ---- Validador
+
+fn validator(key_material, key_relay) = {key_material: key_material, key_relay: key_relay, redeemed_list: Nil}
+
+fn redeemed(xs, id) = seq_any(xs, fn(r) => r.id == id) == 1
+
+# {ok, err, v}
+fn ticketing_redeem(v, t, key_client, now) =
+    let v1 = {v with redeemed_list: seq_filter(v.redeemed_list, fn(r) => smaller_u64(now, r.exp))} in
+    if t.client != key_client then
+        {ok: false, err: "chave_do_ticket_divergente", v: v1}
+    else if t.relay != v.key_relay then
+        {ok: false, err: "ticket_de_outro_relay", v: v1}
+    else if not smaller_u64(now, t.expires) then
+        {ok: false, err: "ticket_expirado", v: v1}
+    else if not oct_equal_ct(crypto.crypto_hmac_sha256(v.key_material, input_mac(t)), t.mac) then
+        {ok: false, err: "assinatura_do_ticket_invalida", v: v1}
+    else if redeemed(v1.redeemed_list, t.id) then
+        {ok: false, err: "ticket_reutilizado", v: v1}
+    else
+        {ok: true, err: "", v: {v1 with redeemed_list: Cons({id: t.id, exp: t.expires}, v1.redeemed_list)}}
+
+# ---- Cache de replay persistente (05 §9.3 item 9)
+#
+# Uma linha por ticket resgatado: <id em 32 hex> <expira em decimal>. Ao
+# carregar, linhas malformadas e entradas já vencidas são descartadas.
+
+fn serialize(v) = seq_fold(v.redeemed_list, "", fn(acc, r) => acc + oct_to_hex(r.id) + " " + str(r.exp) + chr(10))
+
+priv fn lines(t, i, ini, acc) =
+    if i >= count(t) then
+        (if i > ini then Cons(slice(t, ini, i), acc) else acc)
+    else if ord_at(t, i) == 10 then
+        lines(t, i + 1, i + 1, if i > ini then Cons(slice(t, ini, i), acc) else acc)
+    else
+        lines(t, i + 1, ini, acc)
+
+priv fn only_digits(t) = count(t) > 0 and count(t) <= 19 and seq_all(seq_bytes(t), fn(c) => c >= 48 and c <= 57) == 1
+
+priv fn ticketing_input(l) =
+    if count(l) < 34 or ord_at(l, 32) != 32 then
+        {ok: false, id: "", exp: 0}
+    else
+        let h = oct_of_hex(slice(l, 0, 32)) in
+        let n = slice(l, 33, count(l)) in
+        if not h.ok or not only_digits(n) then
+            {ok: false, id: "", exp: 0}
+        else
+            {ok: true, id: h.v, exp: toint(n)}
+
+fn load_redeemed(v, t, now) = {v with redeemed_list: seq_fold(lines(t, 0, 0, Nil), Nil, fn(acc, l) => let e = ticketing_input(l) in if e.ok and smaller_u64(now, e.exp) and not redeemed(acc, e.id) then Cons({id: e.id, exp: e.exp}, acc) else acc)}
+
+# ---- Login selado
+
+fn key_login(confidential, public) =
+    let d = crypto.x25519(confidential, public) in
+    if d.ok then
+        {ok: true, k: crypto.crypto_sha256(wire.domain_login_relay() + d.key)}
+    else
+        {ok: false, k: ""}
+
+# {ok, err, selo}
+fn seal_login_having(cli_sec, cli_pub, relay_pub, challenge, t, nonce) =
+    let k = key_login(cli_sec, relay_pub) in
+    if not k.ok then
+        {ok: false, err: "prova_de_login_falhou", seal_tag: ""}
+    else
+        let s = crypto.aead_seal(k.k, nonce, cli_pub + relay_pub + challenge, bytes(t) + chr(version())) in
+        if s.ok then
+            {ok: true, err: "", seal_tag: nonce + s.data_bytes}
+        else
+            {ok: false, err: "prova_de_login_falhou", seal_tag: ""}
+
+fn seal_login(cli_sec, cli_pub, relay_pub, challenge, t) =
+    let n = crypto.random(12) in
+    if n.ok then
+        seal_login_having(cli_sec, cli_pub, relay_pub, challenge, t, n.data_bytes)
+    else
+        {ok: false, err: "entropia_indisponivel", seal_tag: ""}
+
+fn fail_login(e) = {ok: false, err: e, t: ticket_empty()}
+
+# Lado do relay. {ok, err, t}
+fn open_login(relay_sec, relay_pub, cli_pub, challenge, seal_tag) =
+    if count(seal_tag) != size_seal_tag() then
+        fail_login("quadro_malformado")
+    else
+        let k = key_login(relay_sec, cli_pub) in
+        if not k.ok then
+            fail_login("prova_de_login_falhou")
+        else
+            let a = crypto.aead_open(k.k, oct_take(seal_tag, 12), cli_pub + relay_pub + challenge, oct_drop(seal_tag, 12)) in
+            if not a.ok then
+                fail_login("prova_de_login_falhou")
+            else if count(a.text) != size_ticket() + 1 then
+                fail_login("quadro_malformado")
+            else if oct_on(a.text, size_ticket()) != version() then
+                fail_login("versao_nao_suportada")
+            else
+                let d = of_bytes(oct_take(a.text, size_ticket())) in
+                {ok: d.ok, err: if d.ok then "" else "quadro_malformado", t: d.t}
+
+# ---- Segredo compartilhado (--ticket-secret-hex)
+
+fn only_hex(t) = seq_all(seq_bytes(t), fn(c) => c >= 48 and c <= 57 or c >= 65 and c <= 70 or c >= 97 and c <= 102) == 1
+
+fn read_key_material(t) =
+    let a = strings.trim(t) in
+    if count(a) != 64 or not only_hex(a) then
+        {ok: false, key_material: ""}
+    else
+        {ok: true, key_material: oct_hex(a)}
+
+# Largest secret file read: 64 hex digits plus line breaks and spaces. Anything bigger is refused
+# without reading the rest (fs_read_range never loads the whole file).
+fn secret_file_max() = 256
+
+# --ticket-secret-file: the 64 hex digits from a file only the owner can read, so the secret
+# never shows up in the process list or in the environment (05 Notes, pending item of 16/11/2026).
+# The answer has the hex text for read_key_material, or the error to log.
+fn read_secret_file(path) =
+    let p = fs_is_private(path) in
+    if p < 0 then
+        {ok: false, err: "cannot read the ticket secret file " + path, hex: ""}
+    else if p == 0 then
+        {ok: false, err: "the ticket secret file " + path + " must be readable only by its owner (chmod 600)", hex: ""}
+    else
+        let t = fs_read_range(path, 0, secret_file_max() + 1) in
+        if count(t) > secret_file_max() then
+            {ok: false, err: "the ticket secret file " + path + " is larger than " + str(secret_file_max()) + " bytes", hex: ""}
+        else
+            {ok: true, err: "", hex: strings.trim(t)}
+
+# ---- Testes (05 §8: relay/src/lib.rs)
+
+fn ticketing_key_material() = oct_repeat(7, 32)
+
+priv fn kp(b) = let s = oct_repeat(b, 32) in {sec: s, pub: (crypto.x25519_public(s)).key}
+
+fn cli() = kp(1)
+
+priv fn rel() = kp(9)
+
+priv fn tk(id, exp) = do_emit(ticketing_key_material(), oct_repeat(id, 16), (cli()).pub, (rel()).pub, exp)
+
+fn test_tkt_bytes_forth_back() =
+    let t = tk(3, 1000) in
+    let b = bytes(t) in
+    count(b) == 120 and (of_bytes(b)).t == t and oct_slice_part(b, 80, 88) == oct_u64be(1000) and not (of_bytes(oct_take(b, 119))).ok and oct_slice_part(b, 88, 120) == crypto.crypto_hmac_sha256(ticketing_key_material(), oct_take(b, 88))
+
+# Uso único, expiração em agora == exp, relay errado, tag forjada.
+fn test_tkt_redemption() =
+    let v0 = validator(ticketing_key_material(), (rel()).pub) in
+    let r1 = ticketing_redeem(v0, tk(3, 1000), (cli()).pub, 500) in
+    let r2 = ticketing_redeem(r1.v, tk(3, 1000), (cli()).pub, 501) in
+    let forged = let t = tk(4, 1000) in {t with mac: oct_repeat(0, 32)} in
+    r1.ok and r2.err == "ticket_reutilizado" and (ticketing_redeem(v0, tk(5, 1000), (cli()).pub, 1000)).err == "ticket_expirado" and (ticketing_redeem(v0, tk(5, 1000), (cli()).pub, 999)).ok and (ticketing_redeem(validator(ticketing_key_material(), (kp(8)).pub), tk(5, 1000), (cli()).pub, 1)).err == "ticket_de_outro_relay" and (ticketing_redeem(v0, tk(5, 1000), (kp(2)).pub, 1)).err == "chave_do_ticket_divergente" and (ticketing_redeem(v0, forged, (cli()).pub, 1)).err == "assinatura_do_ticket_invalida" and (ticketing_redeem(validator(oct_repeat(8, 32), (rel()).pub), tk(5, 1000), (cli()).pub, 1)).err == "assinatura_do_ticket_invalida"
+
+# O cache de replay esquece o que já expirou.
+fn test_tkt_cache_clean() =
+    let v0 = validator(ticketing_key_material(), (rel()).pub) in
+    let r1 = ticketing_redeem(v0, tk(1, 100), (cli()).pub, 10) in
+    let r2 = ticketing_redeem(r1.v, tk(2, 5000), (cli()).pub, 200) in
+    r1.ok and r2.ok and seq_len(r2.v.redeemed_list) == 1
+
+# Login: exige a chave privada do cliente e o desafio desta conexão.
+fn test_tkt_login() =
+    let d = oct_repeat(5, 16) in
+    let s = seal_login((cli()).sec, (cli()).pub, (rel()).pub, d, tk(3, 1000)) in
+    let a = open_login((rel()).sec, (rel()).pub, (cli()).pub, d, s.seal_tag) in
+    let other = seal_login((kp(2)).sec, (kp(2)).pub, (rel()).pub, d, tk(3, 1000)) in
+    s.ok and count(s.seal_tag) == 149 and a.ok and a.t == tk(3, 1000) and (open_login((rel()).sec, (rel()).pub, (cli()).pub, oct_repeat(6, 16), s.seal_tag)).err == "prova_de_login_falhou" and (open_login((rel()).sec, (rel()).pub, (cli()).pub, d, other.seal_tag)).err == "prova_de_login_falhou" and (open_login((rel()).sec, (rel()).pub, (cli()).pub, d, oct_take(s.seal_tag, 148))).err == "quadro_malformado" and (seal_login((cli()).sec, (cli()).pub, oct_repeat(0, 32), d, tk(3, 1000))).err == "prova_de_login_falhou"
+
+fn test_tkt_version_of_login() =
+    let d = oct_repeat(5, 16) in
+    let k = key_login(cli().sec, rel().pub) in
+    let n = oct_repeat(1, 12) in
+    let s = crypto.aead_seal(k.k, n, cli().pub + rel().pub + d, bytes(tk(3, 1000)) + "\x02") in
+    (open_login(rel().sec, rel().pub, cli().pub, d, n + s.data_bytes)).err == "versao_nao_suportada"
+
+# O mesmo login gravado e reapresentado esbarra no cache de replay.
+fn test_tkt_replay_of_login() =
+    let d = oct_repeat(5, 16) in
+    let s = seal_login((cli()).sec, (cli()).pub, (rel()).pub, d, tk(3, 1000)) in
+    let v0 = validator(ticketing_key_material(), (rel()).pub) in
+    let a = open_login((rel()).sec, (rel()).pub, (cli()).pub, d, s.seal_tag) in
+    let r1 = ticketing_redeem(v0, a.t, (cli()).pub, 10) in
+    let r2 = ticketing_redeem(r1.v, (open_login((rel()).sec, (rel()).pub, (cli()).pub, d, s.seal_tag)).t, (cli()).pub, 11) in
+    r1.ok and r2.err == "ticket_reutilizado"
+
+fn test_tkt_key_material_hex() = (read_key_material(oct_to_hex(ticketing_key_material()))).key_material == ticketing_key_material() and (read_key_material(strings.uppercase(oct_to_hex(ticketing_key_material())) + "\n")).ok and not (read_key_material("+7" + slice(oct_to_hex(ticketing_key_material()), 2, 64))).ok and not (read_key_material(slice(oct_to_hex(ticketing_key_material()), 0, 62))).ok and not (read_key_material(oct_to_hex(ticketing_key_material()) + "00")).ok and not (read_key_material("g" + slice(oct_to_hex(ticketing_key_material()), 1, 64))).ok
+
+# O cache gravado e lido de volta continua recusando o mesmo ticket; o que já venceu some.
+fn test_tkt_cache_persistent() =
+    let v0 = validator(ticketing_key_material(), (rel()).pub) in
+    let r1 = ticketing_redeem(v0, tk(3, 1000), (cli()).pub, 10) in
+    let r2 = ticketing_redeem(r1.v, tk(4, 50), (cli()).pub, 10) in
+    let t = serialize(r2.v) in
+    let v1 = load_redeemed(validator(ticketing_key_material(), (rel()).pub), t + "lixo" + chr(10) + oct_to_hex(oct_repeat(5, 16)) + " 12a" + chr(10), 100) in
+    seq_len(v1.redeemed_list) == 1 and (ticketing_redeem(v1, tk(3, 1000), (cli()).pub, 100)).err == "ticket_reutilizado" and (ticketing_redeem(v1, tk(4, 5000), (cli()).pub, 100)).ok and seq_len((load_redeemed(v0, "", 0)).redeemed_list) == 0
+
+# The secret file: read when private, refused when others can read it, missing or too big.
+fn test_tkt_secret_file() =
+    let p = "/tmp/lumedesk-tkt-secret-" + str(os_getpid()) in
+    let z0 = fs_remove(p) in
+    let missing = read_secret_file(p) in
+    let w = fs_write_private(p, oct_to_hex(ticketing_key_material()) + chr(10)) in
+    let good = read_secret_file(p) in
+    let c = fs_chmod(p, 420) in
+    let open_one = read_secret_file(p) in
+    let z1 = fs_remove(p) in
+    let w2 = fs_write_private(p, oct_to_hex(oct_repeat(1, 200))) in
+    let big = read_secret_file(p) in
+    let z2 = fs_remove(p) in
+    not missing.ok and w == 1 and good.ok and (read_key_material(good.hex)).key_material == ticketing_key_material() and not open_one.ok and open_one.err == "the ticket secret file " + p + " must be readable only by its owner (chmod 600)" and not big.ok

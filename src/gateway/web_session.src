@@ -1,0 +1,229 @@
+# sessao_web.src — sessão do navegador no gateway, sem I/O
+#
+# Máquina de estados guiada por eventos; devolve ações para a camada de rede executar.
+#   nova(ip_navegador, chave_gateway, agora_ms)
+#   navegador_texto(s, t, agora) ; navegador_binario(s, b, agora) ; navegador_fechou(s)
+#   discado(s, ok, erro, agora) ; agente_controle(s, n, corpo, agora) ; agente_video(s, quadro, agora)
+#   agente_fechou(s, qual) ; web_session_tick(s, agora)
+#   cada uma -> {s, acoes}; acao: {k, dados}
+#       k: "texto" (para o navegador) | "binario" | "discar" (dados = agente) | "agente" (envelope) | "fechar"
+# Fases: "connect" -> "discando" -> "handshake" -> "proxy" -> "fim".
+#
+# Melhorias sobre o Rust:
+#   - cada ACK do navegador vira um FrameAck para o agente (sequência e captura do quadro, held_ms como decode_micros,
+#     quadros em voo como queue_depth): a QoS do agente funciona também nas sessões web;
+#   - "ping" antes do "connect" recebe "pong" (o Rust ignorava).
+
+use seq
+use ../codec/octets
+use ../codec/session
+use ../codec/protobuf
+use ../identity/identity
+use web_control
+use frames
+use keyboard
+use flow
+
+fn deadline_connect_ms() = 10000
+
+fn deadline_dial_ms() = 20000
+
+fn deadline_handshake_ms() = 10000
+
+priv fn idle_ms() = 30000
+
+fn ping_ms() = 500
+
+fn stats_ms() = 1000
+
+fn name_gateway() = "lumedesk-web"
+
+fn max_table_map() = 128
+
+fn session_fresh(ip, key, now) = {phase: "connect", deadline: now + deadline_connect_ms(), ip: ip, key: key, agent: "", password: "", r: flow.relay(), codec: "", ping_seq: 0, next_ping: 0, next_stats: 0, last_msg: now, rtt_agent: 0, start: now, table_map: Nil}
+
+priv fn a(k, d) = {k: k, data_bytes: d}
+
+priv fn fail(s, msg) = {s: {s with phase: "fim"}, action_list: [a("texto", web_control.error_info(msg)), a("fechar", "")]}
+
+priv fn nothing(s) = {s: s, action_list: Nil}
+
+fn web_session_env(n, msg_body) = ses_e_envelope(n, msg_body)
+
+priv fn hello(s) = web_session_env(ses_hello(), ses_e_hello({protocol_version: ses_version_protocol(), device_public_key: s.key, device_name: name_gateway() + " (" + s.ip + ")", has_capabilities: true, capabilities: {decoders: [1], encoders: Nil}, access_password: s.password, has_posture: false, posture: ses_d_posture({fields: Nil})}))
+
+# ---- Navegador
+
+fn browser_text(s0, t, now) =
+    let s = {s0 with last_msg: now} in
+    let m = web_control.web_control_parse(t) in
+    if s.phase == "fim" then
+        nothing(s)
+    else if not m.ok then
+        fail(s, m.err)
+    else if m.m.type_tag == "ping" then
+        {s: s, action_list: [a("texto", web_control.web_control_pong(m.m.sent_at))]}
+    else if s.phase == "connect" then
+        (if m.m.type_tag == "connect" then {s: {s with phase: "discando", agent: m.m.agent_name, password: m.m.given_password, deadline: now + deadline_dial_ms()}, action_list: [a("discar", m.m.agent_name)]} else fail(s, "invalid control message: expected connect"))
+    else if s.phase != "proxy" then
+        nothing(s)
+    else if m.m.type_tag == "connect" then
+        fail(s, "invalid control message: already connected")
+    else if m.m.type_tag == "key" then
+        let k = keyboard.keypress(m.m.code, m.m.key_name, m.m.pressed, m.m.modifiers) in
+        if not k.ok then nothing(s) else {s: s, action_list: [a("agente", web_session_env(ses_key_event(), ses_e_key_event({hid_usage: k.hid, keysym: k.keysym, pressed: k.pressed, modifiers: k.modifiers})))]}
+    else if m.m.type_tag == "pointer" then
+        let p = keyboard.pointer(m.m.x, m.m.y, m.m.buttons, m.m.wheel_x, m.m.wheel_y) in
+        {s: s, action_list: [a("agente", web_session_env(ses_pointer_event(), ses_e_pointer_event(p)))]}
+    else
+        let r = s.r in
+        let due = flow.request_due(r, now, flow.interval_keyframe_ms()) in
+        {s: {s with r: {r with waiting_keyframe: true, last_request: if due then now else r.last_request}}, action_list: if due then [a("agente", web_session_env(ses_request_keyframe(), ses_e_request_keyframe({})))] else Nil}
+
+fn find_map(xs, id) = seq_fold(xs, {found: false, seq: 0, ts: 0}, fn(acc, x) => if not acc.found and x.id == id then {found: true, seq: x.seq, ts: x.ts} else acc)
+
+fn browser_binary(s0, b, now) =
+    let s = {s0 with last_msg: now} in
+    if s.phase == "fim" then
+        nothing(s)
+    else if s.phase != "proxy" then
+        fail(s, "invalid control message: binary frame before connect")
+    else
+        let k = frames.read_ack(b) in
+        if not k.ok then
+            fail(s, k.err)
+        else
+            let r = s.r in
+            let g = flow.flow_ack(r.g, k.frame_id, now) in
+            let q = find_map(s.table_map, k.frame_id) in
+            {s: {s with r: {r with g: g}, table_map: seq_filter(s.table_map, fn(x) => x.id != k.frame_id)}, action_list: if q.found then [a("agente", web_session_env(ses_frame_ack(), ses_e_frame_ack({frame_sequence: q.seq, captured_at_micros: q.ts, decode_micros: k.held_ms * 1000, queue_depth: count(g.in_flight)})))] else Nil}
+
+fn browser_closed(s) = {s: {s with phase: "fim"}, action_list: [a("fechar", "")]}
+
+# ---- Discagem e agente
+
+fn dialed(s, ok, error_info, now) =
+    if s.phase != "discando" then nothing(s)
+    else if not ok then fail(s, error_info)
+    else {s: {s with phase: "handshake", deadline: now + deadline_handshake_ms()}, action_list: [a("agente", hello(s))]}
+
+priv fn device_id(key) = if count(key) == 32 then identity.id_text(identity.device_id(key)) else "no identity"
+
+fn agent_control(s, n, msg_body, now) =
+    let m = pb_open(msg_body) in
+    if s.phase == "handshake" then
+        (if n == ses_hello_ack() then (let h = ses_d_hello_ack(m) in let c = web_control.codec_web(h.selected_codec) in if c == "" then fail(s, "agent: agent selected codec " + str(h.selected_codec) + ", which the browser cannot decode") else {s: {s with phase: "proxy", codec: c, next_ping: now, next_stats: now, last_msg: now}, action_list: [a("texto", web_control.connected(h.device_name, device_id(h.device_public_key)))]}) else if n == ses_error() then fail(s, "agent: " + (ses_d_error(m)).message) else fail(s, "agent: unexpected response to Hello"))
+    else if s.phase != "proxy" then
+        nothing(s)
+    else if n == ses_pong() then
+        let p = ses_d_pong(m) in
+        let sample = ((now - s.start) * 1000 - p.ping_sent_at_micros) / 1000 in
+        let am = if sample < 0 then 0 else sample in
+        {s: {s with rtt_agent: if s.rtt_agent == 0 then am else (s.rtt_agent * 7 + am) / 8}, action_list: Nil}
+    else if n == ses_error() then
+        fail(s, "agent: " + (ses_d_error(m)).message)
+    else
+        nothing(s)
+
+fn store_table_map(xs, id, seq, ts) = seq_concat(if count(xs) >= max_table_map() then seq_drop(xs, 1) else xs, [{id: id, seq: seq, ts: ts}])
+
+# quadro: ses_d_video_frame
+fn agent_video(s, q, now) =
+    if s.phase != "proxy" then
+        nothing(s)
+    else
+        let e = flow.forward(s.r, q, now) in
+        let acs = seq_map(e.action_list, fn(x) => if x.k == "pedir_keyframe" then a("agente", web_session_env(ses_request_keyframe(), ses_e_request_keyframe({}))) else if x.k == "video_config" then a("texto", web_control.video_config(s.codec, x.width, x.height)) else a("binario", frames.pack(x.frame_id, x.keyframe, x.ts, q.data))) in
+        let env_ = seq_filter(e.action_list, fn(x) => x.k == "enviar") in
+        {s: {s with r: e.r, table_map: if env_ == Nil then s.table_map else store_table_map(s.table_map, (seq_nth(env_, 0)).frame_id, q.sequence, q.captured_at_micros)}, action_list: acs}
+
+fn agent_closed(s, which) =
+    if s.phase == "fim" then
+        nothing(s)
+    else if s.phase == "handshake" then
+        fail(s, "agent: agent closed the control stream")
+    else
+        fail(s, "agent: " + which + " stream closed")
+
+# ---- Relógio
+
+fn web_session_tick(s, now) =
+    if s.phase == "fim" then
+        nothing(s)
+    else if s.phase == "connect" and now >= s.deadline then
+        fail(s, "browser timed out")
+    else if s.phase == "discando" and now >= s.deadline then
+        fail(s, "connecting to `" + s.agent + "` timed out")
+    else if s.phase == "handshake" and now >= s.deadline then
+        fail(s, "agent: handshake timed out")
+    else if s.phase != "proxy" then
+        nothing(s)
+    else if now - s.last_msg >= idle_ms() then
+        fail(s, "browser timed out")
+    else
+        let p = now >= s.next_ping in
+        let st = now >= s.next_stats in
+        let s1 = {s with ping_seq: if p then s.ping_seq + 1 else s.ping_seq, next_ping: if p then now + ping_ms() else s.next_ping, next_stats: if st then now + stats_ms() else s.next_stats} in
+        let r = s1.r in
+        {s: s1, action_list: seq_concat(if p then [a("agente", web_session_env(ses_ping(), ses_e_ping({sequence: s1.ping_seq, sent_at_micros: (now - s.start) * 1000})))] else Nil, if st then [a("texto", web_control.stats(s1.rtt_agent, r.g.rtt, r.host_ms, r.sent_list, r.discarded, count(r.g.in_flight)))] else Nil)}
+
+law deadlines_positive(x: int) = deadline_connect_ms() > 0
+
+# ---- Testes (critérios 12 e 13 na lógica; a rede vem no servidor)
+
+fn key_agent() = (identity.public((identity.of_keys(oct_repeat(3, 32), oct_repeat(4, 32))).id)).sgn
+
+fn ack_agent(codec) = web_session_env(ses_hello_ack(), ses_e_hello_ack({protocol_version: 1, device_public_key: key_agent(), device_name: "Reception PC", has_capabilities: false, capabilities: {decoders: Nil, encoders: Nil}, selected_codec: codec}))
+
+fn open_env(e) = ses_d_envelope(e)
+
+fn pass_on_control(s, e, now) = let d = open_env(e) in agent_control(s, d.n, d.msg_body, now)
+
+priv fn is_connected() =
+    let a1 = browser_text(session_fresh("10.0.0.5", oct_repeat(9, 32), 0), "{\"type\":\"connect\",\"agent\":\"office-pc\",\"password\":\"senha\"}", 10) in
+    let a2 = dialed(a1.s, true, "", 20) in
+    let a3 = pass_on_control(a2.s, ack_agent(1), 30) in
+    {a1: a1, a2: a2, a3: a3}
+
+fn vf(seq, k) = {sequence: seq, captured_at_micros: seq * 1000000, host_processing_micros: 4200, codec: 1, keyframe: k, display_index: 0, width: 640, height: 360, data: "\xde\xad"}
+
+# 12: connect -> discar; Hello com o nome lumedesk-web e a senha; connected com o device_id do agente; vídeo sai com
+# video-config e keyframe id 0; tecla, ponteiro, pedido de keyframe, ping; stats.
+fn test_swb_fluxo_happy() =
+    let c = is_connected() in
+    let h = ses_d_hello(pb_open((open_env((seq_nth(c.a2.action_list, 0)).data_bytes)).msg_body)) in
+    let v = agent_video(c.a3.s, vf(1, true), 40) in
+    let tk = browser_text(v.s, "{\"type\":\"key\",\"code\":\"KeyA\",\"key\":\"a\",\"pressed\":true,\"modifiers\":1}", 50) in
+    let kd = ses_d_key_event(pb_open((open_env((seq_nth(tk.action_list, 0)).data_bytes)).msg_body)) in
+    let pg = browser_text(tk.s, "{\"type\":\"ping\",\"sent_at_ms\":1234.5}", 60) in
+    let st = web_session_tick(pg.s, 100) in
+    (seq_nth(c.a1.action_list, 0)) == a("discar", "office-pc") and h.access_password == "senha" and h.device_name == "lumedesk-web (10.0.0.5)" and h.capabilities.decoders == [1] and (seq_nth(c.a3.action_list, 0)).data_bytes == web_control.connected("Reception PC", device_id(key_agent())) and seq_map(v.action_list, fn(x) => x.k) == ["texto", "binario"] and (seq_nth(v.action_list, 0)).data_bytes == web_control.video_config("avc1.42001f", 640, 360) and oct_to_hex((seq_nth(v.action_list, 1)).data_bytes) == "0401000000000000000f4240dead" and kd.hid_usage == 4 and kd.keysym == 97 and kd.modifiers == 1 and (seq_nth(pg.action_list, 0)).data_bytes == "{\"type\":\"pong\",\"sent_at_ms\":1234.5}" and seq_map(st.action_list, fn(x) => x.k) == ["agente", "texto"]
+
+# 13: senha errada (Error do agente), primeira mensagem errada, binário antes do connect, codec que o navegador não
+# decodifica, timeouts.
+fn test_swb_rejections() =
+    let a1 = browser_text(session_fresh("ip", oct_repeat(9, 32), 0), "{\"type\":\"connect\",\"agent\":\"pc\",\"password\":\"x\"}", 0) in
+    let a2 = dialed(a1.s, true, "", 0) in
+    let error_info = pass_on_control(a2.s, web_session_env(ses_error(), ses_e_error({code: 2, message: "invalid password"})), 0) in
+    let k = browser_text(session_fresh("ip", "", 0), "{\"type\":\"key\",\"code\":\"KeyA\",\"key\":\"a\",\"pressed\":true}", 0) in
+    let b = browser_binary(session_fresh("ip", "", 0), "\x06\x00\x00\x00\x00", 0) in
+    let h265 = pass_on_control(a2.s, ack_agent(2), 0) in
+    let nobody = dialed(a1.s, false, "no agent named `nobody` is enrolled in this tenant", 0) in
+    (seq_nth(error_info.action_list, 0)).data_bytes == web_control.error_info("agent: invalid password") and (seq_nth(error_info.action_list, 1)).k == "fechar" and (seq_nth(k.action_list, 0)).data_bytes == web_control.error_info("invalid control message: expected connect") and (seq_nth(b.action_list, 0)).data_bytes == web_control.error_info("invalid control message: binary frame before connect") and error_info.s.phase == "fim" and h265.s.phase == "fim" and (seq_nth(nobody.action_list, 0)).data_bytes == web_control.error_info("no agent named `nobody` is enrolled in this tenant") and (seq_nth((web_session_tick(session_fresh("ip", "", 0), 10000)).action_list, 0)).data_bytes == web_control.error_info("browser timed out") and (seq_nth((web_session_tick(a1.s, 20000)).action_list, 0)).data_bytes == web_control.error_info("connecting to `pc` timed out") and (seq_nth((web_session_tick(a2.s, 10000)).action_list, 0)).data_bytes == web_control.error_info("agent: handshake timed out")
+
+# Melhoria: o ACK do navegador vira FrameAck para o agente, com a sequência e a captura do quadro.
+fn test_swb_frame_ack_to_agent() =
+    let c = is_connected() in
+    let v = agent_video(c.a3.s, vf(7, true), 40) in
+    let k = browser_binary(v.s, "\x06\x00\x00\x00\x2a", 52) in
+    let fa = open_env((seq_nth(k.action_list, 0)).data_bytes) in
+    let m = pb_open(fa.msg_body) in
+    fa.n == ses_frame_ack() and pb_u64(m, 1) == 7 and pb_u64(m, 2) == 7000000 and pb_u32(m, 3) == 42000 and k.s.table_map == Nil and k.s.r.g.in_flight == Nil
+
+# Melhoria: ping antes do connect recebe pong; ocioso 30 s no proxy derruba; navegador fecha sem mensagem.
+fn test_swb_ping_idle_close() =
+    let p = browser_text(session_fresh("ip", "", 0), "{\"type\":\"ping\",\"sent_at_ms\":5}", 0) in
+    let c = is_connected() in
+    let o = web_session_tick(c.a3.s, 30 + 30000) in
+    let f = browser_closed(c.a3.s) in
+    (seq_nth(p.action_list, 0)).data_bytes == "{\"type\":\"pong\",\"sent_at_ms\":5}" and p.s.phase == "connect" and (seq_nth(o.action_list, 0)).data_bytes == web_control.error_info("browser timed out") and f.action_list == [a("fechar", "")] and (agent_closed(c.a3.s, "video")).action_list == [a("texto", web_control.error_info("agent: video stream closed")), a("fechar", "")]

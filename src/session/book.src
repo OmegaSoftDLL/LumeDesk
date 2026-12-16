@@ -1,0 +1,82 @@
+# book.src — the client's address book, without I/O
+#
+#   book_parse(text) -> entries ; book_text(entries) -> text     one line per entry: "<name>\t<target>\t<tag,tag>"
+#   book_add(entries, name, target, tags) -> {ok, err, entries}  a name already present is replaced
+#   book_remove(entries, name) -> {ok, err, entries}
+#   book_find(entries, query) -> entries                        the connection manager's search (connections.src):
+#                                                               words, #tag, -#tag, #prefix*
+#   book_resolve(entries, query) -> {ok, err, target}            "@query" on `lumedesk connect`: an exact name, or
+#                                                               the only entry the search finds
+#
+# A target is what `lumedesk connect` takes (mesh name, ip:port or 9-digit ID); no password is ever stored here
+# (credentials belong in the vault). Names and targets have no tab or line break, at most max_field() bytes; at
+# most max_entries() entries; a line that does not parse is dropped.
+
+use seq
+use ../codec/strings
+use connections
+
+fn max_entries() = 10000
+
+fn max_field() = 256
+
+law entries_bounded(n: int) = if n >= 0 and n < 10000 then n + 1 <= max_entries() else 1 == 1
+
+priv fn clean(s) = count(s) > 0 and count(s) <= max_field() and seq_all(seq_range(0, count(s)), fn(i) => let o = ord(at(s, i)) in o >= 32 and o != 127) == 1
+
+priv fn entry(name, target, tags) = {id: name, display_name: name, host: target, dir: "", props: connections.props_default(), inherits: connections.inherits_everything(), tags: tags}
+
+priv fn split_on(t, ch) =
+    let s = seq_fold(seq_range(0, count(t)), {acc: Nil, cur: ""}, fn(st, i) => if at(t, i) == ch then {acc: seq_concat(st.acc, [st.cur]), cur: ""} else {st with cur: st.cur + at(t, i)}) in
+    seq_concat(s.acc, [s.cur])
+
+priv fn tags_of(t) = seq_filter(seq_map(split_on(t, ","), fn(x) => connections.rectify_tag(strings.trim(x))), fn(x) => x != "")
+
+priv fn line_of(l) =
+    let p = split_on(l, chr(9)) in
+    if count(p) < 2 or not clean(seq_nth(p, 0)) or not clean(seq_nth(p, 1)) then {ok: false, e: entry("", "", Nil)}
+    else {ok: true, e: entry(seq_nth(p, 0), seq_nth(p, 1), if count(p) >= 3 then tags_of(seq_nth(p, 2)) else Nil)}
+
+fn book_parse(t) =
+    seq_fold(split_on(t, chr(10)), Nil, fn(acc, l0) => let l = if count(l0) > 0 and at(l0, count(l0) - 1) == chr(13) then slice(l0, 0, count(l0) - 1) else l0 in let x = line_of(l) in if x.ok and count(acc) < max_entries() and seq_any(acc, fn(e) => e.display_name == x.e.display_name) == 0 then seq_concat(acc, [x.e]) else acc)
+
+priv fn join_tags(ts) = seq_fold(ts, "", fn(acc, t) => if acc == "" then t else acc + "," + t)
+
+fn book_text(es) = seq_fold(es, "", fn(acc, e) => acc + e.display_name + chr(9) + e.host + chr(9) + join_tags(e.tags) + chr(10))
+
+fn book_add(es, name, target, tags) =
+    let n = strings.trim(name) in
+    let t = strings.trim(target) in
+    let ts = seq_filter(seq_map(tags, fn(x) => connections.rectify_tag(x)), fn(x) => x != "" and clean(x)) in
+    let rest = seq_filter(es, fn(e) => e.display_name != n) in
+    if not clean(n) or slice(n, 0, 1) == "@" then {ok: false, err: "invalid name (1 to 256 visible characters, not starting with @)", entries: es}
+    else if not clean(t) then {ok: false, err: "invalid target", entries: es}
+    else if count(rest) >= max_entries() then {ok: false, err: "the address book is full", entries: es}
+    else {ok: true, err: "", entries: seq_concat(rest, [entry(n, t, ts)])}
+
+fn book_remove(es, name) =
+    let rest = seq_filter(es, fn(e) => e.display_name != name) in
+    if count(rest) == count(es) then {ok: false, err: "no entry named " + name, entries: es} else {ok: true, err: "", entries: rest}
+
+fn book_find(es, q) = if strings.trim(q) == "" then es else connections.search_for(es, q)
+
+fn book_resolve(es, q) =
+    let exact = seq_filter(es, fn(e) => e.display_name == q) in
+    let found = book_find(es, q) in
+    if exact != Nil then {ok: true, err: "", target: (seq_nth(exact, 0)).host}
+    else if count(found) == 1 then {ok: true, err: "", target: (seq_nth(found, 0)).host}
+    else if found == Nil then {ok: false, err: "no address book entry matches '" + q + "'", target: ""}
+    else {ok: false, err: str(count(found)) + " address book entries match '" + q + "': " + seq_fold(found, "", fn(acc, e) => (if acc == "" then "" else acc + ", ") + e.display_name), target: ""}
+
+fn test_book_round_trip() =
+    let a = book_add(Nil, "Office PC", "office-pc.lume", ["Office", "Windows"]) in
+    let b = book_add(a.entries, "Lab", "192.168.0.25:7070", ["lab"]) in
+    let back = book_parse(book_text(b.entries) + "broken line\n" + chr(9) + "x\n") in
+    a.ok and b.ok and count(back) == 2 and (seq_nth(back, 0)).tags == ["office", "windows"] and (book_resolve(back, "Lab")).target == "192.168.0.25:7070"
+
+fn test_book_search_and_resolve() =
+    let es = (book_add((book_add((book_add(Nil, "reception", "reception.lume", ["front"])).entries, "server-1", "srv1.lume", ["prod"])).entries, "server-2", "srv2.lume", ["prod"])).entries in
+    (book_resolve(es, "#front")).target == "reception.lume" and not (book_resolve(es, "#prod")).ok and slice((book_resolve(es, "#prod")).err, 0, 1) == "2" and not (book_resolve(es, "nothing")).ok and count(book_find(es, "")) == 3
+
+fn test_book_refusals() =
+    not (book_add(Nil, "@x", "a", Nil)).ok and not (book_add(Nil, "a" + chr(9) + "b", "t", Nil)).ok and not (book_add(Nil, "n", "", Nil)).ok and not (book_remove(Nil, "x")).ok and count((book_add((book_add(Nil, "n", "a", Nil)).entries, "n", "b", Nil)).entries) == 1

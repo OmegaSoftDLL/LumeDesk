@@ -1,0 +1,30 @@
+# selfexe.src — the real path of the program that is running
+#
+#   sxe_path() -> its full path; on Windows "" when the system does not tell
+#
+# The first argument of a command line is whatever the program's parent wrote there: a Git Bash shell writes
+# /c/Users/..., which Windows cannot open (the installer failed with it on 09/12/2026), and another program could write
+# the path of a different file, which LumeDesk would then start as administrator or copy into Program Files. Windows
+# itself tells the path of the running module, so that is the one used.
+
+use winsys
+
+fn sxe_path() = sxe_choose(os_platform() == "windows", if os_platform() == "windows" then ws_self_exe() else "", os_arg_at(0))
+
+# On Windows the argument is never a substitute: without the real path nothing is started.
+fn sxe_choose(windows, real, arg) = if windows then real else arg
+
+priv fn max_path(n: int) -> int
+  requires n >= 0
+  ensures result <= 520
+= if n > 520 then 520 else n
+
+law selfexe_path_bounded(n: int) = if n >= 0 then max_path(n) <= 520 else 1 == 1
+
+fn test_sxe_choose() = sxe_choose(true, "C:\\a\\l.exe", "/c/evil.exe") == "C:\\a\\l.exe" and sxe_choose(true, "", "/c/evil.exe") == "" and sxe_choose(false, "", "./l") == "./l"
+
+fn test_sxe_path() =
+    if os_platform() == "windows" then
+        count(sxe_path()) > 3 and at(sxe_path(), 1) == ":" and fs_path_exists(sxe_path()) == 1
+    else
+        sxe_path() == os_arg_at(0)

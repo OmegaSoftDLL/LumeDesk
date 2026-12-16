@@ -1,0 +1,117 @@
+# wg_import.src — moving from another VPN: reads a WireGuard wg.conf (item 145 of the 150-function check)
+#
+#   wgi_parse(text) -> {ok, err, address, peers: [{name, allowed: [cidr text], endpoint}], skipped}
+#   wgi_plan(r) -> text   what to do in LumeDesk: the subnet routes to advertise and the policy "hosts" to write
+#
+# LumeDesk does not speak WireGuard on the wire (its tunnel is its own), so a wg.conf is not loaded as is: each peer
+# becomes a plan. A peer's /32 (or /128) addresses become policy "hosts" entries (the name comes from a "# name"
+# comment line just above [Peer], else peer1, peer2...), and wider AllowedIPs become the routes the machine on that
+# network should advertise (`lumedesk --advertise-routes`). 0.0.0.0/0 means that peer was an exit node.
+# Keys are never kept nor shown: PrivateKey, PublicKey and PresharedKey lines are read past. At most wgi_max_bytes()
+# of input, wgi_max_peers() peers and wgi_max_allowed() addresses per peer (fail closed beyond them).
+
+use seq
+use text
+use ../codec/strings
+use routes
+
+fn wgi_max_bytes() = 262144
+
+fn wgi_max_peers() = 1024
+
+fn wgi_max_allowed() = 64
+
+law wgi_peers_bounded(n: int) = if n >= 0 and n <= 1024 then n <= wgi_max_peers() else 1 == 1
+
+priv fn lines(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == "\n" then {xs: seq_concat(acc.xs, [strings.trim(slice(t, acc.start, i))]), start: i + 1} else acc)).xs
+
+priv fn commas(t) = seq_filter(seq_map((seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == "," then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs, fn(x) => strings.trim(x)), fn(x) => x != "")
+
+priv fn lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else at(s, i)))
+
+priv fn key_of(l) = let e = str_find(l, "=", 0) in if e < 0 then "" else lower(strings.trim(slice(l, 0, e)))
+
+priv fn value_of(l) = let e = str_find(l, "=", 0) in if e < 0 then "" else strings.trim(slice(l, e + 1, count(l)))
+
+# A name for the policy: letters, digits and "-" only, lower case, at most 63 bytes (a DNS label).
+priv fn clean_name(t) =
+    let s = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = lower(at(t, i)) in let o = ord(c) in if (o >= 97 and o <= 122) or (o >= 48 and o <= 57) then acc + c else if count(acc) > 0 and slice(acc, count(acc) - 1, count(acc)) != "-" then acc + "-" else acc) in
+    let s2 = if count(s) > 0 and slice(s, count(s) - 1, count(s)) == "-" then slice(s, 0, count(s) - 1) else s in
+    if count(s2) > 63 then slice(s2, 0, 63) else s2
+
+priv fn empty_peer(name) = {name: name, allowed: Nil, endpoint: ""}
+
+priv fn close_peer(acc) = if acc.in_peer then {acc with peers: seq_concat(acc.peers, [acc.cur]), in_peer: false} else acc
+
+priv fn step(acc, l) =
+    if not acc.ok then
+        acc
+    else if l == "" then
+        acc
+    else if slice(l, 0, 1) == "#" or slice(l, 0, 1) == ";" then
+        {acc with comment: clean_name(slice(l, 1, count(l)))}
+    else if lower(l) == "[interface]" then
+        {(close_peer(acc)) with section: "interface", comment: ""}
+    else if lower(l) == "[peer]" then
+        let a = close_peer(acc) in
+        if count(a.peers) >= wgi_max_peers() then
+            {a with ok: false, err: "more than " + str(wgi_max_peers()) + " peers"}
+        else
+            {a with section: "peer", in_peer: true, cur: empty_peer(if a.comment != "" then a.comment else "peer" + str(count(a.peers) + 1)), comment: ""}
+    else
+        let k = key_of(l) in
+        let v = value_of(l) in
+        if k == "" then
+            {acc with ok: false, err: "unreadable line (no '='): " + (if count(l) > 40 then slice(l, 0, 40) + "..." else l)}
+        else if k == "privatekey" or k == "publickey" or k == "presharedkey" then
+            {acc with skipped: acc.skipped + 1}
+        else if acc.section == "interface" and k == "address" then
+            {acc with address: seq_concat(acc.address, commas(v))}
+        else if acc.section == "peer" and k == "allowedips" then
+            let xs = commas(v) in
+            let bad = seq_fold(xs, "", fn(e, x) => if e == "" and not (routes.cidr_parse(x)).ok then x else e) in
+            if bad != "" then {acc with ok: false, err: "invalid AllowedIPs entry: " + bad}
+            else if count(acc.cur.allowed) + count(xs) > wgi_max_allowed() then {acc with ok: false, err: "more than " + str(wgi_max_allowed()) + " AllowedIPs in one peer"}
+            else {acc with cur: {acc.cur with allowed: seq_concat(acc.cur.allowed, seq_map(xs, fn(x) => routes.cidr_text((routes.cidr_parse(x)).c)))}}
+        else if acc.section == "peer" and k == "endpoint" then
+            {acc with cur: {acc.cur with endpoint: if count(v) > 255 then slice(v, 0, 255) else v}}
+        else
+            {acc with skipped: acc.skipped + 1}
+
+fn wgi_parse(text) =
+    if count(text) > wgi_max_bytes() then
+        {ok: false, err: "the file is larger than " + str(wgi_max_bytes()) + " bytes", address: Nil, peers: Nil, skipped: 0}
+    else
+        let r0 = seq_fold(lines(text), {ok: true, err: "", section: "", in_peer: false, cur: empty_peer(""), comment: "", address: Nil, peers: Nil, skipped: 0}, fn(acc, l) => step(acc, l)) in
+        let r = close_peer(r0) in
+        if r.ok and count(r.peers) == 0 then
+            {ok: false, err: "no [Peer] section: this is not a WireGuard configuration", address: Nil, peers: Nil, skipped: 0}
+        else
+            {ok: r.ok, err: r.err, address: r.address, peers: if r.ok then r.peers else Nil, skipped: r.skipped}
+
+priv fn is_host(t) = let c = routes.cidr_parse(t) in c.ok and ((c.c.v == 4 and c.c.bits == 32) or (c.c.v == 6 and c.c.bits == 128))
+
+priv fn host_ip(t) = let s = str_find(t, "/", 0) in if s < 0 then t else slice(t, 0, s)
+
+priv fn is_default(t) = t == "0.0.0.0/0" or t == "::/0"
+
+fn wgi_plan(r) =
+    let nl = chr(10) in
+    let hosts = seq_fold(r.peers, Nil, fn(acc, p) => seq_concat(acc, seq_map(seq_filter(p.allowed, fn(a) => is_host(a)), fn(a) => {name: p.name, ip: host_ip(a)}))) in
+    let nets = seq_fold(r.peers, Nil, fn(acc, p) => seq_concat(acc, seq_map(seq_filter(p.allowed, fn(a) => not is_host(a) and not is_default(a)), fn(a) => {name: p.name, cidr: a}))) in
+    let exits = seq_filter(r.peers, fn(p) => seq_any(p.allowed, fn(a) => is_default(a)) == 1) in
+    "WireGuard configuration read: " + str(count(r.peers)) + " peer(s); keys were not read." + nl +
+    (if r.address == Nil then "" else "This machine had the address " + seq_fold(r.address, "", fn(acc, a) => if acc == "" then a else acc + ", " + a) + " there; in LumeDesk it gets a mesh address from the coordinator." + nl) +
+    nl + "1. Install LumeDesk on each machine below and join it to your network." + nl +
+    (if nets == Nil then "" else nl + "2. Networks behind a machine: on that machine run" + nl + seq_fold(nets, "", fn(acc, n) => acc + "     (" + n.name + ")  lumedesk --advertise-routes " + n.cidr + nl)) +
+    (if exits == Nil then "" else nl + "3. Exit node (all traffic): " + seq_fold(exits, "", fn(acc, p) => if acc == "" then p.name else acc + ", " + p.name) + " -> on it run  lumedesk --advertise-routes 0.0.0.0/0  (then approve it as exit node)" + nl) +
+    (if hosts == Nil then "" else nl + "4. Names for the policy (\"hosts\" in the policy file):" + nl + "  \"hosts\": \{" + nl + seq_fold(hosts, "", fn(acc, h) => acc + "    \"" + h.name + "\": \"" + h.ip + "\"," + nl) + "  }" + nl)
+
+fn test_wgi_parse() =
+    let t = "[Interface]\nPrivateKey = aGlkZGVu\nAddress = 10.8.0.1/24\nListenPort = 51820\n\n# Office NAS\n[Peer]\nPublicKey = cHVi\nAllowedIPs = 10.8.0.2/32, 192.168.10.0/24\nEndpoint = nas.example.org:51820\n\n[Peer]\nPresharedKey = c2VjcmV0\nAllowedIPs = 10.8.0.3/32,0.0.0.0/0\n" in
+    let r = wgi_parse(t) in
+    let p = wgi_plan(r) in
+    r.ok and count(r.peers) == 2 and (seq_nth(r.peers, 0)).name == "office-nas" and (seq_nth(r.peers, 1)).name == "peer2" and (seq_nth(r.peers, 0)).allowed == ["10.8.0.2/32", "192.168.10.0/24"] and (seq_nth(r.peers, 0)).endpoint == "nas.example.org:51820" and r.address == ["10.8.0.1/24"] and r.skipped == 4 and str_find(p, "--advertise-routes 192.168.10.0/24", 0) >= 0 and str_find(p, "\"office-nas\": \"10.8.0.2\"", 0) >= 0 and str_find(p, "peer2 -> on it run  lumedesk --advertise-routes 0.0.0.0/0", 0) >= 0 and str_find(p, "aGlkZGVu", 0) < 0 and str_find(p, "c2VjcmV0", 0) < 0
+
+fn test_wgi_refuses() =
+    not (wgi_parse("[Interface]\nAddress = 10.0.0.1/24\n")).ok and not (wgi_parse("[Peer]\nAllowedIPs = 10.0.0.300/32\n")).ok and not (wgi_parse("[Peer]\nnonsense\n")).ok and not (wgi_parse(seq_fold(seq_range(0, 1025), "", fn(acc, i) => acc + "[Peer]\n"))).ok

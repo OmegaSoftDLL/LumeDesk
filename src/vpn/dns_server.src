@@ -1,0 +1,152 @@
+# dns_server.src — the node's DNS for *.lume, served to the OS at 198.19.0.53:53
+#
+#   dns_answer(query, names) -> {reply (bool), data}
+#       query = one UDP payload; names = [{fqdn ("office-pc.lume"), v4: [4-byte strings], v6: [16-byte strings]}]
+#       reply = false when nothing must go back (a response, or less than a header: no reflection, no loop)
+#
+# Not recursive: A/AAAA for <name>.lume and the legacy <name>.omega from the netmap (TTL 60), NXDOMAIN for an
+# unknown .lume/.omega name, NOERROR with no answer for another type of a known name, REFUSED for any other domain
+# (the OS sends only the lume domain here). FORMERR for QDCOUNT != 1, a name over 255 bytes, a label over 63 bytes
+# or a compression pointer in the question; NOTIMP for an opcode other than QUERY. Replies never pass 512 bytes:
+# beyond that only the header and the question go back, with TC set. Names compare without case.
+
+use seq
+use ../codec/octets
+use ../codec/strings
+
+fn ttl_s() = 60
+
+priv fn max_reply() = 512
+
+priv fn max_name() = 255
+
+fn max_label() = 63
+
+law reply_limited(n: int) = if n >= 0 and n <= 512 then n <= max_reply() else 1 == 1
+
+fn rcode_formerr() = 1
+
+fn rcode_nxdomain() = 3
+
+fn rcode_notimp() = 4
+
+fn rcode_refused() = 5
+
+fn type_a() = 1
+
+fn type_aaaa() = 28
+
+priv fn u16(b, i) = oct_on(b, i) * 256 + oct_on(b, i + 1)
+
+priv fn be16(n) = chr(n / 256) + chr(n % 256)
+
+priv fn be32(n) = be16(n / 65536) + be16(n % 65536)
+
+# Question name from offset 12: {ok, name (lowercase, dotted), end (offset after the terminating zero)}.
+priv fn read_name(q, i, acc, total) =
+    if i >= count(q) then
+        {ok: false, name: "", end: i}
+    else
+        let n = oct_on(q, i) in
+        if n == 0 then
+            {ok: total <= max_name(), name: acc, end: i + 1}
+        else if n > max_label() or i + 1 + n > count(q) then
+            {ok: false, name: "", end: i}
+        else
+            let label = strings.lowercase(slice(q, i + 1, i + 1 + n)) in
+            read_name(q, i + 1 + n, if acc == "" then label else acc + "." + label, total + n + 1)
+
+priv fn ends_with(s, x) = count(s) >= count(x) and slice(s, count(s) - count(x), count(s)) == x
+
+# The netmap knows names as <label>.lume; the legacy suffix .omega maps to the same machine.
+priv fn canonical(name) = if ends_with(name, ".omega") then slice(name, 0, count(name) - 6) + ".lume" else name
+
+priv fn ours(name) = ends_with(name, ".lume") or ends_with(name, ".omega")
+
+priv fn header(id, rd, rcode, an, tc) = be16(id) + chr(128 + 4 + (if tc then 2 else 0) + rd) + chr(rcode) + be16(1) + be16(an) + be16(0) + be16(0)
+
+priv fn record(t, data_bytes) = "\xc0\x0c" + be16(t) + be16(1) + be32(ttl_s()) + be16(count(data_bytes)) + data_bytes
+
+priv fn finish(id, rd, rcode, question, answers) =
+    let full = header(id, rd, rcode, count(answers), false) + question + oct_unite(answers) in
+    if count(full) <= max_reply() then
+        {reply: true, data: full}
+    else
+        {reply: true, data: header(id, rd, rcode, 0, true) + question}
+
+fn dns_answer(q, names) =
+    if count(q) < 12 or bit_and(oct_on(q, 2), 128) != 0 then
+        {reply: false, data: ""}
+    else
+        let id = u16(q, 0) in
+        let rd = bit_and(oct_on(q, 2), 1) in
+        let opcode = bit_and(oct_on(q, 2) / 8, 15) in
+        if opcode != 0 then
+            {reply: true, data: header(id, rd, rcode_notimp(), 0, false)}
+        else if u16(q, 4) != 1 then
+            {reply: true, data: header(id, rd, rcode_formerr(), 0, false)}
+        else
+            let n = read_name(q, 12, "", 1) in
+            if not n.ok or n.end + 4 > count(q) then
+                {reply: true, data: header(id, rd, rcode_formerr(), 0, false)}
+            else
+                let question = slice(q, 12, n.end + 4) in
+                let qtype = u16(q, n.end) in
+                let qclass = u16(q, n.end + 2) in
+                if not ours(n.name) then
+                    finish(id, rd, rcode_refused(), question, Nil)
+                else
+                    let goal = canonical(n.name) in
+                    let hit = seq_fold(names, {found: false, e: {fqdn: "", v4: Nil, v6: Nil}}, fn(acc, e) => if not acc.found and strings.lowercase(e.fqdn) == goal then {found: true, e: e} else acc) in
+                    if not hit.found then
+                        finish(id, rd, rcode_nxdomain(), question, Nil)
+                    else if qclass != 1 then
+                        finish(id, rd, 0, question, Nil)
+                    else if qtype == type_a() then
+                        finish(id, rd, 0, question, seq_map(seq_filter(hit.e.v4, fn(b) => count(b) == 4), fn(b) => record(type_a(), b)))
+                    else if qtype == type_aaaa() then
+                        finish(id, rd, 0, question, seq_map(seq_filter(hit.e.v6, fn(b) => count(b) == 16), fn(b) => record(type_aaaa(), b)))
+                    else
+                        finish(id, rd, 0, question, Nil)
+
+# ---- Tests
+
+priv fn qname(t) = oct_unite(seq_map(strings_split(t), fn(l) => chr(count(l)) + l)) + "\0"
+
+priv fn strings_split(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == "." then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs
+
+priv fn query(id, name, t) = be16(id) + "\x01\x00" + be16(1) + be16(0) + be16(0) + be16(0) + qname(name) + be16(t) + be16(1)
+
+priv fn net() = [{fqdn: "office-pc.lume", v4: [chr(100) + chr(64) + chr(0) + chr(7)], v6: Nil}, {fqdn: "nas.lume", v4: [chr(100) + chr(64) + chr(0) + chr(9)], v6: ["\xfd\x7a" + oct_repeat(0, 13) + "\x09"]}]
+
+priv fn rcode(r) = bit_and(oct_on(r.data, 3), 15)
+
+priv fn ancount(r) = u16(r.data, 6)
+
+# 15 §8 item 4.
+fn test_dns_a_and_legacy() =
+    let a = dns_answer(query(4660, "office-pc.lume", 1), net()) in
+    let b = dns_answer(query(7, "OFFICE-PC.omega", 1), net()) in
+    let tail = slice(a.data, count(a.data) - 4, count(a.data)) in
+    a.reply and u16(a.data, 0) == 4660 and bit_and(oct_on(a.data, 2), 128) == 128 and rcode(a) == 0 and ancount(a) == 1 and tail == chr(100) + chr(64) + chr(0) + chr(7) and slice(a.data, count(a.data) - 10, count(a.data) - 6) == be32(60) and rcode(b) == 0 and ancount(b) == 1 and u16(b.data, 0) == 7
+
+fn test_dns_aaaa_nx_refused() =
+    let six = dns_answer(query(1, "nas.lume", 28), net()) in
+    let none6 = dns_answer(query(2, "office-pc.lume", 28), net()) in
+    let nx = dns_answer(query(3, "nada.lume", 1), net()) in
+    let ext = dns_answer(query(4, "example.com", 1), net()) in
+    rcode(six) == 0 and ancount(six) == 1 and count(six.data) == 12 + count(qname("nas.lume")) + 4 + 12 + 16 and rcode(none6) == 0 and ancount(none6) == 0 and rcode(nx) == 3 and rcode(ext) == 5
+
+fn test_dns_malformed() =
+    let ptr = be16(9) + "\x01\x00" + be16(1) + be16(0) + be16(0) + be16(0) + "\xc0\x0c" + be16(1) + be16(1) in
+    let two = be16(9) + "\x01\x00" + be16(2) + be16(0) + be16(0) + be16(0) + qname("a.lume") + be16(1) + be16(1) in
+    let long = query(9, oct_repeat(97, 64) + ".lume", 1) in
+    let resp = "\x00\x09\x81\x80" + be16(1) + be16(0) + be16(0) + be16(0) + qname("a.lume") + be16(1) + be16(1) in
+    let op = be16(9) + "\x28\x00" + be16(1) + be16(0) + be16(0) + be16(0) + qname("a.lume") + be16(1) + be16(1) in
+    rcode(dns_answer(ptr, net())) == 1 and rcode(dns_answer(two, net())) == 1 and rcode(dns_answer(long, net())) == 1 and not (dns_answer(resp, net())).reply and not (dns_answer("\x00\x01", net())).reply and rcode(dns_answer(op, net())) == 4
+
+# A name with more addresses than fit in 512 bytes: header and question only, TC set.
+fn test_dns_truncated() =
+    let many = [{fqdn: "big.lume", v4: seq_map(seq_range(0, 40), fn(i) => chr(100) + chr(64) + chr(1) + chr(i)), v6: Nil}] in
+    let r = dns_answer(query(5, "big.lume", 1), many) in
+    r.reply and bit_and(oct_on(r.data, 2), 2) == 2 and ancount(r) == 0 and count(r.data) == 12 + count(qname("big.lume")) + 4

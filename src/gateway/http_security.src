@@ -1,0 +1,176 @@
+# http_seguranca.src — regras HTTP do gateway web, sem I/O
+#
+#   caminho_estatico(p) -> {ok, rel, tipo}        segmentos [A-Za-z0-9_-][A-Za-z0-9._-]*, extensão da tabela
+#   autoridade(host, uri) -> {ok, a}
+#   autoridade_valida(a) ; host_permitido(a, hosts) ; origem_ok(origin, autoridade)   só https://
+#   limitador(global, por_ip) ; pegar(l, ip) -> {ok, err, l} ; soltar(l, ip)
+#   taxa(max, janela_ms) ; permitir(t, ip, agora_ms) -> {ok, t}      janela deslizante
+#   cabecalhos() -> [[nome, valor]]
+#
+# Melhoria sobre o Rust: os cabeçalhos de segurança vão também nas respostas 403/429 das
+# camadas de restrição (no Rust a camada de restrição ficava por fora e as rejeições saíam sem eles).
+
+use seq
+use ../codec/strings
+
+priv fn kinds() = [["html", "text/html; charset=utf-8"], ["js", "text/javascript; charset=utf-8"], ["mjs", "text/javascript; charset=utf-8"], ["css", "text/css; charset=utf-8"], ["json", "application/json"], ["map", "application/json"], ["svg", "image/svg+xml"], ["png", "image/png"], ["ico", "image/x-icon"], ["wasm", "application/wasm"], ["webmanifest", "application/manifest+json"]]
+
+fn headers() = [["Cache-Control", "no-store"], ["Content-Security-Policy", "default-src 'self'; base-uri 'none'; connect-src 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self' blob:"], ["X-Content-Type-Options", "nosniff"], ["X-Frame-Options", "DENY"], ["Referrer-Policy", "no-referrer"], ["Permissions-Policy", "camera=(), microphone=(), geolocation=(), fullscreen=(self)"]]
+
+fn max_authority() = 512
+
+# ---- Arquivos estáticos
+
+priv fn alnum(c) = c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122
+
+fn first_ok(c) = alnum(c) or c == 95 or c == 45
+
+fn resto_ok(c) = first_ok(c) or c == 46
+
+priv fn segmento_ok(s) = count(s) > 0 and first_ok(ord(at(s, 0))) and seq_all(seq_range(1, count(s)), fn(i) => resto_ok(ord(at(s, i)))) == 1
+
+fn no_slashes_start(p) = if count(p) > 0 and at(p, 0) == "/" then no_slashes_start(slice(p, 1, count(p))) else p
+
+priv fn parts(t, c) = parts_go(t, c, 0, 0, Nil)
+
+priv fn parts_go(t, c, ini, i, acc) =
+    if i >= count(t) then
+        seq_rev(Cons(slice(t, ini, count(t)), acc))
+    else if at(t, i) == c then
+        parts_go(t, c, i + 1, i + 1, Cons(slice(t, ini, i), acc))
+    else
+        parts_go(t, c, ini, i + 1, acc)
+
+priv fn last_dot(s, i) = if i < 0 then 0 - 1 else if at(s, i) == "." then i else last_dot(s, i - 1)
+
+priv fn kind_of(ext) = seq_fold(kinds(), "", fn(acc, l) => if acc == "" and seq_nth(l, 0) == ext then seq_nth(l, 1) else acc)
+
+fn static_path(p0) =
+    let p = no_slashes_start(p0) in
+    let ss = parts(p, "/") in
+    let last = if ss == Nil then "" else seq_nth(ss, count(ss) - 1) in
+    let k = last_dot(last, count(last) - 1) in
+    let type_tag = if k <= 0 then "" else kind_of(slice(last, k + 1, count(last))) in
+    if p == "" or seq_all(ss, fn(s) => segmento_ok(s)) != 1 or type_tag == "" then {ok: false, rel: "", type_tag: ""} else {ok: true, rel: p, type_tag: type_tag}
+
+# ---- Origem, autoridade e hosts
+
+fn authority(host, uri) =
+    let h = strings.trim(host) in
+    if h != "" then
+        {ok: true, a: h}
+    else
+        let k = pos_sub(uri, "://", 0) in
+        if k < 0 then {ok: false, a: ""} else let resto = slice(uri, k + 3, count(uri)) in let b = pos_c(resto, "/", 0) in {ok: true, a: if b < 0 then resto else slice(resto, 0, b)}
+
+priv fn pos_c(t, c, i) = if i >= count(t) then 0 - 1 else if at(t, i) == c then i else pos_c(t, c, i + 1)
+
+priv fn pos_sub(t, x, i) =
+    if i + count(x) > count(t) then
+        0 - 1
+    else if slice(t, i, i + count(x)) == x then
+        i
+    else
+        pos_sub(t, x, i + 1)
+
+fn last_c(t, c, i) = if i < 0 then 0 - 1 else if at(t, i) == c then i else last_c(t, c, i - 1)
+
+fn port_ok(p) = count(p) > 0 and count(p) <= 5 and seq_all(seq_range(0, count(p)), fn(i) => ord(at(p, i)) >= 48 and ord(at(p, i)) <= 57) == 1 and toint(p) >= 1 and toint(p) <= 65535
+
+fn forbidden(c) = c == " " or c == "\t" or c == "\r" or c == "\n" or c == "@" or c == "/" or c == "\\" or c == "?" or c == "#"
+
+# {ok, host, porta (-1 se ausente)}
+priv fn host_port(a) =
+    if count(a) == 0 or count(a) > max_authority() or seq_any(seq_range(0, count(a)), fn(i) => forbidden(at(a, i))) == 1 then
+        {ok: false, host: "", port: 0 - 1}
+    else if at(a, 0) == "[" then
+        let f = pos_c(a, "]", 0) in
+        if f < 0 then {ok: false, host: "", port: 0 - 1}
+        else if f == count(a) - 1 then {ok: f > 1, host: slice(a, 1, f), port: 0 - 1}
+        else if at(a, f + 1) == ":" and port_ok(slice(a, f + 2, count(a))) then {ok: f > 1, host: slice(a, 1, f), port: toint(slice(a, f + 2, count(a)))}
+        else {ok: false, host: "", port: 0 - 1}
+    else
+        let k = last_c(a, ":", count(a) - 1) in
+        let h = if k < 0 then a else slice(a, 0, k) in
+        if h == "" or pos_c(h, ":", 0) >= 0 then {ok: false, host: "", port: 0 - 1}
+        else if k < 0 then {ok: true, host: h, port: 0 - 1}
+        else if port_ok(slice(a, k + 1, count(a))) then {ok: true, host: h, port: toint(slice(a, k + 1, count(a)))}
+        else {ok: false, host: "", port: 0 - 1}
+
+fn authority_valid(a) = (host_port(a)).ok
+
+fn host_allowed(a, hosts) =
+    let h = host_port(a) in
+    h.ok and seq_any(hosts, fn(x) => x == strings.lowercase(h.host)) == 1
+
+# Só https:// (o gateway só fala TLS; não há proxy nem X-Forwarded-Proto); porta ausente = 443.
+fn origin_ok(origin, a) =
+    let ha = host_port(a) in
+    let k = pos_sub(origin, "://", 0) in
+    let left = if k < 0 then "" else strings.lowercase(slice(origin, 0, k)) in
+    let resto0 = if k < 0 then "" else slice(origin, k + 3, count(origin)) in
+    let resto = if count(resto0) > 0 and at(resto0, count(resto0) - 1) == "/" then slice(resto0, 0, count(resto0) - 1) else resto0 in
+    let ho = host_port(resto) in
+    let default = 443 in
+    ha.ok and k > 0 and left == "https" and ho.ok and strings.lowercase(ho.host) == strings.lowercase(ha.host) and (if ho.port < 0 then default else ho.port) == (if ha.port < 0 then default else ha.port)
+
+# ---- Limitador de conexões (16 global, 4 por IP)
+
+fn limiter(g, p) = {max_global: g, max_ip: p, total: 0, per_ip: Nil}
+
+priv fn of_ip(l, ip) = seq_fold(l.per_ip, 0, fn(acc, x) => if x.ip == ip then x.n else acc)
+
+fn with_ip(l, ip, n) = {l with per_ip: seq_concat(seq_filter(l.per_ip, fn(x) => x.ip != ip), if n > 0 then [{ip: ip, n: n}] else Nil)}
+
+fn take(l, ip) =
+    if of_ip(l, ip) >= l.max_ip then {ok: false, err: "source connection limit", l: l}
+    else if l.total >= l.max_global then {ok: false, err: "global connection limit", l: l}
+    else {ok: true, err: "", l: {(with_ip(l, ip, of_ip(l, ip) + 1)) with total: l.total + 1}}
+
+fn unpress(l, ip) = if of_ip(l, ip) <= 0 then l else {(with_ip(l, ip, of_ip(l, ip) - 1)) with total: l.total - 1}
+
+# ---- Taxa (janela deslizante de 60 s, 120 por IP)
+
+fn rate(max, window) = {max: max, window: window, ips: Nil}
+
+fn allow(t, ip, now) =
+    let alive = seq_filter(seq_fold(t.ips, Nil, fn(acc, x) => if x.ip == ip then x.ts else acc), fn(ts) => now - ts < t.window) in
+    let others = seq_filter(t.ips, fn(x) => x.ip != ip) in
+    if count(alive) >= t.max then {ok: false, t: {t with ips: Cons({ip: ip, ts: alive}, others)}} else {ok: true, t: {t with ips: Cons({ip: ip, ts: seq_concat(alive, [now])}, others)}}
+
+law window_positive(j: int) = if j > 0 then j - 1 < j else 1 == 1
+
+# ---- Testes
+
+# 1: caminhos confinados à raiz web.
+fn test_htp_static() =
+    let a = static_path("/index.html") in
+    let b = static_path("assets/app-v1.js") in
+    a.ok and a.type_tag == "text/html; charset=utf-8" and b.ok and b.rel == "assets/app-v1.js" and b.type_tag == "text/javascript; charset=utf-8" and seq_all(["../Cargo.toml", "/..%2fsecret", "/.env", "/a//b.js", "/dir/", "/noext", "/app.exe", "/C:\\windows\\win.ini", ""], fn(p) => not (static_path(p)).ok) == 1
+
+# 3: autoridade do Host (aparado), senão da URI absoluta; relativa sem Host -> nenhuma.
+fn test_htp_authority() = (authority("", "http://desk.example:8080/ws")).a == "desk.example:8080" and (authority(" desk.example ", "/ws")).a == "desk.example" and not (authority("", "/ws")).ok
+
+# 4: Origin x autoridade x segurança; limitador (2 global, 1 por IP).
+fn test_htp_origin_and_limiter() =
+    let l = limiter(2, 1) in
+    let a = take(l, "1.1.1.1") in
+    let b = take(a.l, "1.1.1.1") in
+    let c = take(a.l, "2.2.2.2") in
+    let d = take(c.l, "3.3.3.3") in
+    let e = take(unpress(c.l, "1.1.1.1"), "3.3.3.3") in
+    origin_ok("https://desk.lume.local:18123", "desk.lume.local:18123") and not origin_ok("http://desk.lume.local:18123", "desk.lume.local:18123") and not origin_ok("https://evil.example:18123", "desk.lume.local:18123") and origin_ok("https://Desk.Example/", "desk.example:443") and not origin_ok("http://desk.example", "desk.example:80") and not origin_ok("", "desk.example") and b.err == "source connection limit" and d.err == "global connection limit" and e.ok
+
+fn test_htp_hosts() = host_allowed("LocalHost:18123", ["localhost", "127.0.0.1", "::1"]) and host_allowed("[::1]:80", ["::1"]) and not host_allowed("attacker.example", ["localhost"]) and not authority_valid("a b") and not authority_valid("user@host") and not authority_valid("::1:80") and not authority_valid("h:0") and not authority_valid("h:70000") and authority_valid("[fe80::1]:443") and not authority_valid("")
+
+# 6: janela deslizante: 1 em t=0 + 119 em 59,9 s aceitas; 121ª recusada; outro IP independente; em 60,1 s cabe
+# exatamente mais 1; depois de tudo expirar, 119 novas.
+fn test_htp_sliding_rate() =
+    let t0 = (allow(rate(120, 60000), "a", 0)).t in
+    let t1 = seq_fold(seq_range(0, 119), {ok: true, t: t0}, fn(acc, i) => let r = allow(acc.t, "a", 59900) in {ok: acc.ok and r.ok, t: r.t}) in
+    let n121 = allow(t1.t, "a", 59950) in
+    let other = allow(t1.t, "b", 59950) in
+    let m1 = allow(n121.t, "a", 60100) in
+    let m2 = allow(m1.t, "a", 60100) in
+    let late = seq_fold(seq_range(0, 119), {ok: true, t: m2.t}, fn(acc, i) => let r = allow(acc.t, "a", 200000) in {ok: acc.ok and r.ok, t: r.t}) in
+    t1.ok and not n121.ok and other.ok and m1.ok and not m2.ok and late.ok and count(headers()) == 6

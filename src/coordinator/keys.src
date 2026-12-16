@@ -1,0 +1,95 @@
+# chaves.src — chaves pré-autorizadas do coordenador, sem I/O
+#
+# Token entregue uma vez: ldk_<prefixo: 16 hex>_<segredo: 48 hex>; o coordenador guarda só
+# SHA-256(os 48 caracteres ASCII do segredo). Aceita também odk_ (chaves vindas de um estado Rust).
+#
+#   validar_tags(tags) -> {ok, err}             cada tag começa com "tag:" e tem nome
+#   criar(tenant, usuario, reutilizavel, efemera, tags, expira_s, aleatorio) -> {ok, err, chave, token}
+#       aleatorio: 32 bytes do CSPRNG (8 do prefixo + 24 do segredo)
+#   separar(token) -> {ok, prefixo, segredo}
+#   confere(chave, segredo) ; utilizavel(chave, agora_s) -> {ok, err}
+# Erros (Display do Rust): "malformed pre-auth key", "invalid pre-auth key", "pre-auth key has already
+# been used", "pre-auth key has expired", "invalid ACL tag".
+# Diferenças do Rust: o hash do segredo é comparado em tempo constante (item 2) e uma chave
+# pode ser revogada (item 6; chave revogada não inscreve nem reconecta).
+
+use seq
+use ../codec/octets
+use ../codec/strings
+use ../crypto/crypto
+
+fn e_malformed() = "malformed pre-auth key"
+
+fn e_invalid() = "invalid pre-auth key"
+
+fn e_used() = "pre-auth key has already been used"
+
+fn e_expired() = "pre-auth key has expired"
+
+fn e_tag() = "invalid ACL tag"
+
+fn tag_ok(t) = count(t) > 4 and slice(t, 0, 4) == "tag:" and seq_all(seq_range(4, count(t)), fn(i) => let c = ord(at(t, i)) in c > 32 and c < 127 and c != 44) == 1
+
+fn validate_tags(tags) =
+    if seq_all(tags, fn(t) => tag_ok(t)) == 1 then
+        {ok: true, err: ""}
+    else
+        {ok: false, err: e_tag()}
+
+fn key_empty() = {prefix: "", hash: "", tenant: "", user_name: "", is_reusable: false, ephem: false, in_use: false, tags: Nil, expires: 0 - 1, revoked: false}
+
+fn create(tenant, user_name, is_reusable, ephem, tags, expires, random) =
+    let v = validate_tags(tags) in
+    if not v.ok then
+        {ok: false, err: v.err, key: key_empty(), token: ""}
+    else if count(random) != 32 or strings.trim(tenant) == "" then
+        {ok: false, err: e_malformed(), key: key_empty(), token: ""}
+    else
+        let prefix = oct_to_hex(oct_slice_part(random, 0, 8)) in
+        let key_material = oct_to_hex(oct_slice_part(random, 8, 32)) in
+        {ok: true, err: "", key: {prefix: prefix, hash: crypto.crypto_sha256(key_material), tenant: strings.trim(tenant), user_name: user_name, is_reusable: is_reusable, ephem: ephem, in_use: false, tags: tags, expires: expires, revoked: false}, token: "ldk_" + prefix + "_" + key_material}
+
+# splitn(3, '_'): só os dois primeiros '_' separam; o segredo pode conter '_'.
+fn sub_until(t, i) = if i >= count(t) then 0 - 1 else if at(t, i) == "_" then i else sub_until(t, i + 1)
+
+fn split(token) =
+    let t = strings.trim(token) in
+    let a = sub_until(t, 0) in
+    let b = if a < 0 then 0 - 1 else sub_until(t, a + 1) in
+    if a < 0 or b < 0 or (slice(t, 0, a) != "ldk" and slice(t, 0, a) != "odk") then {ok: false, prefix: "", key_material: ""} else {ok: true, prefix: slice(t, a + 1, b), key_material: slice(t, b + 1, count(t))}
+
+fn does_check(k, key_material) = oct_equal_ct(crypto.crypto_sha256(key_material), k.hash)
+
+fn usable(k, now) =
+    if k.revoked then {ok: false, err: e_invalid()} else if k.expires >= 0 and now >= k.expires then {ok: false, err: e_expired()} else if not k.is_reusable and k.in_use then {ok: false, err: e_used()} else {ok: true, err: ""}
+
+priv fn expiration(now, on_s)
+  requires now >= 0 and on_s >= 0 and now <= 4611686018427387903 and on_s <= 4611686018427387903
+  ensures result >= 0 - 1
+= if on_s == 0 then 0 - 1 else now + on_s
+
+law no_expiration(a: int) = if a >= 0 and a <= 4611686018427387903 then expiration(a, 0) == 0 - 1 else 1 == 1
+
+# ---- Testes
+
+fn rnd(b) = oct_repeat(b, 32)
+
+fn test_keys_token_e_hash() =
+    let c = create("acme", "", false, false, ["tag:a"], 0 - 1, rnd(7)) in
+    let s = split(c.token) in
+    c.ok and count(c.token) == 4 + 16 + 1 + 48 and slice(c.token, 0, 4) == "ldk_" and s.ok and s.prefix == c.key.prefix and does_check(c.key, s.key_material) and not does_check(c.key, s.key_material + "0") and c.key.hash == crypto.crypto_sha256(s.key_material)
+
+# 1: tag sem "tag:" é recusada; tenant vazio também.
+fn test_keys_tags() =
+    not (create("t", "", false, false, ["prod"], 0 - 1, rnd(1))).ok and (create("t", "", false, false, ["prod"], 0 - 1, rnd(1))).err == "invalid ACL tag" and not (create("t", "", false, false, ["tag:"], 0 - 1, rnd(1))).ok and not (create(" ", "", false, false, Nil, 0 - 1, rnd(1))).ok and (create("t", "", false, false, ["tag:web-gateway"], 0 - 1, rnd(1))).ok
+
+fn test_keys_split() =
+    let a = split("ldk_abc_d_e_f") in
+    let b = split(" odk_p_s ") in
+    a.ok and a.prefix == "abc" and a.key_material == "d_e_f" and b.ok and b.key_material == "s" and not (split("")).ok and not (split("xdk_a_b")).ok and not (split("ldk_semsegredo")).ok
+
+# 1 e 2: uso único, expiração, revogação.
+fn test_keys_usable() =
+    let k = (create("t", "", false, false, Nil, 100, rnd(2))).key in
+    let r = (create("t", "", true, false, Nil, 0 - 1, rnd(3))).key in
+    (usable(k, 10)).ok and (usable({k with in_use: true}, 10)).err == "pre-auth key has already been used" and (usable(k, 100)).err == "pre-auth key has expired" and (usable({r with in_use: true}, 10)).ok and (usable({r with revoked: true}, 10)).err == "invalid pre-auth key" and expiration(50, 0) == 0 - 1 and expiration(50, 10) == 60

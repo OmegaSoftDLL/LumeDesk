@@ -1,0 +1,382 @@
+# term_screen.src — the screen of a remote terminal: what a shell prints becomes a grid of characters
+# (the ECMA-48 / xterm sequences that ConPTY and Linux shells send)
+#
+#   tsc_new(cols, rows) -> t
+#   tsc_feed(t, bytes) -> t        t.out = what the terminal has to answer (take it, then tsc_took)
+#   tsc_resize(t, cols, rows) -> t
+#   tsc_cell(t, x, y, off) -> {cp, fg, bg}      off = lines scrolled back into the past
+#   tsc_key(vk, shift, app) -> bytes of a key that is not a character ("" = none); tsc_char(unit) -> of one that is
+#   tsc_paste(t, text) -> bytes
+#
+# The grid is one buffer, 12 bytes a cell (code point, colour, background), changed in place. Everything the remote side
+# sends is bounded: numbers to 4 digits, sequences to 64 bytes, the title to 120, the past to tsc_past() lines.
+
+use seq
+use utf8
+
+fn tsc_past() = 500
+
+fn tsc_fg() = 13421772
+
+fn tsc_bg() = 789516
+
+priv fn max_num() = 9999
+
+priv fn put3(b, o, v) = buf_set(buf_set(buf_set(b, o, bit_and(v, 255)), o + 1, bit_and(bit_shr(v, 8), 255)), o + 2, bit_and(bit_shr(v, 16), 255))
+
+priv fn get3(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1) + 65536 * buf_get(b, o + 2)
+
+priv fn set_cell(b, i, cp, fg, bg) = put3(put3(put3(b, 12 * i, cp), 12 * i + 4, fg), 12 * i + 8, bg)
+
+priv fn wipe(b, from, to, bg) = seq_fold(seq_range(from, if to > from then to else from), b, fn(acc, i) => set_cell(acc, i, 32, tsc_fg(), bg))
+
+priv fn grid(cols, rows) = wipe(buf_new(12 * cols * rows), 0, cols * rows, tsc_bg())
+
+priv fn within(v, lo, hi) = if v < lo then lo else if v > hi then hi else v
+
+fn tsc_new(cols0, rows0) =
+    let cols = within(cols0, 2, 1000) in
+    let rows = within(rows0, 2, 1000) in
+    {cols: cols, rows: rows, g: grid(cols, rows), x: 0, y: 0, pen: pen_new(), sx: 0, sy: 0, top: 0, bot: rows - 1, cursor: true, app: false, bracket: false, alt: Nil, past: Nil, pastn: 0, st: "", par: "", need: 0, cp: 0, title: "", out: ""}
+
+fn tsc_took(t) = {t with out: ""}
+
+priv fn pen_new() = {fg: tsc_fg(), bg: tsc_bg(), inv: false, bright: false, base: 0 - 1}
+
+priv fn ink(t) =
+    if t.pen.inv then
+        t.pen.bg
+    else if t.pen.bright and t.pen.base >= 0 then
+        tsc_color(t.pen.base + 8)
+    else
+        t.pen.fg
+
+priv fn paper(t) = if t.pen.inv then t.pen.fg else t.pen.bg
+
+priv fn basic() = [789516, 12914463, 1286414, 12688384, 14298, 8918936, 3839709, 13421772, 7763574, 15157334, 1492492, 16380325, 3897599, 11796638, 6411990, 15921906]
+
+priv fn level(n) = if n == 0 then 0 else 55 + 40 * n
+
+fn tsc_color(n) =
+    if n < 0 or n > 255 then
+        tsc_fg()
+    else if n < 16 then
+        seq_nth(basic(), n)
+    else if n < 232 then
+        level((n - 16) / 36) * 65536 + level((n - 16) / 6 % 6) * 256 + level((n - 16) % 6)
+    else
+        (8 + 10 * (n - 232)) * 65793
+
+fn tsc_cell(t, x, y, off) =
+    let r = y - off in
+    if r >= 0 then
+        let o = 12 * (r * t.cols + x) in
+        {cp: get3(t.g, o), fg: get3(t.g, o + 4), bg: get3(t.g, o + 8)}
+    else
+        let k = 0 - r - 1 in
+        let line = if k < t.pastn then seq_nth(t.past, k) else buf_new(0) in
+        if 12 * x + 12 > buf_len(line) then
+            {cp: 32, fg: tsc_fg(), bg: tsc_bg()}
+        else
+            {cp: get3(line, 12 * x), fg: get3(line, 12 * x + 4), bg: get3(line, 12 * x + 8)}
+
+# ---- Moving lines
+
+priv fn row_copy(t, to, from) = let z = buf_copy(t.g, 12 * t.cols * to, t.g, 12 * t.cols * from, 12 * t.cols) in 0
+
+priv fn wipe_rows(t, a, b) = let z = wipe(t.g, a * t.cols, b * t.cols, paper(t)) in t
+
+priv fn keep_line(t, r) =
+    let xs = Cons(buf_slice(t.g, 12 * t.cols * r, 12 * t.cols), t.past) in
+    if t.pastn >= 2 * tsc_past() then {t with past: seq_take(xs, tsc_past()), pastn: tsc_past()} else {t with past: xs, pastn: t.pastn + 1}
+
+priv fn up(t, a, b, n0) =
+    let n = within(n0, 0, b - a + 1) in
+    let k = if a == 0 and t.alt == Nil then seq_fold(seq_range(0, n), t, fn(acc, i) => keep_line(acc, i)) else t in
+    let z = seq_fold(seq_range(a, b + 1 - n), 0, fn(acc, r) => row_copy(k, r, r + n)) in
+    wipe_rows(k, b + 1 - n, b + 1)
+
+priv fn down(t, a, b, n0) =
+    let n = within(n0, 0, b - a + 1) in
+    let z = seq_fold(seq_range(0, b + 1 - n - a), 0, fn(acc, i) => row_copy(t, b - i, b - i - n)) in
+    wipe_rows(t, a, a + n)
+
+priv fn feed_line(t) = if t.y == t.bot then up(t, t.top, t.bot, 1) else if t.y < t.rows - 1 then {t with y: t.y + 1} else t
+
+priv fn back_line(t) = if t.y == t.top then down(t, t.top, t.bot, 1) else if t.y > 0 then {t with y: t.y - 1} else t
+
+priv fn put(t0, cp) =
+    let t = if t0.x >= t0.cols then feed_line({t0 with x: 0}) else t0 in
+    let z = set_cell(t.g, t.y * t.cols + t.x, cp, ink(t), paper(t)) in
+    {t with x: t.x + 1}
+
+# ---- Sequences
+
+priv fn number(s) = seq_fold(seq_range(0, count(s)), 0, fn(acc, i) => let o = ord(at(s, i)) in if o < 48 or o > 57 then acc else if acc * 10 + o - 48 > max_num() then max_num() else acc * 10 + o - 48)
+
+priv fn numbers(s) =
+    let r = seq_fold(seq_range(0, count(s)), {cur: "", xs: Nil}, fn(acc, i) => let ch = at(s, i) in if ch == ";" or ch == ":" then {cur: "", xs: seq_concat(acc.xs, [number(acc.cur)])} else {acc with cur: acc.cur + ch}) in
+    seq_concat(r.xs, [number(r.cur)])
+
+priv fn or_one(ns, i) = if count(ns) > i and seq_nth(ns, i) > 0 then seq_nth(ns, i) else 1
+
+priv fn rgb(a, b, c) = within(a, 0, 255) * 65536 + within(b, 0, 255) * 256 + within(c, 0, 255)
+
+priv fn pens(p, ns) = match ns
+    Nil        => p
+    Cons(n, r) =>
+        if n == 38 or n == 48 then
+            let five = r != Nil and seq_nth(r, 0) == 5 and count(r) >= 2 in
+            let two = r != Nil and seq_nth(r, 0) == 2 and count(r) >= 4 in
+            let c = if five then tsc_color(seq_nth(r, 1)) else if two then rgb(seq_nth(r, 1), seq_nth(r, 2), seq_nth(r, 3)) else 0 - 1 in
+            let q = if c < 0 then p else if n == 38 then {p with fg: c, base: 0 - 1} else {p with bg: c} in
+            pens(q, if five then seq_drop(r, 2) else if two then seq_drop(r, 4) else Nil)
+        else
+            pens(pen_one(p, n), r)
+
+priv fn pen_one(p, n) =
+    if n == 0 then pen_new()
+    else if n == 1 then {p with bright: true}
+    else if n == 22 then {p with bright: false}
+    else if n == 7 then {p with inv: true}
+    else if n == 27 then {p with inv: false}
+    else if n >= 30 and n <= 37 then {p with fg: tsc_color(n - 30), base: n - 30}
+    else if n == 39 then {p with fg: tsc_fg(), base: 0 - 1}
+    else if n >= 40 and n <= 47 then {p with bg: tsc_color(n - 40)}
+    else if n == 49 then {p with bg: tsc_bg()}
+    else if n >= 90 and n <= 97 then {p with fg: tsc_color(n - 82), base: 0 - 1}
+    else if n >= 100 and n <= 107 then {p with bg: tsc_color(n - 92)}
+    else p
+
+priv fn private_mode(t, n, on) =
+    if n == 25 then
+        {t with cursor: on}
+    else if n == 1 then
+        {t with app: on}
+    else if n == 2004 then
+        {t with bracket: on}
+    else if n == 1049 or n == 1047 or n == 47 then
+        (if on and t.alt == Nil then {t with alt: [{g: t.g, x: t.x, y: t.y}], g: grid(t.cols, t.rows), top: 0, bot: t.rows - 1} else if not on and t.alt != Nil then (let a = seq_nth(t.alt, 0) in {t with alt: Nil, g: a.g, x: a.x, y: a.y, top: 0, bot: t.rows - 1}) else t)
+    else
+        t
+
+priv fn col(t) = if t.x >= t.cols then t.cols - 1 else t.x
+
+# Characters of the cursor's line: n taken out (kind "P"), put in ("@") or made blank ("X").
+priv fn in_line(t, kind, n0) =
+    let x = col(t) in
+    let n = within(n0, 1, t.cols - x) in
+    let base = t.y * t.cols in
+    let keep = buf_slice(t.g, 12 * (base + x), 12 * (t.cols - x)) in
+    let len = 12 * (t.cols - x - n) in
+    if kind == "P" then
+        let z = buf_copy(t.g, 12 * (base + x), keep, 12 * n, len) in
+        let w = wipe(t.g, base + t.cols - n, base + t.cols, paper(t)) in
+        t
+    else if kind == "@" then
+        let z = buf_copy(t.g, 12 * (base + x + n), keep, 0, len) in
+        let w = wipe(t.g, base + x, base + x + n, paper(t)) in
+        t
+    else
+        let w = wipe(t.g, base + x, base + x + n, paper(t)) in
+        t
+
+priv fn erase(t, n, a, b) =
+    let here = t.y * t.cols + col(t) in
+    let z = if n == 0 then wipe(t.g, here, b, paper(t)) else if n == 1 then wipe(t.g, a, here + 1, paper(t)) else wipe(t.g, a, b, paper(t)) in
+    t
+
+priv fn csi(t0, c) =
+    let t = {t0 with st: "", par: ""} in
+    let mark = if t0.par == "" then "" else at(t0.par, 0) in
+    let ext = mark == "?" or mark == ">" or mark == "=" or mark == "<" in
+    let ns = numbers(if ext then slice(t0.par, 1, count(t0.par)) else t0.par) in
+    let n = or_one(ns, 0) in
+    let k = seq_nth(ns, 0) in
+    if ext then
+        (if mark == "?" and (c == "h" or c == "l") then seq_fold(ns, t, fn(acc, m) => private_mode(acc, m, c == "h")) else t)
+    else if c == "m" then {t with pen: pens(t.pen, ns)}
+    else if c == "A" then {t with y: within(t.y - n, 0, t.rows - 1)}
+    else if c == "B" or c == "e" then {t with y: within(t.y + n, 0, t.rows - 1)}
+    else if c == "C" or c == "a" then {t with x: within(t.x + n, 0, t.cols - 1)}
+    else if c == "D" then {t with x: within(col(t) - n, 0, t.cols - 1)}
+    else if c == "E" then {t with x: 0, y: within(t.y + n, 0, t.rows - 1)}
+    else if c == "F" then {t with x: 0, y: within(t.y - n, 0, t.rows - 1)}
+    else if c == "G" or c == "`" then {t with x: within(n - 1, 0, t.cols - 1)}
+    else if c == "d" then {t with y: within(n - 1, 0, t.rows - 1)}
+    else if c == "H" or c == "f" then {t with y: within(n - 1, 0, t.rows - 1), x: within(or_one(ns, 1) - 1, 0, t.cols - 1)}
+    else if c == "J" then (if k == 3 then {t with past: Nil, pastn: 0} else erase(t, k, 0, t.cols * t.rows))
+    else if c == "K" then erase(t, k, t.y * t.cols, (t.y + 1) * t.cols)
+    else if c == "P" or c == "@" or c == "X" then in_line(t, c, n)
+    else if c == "L" then (if t.y >= t.top and t.y <= t.bot then down(t, t.y, t.bot, n) else t)
+    else if c == "M" then (if t.y >= t.top and t.y <= t.bot then drop_lines(t, n) else t)
+    else if c == "S" then up(t, t.top, t.bot, n)
+    else if c == "T" then down(t, t.top, t.bot, n)
+    else if c == "r" then margins(t, n, if count(ns) > 1 and seq_nth(ns, 1) > 0 then seq_nth(ns, 1) else t.rows)
+    else if c == "s" then {t with sx: col(t), sy: t.y}
+    else if c == "u" then {t with x: t.sx, y: within(t.sy, 0, t.rows - 1)}
+    else if c == "n" and k == 6 then answer(t, "\x1b[" + str(t.y + 1) + ";" + str(col(t) + 1) + "R")
+    else if c == "n" and k == 5 then answer(t, "\x1b[0n")
+    else if c == "c" then answer(t, "\x1b[?62c")
+    else t
+
+# Lines taken out of the middle never go to the past.
+priv fn drop_lines(t, n) =
+    let r = up({t with alt: if t.alt == Nil then [{g: t.g, x: 0, y: 0}] else t.alt}, t.y, t.bot, n) in
+    {r with alt: t.alt}
+
+priv fn margins(t, a, b0) =
+    let b = within(b0, 1, t.rows) in
+    if a < b then {t with top: a - 1, bot: b - 1, x: 0, y: 0} else t
+
+priv fn answer(t, s) = if count(t.out) > 256 then t else {t with out: t.out + s}
+
+priv fn escape(t0, c) =
+    let t = {t0 with st: "", par: ""} in
+    if c == "[" then {t with st: "csi"}
+    else if c == "]" then {t with st: "osc"}
+    else if c == "P" or c == "X" or c == "^" or c == "_" then {t with st: "str"}
+    else if c == "(" or c == ")" or c == "*" or c == "+" or c == "#" or c == "%" then {t with st: "skip"}
+    else if c == "7" then {t with sx: col(t), sy: t.y}
+    else if c == "8" then {t with x: t.sx, y: within(t.sy, 0, t.rows - 1)}
+    else if c == "D" then feed_line(t)
+    else if c == "E" then feed_line({t with x: 0})
+    else if c == "M" then back_line(t)
+    else if c == "c" then {(tsc_new(t.cols, t.rows)) with past: t.past, pastn: t.pastn}
+    else t
+
+priv fn titled(t) =
+    let ok = count(t.par) > 2 and (slice(t.par, 0, 2) == "0;" or slice(t.par, 0, 2) == "2;") in
+    {t with st: "", par: "", title: if ok then utf8_sanitize(slice(t.par, 2, count(t.par))) else t.title}
+
+priv fn plain(t, o) =
+    if o == 27 then {t with st: "esc", need: 0}
+    else if o == 13 then {t with x: 0}
+    else if o >= 10 and o <= 12 then feed_line(t)
+    else if o == 8 then {t with x: if col(t) > 0 then col(t) - 1 else 0}
+    else if o == 9 then {t with x: within((col(t) / 8 + 1) * 8, 0, t.cols - 1)}
+    else if o < 32 or o == 127 then t
+    else if o < 128 then put({t with need: 0}, o)
+    else if o < 192 then (if t.need == 0 then t else if t.need == 1 then put({t with need: 0}, t.cp * 64 + o - 128) else {t with need: t.need - 1, cp: t.cp * 64 + o - 128})
+    else if o < 224 then {t with need: 1, cp: o - 192}
+    else if o < 240 then {t with need: 2, cp: o - 224}
+    else if o < 248 then {t with need: 3, cp: o - 240}
+    else t
+
+priv fn step(t, ch) =
+    let o = ord(ch) in
+    if t.st == "" then plain(t, o)
+    else if t.st == "esc" then escape(t, ch)
+    else if t.st == "skip" then {t with st: ""}
+    else if t.st == "csi" then (if o >= 64 and o <= 126 then csi(t, ch) else if o == 27 then {t with st: "esc", par: ""} else if o < 32 or count(t.par) >= 64 then t else {t with par: t.par + ch})
+    else if o == 7 then (if t.st == "osc" then titled(t) else {t with st: "", par: ""})
+    else if o == 27 then (let u = if t.st == "osc" then titled(t) else t in {u with st: "esc", par: ""})
+    else if t.st == "str" or count(t.par) >= 120 then t
+    else {t with par: t.par + ch}
+
+fn tsc_feed(t, data) = seq_fold(seq_range(0, count(data)), t, fn(acc, i) => step(acc, at(data, i)))
+
+priv fn regrid(g, oc, or0, cols, rows, skip) =
+    let b = grid(cols, rows) in
+    let w = if oc < cols then oc else cols in
+    let h = if or0 - skip < rows then or0 - skip else rows in
+    let z = seq_fold(seq_range(0, h), 0, fn(acc, r) => let k = buf_copy(b, 12 * cols * r, g, 12 * oc * (r + skip), 12 * w) in 0) in
+    b
+
+# The other side repaints after a new size; until then what was there stays, the cursor's line always.
+fn tsc_resize(t, cols0, rows0) =
+    let cols = within(cols0, 2, 1000) in
+    let rows = within(rows0, 2, 1000) in
+    if cols == t.cols and rows == t.rows then
+        t
+    else
+        let skip = if t.y >= rows then t.y - rows + 1 else 0 in
+        let alt = seq_map(t.alt, fn(a) => {g: regrid(a.g, t.cols, t.rows, cols, rows, 0), x: within(a.x, 0, cols - 1), y: within(a.y, 0, rows - 1)}) in
+        {t with cols: cols, rows: rows, g: regrid(t.g, t.cols, t.rows, cols, rows, skip), x: within(t.x, 0, cols - 1), y: t.y - skip, sx: within(t.sx, 0, cols - 1), sy: within(t.sy, 0, rows - 1), top: 0, bot: rows - 1, alt: alt}
+
+# ---- Keys
+
+fn tsc_key(vk, shift, app) =
+    let arrow = fn(c) => (if app then "\x1bO" else "\x1b[") + c in
+    if vk == 38 then arrow("A")
+    else if vk == 40 then arrow("B")
+    else if vk == 39 then arrow("C")
+    else if vk == 37 then arrow("D")
+    else if vk == 36 then arrow("H")
+    else if vk == 35 then arrow("F")
+    else if vk == 33 then "\x1b[5~"
+    else if vk == 34 then "\x1b[6~"
+    else if vk == 45 then "\x1b[2~"
+    else if vk == 46 then "\x1b[3~"
+    else if vk == 9 and shift then "\x1b[Z"
+    else if vk >= 112 and vk <= 115 then "\x1bO" + chr(80 + vk - 112)
+    else if vk >= 116 and vk <= 123 then "\x1b[" + str(seq_nth([15, 17, 18, 19, 20, 21, 23, 24], vk - 116)) + "~"
+    else ""
+
+# A character as Windows gives it (one UTF-16 unit); Backspace is DEL, as terminals expect. Halves of a pair go away.
+fn tsc_char(unit) =
+    if unit == 8 then
+        chr(127)
+    else if unit <= 0 or unit > 65535 or unit >= 55296 and unit <= 57343 then
+        ""
+    else
+        utf8_encode_cp(unit)
+
+# Pasted text: line ends are Enter; a shell that asked gets it between marks, and text cannot carry the closing mark.
+fn tsc_paste(t, text) =
+    let s = seq_fold(seq_range(0, count(text)), {o: "", cr: false}, fn(acc, i) => let c = at(text, i) in if c == chr(10) then {o: if acc.cr then acc.o else acc.o + chr(13), cr: false} else if c == chr(27) then acc else {o: acc.o + c, cr: c == chr(13)}) in
+    if t.bracket then "\x1b[200~" + s.o + "\x1b[201~" else s.o
+
+fn tsc_line(t, y) = seq_fold(seq_range(0, t.cols), "", fn(acc, x) => acc + utf8_encode_cp((tsc_cell(t, x, y, 0)).cp))
+
+law tsc_grey_bounded(n: int) = if n >= 232 and n <= 255 then 8 + 10 * (n - 232) <= 238 else 1 == 1
+
+# ---- Tests
+
+priv fn feed_t(s) = tsc_feed(tsc_new(6, 3), s)
+
+fn test_tsc_text() =
+    let a = feed_t("ab\r\ncd") in
+    let w = feed_t("abcdefgh") in
+    let u = feed_t("\xc3\xa7\xe2\x94\x80x") in
+    tsc_line(a, 0) == "ab    " and tsc_line(a, 1) == "cd    " and a.x == 2 and a.y == 1 and tsc_line(w, 1) == "gh    " and tsc_line(u, 0) == "\xc3\xa7\xe2\x94\x80x   "
+
+# Lines that leave by the top go to the past and can be read back.
+fn test_tsc_scroll() =
+    let t = feed_t("1\r\n2\r\n3\r\n4\r\n5") in
+    tsc_line(t, 0) == "3     " and tsc_line(t, 2) == "5     " and t.pastn == 2 and (tsc_cell(t, 0, 0, 1)).cp == 50 and (tsc_cell(t, 0, 0, 2)).cp == 49 and (tsc_cell(t, 0, 0, 9)).cp == 32
+
+fn test_tsc_moves() =
+    let t = feed_t("abcdef\x1b[1;3HX\x1b[K\x1b[2;1Hzz\x1b[A\x1b[G-") in
+    let p = feed_t("abcdef\x1b[1;2H\x1b[2P") in
+    let i = feed_t("abc\x1b[1;1H\x1b[2@") in
+    let l = feed_t("1\r\n2\r\n3\x1b[1;1H\x1b[L") in
+    let m = feed_t("1\r\n2\r\n3\x1b[1;1H\x1b[M") in
+    tsc_line(t, 0) == "-bX   " and tsc_line(t, 1) == "zz    " and tsc_line(p, 0) == "adef  " and tsc_line(i, 0) == "  abc " and tsc_line(l, 1) == "1     " and tsc_line(m, 0) == "2     " and m.pastn == 0
+
+fn test_tsc_colors() =
+    let t = feed_t("\x1b[31ma\x1b[1mb\x1b[0;7mc\x1b[38;2;1;2;3md\x1b[0;48;5;196me\x1b[mf") in
+    (tsc_cell(t, 0, 0, 0)).fg == tsc_color(1) and (tsc_cell(t, 1, 0, 0)).fg == tsc_color(9) and (tsc_cell(t, 2, 0, 0)).fg == tsc_bg() and (tsc_cell(t, 2, 0, 0)).bg == tsc_fg() and (tsc_cell(t, 3, 0, 0)).bg == 66051 and (tsc_cell(t, 4, 0, 0)).bg == 16711680 and (tsc_cell(t, 5, 0, 0)).fg == tsc_fg()
+
+# Full-screen programs use the other screen and give the first one back; title, modes and answers.
+fn test_tsc_modes() =
+    let t = feed_t("hi\x1b[?1049h\x1b[2Jvim\x1b[?1049l") in
+    let o = feed_t("\x1b]0;my title\x07x\x1b[?25l\x1b[?1h\x1b[?2004h\x1b[6n\x1b[c") in
+    let s = feed_t("\x1b]2;t2\x1b\\y") in
+    tsc_line(t, 0) == "hi    " and t.x == 2 and o.title == "my title" and tsc_line(o, 0) == "x     " and not o.cursor and o.app and o.bracket and o.out == "\x1b[1;2R\x1b[?62c" and (tsc_took(o)).out == "" and s.title == "t2" and tsc_line(s, 0) == "y     "
+
+# Hostile output: huge numbers, endless sequences, broken UTF-8, positions outside. Nothing leaves the grid.
+fn test_tsc_hostile() =
+    let big = seq_fold(seq_range(0, 300), "", fn(acc, i) => acc + "9") in
+    let t = feed_t("\x1b[" + big + "C\x1b[" + big + ";" + big + "H*\x1b[99999S\x1b[9999L\x1b[9999P\x1b[9;1r\x1b]" + big + big + "\x07\xff\xc3\xe2\x94k\x1b[38;5m\x1b[38;2;9m\x1b[48mz\x1b[0;0;0r") in
+    let sweep = seq_fold(seq_range(0, 256), feed_t(""), fn(acc, i) => tsc_feed(acc, "\x1b[3;7" + chr(i) + "\x1b" + chr(i) + chr(i) + "\x1b[m\x07")) in
+    t.x >= 0 and t.x <= t.cols and t.y >= 0 and t.y < t.rows and buf_len(t.g) == 12 * 18 and count(t.title) <= 120 and sweep.x <= sweep.cols and sweep.y < sweep.rows and sweep.pastn <= 2 * tsc_past()
+
+fn test_tsc_resize() =
+    let t = tsc_resize(feed_t("1\r\n2\r\n345"), 4, 2) in
+    let b = tsc_resize(t, 8, 4) in
+    tsc_line(t, 1) == "345 " and t.y == 1 and t.x == 3 and tsc_line(b, 1) == "345     " and buf_len(b.g) == 12 * 32 and (tsc_feed(b, "\r\nok")).y == 2
+
+fn test_tsc_keys() =
+    let t = feed_t("\x1b[?2004h") in
+    tsc_key(38, false, false) == "\x1b[A" and tsc_key(38, false, true) == "\x1bOA" and tsc_key(112, false, false) == "\x1bOP" and tsc_key(123, false, false) == "\x1b[24~" and tsc_key(65, false, false) == "" and tsc_char(8) == "\x7f" and tsc_char(231) == "\xc3\xa7" and tsc_char(55357) == "" and tsc_paste(feed_t(""), "a\r\nb\nc") == "a\rb\rc" and tsc_paste(t, "x\x1b[201~y") == "\x1b[200~x[201~y\x1b[201~"

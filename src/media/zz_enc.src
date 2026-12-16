@@ -1,0 +1,23 @@
+use seq
+use fs
+use h264
+
+fn lcg(s) = (s *% 1664525 +% 1013904223) % 4294967296
+
+fn frame(w, h, k) =
+    let b = buf_new(w * h * 4) in
+    let z = seq_loop(0, w * h, lcg(k + 7), fn(i, s) => let x = i % w in let y = i / w in let n = lcg(s) in let sq = x >= 10 + 3 * k and x < 26 + 3 * k and y >= 12 and y < 30 in let v = if sq then 230 else bit_and(x * 3 + y * 2 + bit_shr(n, 28), 255) in let a = buf_set(b, 4 * i, v) in let c = buf_set(b, 4 * i + 1, bit_and(v + 40, 255)) in let d = buf_set(b, 4 * i + 2, bit_and(255 - v, 255)) in let e = buf_set(b, 4 * i + 3, 255) in n) in
+    buf_to_str(b, 0, buf_len(b))
+
+fn run(st, w, h, k, acc) =
+    if k >= 6 then
+        acc
+    else
+        let r = encode_at(st, frame(w, h, k), w, w, h, 1000000 + 33333 * k) in
+        run(r.st, w, h, k + 1, acc + r.data_bytes)
+
+fn stream(w, h) = let n = new(w, h, 30) in run(n.st, w, h, 0, "")
+
+fn main() = let s = stream(64, 48) + stream(176, 144) in let x = fs_write_sync(".tmp/enc_new.264", s) in str(count(s))
+
+print main()

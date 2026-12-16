@@ -1,0 +1,220 @@
+# session_log.src — session events from the agents to the coordinator and the panel (16 §5, proposal of 22/11/2026,
+# to be confirmed), without I/O
+#
+# Wire, only towards agents that announce the capability sessions/1 (EnrollRequest field 200):
+#   ControlEnvelope 310 SessionEvent {1 session_id, 2 kind, 3 operator, 4 operator_device (0 or 20 bytes), 5 transport,
+#       6 at_unix, 7 permissions, 8 reason, 9 recording_name, 10 recording_size, 11 recording_sha256 (0 or 32 bytes)}
+#   ControlEnvelope 311 SessionTerminate {1 session_id, 2 reason}      coordinator -> agent
+#
+#   slog_new() -> st
+#   slog_ingest(st, device, e, now_s) -> {ok, err, st, audit}   device: the node authenticated on the channel
+#   slog_node_offline(st, device, now_s) -> {st, audit}          its live sessions end with "node offline"
+#   slog_list(st, device, operator, live_only, limit), slog_live(st), slog_recordings(st, limit)
+#   slog_is_live(st, device, id)                                  before sending a SessionTerminate
+#
+# The device of an event is always the node of the channel, never a field of the message. Every size is checked
+# before anything is kept; at most slog_rate_per_min() events per node per minute (the rest is dropped and counted),
+# slog_max_live() live sessions per node and slog_max_history() events in all.
+
+use seq
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/control
+
+fn slog_cap() = "sessions/1"
+
+fn slog_env_event() = ctl_session_event()
+
+fn slog_env_terminate() = ctl_session_terminate()
+
+fn slog_started() = 1
+
+fn slog_ended() = 2
+
+fn slog_guest_joined() = 3
+
+fn slog_guest_left() = 4
+
+fn slog_recording_ready() = 5
+
+fn slog_max_id() = 64
+
+fn slog_max_operator() = 256
+
+fn slog_max_reason() = 128
+
+fn slog_max_recording_name() = 255
+
+fn slog_rate_per_min() = 60
+
+fn slog_max_live() = 64
+
+fn slog_max_history() = 10000
+
+law slog_live_bounded(n: int) = if n >= 0 and n < 64 then n + 1 <= slog_max_live() else 1 == 1
+
+law slog_history_bounded(n: int) = if n >= 0 and n <= 10000 then n <= slog_max_history() else 1 == 1
+
+fn slog_transports() = ["lan", "mesh", "relay", "quicksupport"]
+
+# ---- Wire
+
+# The schemas live in codec/control (ctl_left_ext), so the control envelope validates these bodies too.
+fn slog_left(name) = ctl_left(name)
+
+fn slog_event_empty() = {id: "", kind: 0, operator: "", operator_device: "", transport: "", at: 0, permissions: 0, reason: "", recording_name: "", recording_size: 0, recording_sha256: ""}
+
+fn slog_e_event(e) = pb_msg_of([pb_e_str(1, e.id), pb_e_enum(2, e.kind), pb_e_str(3, e.operator), pb_e_bytes(4, e.operator_device), pb_e_str(5, e.transport), pb_e_u64(6, e.at), pb_e_u32(7, e.permissions), pb_e_str(8, e.reason), pb_e_str(9, e.recording_name), pb_e_u64(10, e.recording_size), pb_e_bytes(11, e.recording_sha256)])
+
+# The checks of the proposal, on a decoded or a locally built event: "" when it may be kept.
+fn slog_event_error(e) =
+    if count(e.id) < 1 or count(e.id) > slog_max_id() then "bad session id"
+    else if e.kind < slog_started() or e.kind > slog_recording_ready() then "unknown event kind"
+    else if count(e.operator) > slog_max_operator() then "operator too long"
+    else if count(e.operator_device) != 0 and count(e.operator_device) != 20 then "bad operator device"
+    else if seq_any(slog_transports(), fn(t) => t == e.transport) == 0 then "unknown transport"
+    else if count(e.reason) > slog_max_reason() then "reason too long"
+    else if count(e.recording_name) > slog_max_recording_name() then "recording name too long"
+    else if count(e.recording_sha256) != 0 and count(e.recording_sha256) != 32 then "bad recording hash"
+    else if e.at < 0 or e.recording_size < 0 then "bad number"
+    else ""
+
+fn slog_d_event(body) =
+    let r = pb_decode(body, slog_left("SessionEvent"), slog_left) in
+    if not r.ok then {ok: false, err: r.err, e: slog_event_empty()}
+    else
+        let m = r.m in
+        let e = {id: pb_str(m, 1), kind: pb_enum(m, 2), operator: pb_str(m, 3), operator_device: pb_bytes(m, 4), transport: pb_str(m, 5), at: pb_u64(m, 6), permissions: pb_u32(m, 7), reason: pb_str(m, 8), recording_name: pb_str(m, 9), recording_size: pb_u64(m, 10), recording_sha256: pb_bytes(m, 11)} in
+        let err = slog_event_error(e) in
+        if err != "" then {ok: false, err: err, e: slog_event_empty()} else {ok: true, err: "", e: e}
+
+fn slog_e_terminate(t) = pb_msg_of([pb_e_str(1, t.id), pb_e_str(2, t.reason)])
+
+fn slog_d_terminate(body) =
+    let r = pb_decode(body, slog_left("SessionTerminate"), slog_left) in
+    if not r.ok then {ok: false, err: r.err, id: "", reason: ""}
+    else if count(pb_str(r.m, 1)) < 1 or count(pb_str(r.m, 1)) > slog_max_id() or count(pb_str(r.m, 2)) > slog_max_reason() then {ok: false, err: "bad session terminate", id: "", reason: ""}
+    else {ok: true, err: "", id: pb_str(r.m, 1), reason: pb_str(r.m, 2)}
+
+# ---- The coordinator's log
+
+fn slog_new() = {hours: slog_hours_off(), live: Nil, history: Nil, rate: Nil, dropped: 0}
+
+priv fn kind_name(k) =
+    if k == 1 then
+        "session_started"
+    else if k == 2 then
+        "session_ended"
+    else if k == 3 then
+        "guest_joined"
+    else if k == 4 then
+        "guest_left"
+    else
+        "recording_ready"
+
+priv fn keep(xs, x, cap) = let ys = seq_concat(xs, [x]) in if count(ys) > cap then seq_drop(ys, count(ys) - cap) else ys
+
+# {allowed, rate}: a window of 60 s per device.
+priv fn rate_step(rate, device, now_s) =
+    let f = seq_fold(rate, {has: false, w: {device: "", start: 0, n: 0}}, fn(acc, w) => if w.device == device then {has: true, w: w} else acc) in
+    let w0 = if f.has and now_s - f.w.start < 60 then f.w else {device: device, start: now_s, n: 0} in
+    let w1 = {device: device, start: w0.start, n: w0.n + 1} in
+    let rest = seq_filter(rate, fn(w) => w.device != device) in
+    {allowed: w1.n <= slog_rate_per_min(), rate: seq_concat(rest, [w1])}
+
+priv fn live_of(st, device) = seq_filter(st.live, fn(l) => l.device == device)
+
+fn slog_is_live(st, device, id) = seq_any(st.live, fn(l) => l.device == device and l.id == id) == 1
+
+priv fn line(device, e) = device + " " + e.id + (if e.operator != "" then " by " + e.operator else "") + (if e.transport != "" then " via " + e.transport else "") + (if e.reason != "" then " (" + e.reason + ")" else "") + (if e.recording_name != "" then " " + e.recording_name else "")
+
+fn slog_ingest(st, device, e, now_s) =
+    let err = if device == "" then "event without a device" else slog_event_error(e) in
+    let r = rate_step(st.rate, device, now_s) in
+    if err != "" then {ok: false, err: err, st: st, audit: Nil}
+    else if not r.allowed then {ok: false, err: "rate limited", st: {st with rate: r.rate, dropped: st.dropped + 1}, audit: Nil}
+    else if e.kind == slog_started() and slog_is_live(st, device, e.id) then {ok: false, err: "session already live", st: {st with rate: r.rate}, audit: Nil}
+    else if e.kind == slog_started() and count(live_of(st, device)) >= slog_max_live() then {ok: false, err: "too many live sessions", st: {st with rate: r.rate}, audit: Nil}
+    else
+        let live = if e.kind == slog_started() then seq_concat(st.live, [{device: device, id: e.id, operator: e.operator, operator_device: e.operator_device, transport: e.transport, started: e.at, permissions: e.permissions, guests: 0}]) else if e.kind == slog_ended() then seq_filter(st.live, fn(l) => not (l.device == device and l.id == e.id)) else if e.kind == slog_guest_joined() or e.kind == slog_guest_left() then seq_map(st.live, fn(l) => if l.device == device and l.id == e.id then {l with guests: if e.kind == slog_guest_joined() then l.guests + 1 else if l.guests > 0 then l.guests - 1 else 0} else l) else st.live in
+        {ok: true, err: "", st: {st with live: live, history: keep(st.history, {device: device, at: now_s, e: e}, slog_max_history()), rate: r.rate}, audit: seq_concat([{kind: kind_name(e.kind), outcome: "ok", detail: line(device, e)}], if e.kind == slog_started() and slog_off_hours(st.hours, now_s) then [{kind: "session_off_hours", outcome: "warning", detail: line(device, e)}] else Nil)}
+
+# Item 91 (alert outside working hours): with --alert-hours FROM-TO[,UTC±H] a session that starts outside that window
+# (local hours of the operator's choice, every day) also writes session_off_hours, which reaches the webhooks.
+fn slog_hours_off() = {on: false, from: 0, to: 0, offset_min: 0}
+
+# "08-18" or "08-18,UTC-3" (hours 0..24, from < to; offset -14..14 hours). {ok, h}.
+fn slog_hours_parse(t) =
+    let c = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == "," then i else acc) in
+    let span = if c < 0 then t else slice(t, 0, c) in
+    let tz = if c < 0 then "UTC+0" else slice(t, c + 1, count(t)) in
+    let d = seq_fold(seq_range(0, count(span)), 0 - 1, fn(acc, i) => if acc < 0 and at(span, i) == "-" then i else acc) in
+    let dig = fn(s) => count(s) >= 1 and count(s) <= 2 and seq_all(seq_range(0, count(s)), fn(i) => ord(at(s, i)) >= 48 and ord(at(s, i)) <= 57) == 1 in
+    let a = if d > 0 then slice(span, 0, d) else "" in
+    let b = if d > 0 then slice(span, d + 1, count(span)) else "" in
+    let tzok = count(tz) >= 5 and slice(tz, 0, 3) == "UTC" and (at(tz, 3) == "+" or at(tz, 3) == "-") and dig(slice(tz, 4, count(tz))) in
+    let off = if tzok then (if at(tz, 3) == "-" then 0 - toint(slice(tz, 4, count(tz))) else toint(slice(tz, 4, count(tz)))) else 0 in
+    if dig(a) and dig(b) and tzok and toint(a) < toint(b) and toint(b) <= 24 and off >= 0 - 14 and off <= 14 then {ok: true, h: {on: true, from: toint(a), to: toint(b), offset_min: off * 60}} else {ok: false, h: slog_hours_off()}
+
+fn slog_off_hours(h, now_s) =
+    let local_min = ((now_s / 60 + h.offset_min) % 1440 + 1440) % 1440 in
+    h.on and (local_min < h.from * 60 or local_min >= h.to * 60)
+
+fn slog_with_hours(st, h) = {st with hours: h}
+
+fn test_slog_off_hours() =
+    let p = slog_hours_parse("08-18,UTC-3") in
+    p.ok and not slog_off_hours(p.h, 12 * 3600 + 3 * 3600) and slog_off_hours(p.h, 2 * 3600 + 3 * 3600) and not (slog_hours_parse("18-08")).ok and not (slog_hours_parse("8-25")).ok and (slog_hours_parse("09-17")).ok and not slog_off_hours(slog_hours_off(), 0)
+
+fn slog_node_offline(st, device, now_s) =
+    let gone = live_of(st, device) in
+    let ends = seq_map(gone, fn(l) => {device: device, at: now_s, e: {slog_event_empty() with id: l.id, kind: slog_ended(), operator: l.operator, transport: l.transport, at: now_s, reason: "node offline"}}) in
+    {st: {st with live: seq_filter(st.live, fn(l) => l.device != device), history: seq_fold(ends, st.history, fn(acc, h) => keep(acc, h, slog_max_history()))}, audit: seq_map(ends, fn(h) => {kind: "session_ended", outcome: "ok", detail: line(device, h.e)})}
+
+priv fn newest_first(xs) = seq_fold(xs, Nil, fn(acc, x) => Cons(x, acc))
+
+fn slog_live(st) = st.live
+
+# The newest first, filtered by device and operator ("" = any); live_only lists the live sessions instead.
+fn slog_list(st, device, operator, live_only, limit) =
+    let n = if limit <= 0 or limit > 1000 then 1000 else limit in
+    if live_only then seq_take(seq_filter(st.live, fn(l) => (device == "" or l.device == device) and (operator == "" or l.operator == operator)), n)
+    else seq_take(newest_first(seq_filter(st.history, fn(h) => (device == "" or h.device == device) and (operator == "" or h.e.operator == operator))), n)
+
+fn slog_recordings(st, limit) = seq_take(newest_first(seq_filter(st.history, fn(h) => h.e.kind == slog_recording_ready())), if limit <= 0 or limit > 1000 then 1000 else limit)
+
+# ---- Tests (the ones the proposal lists)
+
+priv fn ev(id, kind) = {slog_event_empty() with id: id, kind: kind, operator: "alice@acme", transport: "mesh", at: 100}
+
+fn test_slog_wire_round_trip() =
+    let e = {ev("a1b2", slog_recording_ready()) with operator_device: oct_repeat(7, 20), permissions: 5, recording_name: "s.ldrec", recording_size: 4096, recording_sha256: oct_repeat(9, 32)} in
+    let d = slog_d_event(slog_e_event(e)) in
+    let t = slog_d_terminate(slog_e_terminate({id: "a1b2", reason: "admin"})) in
+    d.ok and d.e == e and t.ok and t.id == "a1b2" and t.reason == "admin"
+
+fn test_slog_bad_events() =
+    let bad = fn(e) => not (slog_d_event(slog_e_event(e))).ok in
+    bad(ev("", 1)) and bad(ev(oct_repeat(65, 65), 1)) and bad(ev("x", 9)) and bad({ev("x", 1) with transport: "carrier-pigeon"}) and bad({ev("x", 1) with operator_device: "abc"}) and bad({ev("x", 1) with reason: oct_repeat(65, 129)}) and bad({ev("x", 5) with recording_sha256: "short"}) and not (slog_d_event("\x0a\x05ab")).ok and not (slog_d_terminate("")).ok
+
+fn test_slog_live_and_end() =
+    let s1 = slog_ingest(slog_new(), "pc1", ev("s1", 1), 1000) in
+    let s2 = slog_ingest(s1.st, "pc1", ev("s1", 3), 1001) in
+    let dup = slog_ingest(s2.st, "pc1", ev("s1", 1), 1002) in
+    let s3 = slog_ingest(s2.st, "pc1", ev("s1", 2), 1003) in
+    s1.ok and slog_is_live(s1.st, "pc1", "s1") and not slog_is_live(s1.st, "pc2", "s1") and (seq_nth(slog_live(s2.st), 0)).guests == 1 and dup.err == "session already live" and s3.ok and not slog_is_live(s3.st, "pc1", "s1") and count(slog_list(s3.st, "pc1", "", false, 10)) == 3 and (seq_nth(slog_list(s3.st, "", "", false, 10), 0)).e.kind == 2 and (seq_nth(s1.audit, 0)).kind == "session_started"
+
+fn test_slog_device_is_the_channel() =
+    let s = slog_ingest(slog_new(), "pc1", ev("s1", 1), 1000) in
+    let other = slog_ingest(s.st, "pc2", ev("s1", 2), 1001) in
+    slog_is_live(other.st, "pc1", "s1") and not (slog_ingest(slog_new(), "", ev("s1", 1), 1)).ok
+
+fn test_slog_rate_limit_and_offline() =
+    let s = seq_fold(seq_range(0, 61), {st: slog_new(), ok: 0}, fn(acc, i) => let r = slog_ingest(acc.st, "pc1", ev("r" + str(i), 5), 1000) in {st: r.st, ok: acc.ok + (if r.ok then 1 else 0)}) in
+    let later = slog_ingest(s.st, "pc1", ev("live1", 1), 1061) in
+    let off = slog_node_offline(later.st, "pc1", 1100) in
+    s.ok == 60 and s.st.dropped == 1 and later.ok and not slog_is_live(off.st, "pc1", "live1") and (seq_nth(off.audit, 0)).detail == "pc1 live1 by alice@acme via mesh (node offline)" and count(slog_recordings(off.st, 5)) == 5
+
+fn test_slog_live_cap() =
+    let s = seq_fold(seq_range(0, 64), slog_new(), fn(st, i) => (slog_ingest(st, "pc1", ev("l" + str(i), 1), 1000 + i)).st) in
+    (slog_ingest(s, "pc1", ev("l99", 1), 2000)).err == "too many live sessions" and (slog_ingest(s, "pc2", ev("l99", 1), 2000)).ok

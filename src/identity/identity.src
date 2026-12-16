@@ -1,0 +1,190 @@
+# identidade.src — identidade do dispositivo
+#
+# Uma identidade tem dois pares de chaves, gerados com a entropia do SO:
+#   - assinatura: Ed25519, semente de 32 bytes;
+#   - troca: X25519, escalar cru de 32 bytes (clampado só no uso).
+# Registro: {semente, troca, pub_ass, pub_troca}. A pública é {ass, troca}.
+#
+# Formatos:
+#   - segredo persistido: 0x01 || semente[32] || troca[32] (65 bytes);
+#   - DeviceId: SHA-256("lumedesk-device-id-v1" || pub_ass)[0..20];
+#   - texto do DeviceId: Base32 sem padding, minúsculo, 8 grupos de 4 com '-';
+#   - server key: hex(pub_ass || pub_troca), 128 caracteres.
+#
+# Erros (01 §7): "codificacao_invalida", "chave_publica_invalida".
+#
+# Uso: use ../identidade/identidade e identidade.gerar().
+
+use seq
+use ../codec/octets
+use ../codec/wire
+use ../codec/base32
+use ../codec/strings
+use ../crypto/crypto
+use ../crypto/rfc
+
+fn version_key_material() = 1
+
+fn size_key_material() = 65
+
+fn fail(e) = {ok: false, err: e, id: {seed: "", exchange: "", pub_sig: "", pub_exchange: ""}}
+
+# Monta a identidade a partir das duas chaves secretas.
+fn of_keys(seed, exchange) =
+    if count(seed) != 32 or count(exchange) != 32 then
+        fail("codificacao_invalida")
+    else
+        let p = crypto.ed25519_public(seed) in
+        let x = crypto.x25519_public(exchange) in
+        if p.ok and x.ok then
+            {ok: true, err: "", id: {seed: seed, exchange: exchange, pub_sig: p.key, pub_exchange: x.key}}
+        else
+            fail("codificacao_invalida")
+
+# Identidade nova com a entropia do SO. {ok, err, id}
+fn generate() =
+    let a = crypto.random(32) in
+    let b = crypto.random(32) in
+    if a.ok and b.ok then
+        of_keys(a.data_bytes, b.data_bytes)
+    else
+        fail("entropia_indisponivel")
+
+# ---- Segredo persistido (01 §3.4)
+
+fn key_material(id) = "\x01" + id.seed + id.exchange
+
+# Exige a versão 0x01 e exatamente 64 bytes depois dela.
+fn of_key_material(s) =
+    if count(s) != size_key_material() or oct_on(s, 0) != version_key_material() then
+        fail("codificacao_invalida")
+    else
+        of_keys(oct_slice_part(s, 1, 33), oct_slice_part(s, 33, 65))
+
+# ---- Parte pública
+
+fn public(id) = {sgn: id.pub_sig, exchange: id.pub_exchange}
+
+# A chave Ed25519 tem de decodificar como ponto; a X25519 é aceita como está.
+fn public_of_bytes(sgn, exchange) =
+    if count(sgn) != 32 or count(exchange) != 32 or not crypto.ed25519_dot_valid(sgn) then
+        {ok: false, err: "chave_publica_invalida", pub: {sgn: "", exchange: ""}}
+    else
+        {ok: true, err: "", pub: {sgn: sgn, exchange: exchange}}
+
+fn sign(id, msg) = (crypto.ed25519_sign(id.seed, msg)).signature
+
+# Verificação estrita (verify_strict).
+fn identity_verify(pub, msg, signature) = crypto.ed25519_verify(pub.sgn, msg, signature)
+
+# ---- DeviceId (01 §3.2)
+
+fn device_id(pub_sig) = oct_take(crypto.crypto_sha256(wire.domain_device_id() + pub_sig), 20)
+
+fn id_of(id) = device_id(id.pub_sig)
+
+priv fn groups(t, i, acc) =
+    if i >= count(t) then
+        acc
+    else
+        groups(t, i + 4, if acc == "" then slice(t, i, i + 4) else acc + "-" + slice(t, i, i + 4))
+
+# Caracteres do texto de um DeviceId de 20 bytes: 32 de Base32 e 7 hífens.
+fn size_id_text(nb)
+  requires nb == 20
+  ensures result == 39
+= 8 * nb / 5 + 7
+
+law id_text_has_39(nb: int) = if nb == 20 then 8 * nb / 5 + 7 == 39 else 1 == 1
+
+fn id_text(did) = groups(strings.lowercase(base32.base32_encode(did)), 0, "")
+
+# Aceita maiúsculas e minúsculas, com ou sem '-'. {ok, id}
+fn read_id(t) =
+    let r = base32.decode_msg(strings.uppercase(strings.no(strings.trim(t), "-"))) in
+    if r.ok and count(r.data_bytes) == 20 then
+        {ok: true, id: r.data_bytes}
+    else
+        {ok: false, id: ""}
+
+# ---- Server key do coordenador (01 §3.1; parse_server_key)
+
+fn key_server_text(pub) = oct_to_hex(pub.sgn + pub.exchange)
+
+# Hex maiúsculo ou minúsculo, espaços nas pontas ignorados. {ok, err, pub}
+fn read_key_server(t) =
+    let r = oct_of_hex(strings.trim(t)) in
+    if not r.ok or count(r.v) != 64 then
+        {ok: false, err: "chave_servidor_invalida", pub: {sgn: "", exchange: ""}}
+    else
+        let p = public_of_bytes(oct_take(r.v, 32), oct_drop(r.v, 32)) in
+        if p.ok then
+            p
+        else
+            {p with err: "chave_servidor_invalida"}
+
+# ---- Testes: critérios A1 a A6 (01 §8)
+
+fn fixed() = (of_keys(rfc.hex(8032, 1307, 1308), oct_repeat(66, 32))).id
+
+# A1
+fn test_ide_a1_sign_and_verify() =
+    let id = fixed() in
+    let s = sign(id, "mensagem") in
+    count(s) == 64 and identity_verify(public(id), "mensagem", s) and not identity_verify(public(id), "outra", s)
+
+# A chave Ed25519 vem da semente como no RFC 8032 (TEST 1).
+fn test_ide_public_key_rfc8032() = (fixed()).pub_sig == rfc.hex(8032, 1311, 1312)
+
+# A2
+fn test_ide_a2_secret_round_trip() =
+    let g = generate() in
+    let s = key_material(g.id) in
+    let r = of_key_material(s) in
+    g.ok and count(s) == 65 and oct_on(s, 0) == 1 and r.ok and r.id == g.id and id_of(r.id) == id_of(g.id)
+
+# A3: vazio, 10 bytes, versão errada, curto e longo.
+fn test_ide_a3_invalid_secret() =
+    let s = key_material(fixed()) in
+    seq_all([of_key_material(""), of_key_material(oct_repeat(1, 10)), of_key_material("\x02" + oct_drop(s, 1)), of_key_material(oct_take(s, 64)), of_key_material(s + "\0")], fn(r) => not r.ok and r.err == "codificacao_invalida") == 1 and (of_key_material(s)).ok
+
+# A4
+fn test_ide_a4_public_round_trip() =
+    let p = public(fixed()) in
+    let r = public_of_bytes(p.sgn, p.exchange) in
+    r.ok and r.pub == p
+
+fn test_ide_public_ed25519_invalid() = not (public_of_bytes("\x02" + oct_repeat(0, 31), oct_repeat(0, 32))).ok and not (public_of_bytes(oct_repeat(0, 31), oct_repeat(0, 32))).ok and (public_of_bytes(rfc.hex(8032, 1311, 1312), oct_repeat(0, 32))).ok
+
+# A5: 39 caracteres, 8 grupos de 4, só [a-z2-7-].
+fn only_alphabet_id(t) = seq_all(seq_bytes(t), fn(c) => c >= 97 and c <= 122 or c >= 50 and c <= 55 or c == 45) == 1
+
+fn test_ide_a5_id_format() =
+    let t = id_text(id_of(fixed())) in
+    count(t) == size_id_text(20) and only_alphabet_id(t) and seq_all([4, 9, 14, 19, 24, 29, 34], fn(i) => at(t, i) == "-") == 1
+
+fn test_ide_a5_id_round_trip() =
+    let d = id_of(fixed()) in
+    let t = id_text(d) in
+    (read_id(t)).id == d and (read_id(strings.uppercase(t))).id == d and (read_id(strings.no(t, "-"))).id == d and (read_id("  " + t + "\xc2\xa0")).id == d
+
+fn test_ide_a5_id_rejects_garbage() =
+    let t = id_text(id_of(fixed())) in
+    not (read_id("not-an-id")).ok and not (read_id("")).ok and not (read_id(slice(t, 0, 10) + " " + slice(t, 10, 39))).ok and not (read_id(slice(t, 0, 38))).ok and not (read_id(t + "aaaa")).ok
+
+# O DeviceId é o SHA-256 do domínio seguido da chave, truncado em 20 bytes.
+fn test_ide_device_id_definition() =
+    let p = rfc.hex(8032, 1311, 1312) in
+    device_id(p) == oct_take(crypto.crypto_sha256("lumedesk-device-id-v1" + p), 20) and count(device_id(p)) == 20
+
+# A6
+fn test_ide_a6_different_ids() =
+    let a = generate() in
+    let b = generate() in
+    a.ok and b.ok and id_of(a.id) != id_of(b.id) and a.id.seed != b.id.seed
+
+# Server key: 128 hex, maiúsculo aceito, pontas aparadas; tamanho ou ponto errado falha.
+fn test_ide_server_key() =
+    let p = public(fixed()) in
+    let t = key_server_text(p) in
+    count(t) == 128 and (read_key_server(t)).pub == p and (read_key_server(" " + strings.uppercase(t) + "\n")).pub == p and not (read_key_server(slice(t, 0, 126))).ok and not (read_key_server("02" + oct_to_hex(oct_repeat(0, 31)) + slice(t, 64, 128))).ok and not (read_key_server("zz" + slice(t, 2, 128))).ok

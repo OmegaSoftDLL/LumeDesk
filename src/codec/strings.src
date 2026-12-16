@@ -1,0 +1,83 @@
+# texto.src — utilidades de texto UTF-8 que imitam a biblioteca padrão do Rust
+#
+# aparar(s) faz o mesmo que str::trim do Rust: tira das pontas os caracteres
+# com a propriedade Unicode White_Space. Eles são os ASCII 09-0D e 20 e, em
+# UTF-8, U+0085, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F,
+# U+205F e U+3000. O DeviceId, o ID do QuickSupport e a server key passam por
+# trim no Rust, e um ID colado com espaço
+# Unicode tem de ser aceito aqui também.
+#
+# maiusculas/minusculas mudam só A-Z/a-z, como to_ascii_uppercase/lowercase.
+#
+# Uso: use ../codec/texto e texto.aparar(s).
+
+use seq
+
+fn b(s, i) = if i >= 0 and i < count(s) then ord_at(s, i) else 0 - 1
+
+# Tamanho do espaço em branco que começa em i (0 se não há).
+fn white_at(s, i) =
+    let c = b(s, i) in
+    if c == 32 or c >= 9 and c <= 13 then
+        1
+    else if c == 194 then
+        (if b(s, i + 1) == 133 or b(s, i + 1) == 160 then 2 else 0)
+    else if c == 225 then
+        (if b(s, i + 1) == 154 and b(s, i + 2) == 128 then 3 else 0)
+    else if c == 226 then
+        white_e2(b(s, i + 1), b(s, i + 2))
+    else if c == 227 then
+        (if b(s, i + 1) == 128 and b(s, i + 2) == 128 then 3 else 0)
+    else
+        0
+
+# Espaços de 3 bytes que começam com 0xE2: U+2000-200A, U+2028, U+2029, U+202F, U+205F.
+fn white_e2(c1, c2)
+  ensures result == 0 or result == 3
+= if c1 == 128 and (c2 >= 128 and c2 <= 138 or c2 == 168 or c2 == 169 or c2 == 175) then
+        3
+    else if c1 == 129 and c2 == 159 then
+        3
+    else
+        0
+
+# Tamanho do espaço em branco que termina em f (exclusivo), olhando 1 a 3 bytes.
+fn white_before(s, f) =
+    if f >= 1 and white_at(s, f - 1) == 1 then
+        1
+    else if f >= 2 and white_at(s, f - 2) == 2 then
+        2
+    else if f >= 3 and white_at(s, f - 3) == 3 then
+        3
+    else
+        0
+
+fn ini(s, i) = let k = white_at(s, i) in if k > 0 then ini(s, i + k) else i
+
+fn end(s, f, lim) = let k = white_before(s, f) in if k > 0 and f - k >= lim then end(s, f - k, lim) else f
+
+# Um espaço em branco UTF-8 ocupa de 1 a 3 bytes, então o recuo nunca passa de lim.
+law backoff_non_passes(f: int, k: int, lim: int) = if k >= 1 and k <= 3 and f - k >= lim then f - k < f and f - k >= lim else 1 == 1
+
+fn trim(s) = let a = ini(s, 0) in if a >= count(s) then "" else slice(s, a, end(s, count(s), a))
+
+fn uppercase(s) = seq_loop(0, count(s), "", fn(i, acc) => let c = ord_at(s, i) in acc + (if c >= 97 and c <= 122 then chr(c - 32) else at(s, i)))
+
+fn lowercase(s) = seq_loop(0, count(s), "", fn(i, acc) => let c = ord_at(s, i) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+# s sem nenhuma ocorrência do caractere c (um byte).
+fn no(s, c) = seq_loop(0, count(s), "", fn(i, acc) => if at(s, i) == c then acc else acc + at(s, i))
+
+# ---- Testes
+
+fn test_txt_trim_ascii() = trim("  \t abc d \r\n") == "abc d" and trim("") == "" and trim(" \n ") == "" and trim("x") == "x"
+
+# U+00A0, U+3000, U+2009 e U+0085 nas pontas saem; no meio ficam.
+fn test_txt_trim_unicode() = trim("\xc2\xa0abc\xe3\x80\x80") == "abc" and trim("\xe2\x80\x89a\xc2\xa0b\xc2\x85") == "a\xc2\xa0b"
+
+# Bytes parecidos que não são espaço continuam: U+00A9 (©), U+2010 (‐), "é".
+fn test_txt_trim_non_blank() = trim("\xc2\xa9") == "\xc2\xa9" and trim("\xe2\x80\x90") == "\xe2\x80\x90" and trim(" é ") == "é"
+
+fn test_txt_case() = uppercase("abz-ç09") == "ABZ-ç09" and lowercase("ABZ-Ç09") == "abz-Ç09"
+
+fn test_txt_no() = no("a-b--c-", "-") == "abc" and no("", "-") == ""

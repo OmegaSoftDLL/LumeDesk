@@ -1,0 +1,457 @@
+# servidor_web.src — gateway web com I/O: só HTTPS (TLS 1.3 próprio), arquivos estáticos, WebSocket e sessões
+#. Nada em HTTP puro: quem chega sem TLS recebe um alerta TLS e a conexão fecha.
+#
+#   config(ip, porta, raiz, hosts, cadeia_der, p256_privada, chave_gateway, discador)   (cadeia: certificado.src)
+#   abrir(cfg) -> {ok, err, srv} ; passo(srv, espera_ms) -> srv ; servir_ate(srv, prazo_ms) -> srv ; fechar(srv)
+# discador (a ponte para o agente; a discagem real pela mesh entra aqui sem mudar o servidor):
+#   {discar: fn(nome, senha) -> h, receber: fn(h, agora) -> {h, evs}, enviar: fn(h, envelope) -> h, fechar: fn(h) -> 0}
+#   evs: [{k: "discado", ok, err} | {k: "controle", n, corpo} | {k: "video", quadro} | {k: "fechou", qual}]
+# Um laço epoll, sockets sem bloqueio (regras de segurança do CONTRIBUTING.md): cabeçalho HTTP com prazo de 10 s (slowloris), no máximo
+# max_conexoes() conexões abertas (sai a mais antiga ainda em HTTP), saída por conexão limitada a 8 MiB, arquivo
+# estático até 16 MiB, sessões WebSocket limitadas por IP e no total (http_seguranca.pegar). Cada conexão tem o seu
+# TLS (tls_web.src) com aleatoriedade própria; sem aleatoriedade do sistema a conexão é recusada (falha fechada).
+# O Origin do WebSocket tem de ser https:// (não há proxy nem X-Forwarded-Proto: o TLS termina aqui).
+
+use sysinfo
+use seq
+use map
+use fs
+use netctl
+use ../codec/octets
+use http1
+use http_security
+use websocket
+use web_session
+use ../codec/session
+use ../codec/test_ports
+use ../crypto/crypto
+use web_tls
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+fn deadline_http_ms() = 10000
+
+priv fn max_conns() = 64
+
+priv fn max_out() = 8388608
+
+priv fn max_file() = 16777216
+
+priv fn interval_ticks() = 50
+
+law out_limited(n: int) = if n > 8388608 then n > max_out() else 1 == 1
+
+priv fn config(ip, port, root, hosts, chain, p256, key, dialer) = {ip: ip, port: port, root: root, hosts: hosts, chain: chain, p256: p256, key: key, dialer: dialer}
+
+priv fn srv_empty(cfg) = {cfg: cfg, lfd: 0 - 1, ep: 0 - 1, conns: map_new(), lim: http_security.limiter(16, 4), rate: http_security.rate(120, 60000), next_ticks: 0}
+
+priv fn conn_new(fd, ip, now) = {fd: fd, ip: ip, phase: "http", buf: "", pend: "", out: false, deadline: now + deadline_http_ms(), ws: websocket.reader(websocket.max_default()), sess: web_session.session_fresh(ip, "", now), agent: 0, has_agent: false, vacancy: false, close_after: false, start: now, tls: web_tls.web_tls_new(Nil, "", "", oct_repeat(1, 32))}
+
+priv fn open(cfg) =
+    let lfd = net_tcp_listen_addr(cfg.ip, cfg.port) in
+    if lfd < 0 then
+        {ok: false, err: "nao_foi_possivel_ouvir", srv: srv_empty(cfg)}
+    else
+        let nb = net_set_nonblocking(lfd, 1) in
+        let ep = epoll_create_fd() in
+        let a = epoll_add(ep, lfd, lfd, epoll_in()) in
+        {ok: true, err: "", srv: {(srv_empty(cfg)) with lfd: lfd, ep: ep}}
+
+priv fn find(srv, fd) =
+    if map_has(srv.conns, fd) == 1 then
+        {found: true, x: map_get_or(srv.conns, fd, conn_new(0 - 1, "", 0))}
+    else
+        {found: false, x: conn_new(0 - 1, "", 0)}
+
+priv fn swap(srv, x) = {srv with conns: map_put(srv.conns, x.fd, x)}
+
+priv fn close_conn(srv, x) =
+    let a = epoll_del(srv.ep, x.fd) in
+    let b = net_close(x.fd) in
+    let c = if x.has_agent then (srv.cfg.dialer.shut)(x.agent) else 0 in
+    {srv with conns: map_remove(srv.conns, x.fd), lim: if x.vacancy then http_security.unpress(srv.lim, x.ip) else srv.lim}
+
+fn send_out_raw(srv, x, bytes) =
+    let everything = x.pend + bytes in
+    if everything == "" then
+        (if x.close_after then close_conn(srv, x) else swap(srv, x))
+    else
+        let k = net_send_some(x.fd, everything) in
+        if k < 0 then
+            close_conn(srv, x)
+        else
+            let resto = oct_drop(everything, k) in
+            if count(resto) > max_out() then
+                close_conn(srv, x)
+            else
+                let wants = resto != "" in
+                let m = if wants != x.out then epoll_mod(srv.ep, x.fd, x.fd, if wants then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+                let x2 = {x with pend: resto, out: wants} in
+                if not wants and x.close_after then close_conn(srv, x2) else swap(srv, x2)
+
+# Texto de aplicação: cifrado no TLS da conexão.
+priv fn send_out(srv, x, bytes) =
+    let e = web_tls.web_tls_send(x.tls, bytes) in
+    send_out_raw(srv, {x with tls: e.st}, e.output)
+
+# Último texto, close_notify e fecha quando a saída esvaziar.
+priv fn shutdown(srv, x, latest) =
+    let e = web_tls.web_tls_send(x.tls, latest) in
+    let f = web_tls.web_tls_shut(e.st) in
+    send_out_raw(srv, {x with tls: f.st, close_after: true, phase: "fechando"}, e.output + f.output)
+
+fn respond_e_close(srv, x, reply) = shutdown(srv, x, reply)
+
+# ---- HTTP
+
+fn no_query(a) = let k = pos_c(a, "?", 0) in if k < 0 then a else slice(a, 0, k)
+
+priv fn pos_c(t, c, i) = if i >= count(t) then 0 - 1 else if at(t, i) == c then i else pos_c(t, c, i + 1)
+
+fn path_of(goal) =
+    let a = no_query(goal) in
+    let k = if count(a) >= 7 and slice(a, 0, 7) == "http://" then 7 else if count(a) >= 8 and slice(a, 0, 8) == "https://" then 8 else 0 in
+    if k == 0 then
+        a
+    else
+        let b = pos_c(slice(a, k, count(a)), "/", 0) in
+        if b < 0 then
+            "/"
+        else
+            slice(a, k + b, count(a))
+
+fn static(srv, x, path) =
+    let c = http_security.static_path(if path == "/" then "/index.html" else path) in
+    let afile = srv.cfg.root + "/" + c.rel in
+    let nbytes = if c.ok and fs_path_exists(afile) == 1 and fs_is_dir(afile) == 0 then {ok: 1, size: fs_size(afile)} else {ok: 0, size: 0} in
+    if srv.cfg.root == "" then
+        respond_e_close(srv, x, http1.text_simple(404, "No browser client is installed"))
+    else if not c.ok or nbytes.ok != 1 then
+        respond_e_close(srv, x, http1.text_simple(404, "Not found"))
+    else if nbytes.size > max_file() then
+        respond_e_close(srv, x, http1.text_simple(500, "Unreadable"))
+    else
+        respond_e_close(srv, x, http1.reply(200, c.type_tag, fs_read_file(afile), Nil))
+
+fn upgrade(srv, x, p, authority) =
+    let o = http1.header(p, "origin") in
+    if not o.found or not http_security.origin_ok(o.v, authority) then
+        respond_e_close(srv, x, http1.text_simple(403, "Forbidden"))
+    else
+        let v = http_security.take(srv.lim, x.ip) in
+        if not v.ok then
+            respond_e_close(srv, x, http1.text_simple(429, "Too many web sessions"))
+        else
+            let a = websocket.websocket_accept(p) in
+            if not a.ok then
+                respond_e_close(srv, x, a.reply)
+            else
+                send_out({srv with lim: v.l}, {x with phase: "ws", vacancy: true, sess: web_session.session_fresh(x.ip, srv.cfg.key, now_ms())}, a.reply)
+
+fn request_http(srv, x, p) =
+    let au = http_security.authority((http1.header(p, "host")).v, p.goal) in
+    let t = http_security.allow(srv.rate, x.ip, now_ms()) in
+    if not au.ok or not http_security.host_allowed(au.a, srv.cfg.hosts) then
+        respond_e_close(srv, x, http1.text_simple(403, "Host is not allowed"))
+    else if not t.ok then
+        respond_e_close({srv with rate: t.t}, x, http1.text_simple(429, "Too many requests"))
+    else if path_of(p.goal) == "/ws" then
+        upgrade({srv with rate: t.t}, x, p, au.a)
+    else
+        static({srv with rate: t.t}, x, path_of(p.goal))
+
+fn process_http(srv, x) =
+    let r = http1.read_request(x.buf) in
+    if r.type_tag == "faltam" then swap(srv, x)
+    else if r.type_tag == "erro" then respond_e_close(srv, x, http1.text_simple(r.status, r.cause))
+    else request_http(srv, {x with buf: ""}, r.p)
+
+# ---- Sessão: as ações da sessao_web viram bytes no socket ou chamadas ao discador
+
+priv fn execute(srv, x, action_list) = seq_fold(action_list, {srv: srv, fd: x.fd}, fn(acc, a) => let c = find(acc.srv, acc.fd) in if not c.found then acc else {srv: action(acc.srv, c.x, a), fd: acc.fd}).srv
+
+priv fn action(srv, x, a) =
+    if a.k == "texto" then
+        send_out(srv, x, websocket.text(a.data_bytes))
+    else if a.k == "binario" then
+        send_out(srv, x, websocket.binary(a.data_bytes))
+    else if a.k == "fechar" then
+        shutdown(srv, x, websocket.close(1000, ""))
+    else if a.k == "discar" then
+        swap(srv, {x with agent: (srv.cfg.dialer.dial)(a.data_bytes, x.sess.password), has_agent: true})
+    else if a.k == "agente" and x.has_agent then
+        swap(srv, {x with agent: (srv.cfg.dialer.send)(x.agent, a.data_bytes)})
+    else
+        swap(srv, x)
+
+priv fn with_session(srv, x, r) = execute(swap(srv, {x with sess: r.s}), x, r.action_list)
+
+fn event_ws(srv, x, ev) =
+    let now = now_ms() in
+    if ev.k == "texto" then with_session(srv, x, web_session.browser_text(x.sess, ev.data_bytes, now))
+    else if ev.k == "binario" then with_session(srv, x, web_session.browser_binary(x.sess, ev.data_bytes, now))
+    else if ev.k == "ping" then send_out(srv, x, websocket.websocket_pong(ev.data_bytes))
+    else if ev.k == "close" then shutdown(srv, x, websocket.close(1000, ""))
+    else if ev.k == "erro" then shutdown(srv, x, websocket.close(ev.code_n, ""))
+    else swap(srv, x)
+
+fn process_ws(srv, x) =
+    let q = websocket.read_relay_frame(x.buf, websocket.max_default()) in
+    if q.type_tag == "faltam" then
+        swap(srv, x)
+    else if q.type_tag == "erro" then
+        shutdown(srv, {x with buf: ""}, websocket.close(q.code_n, ""))
+    else
+        let r = websocket.websocket_recv(x.ws, q) in
+        let s1 = event_ws(srv, {x with buf: q.resto, ws: r.st}, r.ev) in
+        let c = find(s1, x.fd) in
+        if c.found and c.x.phase == "ws" and c.x.buf != "" then process_ws(s1, c.x) else s1
+
+# Bytes do socket -> TLS; a resposta do TLS sai crua; alerta ou close_notify fecham; o texto decifrado vai ao HTTP/WS.
+fn with_text(srv, x, data_bytes) =
+    let x2 = {x with buf: x.buf + data_bytes} in
+    if data_bytes == "" then swap(srv, x) else if x.phase == "http" then process_http(srv, x2) else if x.phase == "ws" then process_ws(srv, x2) else swap(srv, x)
+
+priv fn parse(srv, x) =
+    let r = net_recv_some(x.fd, 65536) in
+    if r.n > 0 then
+        let t = web_tls.web_tls_recv(x.tls, r.data) in
+        let end = t.alert != 0 or t.st.phase == "erro" or t.st.phase == "fechado" in
+        if end then
+            send_out_raw(srv, {x with tls: t.st, close_after: true, phase: "fechando"}, t.output)
+        else
+            let s1 = if t.output != "" then send_out_raw(srv, {x with tls: t.st}, t.output) else swap(srv, {x with tls: t.st}) in
+            let c = find(s1, x.fd) in
+            if c.found then with_text(s1, c.x, t.data_bytes) else s1
+    else if r.n == 0 - 2 then
+        srv
+    else if x.phase == "ws" then
+        (let f = web_session.browser_closed(x.sess) in close_conn(srv, x))
+    else
+        close_conn(srv, x)
+
+# ---- Aceite, eventos, prazos
+
+fn more_oldest_http(srv) = map_fold(srv.conns, {found: false, x: conn_new(0 - 1, "", 0)}, fn(acc, fd, x) => if x.phase == "http" and (not acc.found or x.start < acc.x.start) then {found: true, x: x} else acc)
+
+priv fn accept(srv) =
+    let fd = net_tcp_accept(srv.lfd) in
+    if fd < 0 then
+        srv
+    else
+        let ip = net_last_peer_ip() in
+        let v = if map_size(srv.conns) < max_conns() then {found: false, x: conn_new(0 - 1, "", 0)} else more_oldest_http(srv) in
+        if map_size(srv.conns) >= max_conns() and not v.found then
+            (let z = net_close(fd) in srv)
+        else
+            let al = crypto.random(64) in
+            if not al.ok or count(al.data_bytes) != 64 then
+                (let z = net_close(fd) in srv)
+            else
+                let s0 = if v.found then close_conn(srv, v.x) else srv in
+                let nb = net_set_nonblocking(fd, 1) in
+                let a = epoll_add(s0.ep, fd, fd, epoll_in()) in
+                swap(s0, {(conn_new(fd, ip, now_ms())) with tls: web_tls.web_tls_new(s0.cfg.chain, s0.cfg.p256, slice(al.data_bytes, 0, 32), slice(al.data_bytes, 32, 64))})
+
+priv fn event(srv, fd, evs) =
+    let a = find(srv, fd) in
+    if not a.found then srv
+    else if bit_and(evs, epoll_in()) != 0 then parse(srv, a.x)
+    else if bit_and(evs, bit_or(epoll_err(), epoll_hup())) != 0 then close_conn(srv, a.x)
+    else if bit_and(evs, epoll_out()) != 0 then send_out_raw(srv, a.x, "")
+    else srv
+
+# Eventos do agente, relógio da sessão e prazo do cabeçalho HTTP.
+fn event_agent(srv, x, e, now) =
+    if e.k == "discado" then with_session(srv, x, web_session.dialed(x.sess, e.ok, e.err, now))
+    else if e.k == "controle" then with_session(srv, x, web_session.agent_control(x.sess, e.n, e.msg_body, now))
+    else if e.k == "video" then with_session(srv, x, web_session.agent_video(x.sess, e.relay_frame, now))
+    else with_session(srv, x, web_session.agent_closed(x.sess, e.which))
+
+fn tick_conn(srv, fd, now) =
+    let a = find(srv, fd) in
+    if not a.found then
+        srv
+    else if a.x.phase == "http" and now >= a.x.deadline then
+        close_conn(srv, a.x)
+    else if a.x.phase != "ws" then
+        srv
+    else
+        let r = if a.x.has_agent then (srv.cfg.dialer.recv)(a.x.agent, now) else {h: a.x.agent, evs: Nil} in
+        let s1 = swap(srv, {a.x with agent: r.h}) in
+        let s2 = seq_fold(r.evs, s1, fn(acc, e) => let c = find(acc, fd) in if c.found and c.x.phase == "ws" then event_agent(acc, c.x, e, now) else acc) in
+        let c = find(s2, fd) in
+        if c.found and c.x.phase == "ws" then with_session(s2, c.x, web_session.web_session_tick(c.x.sess, now)) else s2
+
+priv fn ticks(srv) =
+    let now = now_ms() in
+    if now < srv.next_ticks then srv else seq_fold(map_keys(srv.conns), {srv with next_ticks: now + interval_ticks()}, fn(acc, fd) => tick_conn(acc, fd, now))
+
+priv fn step(srv, wait) =
+    let w = epoll_wait_ev(srv.ep, wait) in
+    let s1 = if w.tag < 0 then srv else if w.tag == srv.lfd then accept(srv) else event(srv, w.tag, w.events) in
+    ticks(s1)
+
+priv fn serve_until(srv, deadline) = if now_ms() >= deadline then srv else serve_until(step(srv, 20), deadline)
+
+priv fn shut(srv) = map_fold(srv.conns, 0, fn(acc, fd, x) => acc + net_close(fd)) + net_close(srv.lfd) + net_close(srv.ep)
+
+# ---- Teste de ponta a ponta: servidor num processo filho, agente falso no discador, navegador por TCP no pai
+
+priv fn port(k) = test_ports.range(17) + k
+
+fn root_test() =
+    let d = ".tmp/t_web_" + str(os_getpid()) in
+    let a = fs_mkdir_private(d) in
+    let b = fs_write_sync(d + "/index.html", "<!doctype html><title>LumeDesk</title>") in
+    let c = fs_write_sync(d + "/main.js", "console.log(1)") in
+    d
+
+# Agente falso: "nobody" não existe; senha "errada" recebe Error; senão HelloAck e, logo depois, um keyframe 640x360.
+fn h_new(display_name, password) = {display_name: display_name, password: password, queue: if display_name == "nobody" then [{k: "discado", ok: false, err: "no agent named `nobody` is enrolled in this tenant", n: 0, msg_body: "", relay_frame: relay_frame_empty(), which: ""}] else [{k: "discado", ok: true, err: "", n: 0, msg_body: "", relay_frame: relay_frame_empty(), which: ""}], hello: false}
+
+fn relay_frame_empty() = {sequence: 0, captured_at_micros: 0, host_processing_micros: 0, codec: 1, keyframe: false, display_index: 0, width: 0, height: 0, data: ""}
+
+fn ev_control(n, msg_body) = {k: "controle", ok: true, err: "", n: n, msg_body: msg_body, relay_frame: relay_frame_empty(), which: ""}
+
+fn h_send(h, env) =
+    let d = ses_d_envelope(env) in
+    if d.n != ses_hello() or h.hello then
+        h
+    else if h.password == "errada" then
+        {h with hello: true, queue: seq_concat(h.queue, [ev_control(ses_error(), ses_e_error({code: 2, message: "invalid password"}))])}
+    else
+        {h with hello: true, queue: seq_concat(h.queue, [ev_control(ses_hello_ack(), ses_e_hello_ack({protocol_version: 1, device_public_key: web_session.key_agent(), device_name: "Reception PC", has_capabilities: false, capabilities: {decoders: Nil, encoders: Nil}, selected_codec: 1})), {k: "video", ok: true, err: "", n: 0, msg_body: "", relay_frame: {relay_frame_empty() with sequence: 1, captured_at_micros: 1000000, host_processing_micros: 4200, keyframe: true, width: 640, height: 360, data: "\xde\xad"}, which: ""}])}
+
+fn dialer_fake() = {dial: fn(display_name, password) => h_new(display_name, password), recv: fn(h, now) => {h: {h with queue: Nil}, evs: h.queue}, send: fn(h, env) => h_send(h, env), shut: fn(h) => 0}
+
+fn server_test(p, ms) =
+    let a = open(config("127.0.0.1", p, root_test(), ["127.0.0.1", "localhost"], [web_tls.cert_test()], web_tls.priv_p256(), oct_repeat(9, 32), dialer_fake())) in
+    if not a.ok then 9 else let s = serve_until(a.srv, now_ms() + ms) in let z = shut(s) in 0
+
+# ---- Navegador de teste: TLS 1.3 por TCP (cliente de teste de tls_web.src), com prazo
+
+priv fn connect(p) = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000)
+
+fn read_raw(fd, ep, buf, deadline, to) =
+    if to(buf) or now_ms() >= deadline then
+        buf
+    else if not(epoll_wait_one(ep, 100) % 1000 == 7) then
+        read_raw(fd, ep, buf, deadline, to)
+    else
+        let b = net_recv_str(fd, 65536) in
+        if b == "" then
+            buf
+        else
+            read_raw(fd, ep, buf + b, deadline, to)
+
+fn has_ciphertext(b) = seq_any(web_tls.regs(b), fn(g) => g.ct == web_tls.ct_data()) == 1
+
+# Handshake: ClientHello, voo do servidor, Finished do cliente. {fd, ep, tx, rx, ok}
+fn tls_open(p) =
+    let fd = connect(p) in
+    let ep = epoll_create_fd() in
+    let z = epoll_add_in(ep, fd, 7) in
+    let ch = web_tls.ch_default() in
+    let w = net_send_str(fd, web_tls.reg_clear(web_tls.ct_handshake(), ch)) in
+    let in_flight = read_raw(fd, ep, "", now_ms() + 3000, fn(b) => has_ciphertext(b)) in
+    let c = web_tls.client_handshake(ch, in_flight) in
+    let w2 = net_send_str(fd, c.fin_registration) in
+    {fd: fd, ep: ep, tx: c.tx, rx: c.rx, ok: c.cv_ok and c.fin_ok, raw: "", text: ""}
+
+fn tls_send_out(t, data_bytes) =
+    let s = web_tls.web_tls_seal(t.tx, web_tls.ct_data(), data_bytes) in
+    let w = net_send_str(t.fd, s.registration) in
+    {t with tx: s.c}
+
+# Decifra os registros completos de raw para texto.
+fn decrypt(t) =
+    let g = web_tls.read_registration(t.raw) in
+    if g.type_tag != "reg" then t
+    else let a = web_tls.web_tls_open(t.rx, g.head, g.msg_body) in if not a.ok then {t with raw: ""} else decrypt({t with rx: a.c, raw: g.resto, text: if a.type_tag == web_tls.ct_data() then t.text + a.data_bytes else t.text})
+
+fn tls_read(t, deadline, to) =
+    if to(t.text) or now_ms() >= deadline then t
+    else if not (epoll_wait_one(t.ep, 100) % 1000 == 7) then tls_read(t, deadline, to)
+    else let b = net_recv_str(t.fd, 65536) in if b == "" then t else tls_read(decrypt({t with raw: t.raw + b}), deadline, to)
+
+fn tls_close(t) = net_close(t.ep) + net_close(t.fd)
+
+priv fn contains(t, x) = seq_any(seq_range(0, count(t) - count(x) + 1), fn(i) => slice(t, i, i + count(x)) == x) == 1
+
+priv fn ask(p, req) =
+    let t = tls_send_out(tls_open(p), req) in
+    let r = tls_read(t, now_ms() + 3000, fn(b) => false) in
+    let c = tls_close(r) in
+    r.text
+
+priv fn get(p, goal, extra) = ask(p, "GET " + goal + " HTTP/1.1\r\nHost: 127.0.0.1:" + str(p) + "\r\n" + extra + "\r\n")
+
+fn upgrade_req(p, origin, host) = "GET /ws HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: " + origin + "\r\n\r\n"
+
+# Quadros do servidor (sem máscara): [{op, dados}] a partir de b.
+fn frames_server(b) =
+    if count(b) < 2 then
+        Nil
+    else
+        let l7 = bit_and(ord(at(b, 1)), 127) in
+        let e = if l7 == 126 then 2 else if l7 == 127 then 8 else 0 in
+        let n = if e == 0 then l7 else oct_read_be(b, 2, e) in
+        if count(b) < 2 + e + n then
+            Nil
+        else
+            Cons({op: bit_and(ord(at(b, 0)), 15), data_bytes: slice(b, 2 + e, 2 + e + n)}, frames_server(slice(b, 2 + e + n, count(b))))
+
+fn end_header(b) = seq_fold(seq_range(0, count(b) - 3), 0 - 1, fn(acc, i) => if acc < 0 and slice(b, i, i + 4) == "\r\n\r\n" then i else acc)
+
+fn session_ws(p, password, agent, extra_ms) =
+    let t0 = tls_send_out(tls_open(p), upgrade_req(p, "https://127.0.0.1:" + str(p), "127.0.0.1:" + str(p))) in
+    let t1 = tls_read(t0, now_ms() + 3000, fn(b) => end_header(b) >= 0) in
+    let k = end_header(t1.text) in
+    let t2 = tls_send_out(t1, websocket.masked(true, 1, "{\"type\":\"connect\",\"agent\":\"" + agent + "\",\"password\":\"" + password + "\"}", websocket.mk())) in
+    let t3 = tls_send_out(t2, websocket.masked(true, 1, "{\"type\":\"ping\",\"sent_at_ms\":1234.5}", websocket.mk())) in
+    let t4 = tls_read(t3, now_ms() + extra_ms, fn(b) => false) in
+    let c = tls_close(t4) in
+    {header: if k < 0 then "" else slice(t4.text, 0, k), frames: if k < 0 then Nil else frames_server(slice(t4.text, k + 4, count(t4.text)))}
+
+fn texts(qs) = seq_map(seq_filter(qs, fn(q) => q.op == 1), fn(q) => q.data_bytes)
+
+# HTTP em claro: só o alerta TLS (7 bytes), nenhuma resposta HTTP, e a conexão fecha.
+fn http_on_clear(p) =
+    let fd = connect(p) in
+    let ep = epoll_create_fd() in
+    let z = epoll_add_in(ep, fd, 7) in
+    let w = net_send_str(fd, "GET / HTTP/1.1\r\nHost: 127.0.0.1:" + str(p) + "\r\n\r\n") in
+    let r = read_raw(fd, ep, "", now_ms() + 2000, fn(b) => false) in
+    let c = net_close(ep) + net_close(fd) in
+    oct_to_hex(r) == "15030300020232" and not contains(r, "HTTP")
+
+fn fluxo_web(p) =
+    let light = http_on_clear(p) in
+    let root = get(p, "/", "") in
+    let js = get(p, "/main.js", "") in
+    let outside = get(p, "/../Cargo.toml", "") in
+    let bad_host = ask(p, "GET / HTTP/1.1\r\nHost: attacker.example\r\n\r\n") in
+    let bad_origin = ask(p, upgrade_req(p, "https://evil.example", "127.0.0.1:" + str(p))) in
+    let origin_http = ask(p, upgrade_req(p, "http://127.0.0.1:" + str(p), "127.0.0.1:" + str(p))) in
+    let ok = session_ws(p, "certa", "office-pc", 1500) in
+    let ts = texts(ok.frames) in
+    let bins = seq_filter(ok.frames, fn(q) => q.op == 2) in
+    let wrong = session_ws(p, "errada", "office-pc", 800) in
+    let nobody = session_ws(p, "x", "nobody", 800) in
+    light and contains(root, "HTTP/1.1 200 OK") and contains(root, "Content-Security-Policy:") and contains(root, "X-Frame-Options: DENY") and contains(root, "<title>LumeDesk</title>") and contains(js, "Content-Type: text/javascript; charset=utf-8") and contains(outside, "404") and contains(bad_host, "403") and contains(bad_host, "X-Frame-Options: DENY") and contains(bad_origin, "403 Forbidden") and contains(origin_http, "403 Forbidden") and contains(ok.header, "101 Switching Protocols") and contains(ok.header, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") and seq_any(ts, fn(t) => contains(t, "\"type\":\"connected\"") and contains(t, "Reception PC")) == 1 and seq_any(ts, fn(t) => t == "{\"type\":\"video-config\",\"codec\":\"avc1.42001f\",\"width\":640,\"height\":360}") == 1 and seq_any(ts, fn(t) => t == "{\"type\":\"pong\",\"sent_at_ms\":1234.5}") == 1 and count(bins) == 1 and oct_to_hex((seq_nth(bins, 0)).data_bytes) == "0401000000000000000f4240dead" and seq_any(texts(wrong.frames), fn(t) => contains(t, "agent: invalid password")) == 1 and seq_any(wrong.frames, fn(q) => q.op == 8) == 1 and seq_any(texts(nobody.frames), fn(t) => contains(t, "nobody")) == 1
+
+# 12 e 13 (partes de rede), só por HTTPS: HTTP em claro recebe só o alerta TLS; página com cabeçalhos de segurança,
+# estático com o tipo certo, fuga da raiz 404, Host estranho, Origin de outro site ou http:// 403, sessão completa
+# (connected, video-config, quadro, pong), senha errada e agente inexistente.
+fn test_srv_web_end_point_a_end_point() =
+    let p = port(1) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => server_test(p, 9000)))
+    else
+        let s = os_sleep_ms(300) in
+        let r = fluxo_web(p) in
+        let k = os_kill(pid, 15) in
+        let st = os_waitpid_status(pid) in
+        r

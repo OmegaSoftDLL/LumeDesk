@@ -1,0 +1,274 @@
+# agent_host_e2e.src — end-to-end test of the agent's sessions, kept apart from
+# agent_host.src so the agent binary does not carry the client (viewer, viewer_io).
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../identity/identity
+use ../quic/connection
+use ../quic/lan
+use ../quic/x509
+use ../codec/test_ports
+use agent_host
+use viewer
+use viewer_io
+use srp_flow
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+# ---- End to end, LAN mode (02 §4.7): the agent (QUIC server with a fresh certificate, a 64x48 test picture) and
+# the client (viewer_io pinning the fingerprint) in two processes on the loopback interface. A wrong password is
+# refused with the Rust message; the right one gets HelloAck with the agent name and the first decoded picture.
+
+priv fn id_agent() = (identity.of_keys(oct_repeat(21, 32), oct_repeat(22, 32))).id
+
+priv fn id_client() = (identity.of_keys(oct_repeat(23, 32), oct_repeat(24, 32))).id
+
+priv fn test_frame(st, monitor, now) =
+    let b = buf_new(64 * 48 * 4) in
+    let z = seq_loop(0, 64 * 48, 0, fn(i, acc) => let o = 4 * i in let a = buf_set(b, o, bit_and(i + st, 255)) in let c = buf_set(b, o + 1, bit_and(i / 64 * 5, 255)) in let d = buf_set(b, o + 2, 128) in let e = buf_set(b, o + 3, 255) in acc) in
+    {st: st + 1, has: true, bgra: buf_to_str(b, 0, buf_len(b)), w: 64, h: 48, stride_px: 64}
+
+priv fn cfg_test() = {name: "Office PC", password: "correct-horse", input: true, terminal: false, bitrate_bps: 1000000, max_fps: 30, preferred: 0, source: {st: 0, displays: Nil, frame: test_frame, windows: fn() => Nil}, totp: {has: false, key: ""}, recordings_dir: "", audit: {has: false, d: {path: "", failures: 0, written: 0}}, receive_dir: "", send_files: Nil, srp: srp_flow.srp_off(), clipboard: false, consent: "", paused: false, lock_on_end: false, hide_wallpaper: false, record_parts: "all", idle_minutes: 0, max_minutes: 0}
+
+priv fn serve_until(h, deadline) =
+    if now_ms() >= deadline then
+        h
+    else
+        serve_until((agent_host.agent_output(agent_host.agent_step(h, 20))).h, deadline)
+
+fn agent_proc(p, der, ms) =
+    let s = lan.lan_server(connection.cfg_server(id_agent(), der), (address.read_socket("127.0.0.1:" + str(p))).sock) in
+    if not s.ok then 9 else let h = serve_until(agent_host.agent_new(cfg_test(), s.srv, agent_host.ops_lan(), id_agent(), now_ms()), now_ms() + ms) in let z = agent_host.agent_close(h) in if h.sessions >= 1 then 0 else 6
+
+priv fn view_cfg(pw) = {password: pw, totp: "", view_only: false, clipboard: false, device_key: (identity.public(id_client())).sgn, device_name: "lumedesk-client", posture: {os_family: "linux", os_major: 6, os_minor: 0, os_patch: 0}, max_w: 4096, max_h: 4096, srp: false, srp_rnd: "", share: ""}
+
+priv fn note(got, e) =
+    if e.type_tag == "connected" then
+        {got with connected: e.text}
+    else if e.type_tag == "picture" then
+        {got with picture: e.frame.w, ph: e.frame.h}
+    else if e.type_tag == "ended" then
+        {got with ended: e.text}
+    else
+        got
+
+priv fn clock_us() = fn() => os_monotonic_ns() / 1000
+
+priv fn run_view(s, deadline, got) =
+    if got.picture > 0 or got.ended != "" or now_ms() >= deadline then
+        {s: s, got: got}
+    else
+        let t = viewer_io.io_turn(s, viewer_io.io_ops_lan(), 20, now_ms(), clock_us()) in
+        run_view(t.s, deadline, seq_fold(t.ev, got, fn(acc, e) => note(acc, e)))
+
+priv fn attempt(p, fp, pw) =
+    let o = viewer_io.io_open_lan((address.read_socket("127.0.0.1:" + str(p))).sock, fp, now_ms()) in
+    if not o.ok then
+        {ok: false, got: {connected: "", picture: 0, ph: 0, ended: o.err}}
+    else
+        let st = viewer_io.io_start(o.t, viewer_io.io_ops_lan(), viewer.viewer_new(view_cfg(pw), now_ms())) in
+        let r = run_view(st.s, now_ms() + 10000, {connected: "", picture: 0, ph: 0, ended: ""}) in
+        let z = viewer_io.io_close(r.s, viewer_io.io_ops_lan()) in
+        {ok: st.ok, got: r.got}
+
+fn test_agent_lan_end_to_end() =
+    let p = test_ports.range(2) in
+    let der = x509.certificate_with(id_agent(), oct_repeat(170, 16)) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => agent_proc(p, der, 16000)))
+    else
+        let s = os_sleep_ms(300) in
+        let fp = crypto_fp(der) in
+        let bad = attempt(p, fp, "wrong-password") in
+        let good = attempt(p, fp, "correct-horse") in
+        let w = os_waitpid_status(pid) in
+        bad.got.ended == "agent rejected session: invalid password" and good.got.connected == "Office PC" and good.got.picture == 64 and good.got.ph == 48 and w == 0
+
+priv fn crypto_fp(der) = (x509.read_fingerprint(x509.fingerprint(der))).fp
+
+# The window's "Pause remote access" (--paused): even the right password is refused, with the reason.
+fn agent_paused_proc(p, der, ms) =
+    let s = lan.lan_server(connection.cfg_server(id_agent(), der), (address.read_socket("127.0.0.1:" + str(p))).sock) in
+    if not s.ok then 9 else let h = serve_until(agent_host.agent_new({(cfg_test()) with paused: true}, s.srv, agent_host.ops_lan(), id_agent(), now_ms()), now_ms() + ms) in let z = agent_host.agent_close(h) in if h.sessions == 0 then 0 else 6
+
+fn test_agent_lan_paused() =
+    let p = test_ports.range(2) + 5 in
+    let der = x509.certificate_with(id_agent(), oct_repeat(171, 16)) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => agent_paused_proc(p, der, 6000)))
+    else
+        let s = os_sleep_ms(300) in
+        let r = attempt(p, crypto_fp(der), "correct-horse") in
+        let w = os_waitpid_status(pid) in
+        r.got.ended == "agent rejected session: remote access to this computer is paused by its owner" and r.got.picture == 0 and w == 0
+
+# ---- Files both ways (04 §4.5.4, §8 items 12-17): the agent sends its --send-file and receives into its folder;
+# the client does the same in the other direction, over the same session, in two processes.
+
+priv fn fdir() = ".tmp/t_ahfiles_" + str(os_getpid())
+
+priv fn pattern(n, k) = buf_to_str(seq_loop(0, n, buf_new(n), fn(i, b) => buf_set(b, i, bit_and(i * 11 + k, 255))), 0, n)
+
+priv fn agent_files_proc(p, der, d, ms) =
+    let s = lan.lan_server(connection.cfg_server(id_agent(), der), (address.read_socket("127.0.0.1:" + str(p))).sock) in
+    let cfg = {(cfg_test()) with receive_dir: d + "/agent_in", send_files: [d + "/from_agent.bin"]} in
+    if not s.ok then 9 else let h = serve_until(agent_host.agent_new(cfg, s.srv, agent_host.ops_lan(), id_agent(), now_ms()), now_ms() + ms) in let z = agent_host.agent_close(h) in 0
+
+priv fn note_log(got, e) =
+    if e.type_tag == "log" then
+        {got with logs: seq_concat(got.logs, [e.text])}
+    else if e.type_tag == "ended" then
+        {got with ended: e.text}
+    else
+        got
+
+priv fn starts(xs, prefix) = seq_any(xs, fn(t) => slice(t, 0, count(prefix)) == prefix) == 1
+
+priv fn run_files(s, deadline, got) =
+    if (starts(got.logs, "sent to_agent.bin") and starts(got.logs, "received from_agent.bin")) or got.ended != "" or now_ms() >= deadline then
+        {s: s, got: got}
+    else
+        let t = viewer_io.io_turn(s, viewer_io.io_ops_lan(), 10, now_ms(), clock_us()) in
+        run_files(t.s, deadline, seq_fold(t.ev, got, fn(acc, e) => note_log(acc, e)))
+
+fn test_agent_lan_files_both_ways() =
+    let p = test_ports.range(2) + 4 in
+    let d = fdir() in
+    let z0 = fs_mkdir_private(".tmp") in
+    let z1 = fs_mkdir_private(d) in
+    let z2 = fs_mkdir(d + "/agent_in") in
+    let z3 = fs_mkdir(d + "/client_in") in
+    let a = pattern(300000, 1) in
+    let b = pattern(170000, 2) in
+    let w1 = fs_write_sync(d + "/from_agent.bin", a) in
+    let w2 = fs_write_sync(d + "/to_agent.bin", b) in
+    let der = x509.certificate_with(id_agent(), oct_repeat(171, 16)) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => agent_files_proc(p, der, d, 9000)))
+    else
+        let s = os_sleep_ms(300) in
+        let o = viewer_io.io_open_lan((address.read_socket("127.0.0.1:" + str(p))).sock, crypto_fp(der), now_ms()) in
+        let st = viewer_io.io_start(o.t, viewer_io.io_ops_lan(), viewer.viewer_new(view_cfg("correct-horse"), now_ms())) in
+        let r = run_files(viewer_io.io_files(st.s, d + "/client_in", [d + "/to_agent.bin"]), now_ms() + 7000, {logs: Nil, ended: ""}) in
+        let c = viewer_io.io_close(r.s, viewer_io.io_ops_lan()) in
+        let w = os_waitpid_status(pid) in
+        o.ok and fs_read_file(d + "/client_in/from_agent.bin") == a and fs_read_file(d + "/agent_in/to_agent.bin") == b and starts(r.got.logs, "sent to_agent.bin (170000 bytes)") and w == 0
+
+# ---- Protocol v2 (16 §1): an agent with an SRP record. A v2 client gets in with the right password and is refused
+# with the wrong one, and the password never travels; a v1 client (Rust) still gets in with the same agent.
+
+# The record (PBKDF2 at srp_min_iterations, about 1.2 s) is made before the fork, so the agent listens at once.
+priv fn srp_agent_proc(p, der, record, ms) =
+    let s = lan.lan_server(connection.cfg_server(id_agent(), der), (address.read_socket("127.0.0.1:" + str(p))).sock) in
+    let cfg = {(cfg_test()) with srp: {has: true, r: record}} in
+    if not s.ok then 9 else let h = serve_until(agent_host.agent_new(cfg, s.srv, agent_host.ops_lan(), id_agent(), now_ms()), now_ms() + ms) in let z = agent_host.agent_close(h) in 0
+
+priv fn attempt_v(p, fp, pw, srp) =
+    let o = viewer_io.io_open_lan((address.read_socket("127.0.0.1:" + str(p))).sock, fp, now_ms()) in
+    if not o.ok then
+        {connected: "", picture: 0, ph: 0, ended: o.err}
+    else
+        let st = viewer_io.io_start(o.t, viewer_io.io_ops_lan(), viewer.viewer_new({(view_cfg(pw)) with srp: srp, srp_rnd: oct_repeat(19, 32)}, now_ms())) in
+        let r = run_view(st.s, now_ms() + 15000, {connected: "", picture: 0, ph: 0, ended: ""}) in
+        let z = viewer_io.io_close(r.s, viewer_io.io_ops_lan()) in
+        r.got
+
+# The agent frees a closed session once it has seen the close (QUIC draining ends after 3 PTOs); while its single
+# loop is busy a new client may
+# still get "busy", so this tries again every 500 ms until the deadline.
+priv fn attempt_busy(p, fp, pw, srp, deadline) =
+    let g = attempt_v(p, fp, pw, srp) in
+    if g.ended != "agent rejected session: another session is already active on this computer" or now_ms() >= deadline then
+        g
+    else
+        let z = os_sleep_ms(500) in
+        attempt_busy(p, fp, pw, srp, deadline)
+
+# The three attempts against one SRP agent (right password over v2, wrong password over v2, right password over v1).
+fn srp_v2_outcome() =
+    let p = test_ports.range(2) + 7 in
+    let der = x509.certificate_with(id_agent(), oct_repeat(172, 16)) in
+    let record = srp_flow.record_new("correct-horse", oct_repeat(6, 16), srp_flow.srp_min_iterations()) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => srp_agent_proc(p, der, record, 30000)))
+    else
+        let s = os_sleep_ms(1500) in
+        let fp = crypto_fp(der) in
+        let good = attempt_v(p, fp, "correct-horse", true) in
+        let bad = attempt_v(p, fp, "wrong-horse", true) in
+        let old = attempt_busy(p, fp, "correct-horse", false, now_ms() + 20000) in
+        let k = os_kill(pid, 15) in
+        let w = os_waitpid_status(pid) in
+        {good: good, bad: bad, old: old}
+
+fn test_agent_lan_srp_v2() =
+    let r = srp_v2_outcome() in
+    r.good.connected == "Office PC" and r.good.picture == 64 and r.bad.ended == "agent rejected session: invalid password" and r.old.connected == "Office PC"
+
+# ---- Live session sharing (14 §3.9): the operator asks for a code, a guest joins with it and gets its own picture,
+# a wrong code is refused, and the guest's session ends when the operator leaves.
+
+priv fn note_share(got, e) =
+    if e.type_tag == "share" then
+        {got with share: e.text}
+    else if e.type_tag == "picture" then
+        {got with picture: e.frame.w}
+    else if e.type_tag == "ended" then
+        {got with ended: e.text}
+    else
+        got
+
+priv fn pump_until(s, deadline, got, done) =
+    if done(got) or now_ms() >= deadline then
+        {s: s, got: got}
+    else
+        let t = viewer_io.io_turn(s, viewer_io.io_ops_lan(), 20, now_ms(), clock_us()) in
+        pump_until(t.s, deadline, seq_fold(t.ev, got, fn(acc, e) => note_share(acc, e)), done)
+
+priv fn open_view(p, fp, cfg) =
+    let o = viewer_io.io_open_lan((address.read_socket("127.0.0.1:" + str(p))).sock, fp, now_ms()) in
+    if not o.ok then {ok: false, s: 0} else (let st = viewer_io.io_start(o.t, viewer_io.io_ops_lan(), viewer.viewer_new(cfg, now_ms())) in {ok: st.ok, s: st.s})
+
+priv fn no_got() = {share: "", picture: 0, ended: ""}
+
+priv fn share_text(t) =
+    let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == " " then i else acc) in
+    if k < 0 then
+        t
+    else
+        slice(t, 0, k)
+
+fn guest_outcome() =
+    let p = test_ports.range(2) + 9 in
+    let der = x509.certificate_with(id_agent(), oct_repeat(173, 16)) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => agent_proc(p, der, 25000)))
+    else
+        let s0 = os_sleep_ms(300) in
+        let fp = crypto_fp(der) in
+        let op = open_view(p, fp, view_cfg("correct-horse")) in
+        let a = pump_until(op.s, now_ms() + 10000, no_got(), fn(g) => g.picture > 0 or g.ended != "") in
+        let asked = viewer_io.io_input(a.s, viewer_io.io_ops_lan(), viewer.viewer_share(a.s.vw, false, 900)) in
+        let b = pump_until(asked, now_ms() + 5000, a.got, fn(g) => g.share != "" or g.ended != "") in
+        let ticket = share_text(b.got.share) in
+        let bad = open_view(p, fp, {(view_cfg("")) with share: slice(ticket, 0, 9) + "0000000000000000"}) in
+        let rb = pump_until(bad.s, now_ms() + 5000, no_got(), fn(g) => g.picture > 0 or g.ended != "") in
+        let zb = viewer_io.io_close(rb.s, viewer_io.io_ops_lan()) in
+        let gu = open_view(p, fp, {(view_cfg("")) with share: ticket}) in
+        let g = pump_until(gu.s, now_ms() + 10000, no_got(), fn(x) => x.picture > 0 or x.ended != "") in
+        let zo = viewer_io.io_close(b.s, viewer_io.io_ops_lan()) in
+        let after = pump_until(g.s, now_ms() + 5000, g.got, fn(x) => x.ended != "") in
+        let zg = viewer_io.io_close(after.s, viewer_io.io_ops_lan()) in
+        let k = os_kill(pid, 15) in
+        let w = os_waitpid_status(pid) in
+        {op: a.got, share: b.got.share, bad: rb.got, guest: g.got, after: after.got}
+
+fn test_agent_lan_guest_share() =
+    let r = guest_outcome() in
+    r.op.picture == 64 and count(r.share) > 9 and r.bad.picture == 0 and r.bad.ended == "agent rejected session: share: invalid code" and r.guest.picture == 64 and r.after.ended != ""

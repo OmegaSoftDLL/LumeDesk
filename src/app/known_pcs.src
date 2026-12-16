@@ -1,0 +1,135 @@
+# known_pcs.src — the computers this person already connected to, and the cards of the "Computers" page
+#
+#   kpc_parse(text) -> [pc];  kpc_text(pcs) -> text       pc = {key, name, target, has_pw, last}
+#   kpc_key(target, peers) -> key                          the nine-digit ID when it is known, else the target itself
+#   kpc_add(pcs, pc) -> pcs;  kpc_remove(pcs, key) -> pcs
+#   kpc_cards(pcs, peers, me_name, me_id) -> [card]        card = {key, name, target, id, ip, state, has_pw, saved}
+#                                                          state "on" | "off" | "unknown"; one card per computer
+#   kpc_secret_name(key) -> the name of its password in the Windows Credential Manager
+#
+# The file holds names and IDs only. A password never goes into it: it goes to the Credential Manager of the person,
+# after a connection with it worked.
+
+use seq
+
+fn kpc_max() = 200
+
+fn kpc_secret_name(key) = "LumeDesk/computer/" + key
+
+priv fn lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else at(s, i)))
+
+priv fn no_spaces(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => if at(s, i) == " " then acc else acc + at(s, i))
+
+priv fn is_id(s) = count(s) == 9 and seq_all(seq_range(0, 9), fn(i) => ord(at(s, i)) >= 48 and ord(at(s, i)) <= 57) == 1
+
+# "Dell-G3.lume" and "dell-g3" are the same name.
+priv fn short(s) =
+    let l = lower(s) in
+    let n = count(l) in
+    if n > 5 and slice(l, n - 5, n) == ".lume" then
+        slice(l, 0, n - 5)
+    else
+        l
+
+# A target as people type it: "123 456 789" is an ID, the rest a name or an address. No line or field marks inside.
+priv fn norm(t) =
+    let k = no_spaces(t) in
+    let c = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => if at(t, i) == "|" or ord(at(t, i)) < 32 then acc else acc + at(t, i)) in
+    if is_id(k) then k else short(c)
+
+priv fn same(key, p) = key != "" and (key == no_spaces(p.id) or key == short(p.name) or key == p.ip)
+
+fn kpc_key(target, peers) =
+    let k = norm(target) in
+    seq_fold(peers, k, fn(acc, p) => if same(k, p) and p.id != "" then no_spaces(p.id) else acc)
+
+priv fn clean(s) = seq_fold(seq_range(0, if count(s) > 100 then 100 else count(s)), "", fn(acc, i) => if at(s, i) == "|" or ord(at(s, i)) < 32 then acc else acc + at(s, i))
+
+fn kpc_text(pcs) = seq_fold(pcs, "", fn(acc, e) => acc + clean(e.key) + "|" + clean(e.name) + "|" + clean(e.target) + "|" + (if e.has_pw then "1" else "0") + "|" + str(e.last) + chr(10))
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {cur: "", xs: Nil}, fn(acc, i) => if at(t, i) == sep then {cur: "", xs: Cons(acc.cur, acc.xs)} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_rev(Cons(r.cur, r.xs))
+
+priv fn whole(s) =
+    if count(s) > 0 and count(s) <= 12 and seq_all(seq_range(0, count(s)), fn(i) => ord(at(s, i)) >= 48 and ord(at(s, i)) <= 57) == 1 then
+        toint(s)
+    else
+        0
+
+fn kpc_parse(text) =
+    let t = if count(text) > 65536 then slice(text, 0, 65536) else text in
+    seq_take(seq_fold(cut(t, chr(10)), Nil, fn(acc, l) => let f = cut(l, "|") in if count(f) != 5 or seq_nth(f, 0) == "" or seq_nth(f, 2) == "" then acc else seq_concat(seq_filter(acc, fn(e) => e.key != seq_nth(f, 0)), [{key: seq_nth(f, 0), name: seq_nth(f, 1), target: seq_nth(f, 2), has_pw: seq_nth(f, 3) == "1", last: whole(seq_nth(f, 4))}])), kpc_max())
+
+# Item 9: computers brought from other programs ({name, target}): one already saved (same key) or repeated in the list
+# is skipped, nothing is ever replaced, and the list stays within kpc_max(). Passwords never come in.
+fn kpc_import(pcs, items, now) =
+    seq_fold(items, {pcs: pcs, added: 0, skipped: 0}, fn(acc, it) =>
+        let k = kpc_key(it.target, Nil) in
+        if strings_blank(it.target) or seq_any(acc.pcs, fn(e) => e.key == k) == 1 or count(acc.pcs) >= kpc_max() then
+            {acc with skipped: acc.skipped + 1}
+        else
+            {acc with pcs: seq_concat(acc.pcs, [{key: k, name: it.name, target: it.target, has_pw: false, last: now}]), added: acc.added + 1})
+
+priv fn strings_blank(t) = seq_all(seq_range(0, count(t)), fn(i) => at(t, i) == " " or ord(at(t, i)) < 32) == 1
+
+# Item 9: repeated computers, the same name under two keys (one saved by name, one by ID) or the same target: the
+# first (the most recent) stays, so a saved password is not lost when that one has it.
+fn kpc_dedupe(pcs) =
+    let r = seq_fold(pcs, {xs: Nil, n: 0}, fn(acc, e) => if seq_any(acc.xs, fn(x) => x.key == e.key or (e.name != "" and short(x.name) == short(e.name)) or short(x.target) == short(e.target)) == 1 then {acc with n: acc.n + 1} else {acc with xs: seq_concat(acc.xs, [e])}) in
+    {pcs: r.xs, removed: r.n}
+
+fn test_kpc_import() =
+    let a = [{key: "dell", name: "DELL", target: "dell", has_pw: true, last: 1}] in
+    let r = kpc_import(a, [{name: "DELL", target: "dell"}, {name: "Web", target: "web.lume"}, {name: "Web", target: "web.lume"}, {name: "x", target: " "}], 9) in
+    r.added == 1 and r.skipped == 3 and count(r.pcs) == 2 and (seq_nth(r.pcs, 1)).has_pw == false
+
+fn test_kpc_dedupe() =
+    let d = kpc_dedupe([{key: "123456789", name: "DELL", target: "123 456 789", has_pw: true, last: 2}, {key: "dell", name: "DELL", target: "dell", has_pw: false, last: 1}, {key: "acer", name: "Acer", target: "acer", has_pw: false, last: 1}]) in
+    d.removed == 1 and count(d.pcs) == 2 and (seq_nth(d.pcs, 0)).has_pw
+
+fn kpc_remove(pcs, key) = seq_filter(pcs, fn(e) => e.key != key)
+
+# The one just used comes first; one saved under the name before its ID was known is the same computer.
+fn kpc_add(pcs, pc) = seq_take(Cons(pc, seq_filter(pcs, fn(e) => e.key != pc.key and (pc.name == "" or e.name != pc.name or is_id(e.key) and is_id(pc.key)))), kpc_max())
+
+priv fn me(p, me_name, me_id) = short(p.name) == short(me_name) or p.id != "" and no_spaces(p.id) == no_spaces(me_id)
+
+priv fn spaced(d) = if is_id(d) then slice(d, 0, 3) + " " + slice(d, 3, 6) + " " + slice(d, 6, 9) else ""
+
+priv fn of_saved(e) = {key: e.key, name: if e.name != "" then e.name else e.target, target: e.target, id: spaced(e.key), ip: "", state: if seq_any(seq_range(0, count(e.target)), fn(i) => at(e.target, i) == ":") == 1 then "unknown" else "off", has_pw: e.has_pw, saved: true}
+
+# The saved ones first, with the state of the network; then the computers of the network never used. This computer,
+# and a second entry of one already there, never show.
+fn kpc_cards(pcs, peers0, me_name, me_id) =
+    let peers = seq_filter(peers0, fn(p) => not me(p, me_name, me_id)) in
+    let saved = seq_fold(pcs, {cards: Nil, used: Nil}, fn(acc, e) => let hit = seq_filter(peers, fn(p) => same(e.key, p) or e.name != "" and not is_id(e.key) and short(e.name) == short(p.name)) in if e.key == no_spaces(me_id) or short(e.target) == short(me_name) then acc else if hit == Nil then {acc with cards: seq_concat(acc.cards, [of_saved(e)])} else (let p = seq_nth(hit, 0) in if seq_any(acc.used, fn(n) => n == p.name) == 1 then acc else {cards: seq_concat(acc.cards, [{(of_saved(e)) with name: p.name, id: p.id, ip: p.ip, target: if p.id != "" then p.id else p.name, state: if p.online then "on" else "off"}]), used: Cons(p.name, acc.used)})) in
+    seq_fold(peers, saved, fn(acc, p) => if seq_any(acc.used, fn(n) => n == p.name) == 1 then acc else {cards: seq_concat(acc.cards, [{key: kpc_key(if p.id != "" then p.id else p.name, peers), name: p.name, target: if p.id != "" then p.id else p.name, id: p.id, ip: p.ip, state: if p.online then "on" else "off", has_pw: false, saved: false}]), used: Cons(p.name, acc.used)}).cards
+
+law kpc_bounded(n: int) = kpc_max() == 200
+
+# ---- Tests
+
+priv fn peer_t(name, id, ip, online) = {name: name, id: id, ip: ip, online: online, direct: true, rtt_ms: 0 - 1}
+
+priv fn pc_t(key, name, target) = {key: key, name: name, target: target, has_pw: true, last: 5}
+
+fn test_kpc_file() =
+    let xs = [pc_t("123456789", "Dell", "123 456 789"), pc_t("acer", "Acer", "acer.lume")] in
+    let many = seq_fold(seq_range(0, 300), "", fn(acc, i) => acc + str(i) + "|n|t|1|2\n") in
+    kpc_parse(kpc_text(xs)) == xs and kpc_parse("junk\n|a|b|1|2\nk|n|t|1\n") == Nil and count(kpc_parse(many)) == kpc_max() and count(kpc_parse("a|x|t|1|1\na|y|t|1|1\n")) == 1 and count(kpc_parse(kpc_text([pc_t("k", "evil\nz|q|w|1|1", "t")]))) == 1
+
+fn test_kpc_key() =
+    let ps = [peer_t("dell-g3.lume", "537 476 692", "100.64.0.45", true), peer_t("acer.lume", "", "100.64.0.9", true)] in
+    kpc_key("537 476 692", Nil) == "537476692" and kpc_key("Dell-G3", ps) == "537476692" and kpc_key("100.64.0.45", ps) == "537476692" and kpc_key("acer.lume", ps) == "acer" and kpc_key("192.168.0.7:7070", ps) == "192.168.0.7:7070"
+
+# One card a computer: not this one, not twice, saved first; green and red come from the network.
+fn test_kpc_cards() =
+    let ps = [peer_t("pc.lume", "118 909 734", "100.64.0.42", true), peer_t("dell-g3.lume", "537 476 692", "100.64.0.45", true), peer_t("acer.lume", "111 222 333", "100.64.0.9", false)] in
+    let saved = [pc_t("dell-g3", "dell-g3", "dell-g3"), pc_t("537476692", "DELL-G3", "537 476 692"), pc_t("999888777", "Old", "999 888 777"), pc_t("192.168.0.7:7070", "lan", "192.168.0.7:7070")] in
+    let cs = kpc_cards(saved, ps, "pc.lume", "118 909 734") in
+    seq_map(cs, fn(c) => c.name) == ["dell-g3.lume", "Old", "lan", "acer.lume"] and seq_map(cs, fn(c) => c.state) == ["on", "off", "unknown", "off"] and (seq_nth(cs, 0)).target == "537 476 692" and (seq_nth(cs, 1)).id == "999 888 777" and not (seq_nth(cs, 3)).saved and kpc_cards(Nil, [seq_nth(ps, 0)], "pc.lume", "") == Nil
+
+fn test_kpc_add() =
+    let a = kpc_add([pc_t("dell", "DELL", "dell"), pc_t("acer", "Acer", "acer")], pc_t("537476692", "DELL", "537 476 692")) in
+    seq_map(a, fn(e) => e.key) == ["537476692", "acer"] and kpc_remove(a, "acer") == [pc_t("537476692", "DELL", "537 476 692")]

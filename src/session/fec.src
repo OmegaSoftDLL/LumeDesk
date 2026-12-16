@@ -1,0 +1,188 @@
+# fec.src — FEC Reed-Solomon sobre GF(2^8), sem I/O
+#
+# Biblioteca (o Rust não aplica a nenhum stream; como aplicar está "Em aberto" na spec).
+#   codificar(payload, k, m) -> {ok, err, tam, shards}     (k shards de dados + m de paridade)
+#   reconstruir(recebidos, k, m) -> {ok, err, dados, precisa, disponiveis}
+#       recebidos: lista de k+m registros {tem, s}
+#   paridade_adaptativa(k, perda_pct) -> m
+# Erros: "configuracao_invalida", "shards_insuficientes", "tamanho_inconsistente".
+#
+# Corpo GF(2^8) com polinômio 0x11d; inverso por a^254 (inv(0) = 0). Paridade p, dado d:
+# cauchy(p, d) = inv(p XOR (m + d)). Bloco = be32(len) ‖ payload, com zeros até k × tam.
+
+use seq
+use ../codec/octets
+
+fn max_shards() = 128
+
+fn size_shard_default() = 1024
+
+fn gfm(a, b, r, i) =
+    if i >= 8 then
+        r
+    else
+        let r2 = if bit_and(b, 1) == 1 then bit_xor(r, a) else r in
+        let a2 = bit_and(bit_shl(a, 1), 255) in
+        gfm(if bit_and(a, 128) != 0 then bit_xor(a2, 29) else a2, bit_shr(b, 1), r2, i + 1)
+
+fn gf_mul(a, b) = gfm(a, b, 0, 0)
+
+fn gf_pow(a, n) = if n == 0 then 1 else gf_mul(a, gf_pow(a, n - 1))
+
+fn gf_inv(a) = if a == 0 then 0 else gf_pow(a, 254)
+
+fn cauchy(p, d, m) = gf_inv(bit_xor(p, m + d))
+
+fn config_ok(k, m)
+  requires k >= 0 and m >= 0
+  ensures result == (k >= 1 and k + m <= 128)
+= k >= 1 and k + m <= 128
+
+law config_limits_shards(k: int, m: int) = if k >= 0 and m >= 0 and k + m > 128 then not config_ok(k, m) else 1 == 1
+
+fn parity_adaptive(k, loss) =
+    if k <= 0 or loss <= 0 then
+        0
+    else
+        let pct = (if loss > 40 then 40 else loss) + 10 in
+        let m = (k * pct + 99) / 100 in
+        let m1 = if m < 1 then 1 else m in
+        if m1 > max_shards() - k then
+            max_shards() - k
+        else
+            m1
+
+# ---- Bytes
+
+priv fn bytes_of(s) = seq_map(seq_range(0, count(s)), fn(i) => ord(at(s, i)))
+
+priv fn of_bytes(xs) =
+    let n = count(xs) in
+    buf_to_str(seq_loop(0, n, buf_new(n), fn(i, b) => buf_set(b, i, seq_nth(xs, i))), 0, n)
+
+# Σ coef_i · shard_i, byte a byte.
+fn combine(coefs, shards, nbytes) =
+    seq_fold(seq_range(0, count(shards)), seq_map(seq_range(0, nbytes), fn(j) => 0), fn(acc, i) => let c = seq_nth(coefs, i) in let s = seq_nth(shards, i) in if c == 0 then acc else seq_map(seq_range(0, nbytes), fn(j) => bit_xor(seq_nth(acc, j), gf_mul(c, ord(at(s, j))))))
+
+priv fn encode(payload, k, m) =
+    if not config_ok(k, m) then
+        {ok: false, err: "configuracao_invalida", nbytes: 0, shards: Nil}
+    else
+        let raw_bytes = oct_u32be(count(payload)) + payload in
+        let size0 = (count(raw_bytes) + k - 1) / k in
+        let nbytes = if size0 < 1 then 1 else size0 in
+        let filled = raw_bytes + oct_repeat(0, k * nbytes - count(raw_bytes)) in
+        let data_bytes = seq_map(seq_range(0, k), fn(i) => slice(filled, i * nbytes, (i + 1) * nbytes)) in
+        let parity = seq_map(seq_range(0, m), fn(p) => of_bytes(combine(seq_map(seq_range(0, k), fn(d) => cauchy(p, d, m)), data_bytes, nbytes))) in
+        {ok: true, err: "", nbytes: nbytes, shards: seq_concat(data_bytes, parity)}
+
+# ---- Inversão de matriz em GF(2^8) por Gauss-Jordan (linhas = listas de bytes)
+
+fn line_xor(a, b, f) = seq_map(seq_range(0, count(a)), fn(j) => bit_xor(seq_nth(a, j), gf_mul(f, seq_nth(b, j))))
+
+fn scalar(a, f) = seq_map(a, fn(x) => gf_mul(f, x))
+
+priv fn swap(mt, i, j) = seq_map(seq_range(0, count(mt)), fn(r) => if r == i then seq_nth(mt, j) else if r == j then seq_nth(mt, i) else seq_nth(mt, r))
+
+fn find_pivot(mt, c, r, n) =
+    if r >= n then
+        0 - 1
+    else if seq_nth(seq_nth(mt, r), c) != 0 then
+        r
+    else
+        find_pivot(mt, c, r + 1, n)
+
+fn eliminate(mt, c, n) =
+    if c >= n then
+        {ok: true, mt: mt}
+    else
+        let p = find_pivot(mt, c, c, n) in
+        if p < 0 then
+            {ok: false, mt: mt}
+        else
+            let m1 = swap(mt, c, p) in
+            let lp = scalar(seq_nth(m1, c), gf_inv(seq_nth(seq_nth(m1, c), c))) in
+            let m2 = seq_map(seq_range(0, n), fn(r) => if r == c then lp else let f = seq_nth(seq_nth(m1, r), c) in if f == 0 then seq_nth(m1, r) else line_xor(seq_nth(m1, r), lp, f)) in
+            eliminate(m2, c + 1, n)
+
+fn identity_line(i, n) = seq_map(seq_range(0, n), fn(j) => if j == i then 1 else 0)
+
+fn invert(a) =
+    let n = count(a) in
+    let aug = seq_map(seq_range(0, n), fn(i) => seq_concat(seq_nth(a, i), identity_line(i, n))) in
+    let r = eliminate(aug, 0, n) in
+    {ok: r.ok, inv: seq_map(r.mt, fn(l) => seq_drop(l, n))}
+
+# ---- Reconstrução
+
+fn present(rs) = seq_filter(seq_map(seq_range(0, count(rs)), fn(i) => {i: i, r: seq_nth(rs, i)}), fn(x) => x.r.has)
+
+fn r_error(e, needs, disp) = {ok: false, err: e, data_bytes: "", needs: needs, available: disp}
+
+priv fn read_block(raw_bytes) =
+    if count(raw_bytes) < 4 then
+        r_error("tamanho_inconsistente", 0, 0)
+    else
+        let n = oct_read_be(raw_bytes, 0, 4) in
+        if 4 + n > count(raw_bytes) then
+            r_error("tamanho_inconsistente", 0, 0)
+        else
+            {ok: true, err: "", data_bytes: slice(raw_bytes, 4, 4 + n), needs: 0, available: 0}
+
+priv fn rebuild(rs, k, m) =
+    if not config_ok(k, m) or count(rs) != k + m then
+        r_error("configuracao_invalida", k, 0)
+    else
+        let ps = present(rs) in
+        if count(ps) < k then
+            r_error("shards_insuficientes", k, count(ps))
+        else
+            let nbytes = count((seq_nth(ps, 0)).r.s) in
+            if nbytes == 0 or seq_any(ps, fn(x) => count(x.r.s) != nbytes) == 1 then
+                r_error("tamanho_inconsistente", k, count(ps))
+            else
+                let us = seq_take(ps, k) in
+                if seq_all(seq_range(0, k), fn(j) => (seq_nth(us, j)).i == j) == 1 then
+                    read_block(oct_unite(seq_map(us, fn(x) => x.r.s)))
+                else
+                    let lines = seq_map(us, fn(x) => if x.i < k then identity_line(x.i, k) else seq_map(seq_range(0, k), fn(d) => cauchy(x.i - k, d, m))) in
+                    let v = invert(lines) in
+                    if not v.ok then
+                        r_error("tamanho_inconsistente", k, count(ps))
+                    else
+                        let sources = seq_map(us, fn(x) => x.r.s) in
+                        read_block(oct_unite(seq_map(v.inv, fn(l) => of_bytes(combine(l, sources, nbytes)))))
+
+# ---- Testes
+
+priv fn erase(shards, idx) = seq_map(seq_range(0, count(shards)), fn(i) => if seq_any(idx, fn(j) => j == i) == 1 then {has: false, s: ""} else {has: true, s: seq_nth(shards, i)})
+
+fn payload_data(n) = oct_unite(seq_map(seq_range(0, n), fn(i) => chr((i * 31 + 7) % 256)))
+
+# 35
+fn test_fec_adaptive_parity() = parity_adaptive(10, 0) == 0 and parity_adaptive(10, 5) == 2 and parity_adaptive(10, 20) == 3 and parity_adaptive(0, 50) == 0 and parity_adaptive(120, 90) == 8
+
+# 36: k=6, m=3: apagando 3 shards de dados reconstrói; apagando 4 -> shards_insuficientes{6, 5}.
+fn test_fec_rebuilds_and_insufficient() =
+    let p = payload_data(1000) in
+    let e = encode(p, 6, 3) in
+    let r3 = rebuild(erase(e.shards, [0, 2, 4]), 6, 3) in
+    let r4 = rebuild(erase(e.shards, [0, 1, 2, 3]), 6, 3) in
+    e.ok and count(e.shards) == 9 and r3.ok and r3.data_bytes == p and not r4.ok and r4.err == "shards_insuficientes" and r4.needs == 6 and r4.available == 5
+
+# 37 (amostra da propriedade): k=6, m=2, um apagado em 0..4 e outro em 4..8.
+fn test_fec_property() =
+    seq_all([1, 37, 500, 1499], fn(n) => let p = payload_data(n) in let e = encode(p, 6, 2) in seq_all([[0, 4], [3, 7], [1, 6], [2, 5]], fn(parity) => let r = rebuild(erase(e.shards, parity), 6, 2) in r.ok and r.data_bytes == p) == 1) == 1
+
+fn test_fec_config_and_fast_path() =
+    let p = payload_data(10) in
+    let e = encode(p, 4, 2) in
+    let fast = rebuild(erase(e.shards, [4, 5]), 4, 2) in
+    not (encode(p, 0, 2)).ok and not (encode(p, 100, 29)).ok and fast.ok and fast.data_bytes == p and (rebuild(e.shards, 4, 3)).err == "configuracao_invalida"
+
+fn test_fec_inconsistent_size() =
+    let e = encode(payload_data(100), 4, 2) in
+    let bad = seq_map(seq_range(0, 6), fn(i) => if i == 1 then {has: true, s: "x"} else {has: true, s: seq_nth(e.shards, i)}) in
+    (rebuild(bad, 4, 2)).err == "tamanho_inconsistente"
+
+fn test_fec_body() = gf_mul(gf_inv(83), 83) == 1 and gf_inv(0) == 0 and gf_mul(2, 128) == 29 and gf_mul(0, 77) == 0

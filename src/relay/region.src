@@ -1,0 +1,70 @@
+# region.src — nearest relay ("home") with hysteresis, without I/O
+#
+#   region_new() -> sel ; region_pick(sel, regions, rtts) -> {sel, has, id}
+#       regions = [{id, avoid}] ; rtts = [{id, rtt_ms}] (only the relays that answered)
+#   region_preferred(sel) -> {has, id}
+#
+# The lowest RTT wins, but the current home is kept while it is less than home_stickiness_ms() slower than the
+# best (no flapping on jitter: Tailscale netcheck). A region marked avoid is used only when no other region
+# answered, and stickiness never keeps an avoided home once a normal one answers (05 §9: the Rust selector kept it
+# before the fix). The node sends NotePreferred(true) to the chosen relay and NotePreferred(false) to the old one.
+
+use seq
+
+fn home_stickiness_ms() = 15
+
+law stickiness_positive(x: int) = home_stickiness_ms() > 0
+
+fn region_new() = {has: false, id: 0}
+
+fn region_preferred(sel) = {has: sel.has, id: sel.id}
+
+priv fn rtt_of(rtts, id) = seq_fold(rtts, {has: false, rtt: 0}, fn(acc, r) => if not acc.has and r.id == id and r.rtt_ms >= 0 then {has: true, rtt: r.rtt_ms} else acc)
+
+priv fn best(regions, rtts, allow_avoid) =
+    seq_fold(regions, {has: false, id: 0, rtt: 0}, fn(acc, g) =>
+        let m = rtt_of(rtts, g.id) in
+        if (g.avoid and not allow_avoid) or not m.has then acc
+        else if not acc.has or m.rtt < acc.rtt then {has: true, id: g.id, rtt: m.rtt}
+        else acc)
+
+# Saturating difference, as the Rust u32 saturating_sub.
+fn region_gap(current, candidate) = if current > candidate then current - candidate else 0
+
+law gap_never_negative(a: int, b: int) = region_gap(a, b) >= 0
+
+fn region_pick(sel, regions, rtts) =
+    let normal = best(regions, rtts, false) in
+    let c = if normal.has then normal else best(regions, rtts, true) in
+    if not c.has then
+        {sel: sel, has: false, id: 0}
+    else
+        let cur = seq_fold(regions, {known: false, avoid: false}, fn(acc, g) => if g.id == sel.id then {known: true, avoid: g.avoid} else acc) in
+        let eligible = sel.has and sel.id != c.id and cur.known and (not cur.avoid or not normal.has) in
+        let m = rtt_of(rtts, sel.id) in
+        if eligible and m.has and region_gap(m.rtt, c.rtt) < home_stickiness_ms() then
+            {sel: sel, has: true, id: sel.id}
+        else
+            {sel: {has: true, id: c.id}, has: true, id: c.id}
+
+# ---- Tests (05 §8: nearest region, hysteresis, avoided regions)
+
+priv fn region_fixture() = [{id: 1, avoid: false}, {id: 2, avoid: false}, {id: 3, avoid: true}]
+
+fn test_region_lowest_rtt() =
+    let p = region_pick(region_new(), region_fixture(), [{id: 1, rtt_ms: 40}, {id: 2, rtt_ms: 25}, {id: 3, rtt_ms: 5}]) in
+    p.has and p.id == 2 and (region_preferred(p.sel)).id == 2
+
+fn test_region_hysteresis() =
+    let a = region_pick(region_new(), region_fixture(), [{id: 1, rtt_ms: 30}, {id: 2, rtt_ms: 50}]) in
+    let b = region_pick(a.sel, region_fixture(), [{id: 1, rtt_ms: 30}, {id: 2, rtt_ms: 20}]) in
+    let c = region_pick(b.sel, region_fixture(), [{id: 1, rtt_ms: 40}, {id: 2, rtt_ms: 20}]) in
+    a.id == 1 and b.id == 1 and c.id == 2
+
+fn test_region_avoid_only_as_last_resort() =
+    let a = region_pick(region_new(), region_fixture(), [{id: 3, rtt_ms: 5}]) in
+    let b = region_pick(a.sel, region_fixture(), [{id: 3, rtt_ms: 5}, {id: 1, rtt_ms: 18}]) in
+    let none = region_pick(region_new(), region_fixture(), Nil) in
+    a.id == 3 and b.id == 1 and not none.has and not (region_pick(region_new(), region_fixture(), [{id: 9, rtt_ms: 1}])).has
+
+fn test_region_gap_saturates() = region_gap(10, 30) == 0 and region_gap(30, 10) == 20

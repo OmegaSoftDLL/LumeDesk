@@ -1,0 +1,1213 @@
+# h264_residuo.src — núcleo comum ao codificador e ao decodificador H.264 (ITU-T H.264 §8.3.3, §8.3.4, §8.5, §9.2)
+#
+# O codificador reconstrói com exatamente as mesmas funções do decodificador, então a imagem de referência dos
+# dois lados é a mesma bit a bit (conferido fora do repositório contra o ffmpeg).
+#
+#   tabelas() -> t                                   tabelas VLC montadas uma vez (Tabelas 9-5, 9-7, 9-8, 9-9, 9-10)
+#   escrever_bloco(t, b, p, coefs, max, nc) -> {p, tc}       residual_block_cavlc (§7.3.5.3.2, §9.2)
+#   ler_bloco(t, b, total, p, max, nc) -> {ok, p, tc, c}
+#   pred16 / pred_croma, reconstroi_luma / reconstroi_croma  (§8.3.3, §8.3.4, §8.5)
+#   transformada direta e quantização do codificador (escolha livre do codificador; o decodificador é normativo)
+# Todos os índices e tamanhos lidos da rede são conferidos antes do uso; nada aqui aloca por valor da rede.
+
+use bits
+use seq
+use std/h264
+
+fn pow2(n) = if n <= 0 then 1 else if n < 63 then bit_shl(1, n) else 2 * pow2(n - 1)
+
+fn absv(x) = if x < 0 then 0 - x else x
+
+fn head(l) = match l
+    Nil        => 0
+    Cons(h, _) => h
+
+fn tail(l) = match l
+    Nil        => Nil
+    Cons(_, t) => t
+
+fn list_buf(l) = let b = buf_new(count(l) + 1) in list_buf_of(b, l, 0)
+
+fn list_buf_of(b, l, i) = match l
+    Nil        => b
+    Cons(h, t) => let q = buf_set(b, i, h) in list_buf_of(b, t, i + 1)
+
+# ---- Tabela 9-5: coeff_token. Índice 4 * TotalCoeff + TrailingOnes; comprimento 0 = combinação que não existe.
+# Classes: 0 (0 <= nC < 2), 1 (2 <= nC < 4), 2 (4 <= nC < 8), 3 (8 <= nC, código fixo de 6 bits), 4 (nC = -1, DC de croma).
+fn coef_len(k) =
+    if k == 0 then
+        [1, 0, 0, 0, 6, 2, 0, 0, 8, 6, 3, 0, 9, 8, 7, 5, 10, 9, 8, 6, 11, 10, 9, 7, 13, 11, 10, 8, 13, 13, 11, 9, 13, 13, 13, 10, 14, 14, 13, 11, 14, 14, 14, 13, 15, 15, 14, 14, 15, 15, 15, 14, 16, 15, 15, 15, 16, 16, 16, 15, 16, 16, 16, 16, 16, 16, 16, 16]
+    else if k == 1 then
+        [2, 0, 0, 0, 6, 2, 0, 0, 6, 5, 3, 0, 7, 6, 6, 4, 8, 6, 6, 4, 8, 7, 7, 5, 9, 8, 8, 6, 11, 9, 9, 6, 11, 11, 11, 7, 12, 11, 11, 9, 12, 12, 12, 11, 12, 12, 12, 11, 13, 13, 13, 12, 13, 13, 13, 13, 13, 14, 13, 13, 14, 14, 14, 13, 14, 14, 14, 14]
+    else if k == 2 then
+        [4, 0, 0, 0, 6, 4, 0, 0, 6, 5, 4, 0, 6, 5, 5, 4, 7, 5, 5, 4, 7, 5, 5, 4, 7, 6, 6, 4, 7, 6, 6, 4, 8, 7, 7, 5, 8, 8, 7, 6, 9, 8, 8, 7, 9, 9, 8, 8, 9, 9, 9, 8, 10, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10]
+    else if k == 3 then
+        fixed_len(0, [])
+    else
+        [2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7]
+
+fn coef_bits(k) =
+    if k == 0 then
+        [1, 0, 0, 0, 5, 1, 0, 0, 7, 4, 1, 0, 7, 6, 5, 3, 7, 6, 5, 3, 7, 6, 5, 4, 15, 6, 5, 4, 11, 14, 5, 4, 8, 10, 13, 4, 15, 14, 9, 4, 11, 10, 13, 12, 15, 14, 9, 12, 11, 10, 13, 8, 15, 1, 9, 12, 11, 14, 13, 8, 7, 10, 9, 12, 4, 6, 5, 8]
+    else if k == 1 then
+        [3, 0, 0, 0, 11, 2, 0, 0, 7, 7, 3, 0, 7, 10, 9, 5, 7, 6, 5, 4, 4, 6, 5, 6, 7, 6, 5, 8, 15, 6, 5, 4, 11, 14, 13, 4, 15, 10, 9, 4, 11, 14, 13, 12, 8, 10, 9, 8, 15, 14, 13, 12, 11, 10, 9, 12, 7, 11, 6, 8, 9, 8, 10, 1, 7, 6, 5, 4]
+    else if k == 2 then
+        [15, 0, 0, 0, 15, 14, 0, 0, 11, 15, 13, 0, 8, 12, 14, 12, 15, 10, 11, 11, 11, 8, 9, 10, 9, 14, 13, 9, 8, 10, 9, 8, 15, 14, 13, 13, 11, 14, 10, 12, 15, 10, 13, 12, 11, 14, 9, 12, 8, 10, 13, 8, 13, 7, 9, 12, 9, 12, 11, 10, 5, 8, 7, 6, 1, 4, 3, 2]
+    else if k == 3 then
+        fixed_bits(0, [])
+    else
+        [1, 0, 0, 0, 7, 1, 0, 0, 4, 6, 1, 0, 3, 3, 2, 5, 2, 3, 2, 0]
+
+# Classe 3: TotalCoeff 0 = 000011; senão (TotalCoeff - 1) nos 4 bits altos e TrailingOnes nos 2 baixos.
+fn fixed_valid(i) = let tc = i / 4 in let t1 = i % 4 in t1 <= tc and (tc > 0 or t1 == 0)
+
+fn fixed_len(i, acc) = if i >= 68 then acc else fixed_len(i + 1, seq_concat(acc, [if fixed_valid(i) then 6 else 0]))
+
+fn fixed_bits(i, acc) =
+    if i >= 68 then
+        acc
+    else
+        fixed_bits(i + 1, seq_concat(acc, [if i == 0 then 3 else if fixed_valid(i) then 4 * (i / 4 - 1) + i % 4 else 0]))
+
+# ---- Tabelas 9-7 e 9-8: total_zeros de blocos 4x4, por TotalCoeff 1..15 (índice = total_zeros).
+fn tz_len(tc) = seq_nth([[1, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9], [3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6], [4, 3, 3, 3, 4, 4, 3, 3, 4, 5, 5, 6, 5, 6], [5, 3, 4, 4, 3, 3, 3, 4, 3, 4, 5, 5, 5], [4, 4, 4, 3, 3, 3, 3, 3, 4, 5, 4, 5], [6, 5, 3, 3, 3, 3, 3, 3, 4, 3, 6], [6, 5, 3, 3, 3, 2, 3, 4, 3, 6], [6, 4, 5, 3, 2, 2, 3, 3, 6], [6, 6, 4, 2, 2, 3, 2, 5], [5, 5, 3, 2, 2, 2, 4], [4, 4, 3, 3, 1, 3], [4, 4, 2, 1, 3], [3, 3, 1, 2], [2, 2, 1], [1, 1]], tc - 1)
+
+fn tz_bits(tc) = seq_nth([[1, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1], [7, 6, 5, 4, 3, 5, 4, 3, 2, 3, 2, 3, 2, 1, 0], [5, 7, 6, 5, 4, 3, 4, 3, 2, 3, 2, 1, 1, 0], [3, 7, 5, 4, 6, 5, 4, 3, 3, 2, 2, 1, 0], [5, 4, 3, 7, 6, 5, 4, 3, 2, 1, 1, 0], [1, 1, 7, 6, 5, 4, 3, 2, 1, 1, 0], [1, 1, 5, 4, 3, 3, 2, 1, 1, 0], [1, 1, 1, 3, 3, 2, 2, 1, 0], [1, 0, 1, 3, 2, 1, 1, 1], [1, 0, 1, 3, 2, 1, 1], [0, 1, 1, 2, 1, 3], [0, 1, 1, 1, 1], [0, 1, 1, 1], [0, 1, 1], [0, 1]], tc - 1)
+
+# ---- Tabela 9-9 (a): total_zeros do DC de croma 4:2:0, por TotalCoeff 1..3.
+fn tzc_len(tc) = seq_nth([[1, 2, 3, 3], [1, 2, 2], [1, 1]], tc - 1)
+
+fn tzc_bits(tc) = seq_nth([[1, 1, 1, 0], [1, 1, 0], [1, 0]], tc - 1)
+
+# ---- Tabela 9-10: run_before, por zerosLeft 1..6 e > 6 (índice = run_before).
+fn rb_len(zl) = seq_nth([[1, 1], [1, 2, 2], [2, 2, 2, 2], [2, 2, 2, 3, 3], [2, 2, 3, 3, 3, 3], [2, 3, 3, 3, 3, 3, 3], [3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11]], zl - 1)
+
+fn rb_bits(zl) = seq_nth([[1, 0], [1, 1, 0], [3, 2, 1, 0], [3, 2, 1, 1, 0], [3, 2, 3, 2, 1, 0], [3, 0, 1, 3, 2, 5, 4], [7, 6, 5, 4, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1]], zl - 1)
+
+# ---- Montagem das tabelas VLC: leitura por consulta direta de n bits, escrita por símbolo.
+# ok = false se dois códigos colidem (um é prefixo do outro) ou um valor não cabe no comprimento: pega erro de
+# transcrição das tabelas.
+fn vlc(lens, vals, n) =
+    let m = pow2(n) in
+    let tl = buf_new(m) in
+    let ts = buf_new(m) in
+    let ok = count(lens) == count(vals) and fills_in(lens, vals, 0, n, tl, ts, true) in
+    {n: n, len: tl, sym: ts, ok: ok, el: list_buf(lens), ev: list_buf(vals), qty: count(lens)}
+
+fn fills_in(lens, vals, s, n, tl, ts, ok) = match lens
+    Nil         => ok
+    Cons(l, rl) => let v = head(vals) in
+        let good = l == 0 or l <= n and v < pow2(l) and mark(tl, ts, v * pow2(n - l), pow2(n - l), l, s) in
+        fills_in(rl, tail(vals), s + 1, n, tl, ts, ok and good)
+
+fn mark(tl, ts, base, k, l, s) =
+    if k <= 0 then
+        true
+    else if buf_get(tl, base) != 0 then
+        false
+    else
+        let q = buf_set(tl, base, l) in
+        let r = buf_set(ts, base, s) in
+        mark(tl, ts, base + 1, k - 1, l, s)
+
+# Soma de Kraft em unidades de 2^-n (= 2^n para um código completo).
+fn kraft(t) = kraft_of(t, 0, 0)
+
+fn kraft_of(t, s, acc) =
+    if s >= t.qty then
+        acc
+    else
+        kraft_of(t, s + 1, if buf_get(t.el, s) == 0 then acc else acc + pow2(t.n - buf_get(t.el, s)))
+
+fn list_vlc(f1, f2, i, end, n, acc) =
+    if i > end then
+        acc
+    else
+        list_vlc(f1, f2, i + 1, end, n, seq_concat(acc, [vlc(f1(i), f2(i), n)]))
+
+fn tables() = {cf0: vlc(coef_len(0), coef_bits(0), 16), cf1: vlc(coef_len(1), coef_bits(1), 14), cf2: vlc(coef_len(2), coef_bits(2), 10), cf3: vlc(coef_len(3), coef_bits(3), 6), cdc: vlc(coef_len(4), coef_bits(4), 8), tz: list_vlc(tz_len, tz_bits, 1, 15, 9, []), tzc: list_vlc(tzc_len, tzc_bits, 1, 3, 3, []), rb: list_vlc(rb_len, rb_bits, 1, 7, 11, [])}
+
+fn tables_ok(t) = t.cf0.ok and t.cf1.ok and t.cf2.ok and t.cf3.ok and t.cdc.ok and seq_all(t.tz, fn(x) => x.ok) and seq_all(t.tzc, fn(x) => x.ok) and seq_all(t.rb, fn(x) => x.ok)
+
+# Tabela de coeff_token pelo nC (§9.2.1): -1 é o DC de croma.
+fn tab_coef(t, nc) =
+    if nc < 0 then
+        t.cdc
+    else if nc < 2 then
+        t.cf0
+    else if nc < 4 then
+        t.cf1
+    else if nc < 8 then
+        t.cf2
+    else
+        t.cf3
+
+# n bits a partir de p; depois do fim do RBSP lê zeros (a consulta confere o comprimento real em seguida).
+fn spy(b, total, p, n) =
+    let k = if total - p < n then total - p else n in
+    if k <= 0 then 0 else (bits.bits_parse(b, total, p, k)).v * pow2(n - k)
+
+fn read_vlc(t, b, total, p) =
+    let x = spy(b, total, p, t.n) in
+    let l = buf_get(t.len, x) in
+    if l == 0 or p + l > total then
+        {ok: false, v: 0, p: p}
+    else
+        {ok: true, v: buf_get(t.sym, x), p: p + l}
+
+fn write_vlc(t, b, p, s) = bits.write(b, p, buf_get(t.ev, s), buf_get(t.el, s))
+
+# ---- Níveis (§9.2.2.1)
+
+fn level_of(code) = if code % 2 == 0 then (code + 2) / 2 else 0 - (code + 1) / 2
+
+fn next_suffix(sl, lv) =
+    let s1 = if sl == 0 then 1 else sl in
+    if absv(lv) > 3 * pow2(s1 - 1) and s1 < 6 then
+        s1 + 1
+    else
+        s1
+
+# level_prefix: zeros até um 1. No Baseline/Main/Extended level_prefix <= 15 (§9.2.2.1).
+fn read_prefix(b, total, p, z) =
+    if z > 15 or p >= total then
+        {ok: false, v: 0, p: p}
+    else if bits.bit_em(b, p) == 1 then
+        {ok: true, v: z, p: p + 1}
+    else
+        read_prefix(b, total, p + 1, z + 1)
+
+fn read_levels(b, total, p, i, tc, t1, sl, acc) =
+    if i >= tc then
+        {ok: true, p: p, l: acc}
+    else if i < t1 then
+        let s = bits.bits_parse(b, total, p, 1) in
+        if not s.ok then {ok: false, p: p, l: acc} else read_levels(b, total, s.p, i + 1, tc, t1, sl, seq_concat(acc, [1 - 2 * s.v]))
+    else
+        let pr = read_prefix(b, total, p, 0) in
+        let nbytes = if pr.v == 14 and sl == 0 then 4 else if pr.v >= 15 then pr.v - 3 else sl in
+        let suf = if not pr.ok then {ok: false, v: 0, p: p} else if nbytes > 0 then bits.bits_parse(b, total, pr.p, nbytes) else {ok: true, v: 0, p: pr.p} in
+        if not suf.ok then
+            {ok: false, p: p, l: acc}
+        else
+            let c0 = pr.v * pow2(sl) + suf.v in
+            let c1 = if pr.v >= 15 and sl == 0 then c0 + 15 else c0 in
+            let c2 = if i == t1 and t1 < 3 then c1 + 2 else c1 in
+            let lv = level_of(c2) in
+            read_levels(b, total, suf.p, i + 1, tc, t1, next_suffix(sl, lv), seq_concat(acc, [lv]))
+
+# Maior |nível| que cabe com level_prefix <= 15 em qualquer suffixLength (levelCode <= 4125).
+fn max_level() = 2063
+
+fn write_level(b, p, lv, sl, adjust) =
+    let c0 = if lv > 0 then 2 * lv - 2 else 0 - 2 * lv - 1 in
+    let c = if adjust then c0 - 2 else c0 in
+    let q = pow2(sl) in
+    if sl == 0 then
+        (if c < 14 then bits.write(b, p, 1, c + 1) else if c < 30 then bits.write(b, bits.write(b, p, 1, 15), c - 14, 4) else bits.write(b, bits.write(b, p, 1, 16), c - 30, 12))
+    else if c < 15 * q then
+        bits.write(b, bits.write(b, p, 1, c / q + 1), c % q, sl)
+    else
+        bits.write(b, bits.write(b, p, 1, 16), c - 15 * q, 12)
+
+# l: não nulos {i, v} em ordem decrescente de frequência (nao_nulos).
+fn write_levels(b, p, l, i, t1, sl) = match l
+    Nil => p
+    Cons(e, r) =>
+        let lv = e.v in
+        if i < t1 then
+            write_levels(b, bits.write(b, p, if lv < 0 then 1 else 0, 1), r, i + 1, t1, sl)
+        else
+            write_levels(b, write_level(b, p, lv, sl, i == t1 and t1 < 3), r, i + 1, t1, next_suffix(sl, lv))
+
+# ---- residual_block_cavlc (§7.3.5.3.2)
+
+# Não nulos em ordem decrescente de frequência: lista de {i, v}.
+fn non_nulls(l, i, acc) = match l
+    Nil        => acc
+    Cons(v, r) => non_nulls(r, i + 1, if v == 0 then acc else Cons({i: i, v: v}, acc))
+
+fn some_final(l, n) = match l
+    Nil        => n
+    Cons(e, r) => if n < 3 and absv(e.v) == 1 then some_final(r, n + 1) else n
+
+fn tab_tz(t, max, tc) = if max == 4 then seq_nth(t.tzc, tc - 1) else seq_nth(t.tz, tc - 1)
+
+fn tab_rb(t, zl) = seq_nth(t.rb, if zl > 7 then 6 else zl - 1)
+
+fn write_runs(t, b, p, l, zl) = match l
+    Nil        => p
+    Cons(e, r) => match r
+        Nil        => p
+        Cons(f, _) => let run = e.i - f.i - 1 in
+            if zl > 0 then
+                write_runs(t, b, write_vlc(tab_rb(t, zl), b, p, run), r, zl - run)
+            else
+                p
+
+# coefs: max inteiros em ordem de varredura, |v| <= max_nivel(). Devolve TotalCoeff (para o nC dos vizinhos).
+# residual_block_cavlc by the Lume builtin buf_h264_cavlc4x4 (std/h264): the coefficients go as int16 little endian
+# in zigzag order. A negative position stays negative (the fail-closed convention of bits.src). write_block_ref
+# below is the normative reference; test_res_cavlc_builtin compares the two on random blocks of every nC class.
+priv fn coefs_i16(xs) =
+    let b = buf_new(2 * count(xs)) in
+    let z = seq_fold(xs, 0, fn(i, v) => let u = if v < 0 then v + 65536 else v in let a = buf_set(b, 2 * i, bit_and(u, 255)) in let c = buf_set(b, 2 * i + 1, bit_shr(u, 8)) in i + 1) in
+    b
+
+fn write_block(t, b, p, coefs, max, nc) =
+    if p < 0 or seq_any(coefs, fn(v) => v < 0 - 32768 or v > 32767) == 1 then
+        {p: 0 - 1, tc: 0}
+    else
+        let q = buf_h264_cavlc4x4(coefs_i16(coefs), 0, nc, max, b, p) in
+        if q.pos < 0 then {p: 0 - 1, tc: 0} else {p: q.pos, tc: q.total}
+
+fn write_block_ref(t, b, p, coefs, max, nc) =
+    let nz = non_nulls(coefs, 0, []) in
+    let tc = count(nz) in
+    let t1 = some_final(nz, 0) in
+    let p1 = write_vlc(tab_coef(t, nc), b, p, 4 * tc + t1) in
+    if tc == 0 then
+        {p: p1, tc: 0}
+    else
+        let p2 = write_levels(b, p1, nz, 0, t1, if tc > 10 and t1 < 3 then 1 else 0) in
+        let tz = (head(nz)).i + 1 - tc in
+        let p3 = if tc < max then write_vlc(tab_tz(t, max, tc), b, p2, tz) else p2 in
+        {p: write_runs(t, b, p3, nz, tz), tc: tc}
+
+fn read_runs(t, b, total, p, i, tc, zl, acc) =
+    if i >= tc - 1 then
+        {ok: zl >= 0, p: p, runs: seq_concat(acc, [zl])}
+    else if zl <= 0 then
+        read_runs(t, b, total, p, i + 1, tc, zl, seq_concat(acc, [0]))
+    else
+        let r = read_vlc(tab_rb(t, zl), b, total, p) in
+        if not r.ok or r.v > zl then {ok: false, p: p, runs: acc} else read_runs(t, b, total, r.p, i + 1, tc, zl - r.v, seq_concat(acc, [r.v]))
+
+# Posições: o coeficiente de maior frequência fica em tz + tc - 1; cada seguinte desce run + 1.
+fn positions(levels, runs, pos, acc) = match levels
+    Nil         => acc
+    Cons(lv, r) => positions(r, tail(runs), pos - head(runs) - 1, Cons({i: pos, v: lv}, acc))
+
+fn puts(l, i, max) =
+    if i >= max then
+        Nil
+    else
+        match l
+            Nil        => Cons(0, puts(Nil, i + 1, max))
+            Cons(e, r) => if e.i == i then Cons(e.v, puts(r, i + 1, max)) else Cons(0, puts(l, i + 1, max))
+
+fn zeros_list(n) = if n <= 0 then [] else Cons(0, zeros_list(n - 1))
+
+fn read_block(t, b, total, p, max, nc) =
+    let x = read_block_nil(t, b, total, p, max, nc) in
+    if x.ok and x.tc == 0 then {x with c: zeros_list(max)} else x
+
+# The same, with Nil as the coefficients of a block that has none.
+fn read_block_nil(t, b, total, p, max, nc) =
+    let ct = read_vlc(tab_coef(t, nc), b, total, p) in
+    let tc = ct.v / 4 in
+    let t1 = ct.v % 4 in
+    if not ct.ok or tc > max then
+        {ok: false, p: p, tc: 0, c: []}
+    else if tc == 0 then
+        {ok: true, p: ct.p, tc: 0, c: Nil}
+    else
+        let lv = read_levels(b, total, ct.p, 0, tc, t1, if tc > 10 and t1 < 3 then 1 else 0, []) in
+        let tz = if not lv.ok then {ok: false, v: 0, p: p} else if tc < max then read_vlc(tab_tz(t, max, tc), b, total, lv.p) else {ok: true, v: 0, p: lv.p} in
+        if not tz.ok or tz.v > max - tc then
+            {ok: false, p: p, tc: 0, c: []}
+        else
+            let rs = read_runs(t, b, total, tz.p, 0, tc, tz.v, []) in
+            if not rs.ok then {ok: false, p: p, tc: 0, c: []} else {ok: true, p: rs.p, tc: tc, c: puts(positions(lv.l, rs.runs, tz.v + tc - 1, []), 0, max)}
+
+# ---- Blocos 4x4 como registros: campo aIJ = linha I, coluna J (c_ij do §8.5.6: i é a linha)
+
+# Varredura em zigue-zague de quadro (Tabela 8-13).
+fn of_zigzag(l) =
+    let r1 = tail(l) in
+    let r2 = tail(r1) in
+    let r3 = tail(r2) in
+    let r4 = tail(r3) in
+    let r5 = tail(r4) in
+    let r6 = tail(r5) in
+    let r7 = tail(r6) in
+    let r8 = tail(r7) in
+    let r9 = tail(r8) in
+    let r10 = tail(r9) in
+    let r11 = tail(r10) in
+    let r12 = tail(r11) in
+    let r13 = tail(r12) in
+    let r14 = tail(r13) in
+    let r15 = tail(r14) in
+    {a00: head(l), a01: head(r1), a10: head(r2), a20: head(r3), a11: head(r4), a02: head(r5), a03: head(r6), a12: head(r7), a21: head(r8), a30: head(r9), a31: head(r10), a22: head(r11), a13: head(r12), a23: head(r13), a32: head(r14), a33: head(r15)}
+
+fn to_zigzag(m) = [m.a00, m.a01, m.a10, m.a20, m.a11, m.a02, m.a03, m.a12, m.a21, m.a30, m.a31, m.a22, m.a13, m.a23, m.a32, m.a33]
+
+fn table_map(m, f) = {a00: f(m.a00, 0, 0), a01: f(m.a01, 0, 1), a02: f(m.a02, 0, 2), a03: f(m.a03, 0, 3), a10: f(m.a10, 1, 0), a11: f(m.a11, 1, 1), a12: f(m.a12, 1, 2), a13: f(m.a13, 1, 3), a20: f(m.a20, 2, 0), a21: f(m.a21, 2, 1), a22: f(m.a22, 2, 2), a23: f(m.a23, 2, 3), a30: f(m.a30, 3, 0), a31: f(m.a31, 3, 1), a32: f(m.a32, 3, 2), a33: f(m.a33, 3, 3)}
+
+# Aplica uma transformada 1D de 4 pontos nas linhas e depois nas colunas (a ordem é a do §8.5.12.2).
+fn lines_columns(m, t) =
+    let r0 = t(m.a00, m.a01, m.a02, m.a03) in
+    let r1 = t(m.a10, m.a11, m.a12, m.a13) in
+    let r2 = t(m.a20, m.a21, m.a22, m.a23) in
+    let r3 = t(m.a30, m.a31, m.a32, m.a33) in
+    let c0 = t(r0.a, r1.a, r2.a, r3.a) in
+    let c1 = t(r0.b, r1.b, r2.b, r3.b) in
+    let c2 = t(r0.c, r1.c, r2.c, r3.c) in
+    let c3 = t(r0.d, r1.d, r2.d, r3.d) in
+    {a00: c0.a, a01: c1.a, a02: c2.a, a03: c3.a, a10: c0.b, a11: c1.b, a12: c2.b, a13: c3.b, a20: c0.c, a21: c1.c, a22: c2.c, a23: c3.c, a30: c0.d, a31: c1.d, a32: c2.d, a33: c3.d}
+
+# Inversa 1D do §8.5.12.2 (com os deslocamentos de 1 bit).
+fn inv1(d0, d1, d2, d3) =
+    let e0 = d0 + d2 in
+    let e1 = d0 - d2 in
+    let e2 = bit_shr(d1, 1) - d3 in
+    let e3 = d1 + bit_shr(d3, 1) in
+    {a: e0 + e3, b: e1 + e2, c: e1 - e2, d: e0 - e3}
+
+# Hadamard 4x4 do DC de luma (§8.5.10).
+fn had1(c0, c1, c2, c3) = {a: c0 + c1 + c2 + c3, b: c0 + c1 - c2 - c3, c: c0 - c1 - c2 + c3, d: c0 - c1 + c2 - c3}
+
+# Transformada direta do codificador (matriz Cf).
+fn dir1(x0, x1, x2, x3) = {a: x0 + x1 + x2 + x3, b: 2 * x0 + x1 - x2 - 2 * x3, c: x0 - x1 - x2 + x3, d: x0 - 2 * x1 + 2 * x2 - x3}
+
+# Forma de referência (linhas_colunas com inv1/dir1, como o texto do padrão) e forma rápida usada no caminho de
+# cada bloco: as mesmas saídas de inv1/dir1 como funções escalares, sem os 8 registros intermediários.
+# test_residuo_transformadas confere uma contra a outra.
+fn r6(v) = bit_shr(v + 32, 6)
+
+fn end6(m) = {a00: r6(m.a00), a01: r6(m.a01), a02: r6(m.a02), a03: r6(m.a03), a10: r6(m.a10), a11: r6(m.a11), a12: r6(m.a12), a13: r6(m.a13), a20: r6(m.a20), a21: r6(m.a21), a22: r6(m.a22), a23: r6(m.a23), a30: r6(m.a30), a31: r6(m.a31), a32: r6(m.a32), a33: r6(m.a33)}
+
+fn inverse_ref(d) = end6(lines_columns(d, inv1))
+
+fn direct_ref(x) = lines_columns(x, dir1)
+
+# Saídas a, b, c, d de inv1.
+fn inv_a(d0, d1, d2, d3) = d0 + d2 + d1 + bit_shr(d3, 1)
+
+fn inv_b(d0, d1, d2, d3) = d0 - d2 + bit_shr(d1, 1) - d3
+
+fn inv_c(d0, d1, d2, d3) = d0 - d2 - bit_shr(d1, 1) + d3
+
+fn inv_d(d0, d1, d2, d3) = d0 + d2 - d1 - bit_shr(d3, 1)
+
+# Resíduo final r_ij = (h_ij + 32) >> 6: linhas (f_ij) e depois colunas (§8.5.12.2).
+fn inverse(d) =
+    let f00 = inv_a(d.a00, d.a01, d.a02, d.a03) in
+    let f01 = inv_b(d.a00, d.a01, d.a02, d.a03) in
+    let f02 = inv_c(d.a00, d.a01, d.a02, d.a03) in
+    let f03 = inv_d(d.a00, d.a01, d.a02, d.a03) in
+    let f10 = inv_a(d.a10, d.a11, d.a12, d.a13) in
+    let f11 = inv_b(d.a10, d.a11, d.a12, d.a13) in
+    let f12 = inv_c(d.a10, d.a11, d.a12, d.a13) in
+    let f13 = inv_d(d.a10, d.a11, d.a12, d.a13) in
+    let f20 = inv_a(d.a20, d.a21, d.a22, d.a23) in
+    let f21 = inv_b(d.a20, d.a21, d.a22, d.a23) in
+    let f22 = inv_c(d.a20, d.a21, d.a22, d.a23) in
+    let f23 = inv_d(d.a20, d.a21, d.a22, d.a23) in
+    let f30 = inv_a(d.a30, d.a31, d.a32, d.a33) in
+    let f31 = inv_b(d.a30, d.a31, d.a32, d.a33) in
+    let f32 = inv_c(d.a30, d.a31, d.a32, d.a33) in
+    let f33 = inv_d(d.a30, d.a31, d.a32, d.a33) in
+    {a00: r6(inv_a(f00, f10, f20, f30)), a10: r6(inv_b(f00, f10, f20, f30)), a20: r6(inv_c(f00, f10, f20, f30)), a30: r6(inv_d(f00, f10, f20, f30)), a01: r6(inv_a(f01, f11, f21, f31)), a11: r6(inv_b(f01, f11, f21, f31)), a21: r6(inv_c(f01, f11, f21, f31)), a31: r6(inv_d(f01, f11, f21, f31)), a02: r6(inv_a(f02, f12, f22, f32)), a12: r6(inv_b(f02, f12, f22, f32)), a22: r6(inv_c(f02, f12, f22, f32)), a32: r6(inv_d(f02, f12, f22, f32)), a03: r6(inv_a(f03, f13, f23, f33)), a13: r6(inv_b(f03, f13, f23, f33)), a23: r6(inv_c(f03, f13, f23, f33)), a33: r6(inv_d(f03, f13, f23, f33))}
+
+# Saídas a, b, c, d de dir1.
+fn dir_a(x0, x1, x2, x3) = x0 + x1 + x2 + x3
+
+fn dir_b(x0, x1, x2, x3) = 2 * x0 + x1 - x2 - 2 * x3
+
+fn dir_c(x0, x1, x2, x3) = x0 - x1 - x2 + x3
+
+fn dir_d(x0, x1, x2, x3) = x0 - 2 * x1 + 2 * x2 - x3
+
+fn direct(x) =
+    let f00 = dir_a(x.a00, x.a01, x.a02, x.a03) in
+    let f01 = dir_b(x.a00, x.a01, x.a02, x.a03) in
+    let f02 = dir_c(x.a00, x.a01, x.a02, x.a03) in
+    let f03 = dir_d(x.a00, x.a01, x.a02, x.a03) in
+    let f10 = dir_a(x.a10, x.a11, x.a12, x.a13) in
+    let f11 = dir_b(x.a10, x.a11, x.a12, x.a13) in
+    let f12 = dir_c(x.a10, x.a11, x.a12, x.a13) in
+    let f13 = dir_d(x.a10, x.a11, x.a12, x.a13) in
+    let f20 = dir_a(x.a20, x.a21, x.a22, x.a23) in
+    let f21 = dir_b(x.a20, x.a21, x.a22, x.a23) in
+    let f22 = dir_c(x.a20, x.a21, x.a22, x.a23) in
+    let f23 = dir_d(x.a20, x.a21, x.a22, x.a23) in
+    let f30 = dir_a(x.a30, x.a31, x.a32, x.a33) in
+    let f31 = dir_b(x.a30, x.a31, x.a32, x.a33) in
+    let f32 = dir_c(x.a30, x.a31, x.a32, x.a33) in
+    let f33 = dir_d(x.a30, x.a31, x.a32, x.a33) in
+    {a00: dir_a(f00, f10, f20, f30), a10: dir_b(f00, f10, f20, f30), a20: dir_c(f00, f10, f20, f30), a30: dir_d(f00, f10, f20, f30), a01: dir_a(f01, f11, f21, f31), a11: dir_b(f01, f11, f21, f31), a21: dir_c(f01, f11, f21, f31), a31: dir_d(f01, f11, f21, f31), a02: dir_a(f02, f12, f22, f32), a12: dir_b(f02, f12, f22, f32), a22: dir_c(f02, f12, f22, f32), a32: dir_d(f02, f12, f22, f32), a03: dir_a(f03, f13, f23, f33), a13: dir_b(f03, f13, f23, f33), a23: dir_c(f03, f13, f23, f33), a33: dir_d(f03, f13, f23, f33)}
+
+fn hadamard(c) = lines_columns(c, had1)
+
+# ---- Escala (§8.5.9, matrizes planas: Baseline não tem scaling_matrix, LevelScale = 16 * normAdjust)
+
+fn klass(i, j) = if i % 2 == 0 and j % 2 == 0 then 0 else if i % 2 == 1 and j % 2 == 1 then 1 else 2
+
+# Tabela v do §8.5.9 (linha m = qp % 6, coluna k = classe da posição). Lista literal constante: o Lume a guarda
+# em .rodata desde a correção de 18/11/2026 (antes era reconstruída a cada chamada).
+fn v_norm(m, k) = seq_nth(seq_nth([[10, 16, 13], [11, 18, 14], [13, 20, 16], [14, 23, 18], [16, 25, 20], [18, 29, 23]], m), k)
+
+fn scale_level(m, i, j) = 16 * v_norm(m, klass(i, j))
+
+# Escala de um nível pelo LevelScale ls e qP/6 (§8.5.12.1).
+fn esc(c, ls, q6) =
+    if c == 0 then
+        0
+    else if q6 >= 4 then
+        c * ls * pow2(q6 - 4)
+    else
+        bit_shr(c * ls + pow2(3 - q6), 4 - q6)
+
+# Coeficiente AC (§8.5.12.1).
+fn scale_ac(c, qp, i, j) = esc(c, scale_level(qp % 6, i, j), qp / 6)
+
+# Bloco 4x4 inteiro escalado; com usa_dc, a posição 0,0 recebe dc (já escalado pela Hadamard) em vez do nível.
+fn scale_4x4(d, qp, uses_dc, dc) =
+    let m = qp % 6 in
+    let q6 = qp / 6 in
+    let l0 = 16 * v_norm(m, 0) in
+    let l1 = 16 * v_norm(m, 1) in
+    let l2 = 16 * v_norm(m, 2) in
+    {a00: if uses_dc then dc else esc(d.a00, l0, q6), a01: esc(d.a01, l2, q6), a02: esc(d.a02, l0, q6), a03: esc(d.a03, l2, q6), a10: esc(d.a10, l2, q6), a11: esc(d.a11, l1, q6), a12: esc(d.a12, l2, q6), a13: esc(d.a13, l1, q6), a20: esc(d.a20, l0, q6), a21: esc(d.a21, l2, q6), a22: esc(d.a22, l0, q6), a23: esc(d.a23, l2, q6), a30: esc(d.a30, l2, q6), a31: esc(d.a31, l1, q6), a32: esc(d.a32, l2, q6), a33: esc(d.a33, l1, q6)}
+
+# DC de luma Intra16x16 depois da Hadamard (§8.5.10).
+fn scale_dc_luma(f, qp) =
+    let q6 = qp / 6 in
+    if q6 >= 6 then
+        f * scale_level(qp % 6, 0, 0) * pow2(q6 - 6)
+    else
+        bit_shr(f * scale_level(qp % 6, 0, 0) + pow2(5 - q6), 6 - q6)
+
+# DC de croma 4:2:0 depois da Hadamard 2x2 (§8.5.11.2).
+fn scale_dc_chroma(f, qp) = bit_shr(f * scale_level(qp % 6, 0, 0) * pow2(qp / 6), 5)
+
+# QPc pelo QPy e chroma_qp_index_offset (Tabela 8-15).
+fn qp_chroma(qpy, skew) =
+    let q = qpy + skew in
+    let qi = if q < 0 then 0 else if q > 51 then 51 else q in
+    if qi < 30 then qi else seq_nth([29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39], qi - 30)
+
+# DC de croma: [[c0, c1], [c2, c3]] → bloco k recebe f na linha k / 2, coluna k % 2.
+fn dc_chroma(l, qp) =
+    let c0 = head(l) in
+    let c1 = head(tail(l)) in
+    let c2 = head(tail(tail(l))) in
+    let c3 = head(tail(tail(tail(l)))) in
+    [scale_dc_chroma(c0 + c1 + c2 + c3, qp), scale_dc_chroma(c0 - c1 + c2 - c3, qp), scale_dc_chroma(c0 + c1 - c2 - c3, qp), scale_dc_chroma(c0 - c1 - c2 + c3, qp)]
+
+# DC de luma: 16 níveis em zigue-zague → registro dcY (linha = linha de blocos 4x4, coluna = coluna).
+fn dc_luma(l, qp) = table_map(hadamard(of_zigzag(l)), fn(v, i, j) => scale_dc_luma(v, qp))
+
+priv fn field(m, i, j) =
+    if i == 0 then
+        (if j == 0 then m.a00 else if j == 1 then m.a01 else if j == 2 then m.a02 else m.a03)
+    else if i == 1 then
+        (if j == 0 then m.a10 else if j == 1 then m.a11 else if j == 2 then m.a12 else m.a13)
+    else if i == 2 then
+        (if j == 0 then m.a20 else if j == 1 then m.a21 else if j == 2 then m.a22 else m.a23)
+    else if j == 0 then
+        m.a30
+    else if j == 1 then
+        m.a31
+    else if j == 2 then
+        m.a32
+    else
+        m.a33
+
+# Bloco 4x4 residual a partir dos 15 AC (varredura 1..15) e do DC já escalado.
+fn residual_4x4(ac15, dc, qp) = inverse(scale_4x4(of_zigzag(Cons(0, ac15)), qp, true, dc))
+
+# ---- Reconstrução: amostra = Clip1(pred + r) (§8.5.14)
+
+fn clip1(v) = if v < 0 then 0 else if v > 255 then 255 else v
+
+fn writes_4x4(pl, step, x, y, pred, pstep, px, py, r) =
+    let q0 = writes_line(pl, y * step + x, pred, py * pstep + px, r.a00, r.a01, r.a02, r.a03) in
+    let q1 = writes_line(pl, (y + 1) * step + x, pred, (py + 1) * pstep + px, r.a10, r.a11, r.a12, r.a13) in
+    let q2 = writes_line(pl, (y + 2) * step + x, pred, (py + 2) * pstep + px, r.a20, r.a21, r.a22, r.a23) in
+    writes_line(pl, (y + 3) * step + x, pred, (py + 3) * pstep + px, r.a30, r.a31, r.a32, r.a33)
+
+fn writes_line(pl, o, pred, po, r0, r1, r2, r3) =
+    let q0 = buf_set(pl, o, clip1(buf_get(pred, po) + r0)) in
+    let q1 = buf_set(pl, o + 1, clip1(buf_get(pred, po + 1) + r1)) in
+    let q2 = buf_set(pl, o + 2, clip1(buf_get(pred, po + 2) + r2)) in
+    buf_set(pl, o + 3, clip1(buf_get(pred, po + 3) + r3))
+
+# Posição (x, y) em amostras do bloco 4x4 de luma de índice blk (§6.4.3: quadrantes 8x8 em ordem, 4x4 dentro).
+fn blk_x(blk) = 8 * (blk / 4 % 2) + 4 * (blk % 4 % 2)
+
+fn blk_y(blk) = 8 * (blk / 8) + 4 * (blk % 4 / 2)
+
+# Luma Intra16x16: pred (256 bytes), DC (16 níveis em zigue-zague), AC (16 listas de 15, na ordem de blk).
+fn rebuilds_luma(pl, pw, x0, y0, pred, dc16, acs, qp) = rec_luma_of(pl, pw, x0, y0, pred, dc_luma(dc16, qp), acs, qp, 0)
+
+fn rec_luma_of(pl, pw, x0, y0, pred, dc, acs, qp, blk) =
+    if blk >= 16 then
+        pl
+    else
+        let bx = blk_x(blk) in
+        let by = blk_y(blk) in
+        let q = rec_4x4(pl, pw, x0 + bx, y0 + by, pred, 16, bx, by, head(acs), field(dc, by / 4, bx / 4), qp) in
+        rec_luma_of(pl, pw, x0, y0, pred, dc, tail(acs), qp, blk + 1)
+
+# One block: without AC coefficients (Nil) the inverse transform of a lone DC is the same value in the 16 samples.
+fn rec_4x4(pl, step, x, y, pred, pstep, px, py, ac15, dc, qp) =
+    if ac15 == Nil then
+        (let r = bit_shr(dc + 32, 6) in if r == 0 then copy_4x4(pl, step, x, y, pred, pstep, px, py, 0) else flat_4x4(pl, step, x, y, pred, pstep, px, py, r, 0))
+    else
+        writes_4x4(pl, step, x, y, pred, pstep, px, py, residual_4x4(ac15, dc, qp))
+
+fn copy_4x4(pl, step, x, y, pred, pstep, px, py, i) =
+    if i >= 4 then
+        pl
+    else
+        let q = buf_copy(pl, (y + i) * step + x, pred, (py + i) * pstep + px, 4) in
+        copy_4x4(pl, step, x, y, pred, pstep, px, py, i + 1)
+
+fn flat_4x4(pl, step, x, y, pred, pstep, px, py, r, i) =
+    if i >= 4 then
+        pl
+    else
+        let q = writes_line(pl, (y + i) * step + x, pred, (py + i) * pstep + px, r, r, r, r) in
+        flat_4x4(pl, step, x, y, pred, pstep, px, py, r, i + 1)
+
+# Nil and a list of zeros give the same samples.
+fn test_res_rec_4x4() =
+    let pred = fills(fills(buf_new(64), 0, 32, 90), 32, 32, 250) in
+    seq_fold([0, 40, 0 - 700, 5000], true, fn(acc, dc) => let a = rec_4x4(buf_new(64), 8, 2, 1, pred, 8, 4, 2, Nil, dc, 26) in let b = rec_4x4(buf_new(64), 8, 2, 1, pred, 8, 4, 2, zeros_list(15), dc, 26) in acc and buf_to_str(a, 0, 64) == buf_to_str(b, 0, 64))
+
+# n bytes of b from o become v, by doubling copies.
+fn fill_run(b, o, n, v) =
+    if n <= 16 then
+        fills(b, o, n, v)
+    else
+        let q = fills(b, o, 16, v) in
+        fill_double(b, o, 16, n)
+
+# The first have bytes from o repeat up to n bytes.
+fn fill_double(b, o, have, n) =
+    if have >= n then
+        b
+    else
+        let c = if have < n - have then have else n - have in
+        let q = buf_copy(b, o + have, b, o, c) in
+        fill_double(b, o, have + c, n)
+
+fn test_res_fill_run() =
+    let b = fill_run(buf_new(100), 3, 91, 7) in
+    let c = fill_run(buf_new(20), 2, 5, 9) in
+    buf_get(b, 2) == 0 and buf_get(b, 3) == 7 and buf_get(b, 93) == 7 and buf_get(b, 94) == 0 and buf_to_str(b, 3, 91) == buf_to_str(fills(buf_new(91), 0, 91, 7), 0, 91) and buf_get(c, 6) == 9 and buf_get(c, 7) == 0
+
+# Croma 8x8 de um componente: pred (64 bytes), DC (4 níveis), AC (4 listas de 15, blocos em ordem raster).
+fn rebuilds_chroma(pl, cw, x0, y0, pred, dc4, acs, qpc) = rec_chroma_of(pl, cw, x0, y0, pred, dc_chroma(dc4, qpc), acs, qpc, 0)
+
+fn rec_chroma_of(pl, cw, x0, y0, pred, dcs, acs, qpc, k) =
+    if k >= 4 then
+        pl
+    else
+        let bx = 4 * (k % 2) in
+        let by = 4 * (k / 2) in
+        let q = rec_4x4(pl, cw, x0 + bx, y0 + by, pred, 8, bx, by, head(acs), head(dcs), qpc) in
+        rec_chroma_of(pl, cw, x0, y0, pred, tail(dcs), tail(acs), qpc, k + 1)
+
+# ---- Predição intra (§8.3.3 Intra16x16, §8.3.4 croma). Vizinhos lidos da figura reconstruída.
+# modo16: 0 vertical, 1 horizontal, 2 DC, 3 plano. modo de croma: 0 DC, 1 horizontal, 2 vertical, 3 plano.
+# disp = {a, b, d}: vizinho à esquerda, acima e acima-esquerda disponíveis para predição intra.
+
+fn mode16_valid(m, disp) =
+    if m == 0 then
+        disp.b
+    else if m == 1 then
+        disp.a
+    else if m == 2 then
+        true
+    else if m == 3 then
+        disp.a and disp.b and disp.d
+    else
+        false
+
+fn mode_chroma_valid(m, disp) =
+    if m == 0 then
+        true
+    else if m == 1 then
+        disp.a
+    else if m == 2 then
+        disp.b
+    else if m == 3 then
+        disp.a and disp.b and disp.d
+    else
+        false
+
+fn sum_line(pl, o, n) = if n <= 0 then 0 else buf_get(pl, o) + sum_line(pl, o + 1, n - 1)
+
+fn sum_column(pl, o, step, n) = if n <= 0 then 0 else buf_get(pl, o) + sum_column(pl, o + step, step, n - 1)
+
+fn fills(b, o, n, v) = if n <= 0 then b else let q = buf_set(b, o, v) in fills(b, o + 1, n - 1, v)
+
+fn pred_v(pl, step, x0, y0, b, n, y) =
+    if y >= n then
+        b
+    else
+        let q = buf_copy(b, y * n, pl, (y0 - 1) * step + x0, n) in
+        pred_v(pl, step, x0, y0, b, n, y + 1)
+
+fn pred_h(pl, step, x0, y0, b, n, y) =
+    if y >= n then
+        b
+    else
+        let q = fills(b, y * n, n, buf_get(pl, (y0 + y) * step + x0 - 1)) in
+        pred_h(pl, step, x0, y0, b, n, y + 1)
+
+# Plano: pred = Clip1((a + b (x - c) + c' (y - c) + 16) >> 5), com centro c = n/2 - 1.
+fn pred_plane(pl, step, x0, y0, b, n, factor) =
+    let m = n / 2 in
+    let top = (y0 - 1) * step + x0 in
+    let hh = edge_grad(pl, top + m, top + m - 2, 1, m, 0, 1) in
+    let vv = edge_grad(pl, (y0 + m) * step + x0 - 1, (y0 + m - 2) * step + x0 - 1, step, m, 0, 1) in
+    let a = 16 * (buf_get(pl, (y0 + n - 1) * step + x0 - 1) + buf_get(pl, top + n - 1)) in
+    let bb = bit_shr(factor * hh + 32, 6) in
+    let cc = bit_shr(factor * vv + 32, 6) in
+    plane_of(b, n, a, bb, cc, m - 1, 0)
+
+# Σ (k+1)(p[m+k] - p[m-2-k]), k = 0..m-1; quando m-2-k = -1 o vizinho é o canto p[-1,-1].
+fn edge_grad(pl, high, low, step, m, k, weight) =
+    if k >= m then
+        0
+    else
+        weight * (buf_get(pl, high + k * step) - buf_get(pl, low - k * step)) + edge_grad(pl, high, low, step, m, k + 1, weight + 1)
+
+fn plane_of(b, n, a, bb, cc, c, i) =
+    if i >= n * n then
+        b
+    else
+        let q = buf_set(b, i, clip1(bit_shr(a + bb * (i % n - c) + cc * (i / n - c) + 16, 5))) in
+        plane_of(b, n, a, bb, cc, c, i + 1)
+
+fn pred16(pl, pw, x0, y0, mode, disp) =
+    let b = buf_new(256) in
+    if mode == 0 then
+        pred_v(pl, pw, x0, y0, b, 16, 0)
+    else if mode == 1 then
+        pred_h(pl, pw, x0, y0, b, 16, 0)
+    else if mode == 3 then
+        pred_plane(pl, pw, x0, y0, b, 16, 5)
+    else
+        let st = if disp.b then sum_line(pl, (y0 - 1) * pw + x0, 16) else 0 in
+        let sl = if disp.a then sum_column(pl, y0 * pw + x0 - 1, pw, 16) else 0 in
+        fills(b, 0, 256, if disp.a and disp.b then bit_shr(st + sl + 16, 5) else if disp.a then bit_shr(sl + 8, 4) else if disp.b then bit_shr(st + 8, 4) else 128)
+
+# DC de croma por bloco 4x4 (§8.3.4.1-3): os blocos (0,0) e (4,4) usam topo e esquerda; (4,0) prefere o topo;
+# (0,4) prefere a esquerda.
+fn dc_chroma_block(pl, cw, x0, y0, xo, yo, disp) =
+    let st = if disp.b then sum_line(pl, (y0 - 1) * cw + x0 + xo, 4) else 0 in
+    let sl = if disp.a then sum_column(pl, (y0 + yo) * cw + x0 - 1, cw, 4) else 0 in
+    if xo == yo then
+        (if disp.a and disp.b then bit_shr(st + sl + 4, 3) else if disp.a then bit_shr(sl + 2, 2) else if disp.b then bit_shr(st + 2, 2) else 128)
+    else if yo == 0 then
+        (if disp.b then bit_shr(st + 2, 2) else if disp.a then bit_shr(sl + 2, 2) else 128)
+    else if disp.a then
+        bit_shr(sl + 2, 2)
+    else if disp.b then
+        bit_shr(st + 2, 2)
+    else
+        128
+
+fn fills_4x4(b, xo, yo, v) =
+    let q0 = fills(b, yo * 8 + xo, 4, v) in
+    let q1 = fills(b, (yo + 1) * 8 + xo, 4, v) in
+    let q2 = fills(b, (yo + 2) * 8 + xo, 4, v) in
+    fills(b, (yo + 3) * 8 + xo, 4, v)
+
+fn pred_chroma(pl, cw, x0, y0, mode, disp) =
+    let b = buf_new(64) in
+    if mode == 1 then
+        pred_h(pl, cw, x0, y0, b, 8, 0)
+    else if mode == 2 then
+        pred_v(pl, cw, x0, y0, b, 8, 0)
+    else if mode == 3 then
+        pred_plane(pl, cw, x0, y0, b, 8, 34)
+    else
+        let q0 = fills_4x4(b, 0, 0, dc_chroma_block(pl, cw, x0, y0, 0, 0, disp)) in
+        let q1 = fills_4x4(b, 4, 0, dc_chroma_block(pl, cw, x0, y0, 4, 0, disp)) in
+        let q2 = fills_4x4(b, 0, 4, dc_chroma_block(pl, cw, x0, y0, 0, 4, disp)) in
+        fills_4x4(b, 4, 4, dc_chroma_block(pl, cw, x0, y0, 4, 4, disp))
+
+# ---- Codificador: transformada direta e quantização (MF do JM; f = 2^qbits / 3 para intra)
+
+# MF (linha m = qp % 6, coluna k = classe), tabela do JM.
+fn mf(m, k) = seq_nth(seq_nth([[13107, 5243, 8066], [11916, 4660, 7490], [10082, 4194, 6554], [9362, 3647, 5825], [8192, 3355, 5243], [7282, 2893, 4559]], m), k)
+
+fn limits_level(z) = if z > max_level() then max_level() else if z < 0 - max_level() then 0 - max_level() else z
+
+# Nível de um coeficiente: z = (|w| * mf + f) >> qbits com o sinal de w, limitado ao que o CAVLC representa.
+fn qz(w, mfv, f, qbits) = let z = bit_shr(absv(w) * mfv + f, qbits) in limits_level(if w < 0 then 0 - z else z)
+
+fn quant(w, qp, k, offset) = quant_f(w, qp, k, offset, 3)
+
+# Arredondamento f = 2^qbits / div: 3 no intra, 6 no inter (escolha do JM; não normativa).
+fn quant_f(w, qp, k, offset, div) = let qbits = 15 + qp / 6 + offset in qz(w, mf(qp % 6, k), pow2(qbits) / div, qbits)
+
+# Bloco transformado → 16 níveis em zigue-zague; sem com_dc, a posição 0 fica 0 (o W00 vai para a Hadamard).
+fn quant_zz(w, qp, with_dc) = quant_zz_f(w, qp, with_dc, 3)
+
+fn quant_zz_f(w, qp, with_dc, div) =
+    let m = qp % 6 in
+    let qb = 15 + qp / 6 in
+    let f = pow2(qb) / div in
+    let a = mf(m, 0) in
+    let b = mf(m, 1) in
+    let c = mf(m, 2) in
+    [if with_dc then qz(w.a00, a, f, qb) else 0, qz(w.a01, c, f, qb), qz(w.a10, c, f, qb), qz(w.a20, a, f, qb), qz(w.a11, b, f, qb), qz(w.a02, a, f, qb), qz(w.a03, c, f, qb), qz(w.a12, c, f, qb), qz(w.a21, c, f, qb), qz(w.a30, c, f, qb), qz(w.a31, b, f, qb), qz(w.a22, a, f, qb), qz(w.a13, b, f, qb), qz(w.a23, c, f, qb), qz(w.a32, c, f, qb), qz(w.a33, b, f, qb)]
+
+fn dif(src, s, pred, p) = buf_get(src, s) - buf_get(pred, p)
+
+# Resíduo 4x4 (origem - predição) como registro.
+fn residual_of(src, step, x, y, pred, pstep, px, py) =
+    let s0 = y * step + x in
+    let s1 = s0 + step in
+    let s2 = s1 + step in
+    let s3 = s2 + step in
+    let p0 = py * pstep + px in
+    let p1 = p0 + pstep in
+    let p2 = p1 + pstep in
+    let p3 = p2 + pstep in
+    {a00: dif(src, s0, pred, p0), a01: dif(src, s0 + 1, pred, p0 + 1), a02: dif(src, s0 + 2, pred, p0 + 2), a03: dif(src, s0 + 3, pred, p0 + 3), a10: dif(src, s1, pred, p1), a11: dif(src, s1 + 1, pred, p1 + 1), a12: dif(src, s1 + 2, pred, p1 + 2), a13: dif(src, s1 + 3, pred, p1 + 3), a20: dif(src, s2, pred, p2), a21: dif(src, s2 + 1, pred, p2 + 1), a22: dif(src, s2 + 2, pred, p2 + 2), a23: dif(src, s2 + 3, pred, p2 + 3), a30: dif(src, s3, pred, p3), a31: dif(src, s3 + 1, pred, p3 + 1), a32: dif(src, s3 + 2, pred, p3 + 2), a33: dif(src, s3 + 3, pred, p3 + 3)}
+
+# Quantiza um bloco transformado: AC (varredura 1..15) e o W00 cru (vai para a Hadamard).
+fn quant_ac(w, qp) = tail(quant_zz(w, qp, false))
+
+# DC de luma: Y = Hadamard(W00) / 2 e quantização com um bit a mais (§ JM); níveis em zigue-zague.
+fn quant_dc_luma(wdc, qp) = to_zigzag(table_map(hadamard(wdc), fn(v, i, j) => quant(bit_shr(v, 1), qp, 0, 1)))
+
+fn quant_dc_chroma(w0, w1, w2, w3, qp) = [quant(w0 + w1 + w2 + w3, qp, 0, 1), quant(w0 - w1 + w2 - w3, qp, 0, 1), quant(w0 + w1 - w2 - w3, qp, 0, 1), quant(w0 - w1 - w2 + w3, qp, 0, 1)]
+
+# Inter: os mesmos níveis com arredondamento 1/6.
+fn quant_4x4_inter(w, qp) = quant_zz_f(w, qp, true, 6)
+
+fn quant_ac_inter(w, qp) = tail(quant_zz_f(w, qp, false, 6))
+
+fn quant_dc_chroma_inter(w0, w1, w2, w3, qp) = [quant_f(w0 + w1 + w2 + w3, qp, 0, 1, 6), quant_f(w0 - w1 + w2 - w3, qp, 0, 1, 6), quant_f(w0 + w1 - w2 - w3, qp, 0, 1, 6), quant_f(w0 - w1 - w2 + w3, qp, 0, 1, 6)]
+
+# Soma das diferenças absolutas entre a origem e uma predição n x n.
+fn sad(src, step, x0, y0, pred, n) = sad_of(src, step, x0, y0, pred, n, 0, 0)
+
+fn sad_of(src, step, x0, y0, pred, n, i, acc) =
+    if i >= n * n then
+        acc
+    else
+        sad_of(src, step, x0, y0, pred, n, i + 1, acc + absv(buf_get(src, (y0 + i / n) * step + x0 + i % n) - buf_get(pred, i)))
+
+# ---- Intra4x4 (§8.3.1)
+
+# coded_block_pattern me(v) (Tabela 9-4, ChromaArrayType 1 e 2): codeNum → cbp para intra e para inter.
+fn cbp_intra(n) = seq_nth([47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41], n)
+
+fn cbp_inter(n) = seq_nth([0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41], n)
+
+# Índice do bloco 4x4 (§6.4.3) pela posição (bx, by) em blocos.
+fn blk_of(bx, by) = 8 * (by / 2) + 4 * (bx / 2) + 2 * (by % 2) + bx % 2
+
+# Amostras vizinhas de um bloco 4x4 em (x, y) da figura: canto p[-1,-1], topo p[0..7,-1], esquerda p[-1,0..3].
+# disp = {a, b, c, d}. Sem C mas com B, p[4..7,-1] = p[3,-1] (§8.3.1.2). Faltantes ficam 0 e nunca são usados.
+fn neighbors4(pl, step, x, y, disp) =
+    let top = (y - 1) * step + x in
+    let t = fn(i) => if not disp.b then
+            0
+        else if i < 4 then
+            buf_get(pl, top + i)
+        else if disp.c then
+            buf_get(pl, top + i)
+        else
+            buf_get(pl, top + 3) in
+    let e = fn(j) => if disp.a then buf_get(pl, (y + j) * step + x - 1) else 0 in
+    {q: if disp.d then buf_get(pl, top - 1) else 0, t0: t(0), t1: t(1), t2: t(2), t3: t(3), t4: t(4), t5: t(5), t6: t(6), t7: t(7), l0: e(0), l1: e(1), l2: e(2), l3: e(3)}
+
+# p[x, -1] para x = -1..7 e p[-1, y] para y = -1..3.
+fn pt(v, i) =
+    if i < 0 then
+        v.q
+    else if i == 0 then
+        v.t0
+    else if i == 1 then
+        v.t1
+    else if i == 2 then
+        v.t2
+    else if i == 3 then
+        v.t3
+    else if i == 4 then
+        v.t4
+    else if i == 5 then
+        v.t5
+    else if i == 6 then
+        v.t6
+    else
+        v.t7
+
+fn pl4(v, j) = if j < 0 then v.q else if j == 0 then v.l0 else if j == 1 then v.l1 else if j == 2 then v.l2 else v.l3
+
+fn med3(a, b, c) = bit_shr(a + 2 * b + c + 2, 2)
+
+fn med2(a, b) = bit_shr(a + b + 1, 1)
+
+fn sample4(v, mode, x, y, dc) =
+    if mode == 0 then
+        pt(v, x)
+    else if mode == 1 then
+        pl4(v, y)
+    else if mode == 2 then
+        dc
+    else if mode == 3 then
+        (if x == 3 and y == 3 then bit_shr(pt(v, 6) + 3 * pt(v, 7) + 2, 2) else med3(pt(v, x + y), pt(v, x + y + 1), pt(v, x + y + 2)))
+    else if mode == 4 then
+        (if x > y then med3(pt(v, x - y - 2), pt(v, x - y - 1), pt(v, x - y)) else if x < y then med3(pl4(v, y - x - 2), pl4(v, y - x - 1), pl4(v, y - x)) else med3(pt(v, 0), v.q, pl4(v, 0)))
+    else if mode == 5 then
+        let z = 2 * x - y in
+        if z >= 0 and z % 2 == 0 then
+            med2(pt(v, x - bit_shr(y, 1) - 1), pt(v, x - bit_shr(y, 1)))
+        else if z > 0 then
+            med3(pt(v, x - bit_shr(y, 1) - 2), pt(v, x - bit_shr(y, 1) - 1), pt(v, x - bit_shr(y, 1)))
+        else if z == 0 - 1 then
+            med3(pl4(v, 0), v.q, pt(v, 0))
+        else
+            med3(pl4(v, y - 1), pl4(v, y - 2), pl4(v, y - 3))
+    else if mode == 6 then
+        let z = 2 * y - x in
+        if z >= 0 and z % 2 == 0 then
+            med2(pl4(v, y - bit_shr(x, 1) - 1), pl4(v, y - bit_shr(x, 1)))
+        else if z > 0 then
+            med3(pl4(v, y - bit_shr(x, 1) - 2), pl4(v, y - bit_shr(x, 1) - 1), pl4(v, y - bit_shr(x, 1)))
+        else if z == 0 - 1 then
+            med3(pl4(v, 0), v.q, pt(v, 0))
+        else
+            med3(pt(v, x - 1), pt(v, x - 2), pt(v, x - 3))
+    else if mode == 7 then
+        (if y % 2 == 0 then med2(pt(v, x + bit_shr(y, 1)), pt(v, x + bit_shr(y, 1) + 1)) else med3(pt(v, x + bit_shr(y, 1)), pt(v, x + bit_shr(y, 1) + 1), pt(v, x + bit_shr(y, 1) + 2)))
+    else
+        let z = x + 2 * y in
+        if z > 5 then
+            pl4(v, 3)
+        else if z == 5 then
+            bit_shr(pl4(v, 2) + 3 * pl4(v, 3) + 2, 2)
+        else if z % 2 == 0 then
+            med2(pl4(v, y + bit_shr(x, 1)), pl4(v, y + bit_shr(x, 1) + 1))
+        else
+            med3(pl4(v, y + bit_shr(x, 1)), pl4(v, y + bit_shr(x, 1) + 1), pl4(v, y + bit_shr(x, 1) + 2))
+
+# Modo válido com os vizinhos disponíveis: 0, 3, 7 precisam de B; 1, 8 de A; 4, 5, 6 de A, B e D; DC sempre.
+fn mode4_valid(m, disp) =
+    if m == 2 then
+        true
+    else if m == 0 or m == 3 or m == 7 then
+        disp.b
+    else if m == 1 or m == 8 then
+        disp.a
+    else if m >= 4 and m <= 6 then
+        disp.a and disp.b and disp.d
+    else
+        false
+
+fn pred4(pl, step, x, y, mode, disp) = pred4_v(neighbors4(pl, step, x, y, disp), mode, disp)
+
+# Predição a partir de vizinhos já lidos (o codificador lê uma vez e testa os 9 modos).
+fn pred4_v(v, mode, disp) =
+    let st = v.t0 + v.t1 + v.t2 + v.t3 in
+    let sl = v.l0 + v.l1 + v.l2 + v.l3 in
+    let dc = if disp.a and disp.b then bit_shr(st + sl + 4, 3) else if disp.a then bit_shr(sl + 2, 2) else if disp.b then bit_shr(st + 2, 2) else 128 in
+    let b = buf_new(16) in
+    pred4_of(b, v, mode, dc, 0)
+
+fn pred4_of(b, v, mode, dc, i) =
+    if i >= 16 then
+        b
+    else
+        let q = buf_set(b, i, sample4(v, mode, i % 4, i / 4, dc)) in
+        pred4_of(b, v, mode, dc, i + 1)
+
+# Bloco 4x4 com os 16 coeficientes (LumaLevel4x4): o DC escala como os AC (§8.5.12.1).
+fn residual_4x4_full(c16, qp) = inverse(scale_4x4(of_zigzag(c16), qp, false, 0))
+
+# Intra 4x4 prediction by the Lume builtin (use std/h264 is not needed: buf_h264_intra4x4 is a core builtin). The
+# neighbors are read straight from the reconstructed plane; avail bits: 1 left (a), 2 top (b), 4 top-right (c),
+# 8 top-left (d). pred4_v above stays as the normative reference; test_res_intra4x4_builtin compares the two.
+fn avail_mask(disp) = (if disp.a then 1 else 0) + (if disp.b then 2 else 0) + (if disp.c then 4 else 0) + (if disp.d then 8 else 0)
+
+fn pred4_buf(pl, step, x, y, mode, disp) =
+    let dst = buf_new(16) in
+    let r = buf_h264_intra4x4(pl, y * step + x, step, mode, avail_mask(disp), dst) in
+    if r < 0 then
+        buf_new(0)
+    else
+        dst
+
+fn rebuilds_4x4(pl, step, x, y, pred, c16, qp) = writes_4x4(pl, step, x, y, pred, 4, 0, 0, residual_4x4_full(c16, qp))
+
+# SATD 4x4: soma dos absolutos da Hadamard do resíduo, dividida por 2 (custo de decisão do codificador).
+fn satd4(src, step, x, y, pred, pstep, px, py) =
+    let h = hadamard(residual_of(src, step, x, y, pred, pstep, px, py)) in
+    bit_shr(sum_abs(h), 1)
+
+fn sum_abs(m) = absv(m.a00) + absv(m.a01) + absv(m.a02) + absv(m.a03) + absv(m.a10) + absv(m.a11) + absv(m.a12) + absv(m.a13) + absv(m.a20) + absv(m.a21) + absv(m.a22) + absv(m.a23) + absv(m.a30) + absv(m.a31) + absv(m.a32) + absv(m.a33)
+
+# Registro 4x4 a partir de 16 valores em ordem raster.
+fn of_raster(l) =
+    let r1 = tail(l) in
+    let r2 = tail(r1) in
+    let r3 = tail(r2) in
+    let r4 = tail(r3) in
+    let r5 = tail(r4) in
+    let r6 = tail(r5) in
+    let r7 = tail(r6) in
+    let r8 = tail(r7) in
+    let r9 = tail(r8) in
+    let r10 = tail(r9) in
+    let r11 = tail(r10) in
+    let r12 = tail(r11) in
+    let r13 = tail(r12) in
+    let r14 = tail(r13) in
+    let r15 = tail(r14) in
+    {a00: head(l), a01: head(r1), a02: head(r2), a03: head(r3), a10: head(r4), a11: head(r5), a12: head(r6), a13: head(r7), a20: head(r8), a21: head(r9), a22: head(r10), a23: head(r11), a30: head(r12), a31: head(r13), a32: head(r14), a33: head(r15)}
+
+# Bloco Intra4x4 do codificador: transformada, quantização dos 16 coeficientes (em zigue-zague).
+fn quant_4x4(w, qp) = quant_zz(w, qp, true)
+
+fn any_nonzero(l) = match l
+    Nil        => false
+    Cons(v, r) => v != 0 or any_nonzero(r)
+
+# lambda de decisão por SATD, ~ 0,92 * 2^((QP - 12) / 6) (escolha do codificador, não normativa).
+fn lambda(qp) =
+    let k = qp / 6 - 2 in
+    let v = 15 * seq_nth([16, 18, 20, 23, 25, 29], qp % 6) in
+    let l = if k >= 0 then bit_shr(v * pow2(k), 8) else bit_shr(v, 8 - k) in
+    if l < 1 then 1 else l
+# ---- Vizinhança normativa comum ao codificador e ao decodificador (§6.4, §8.3.1.1, §9.2.1)
+# fc = {fig: {mbw, nz, tipo, m4}, primeiro, restrita}: nz = TotalCoeff por bloco 4x4 (24 por macrobloco: 16 de luma em
+# ordem raster, 4 de Cb, 4 de Cr), tipo 1 = Intra16x16/PCM, 3 = Intra4x4, 2 = inter; m4 = os 16 modos Intra4x4 em
+# ordem raster; primeiro = primeiro macrobloco da fatia; restrita = constrained_intra_pred_flag.
+
+# Vizinho dentro da figura e da fatia atual (as fatias vêm em ordem e são contíguas).
+fn on_slice_part(fc, addr) = addr >= fc.first
+
+fn intra_disp(fc, addr) = on_slice_part(fc, addr) and (fc.restricted == 0 or buf_get(fc.fig.type_tag, addr) != 2)
+
+fn disp_intra(fc, mb) =
+    let w = fc.fig.mbw in
+    let mbx = mb % w in
+    let mby = mb / w in
+    {a: mbx > 0 and intra_disp(fc, mb - 1), b: mby > 0 and intra_disp(fc, mb - w), d: mbx > 0 and mby > 0 and intra_disp(fc, mb - w - 1)}
+
+# nC de um bloco (§9.2.1). comp 0 = luma (bx, by em 0..3), 1 = Cb, 2 = Cr (0..1).
+fn nc_of(fc, mb, comp, bx, by) =
+    let fig = fc.fig in
+    let dim = if comp == 0 then 4 else 2 in
+    let base = if comp == 0 then 0 else if comp == 1 then 16 else 20 in
+    let mbx = mb % fig.mbw in
+    let mby = mb / fig.mbw in
+    let ta = bx > 0 or (mbx > 0 and on_slice_part(fc, mb - 1)) in
+    let tb = by > 0 or (mby > 0 and on_slice_part(fc, mb - fig.mbw)) in
+    let on = if not ta then 0 else if bx > 0 then buf_get(fig.nz, 24 * mb + base + by * dim + bx - 1) else buf_get(fig.nz, 24 * (mb - 1) + base + by * dim + dim - 1) in
+    let nb = if not tb then 0 else if by > 0 then buf_get(fig.nz, 24 * mb + base + (by - 1) * dim + bx) else buf_get(fig.nz, 24 * (mb - fig.mbw) + base + (dim - 1) * dim + bx) in
+    if ta and tb then bit_shr(on + nb + 1, 1) else if ta then on else if tb then nb else 0
+
+# Disponibilidade dos vizinhos A, B, C, D de um bloco 4x4 para a predição (§6.4.11.4): C dentro do macrobloco só
+# existe se já foi decodificado (índice menor); na coluna da direita, abaixo da primeira linha, nunca.
+fn disp_block4(fc, mb, bx, by) =
+    let w = fc.fig.mbw in
+    let mbx = mb % w in
+    let mby = mb / w in
+    let ea = mbx > 0 and intra_disp(fc, mb - 1) in
+    let eb = mby > 0 and intra_disp(fc, mb - w) in
+    {a: bx > 0 or ea, b: by > 0 or eb, d: if bx > 0 and by > 0 then true else if bx > 0 then eb else if by > 0 then ea else mbx > 0 and mby > 0 and intra_disp(fc, mb - w - 1), c: if by == 0 then (if bx < 3 then eb else mby > 0 and mbx < w - 1 and intra_disp(fc, mb - w + 1)) else bx < 3 and blk_of(bx + 1, by - 1) < blk_of(bx, by)}
+
+# predIntra4x4PredMode (§8.3.1.1): DC se A ou B não existe (ou é inter com constrained_intra_pred); vizinho que não é
+# Intra4x4 conta como DC (2); senão o menor dos dois.
+fn mode_predicted(fc, mb, bx, by) =
+    let fig = fc.fig in
+    let w = fig.mbw in
+    let mbx = mb % w in
+    let mby = mb / w in
+    let ta = bx > 0 or (mbx > 0 and on_slice_part(fc, mb - 1)) in
+    let tb = by > 0 or (mby > 0 and on_slice_part(fc, mb - w)) in
+    let inter_a = bx == 0 and ta and fc.restricted == 1 and buf_get(fig.type_tag, mb - 1) == 2 in
+    let inter_b = by == 0 and tb and fc.restricted == 1 and buf_get(fig.type_tag, mb - w) == 2 in
+    let ma = if not ta then 2 else if bx > 0 then buf_get(fig.m4, 16 * mb + 4 * by + bx - 1) else if buf_get(fig.type_tag, mb - 1) == 3 then buf_get(fig.m4, 16 * (mb - 1) + 4 * by + 3) else 2 in
+    let mbb = if not tb then 2 else if by > 0 then buf_get(fig.m4, 16 * mb + 4 * (by - 1) + bx) else if buf_get(fig.type_tag, mb - w) == 3 then buf_get(fig.m4, 16 * (mb - w) + 12 + bx) else 2 in
+    if not ta or not tb or inter_a or inter_b then 2 else if ma < mbb then ma else mbb
+
+law level_fits(l: int) = if l >= 1 and l <= 2063 then 2 * l - 2 <= 4125 else 1 == 1
+# ---- Testes
+
+fn le_bits_of(t, s, max, nc) = let b = bits.of_bits(s) in read_block(t, buf_from_str(b), 8 * count(b), 0, max, nc)
+
+fn forth_back(t, coefs, max, nc) =
+    let b = buf_new(256) in
+    let e = write_block(t, b, 0, coefs, max, nc) in
+    let d = read_block(t, b, e.p, 0, max, nc) in
+    d.ok and d.p == e.p and d.c == coefs and d.tc == e.tc
+
+# Toda tabela é um código de prefixo sem colisão. Soma de Kraft: o DC de croma e o run_before de zerosLeft 1 são
+# completos; o padrão deixa sem uso o código só de zeros em total_zeros (TotalCoeff 1) e run_before (zerosLeft > 6),
+# e a classe de 6 bits tem 62 combinações válidas.
+fn test_residual_tables() =
+    let t = tables() in
+    tables_ok(t) and kraft(t.cf3) == 62 and kraft(t.cdc) == 256 and kraft(seq_nth(t.tz, 0)) == 511 and kraft(seq_nth(t.rb, 6)) == 2047 and kraft(seq_nth(t.rb, 0)) == 2048 and kraft(seq_nth(t.tzc, 0)) == 8
+
+# Bloco [0 3 -1 0; 0 -1 1 0; 1 0 0 0; 0 0 0 0] com nC = 0, derivado à mão das Tabelas 9-5, 9-7 e 9-10:
+# coeff_token(5, 3) = 0000100; sinais 0 1 1; nível 1 → 1; nível 3 (suffixLength 1) → 001 0; total_zeros 3 → 111;
+# run_before 1 (zl 3) → 10, 0 → 1, 0 → 1, 1 (zl 2) → 01.
+fn test_residual_cavlc_manual() =
+    let t = tables() in
+    let coefs = to_zigzag({a00: 0, a01: 3, a02: 0 - 1, a03: 0, a10: 0, a11: 0 - 1, a12: 1, a13: 0, a20: 1, a21: 0, a22: 0, a23: 0, a30: 0, a31: 0, a32: 0, a33: 0}) in
+    let b = buf_new(16) in
+    let e = write_block(t, b, 0, coefs, 16, 0) in
+    let d = le_bits_of(t, "000010001110010111101101", 16, 0) in
+    e.p == 24 and bits.bytes_of(b, e.p) == bits.of_bits("000010001110010111101101") and d.ok and d.c == coefs and e.tc == 5
+
+fn several(n, s, acc) = if n <= 0 then acc else several(n - 1, s * 7 + 3, seq_concat(acc, [s % 9 - 4]))
+
+# Ida e volta em todas as classes de nC, blocos cheios (16 e 15), DC de croma, níveis no limite e só zeros.
+fn test_residual_forth_back() =
+    let t = tables() in
+    let filled = several(16, 5, []) in
+    let large = [max_level(), 0 - max_level(), 1, 0 - 1, 1, 0, 0, 1000, 0 - 3, 0, 0, 0, 0, 0, 2, 0 - 1] in
+    let ac = several(15, 11, []) in
+    forth_back(t, filled, 16, 0) and forth_back(t, filled, 16, 3) and forth_back(t, filled, 16, 5) and forth_back(t, filled, 16, 9) and forth_back(t, large, 16, 0) and forth_back(t, large, 16, 16) and forth_back(t, ac, 15, 2) and forth_back(t, ac, 15, 8) and forth_back(t, [0 - 2, 0, 1, 0 - 1], 4, 0 - 1) and forth_back(t, [0, 0, 0, 5], 4, 0 - 1) and forth_back(t, zeros_list(15), 15, 1) and forth_back(t, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 16, 0) and forth_back(t, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], 16, 0)
+
+# Recusas: coeff_token inexistente, TotalCoeff 16 num bloco AC de 15, prefixo > 15, total_zeros além do bloco.
+fn test_residual_rejections() =
+    let t = tables() in
+    (le_bits_of(t, "0000000000000001", 16, 0)).ok == false and (le_bits_of(t, "000000", 15, 9)).ok == false and (le_bits_of(t, "111100", 15, 9)).ok == false and (le_bits_of(t, "01" + "0000000000000000" + "1", 16, 0)).ok == false and (le_bits_of(t, "000101" + "1" + "000000001", 15, 0)).ok == false
+
+# Transformada inversa: só DC 64 dá resíduo 1 em todas as posições ((64 + 32) >> 6, §8.5.12.2).
+fn test_residual_inverse() =
+    let z = {a00: 64, a01: 0, a02: 0, a03: 0, a10: 0, a11: 0, a12: 0, a13: 0, a20: 0, a21: 0, a22: 0, a23: 0, a30: 0, a31: 0, a32: 0, a33: 0} in
+    let r = inverse(z) in
+    r.a00 == 1 and r.a33 == 1 and r.a12 == 1 and qp_chroma(29, 0) == 29 and qp_chroma(30, 0) == 29 and qp_chroma(51, 0) == 39 and qp_chroma(40, 12) == 39 and qp_chroma(0, 0 - 12) == 0 and scale_ac(1, 28, 0, 0) == 256 and scale_ac(3, 10, 1, 1) == 150
+
+# Predição sem vizinhos: DC 128; vertical e horizontal copiam a borda.
+fn test_residual_prediction() =
+    let pl = buf_new(32 * 32) in
+    let q = fills(pl, 15 * 32 + 16, 16, 77) in
+    let q2 = buf_set(pl, 16 * 32 + 15, 33) in
+    let nothing = {a: false, b: false, d: false} in
+    let everything = {a: true, b: true, d: true} in
+    let dc = pred16(pl, 32, 16, 16, 2, nothing) in
+    let v = pred16(pl, 32, 16, 16, 0, everything) in
+    let h = pred16(pl, 32, 16, 16, 1, everything) in
+    buf_get(dc, 0) == 128 and buf_get(dc, 255) == 128 and buf_get(v, 0) == 77 and buf_get(v, 255) == 77 and buf_get(h, 0) == 33 and buf_get(h, 16) == 0 and mode16_valid(3, {a: true, b: true, d: false}) == false and mode_chroma_valid(2, {a: true, b: false, d: false}) == false
+
+# Builtins de distorção do Lume (buf_sad*/buf_satd*) usados pela busca de modos do codificador: valores derivados à
+# mão (um pixel com diferença 1 espalha ±1 nos 16 coeficientes da Hadamard: SATD = 16/2 = 8; resíduo constante 255
+# só tem DC = 16*255: SATD = 2040), recusa com -1 e igualdade com sad/satd4 em blocos pseudoaleatórios.
+priv fn lcg_test(s) = (s *% 1664525 +% 1013904223) % 4294967296
+
+fn fills_test(b, n, s, range) =
+    if n <= 0 then
+        b
+    else
+        let t = lcg_test(s) in
+        let q = buf_set(b, n - 1, t / 65536 % range) in
+        fills_test(b, n - 1, t, range)
+
+fn distortion_checks(i, s) =
+    if i >= 64 then
+        true
+    else
+        let range = if i % 2 == 0 then 256 else 4 in
+        let src = fills_test(buf_new(40 * 24), 40 * 24, s, range) in
+        let p4 = fills_test(buf_new(16), 16, s +% 1, range) in
+        let p8 = fills_test(buf_new(64), 64, s +% 2, range) in
+        let x = s / 3 % 25 in
+        let y = s / 5 % 9 in
+        let o = y * 40 + x in
+        satd4(src, 40, x, y, p4, 4, 0, 0) == buf_satd4x4(src, o, 40, p4, 0, 4) and sad(src, 40, x, y, p4, 4) == buf_sad4x4(src, o, 40, p4, 0, 4) and sad(src, 40, x, y, p8, 8) == buf_sad8x8(src, o, 40, p8, 0, 8) and distortion_checks(i + 1, lcg_test(s +% i))
+
+fn test_residual_distortion_builtins() =
+    let z = buf_new(16) in
+    let one = buf_new(16) in
+    let q = buf_set(one, 5, 1) in
+    let filled = buf_from_str(slice("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", 0, 16)) in
+    buf_sad4x4(one, 0, 4, z, 0, 4) == 1 and buf_satd4x4(one, 0, 4, z, 0, 4) == 8 and satd4(one, 4, 0, 0, z, 4, 0, 0) == 8 and buf_sad4x4(filled, 0, 4, z, 0, 4) == 4080 and buf_satd4x4(filled, 0, 4, z, 0, 4) == 2040 and satd4(filled, 4, 0, 0, z, 4, 0, 0) == 2040 and buf_sad4x4(z, 1, 4, z, 0, 4) == -1 and buf_satd4x4(z, 0, 3, z, 0, 4) == -1 and buf_sad16x16(z, 0, 16, z, 0, 16) == -1 and distortion_checks(0, 2026)
+
+# As formas rápidas da transformada direta e da inversa dão o mesmo que as de referência (linhas_colunas), inclusive
+# nos extremos de nível escalado e com valores negativos (o >> 1 do §8.5.12.2 é aritmético).
+fn block_test(s, range, n, acc) =
+    if n <= 0 then
+        of_raster(acc)
+    else
+        let t = lcg_test(s) in
+        block_test(t, range, n - 1, Cons(t / 65536 % (2 * range + 1) - range, acc))
+
+fn transforms_match(i, s) =
+    if i >= 200 then
+        true
+    else
+        let range = if i % 3 == 0 then 255 else if i % 3 == 1 then 33000 else 3 in
+        let m = block_test(s, range, 16, []) in
+        inverse(m) == inverse_ref(m) and direct(m) == direct_ref(m) and transforms_match(i + 1, lcg_test(s +% i))
+
+fn test_residual_transforms() = transforms_match(0, 77)
+
+# buf_h264_intra4x4 against the normative pred4_v: random 32x32 planes, four interior blocks per plane, the 9
+# modes and every availability mask the mode allows (top-right only with top), all 16 bytes compared.
+fn i4_lcg(s) = (s *% 1664525 +% 1013904223) % 4294967296
+
+fn i4_plane(s) =
+    let b = buf_new(1024) in
+    let z = seq_loop(0, 1024, s, fn(i, acc) => let n = i4_lcg(acc) in let w = buf_set(b, i, bit_and(bit_shr(n, 16), 255)) in n) in
+    b
+
+fn i4_disp(mask) = {a: bit_and(mask, 1) != 0, b: bit_and(mask, 2) != 0, c: bit_and(mask, 4) != 0 and bit_and(mask, 2) != 0, d: bit_and(mask, 8) != 0}
+
+fn i4_same(pl, x, y, mode, disp) =
+    let a = pred4_buf(pl, 32, x, y, mode, disp) in
+    let b = pred4_v(neighbors4(pl, 32, x, y, disp), mode, disp) in
+    buf_len(a) == 16 and seq_all(seq_range(0, 16), fn(i) => buf_get(a, i) == buf_get(b, i)) == 1
+
+# Only the neighbours that exist in the 32x32 plane may be declared available.
+fn i4_possible(x, y, d) = (not d.a or x > 0) and (not d.b or y > 0) and (not d.d or x > 0 and y > 0) and (not d.c or y > 0 and x + 4 < 32)
+
+fn i4_block(pl, x, y) = seq_all(seq_range(0, 9), fn(mode) => seq_all(seq_range(0, 16), fn(mask) => let d = i4_disp(mask) in not mode4_valid(mode, d) or not i4_possible(x, y, d) or i4_same(pl, x, y, mode, d)) == 1) == 1
+
+# Interior blocks and edge blocks: corner, first row, first column, last column.
+fn i4_positions() = [{x: 4, y: 4}, {x: 12, y: 8}, {x: 24, y: 4}, {x: 8, y: 24}, {x: 0, y: 0}, {x: 16, y: 0}, {x: 28, y: 0}, {x: 0, y: 16}, {x: 28, y: 28}]
+
+fn i4_planes(n, s) =
+    if n <= 0 then
+        true
+    else
+        let pl = i4_plane(s) in
+        seq_all(i4_positions(), fn(p) => i4_block(pl, p.x, p.y)) == 1 and i4_planes(n - 1, i4_lcg(i4_lcg(s)))
+
+fn test_res_intra4x4_builtin() = i4_planes(12, 2024)
+
+# buf_h264_cavlc4x4 (write_block) against the normative write_block_ref: random blocks for every nC class
+# (-1 chroma DC with 4 coefficients, 0..1, 2..3, 4..7, 8+), maxc 16, 15 and 4, mostly zeros with small and large
+# levels of both signs up to max_level() (2063, the largest Baseline level, level_prefix <= 15), the bits and TotalCoeff
+# compared and the builtin output decoded back by the normative read_block; a coefficient outside
+# int16 is refused.
+fn cv_block(s, max, big) = seq_fold(seq_range(0, max), {s: s, xs: Nil}, fn(acc, i) => let n = i4_lcg(acc.s) in let r = bit_shr(n, 16) in let v = if r % 10 < 6 then 0 else if r % 10 < 8 then 1 + r / 10 % 3 else if big then 1 + r / 10 % max_level() else 1 + r / 10 % 40 in {s: n, xs: seq_concat(acc.xs, [if r / 7 % 2 == 0 then v else 0 - v])})
+
+fn cv_same(t, xs, max, nc) =
+    let a = buf_new(256) in
+    let b = buf_new(256) in
+    let ra = write_block(t, a, 3, xs, max, nc) in
+    let rb = write_block_ref(t, b, 3, xs, max, nc) in
+    let d = read_block(t, a, ra.p, 3, max, nc) in
+    ra.p == rb.p and ra.tc == rb.tc and seq_all(seq_range(3, rb.p), fn(i) => buf_bits_read(a, i, 1) == buf_bits_read(b, i, 1)) == 1 and d.ok and d.p == ra.p and d.c == xs
+
+fn cv_cases(t, n, s) =
+    if n <= 0 then
+        true
+    else
+        let k = n % 9 in
+        let nc = if k == 0 then 0 - 1 else seq_nth([0, 1, 2, 3, 4, 7, 8, 16], k - 1) in
+        let max = if nc < 0 then 4 else if n % 2 == 0 then 16 else 15 in
+        let blk = cv_block(s, max, n % 3 == 0) in
+        cv_same(t, blk.xs, max, nc) and cv_cases(t, n - 1, blk.s)
+
+fn test_res_cavlc_builtin() =
+    let t = tables() in
+    cv_cases(t, 600, 31337) and (write_block(t, buf_new(8), 0, [40000, 0, 0, 0], 4, 0 - 1)).p == 0 - 1

@@ -1,0 +1,467 @@
+# principal.src — o programa lumedesk-relay
+#
+# Ordem, como no Rust: lê as flags, decodifica o segredo, carrega a identidade
+# (conta "relay"), loga a relay_public_key, para em --check-only; depois liga o
+# STUN em UDP (falha só gera aviso) e o relay em TCP (falha sai com código 1).
+#
+# Flags (cada uma também por variável de ambiente; a flag vence):
+#   --listen ip:porta          LUMEDESK_RELAY_LISTEN         0.0.0.0:8443
+#   --stun-listen ip:porta     LUMEDESK_RELAY_STUN_LISTEN    o mesmo de --listen, em UDP
+#   --no-stun                                                desliga o STUN
+#   --ticket-secret-hex <64>   LUMEDESK_RELAY_TICKET_SECRET  obrigatório (ou --ticket-secret-file)
+#   --ticket-secret-file <arq> LUMEDESK_RELAY_TICKET_SECRET_FILE  os 64 hex num arquivo só do dono (nunca na lista de processos)
+#   --key-file <caminho>       LUMEDESK_RELAY_KEY_FILE       cofre do SO, conta "relay"
+#   --check-only                                             loga a chave e sai
+# Flags novas do LumeDesk (05 §9.3 itens 8 e 9; ver as Notas da especificação 05):
+#   --rate-limit <bytes/s>     LUMEDESK_RELAY_RATE_LIMIT     8388608 (0 desliga)
+#   --rate-burst <bytes>       LUMEDESK_RELAY_RATE_BURST     16777216
+#   --replay-file <caminho>    LUMEDESK_RELAY_REPLAY_FILE    <config>/lumedesk/relay-replay.txt
+# Aceita "--flag valor" e "--flag=valor".
+#
+# O log vai para quem chama (registrar(linha)); o binário escreve em stdout no
+# formato "<RFC 3339 UTC> NÍVEL lumedesk_relay: mensagem campo=valor" (11 §4.x).
+
+use sysinfo
+use seq
+use ../codec/octets
+use ../codec/address
+use ../codec/strings
+use ../codec/wire
+use ../crypto/crypto
+use ../identity/identity
+use ../identity/storage
+use ticketing
+use server
+use relay_connection
+use ../gateway/certificate
+use netctl
+use ../codec/test_ports
+
+priv fn tally() = "relay"
+
+# Tetos de --rate-limit (10 GB/s) e --rate-burst (100 GB): acima disso a conta do balde de tokens
+# (até 60 s x taxa) estouraria e derrubaria o relay no primeiro pacote (auditoria 16/11/2026).
+priv fn max_rate() = 10000000000
+
+priv fn max_burst() = 100000000000
+
+fn rate_default() = 8388608
+
+fn burst_default() = 16777216
+
+# ---- Contratos
+
+priv fn exit_status(ok)
+  requires ok == 0 or ok == 1
+  ensures result == 0 or result == 1
+= if ok == 1 then 0 else 1
+
+law limit_default_fits(t: int) = if t == 8388608 then t * 2 == 16777216 else 1 == 1
+
+# ---- Flags
+
+priv fn defaults() = {blocks_file: "", control_file: "", control_upstream: "", listen: "", stun_listen: "", node_stun: false, key_material: "", key_file: "", check_only: false, rate: "", burst: "", replay_file: "", secret_file: "", help: false, l: address.sock_empty(), s: address.sock_empty(), tls_listen: "", tls_cert: "", tls_key: ""}
+
+priv fn with_value(c, display_name, v) =
+    if display_name == "--listen" then
+        {c with listen: v}
+    else if display_name == "--blocks-file" then
+        {c with blocks_file: v}
+    else if display_name == "--control-upstream" then
+        {c with control_upstream: v}
+    else if display_name == "--tls-listen" then
+        {c with tls_listen: v}
+    else if display_name == "--tls-cert" then
+        {c with tls_cert: v}
+    else if display_name == "--tls-key" then
+        {c with tls_key: v}
+    else if display_name == "--stun-listen" then
+        {c with stun_listen: v}
+    else if display_name == "--ticket-secret-hex" then
+        {c with key_material: v}
+    else if display_name == "--ticket-secret-file" then
+        {c with secret_file: v}
+    else if display_name == "--key-file" then
+        {c with key_file: v}
+    else if display_name == "--rate-limit" then
+        {c with rate: v}
+    else if display_name == "--rate-burst" then
+        {c with burst: v}
+    else if display_name == "--control-file" then
+        {c with control_file: v}
+    else
+        {c with replay_file: v}
+
+priv fn asks_value(display_name) = display_name == "--blocks-file" or display_name == "--control-file" or display_name == "--control-upstream" or display_name == "--listen" or display_name == "--tls-listen" or display_name == "--tls-cert" or display_name == "--tls-key" or display_name == "--stun-listen" or display_name == "--ticket-secret-hex" or display_name == "--ticket-secret-file" or display_name == "--key-file" or display_name == "--rate-limit" or display_name == "--rate-burst" or display_name == "--replay-file"
+
+fn equal_on(a) = seq_fold(seq_range(0, count(a)), 0 - 1, fn(acc, i) => if acc < 0 and at(a, i) == "=" then i else acc)
+
+fn fail_args(e) = {ok: false, err: e, c: defaults()}
+
+priv fn read_flags(xs, c) = match xs
+    Nil        => {ok: true, err: "", c: c}
+    Cons(a, t) => let k = equal_on(a) in
+        if k > 0 and asks_value(slice(a, 0, k)) then
+            read_flags(t, with_value(c, slice(a, 0, k), slice(a, k + 1, count(a))))
+        else if asks_value(a) then (match t
+        Nil         => fail_args("a value is required for '" + a + "'")
+        Cons(v, t2) => read_flags(t2, with_value(c, a, v))) else if a == "--no-stun" then read_flags(t, {c with node_stun: true}) else if a == "--check-only" then read_flags(t, {c with check_only: true}) else if a == "--help" or a == "-h" then read_flags(t, {c with help: true}) else fail_args("unexpected argument '" + a + "'")
+
+priv fn or_else(v, alt) = if v != "" then v else alt
+
+priv fn only_digits(t) = count(t) > 0 and count(t) <= 18 and seq_all(seq_bytes(t), fn(b) => b >= 48 and b <= 57) == 1
+
+fn replay_path() =
+    let b = storage.base_config() in
+    if b.ok then
+        storage.join_path(storage.join_path(b.base, wire.dir_config()), "relay-replay.txt")
+    else
+        ""
+
+# Where the ticket secret comes from: a flag beats the environment, and inside each level the file
+# beats the hex text. Exactly one of the two answers is non-empty (or both are, and serving fails).
+fn secret_source(c, env) =
+    if c.secret_file != "" then
+        {hex: "", file: c.secret_file}
+    else if c.key_material != "" then
+        {hex: c.key_material, file: ""}
+    else if env("LUMEDESK_RELAY_TICKET_SECRET_FILE") != "" then
+        {hex: "", file: env("LUMEDESK_RELAY_TICKET_SECRET_FILE")}
+    else
+        {hex: env("LUMEDESK_RELAY_TICKET_SECRET"), file: ""}
+
+# Junta flags, ambiente e padrões e valida. env(nome) -> texto ("" se ausente).
+priv fn configure(args, env) =
+    let f = read_flags(args, defaults()) in
+    if not f.ok then
+        f
+    else
+        let c = f.c in
+        let lt = or_else(or_else(c.listen, env("LUMEDESK_RELAY_LISTEN")), "0.0.0.0:8443") in
+        let st = or_else(c.stun_listen, env("LUMEDESK_RELAY_STUN_LISTEN")) in
+        let l = address.read_socket(lt) in
+        if not l.ok then
+            fail_args("invalid value '" + lt + "' for '--listen'")
+        else
+            let s = address.read_socket(if st == "" then lt else st) in
+            if not s.ok then
+                fail_args("invalid value '" + st + "' for '--stun-listen'")
+            else
+                let tx = or_else(or_else(c.rate, env("LUMEDESK_RELAY_RATE_LIMIT")), str(rate_default())) in
+                let rj = or_else(or_else(c.burst, env("LUMEDESK_RELAY_RATE_BURST")), str(burst_default())) in
+                if not only_digits(tx) or toint(tx) > max_rate() then
+                    fail_args("invalid value '" + tx + "' for '--rate-limit'")
+                else if not only_digits(rj) or toint(rj) > max_burst() then
+                    fail_args("invalid value '" + rj + "' for '--rate-burst'")
+                else if c.key_material != "" and c.secret_file != "" then
+                    fail_args("the argument '--ticket-secret-hex' cannot be used with '--ticket-secret-file'")
+                else
+                    let sec = secret_source(c, env) in
+                    {ok: true, err: "", c: {c with listen: lt, stun_listen: if st == "" then lt else st, key_material: sec.hex, secret_file: sec.file, key_file: or_else(c.key_file, env("LUMEDESK_RELAY_KEY_FILE")), rate: tx, burst: rj, replay_file: or_else(c.replay_file, or_else(env("LUMEDESK_RELAY_REPLAY_FILE"), replay_path())), l: l.sock, s: s.sock}}
+
+priv fn help() = "Stateless LumeDesk packet relay and STUN responder" + chr(10) + chr(10) + "Usage: lumedesk-relay [OPTIONS] --ticket-secret-hex <TICKET_SECRET_HEX>" + chr(10) + chr(10) + "Options:" + chr(10) + "      --listen <LISTEN>                        [env: LUMEDESK_RELAY_LISTEN=] [default: 0.0.0.0:8443]" + chr(10) + "      --stun-listen <STUN_LISTEN>              [env: LUMEDESK_RELAY_STUN_LISTEN=]" + chr(10) + "      --tls-listen <TLS_LISTEN>                relay over TLS 1.3 (e.g. 0.0.0.0:443)" + chr(10) + "      --control-upstream <IP:PORT>      hand TLS connections asking for the control ALPN to this coordinator (e.g. 127.0.0.1:8080)" + chr(10) + "      --tls-cert <PEM> --tls-key <PEM>         certificate for --tls-listen (default: self-signed)" + chr(10) + "      --no-stun" + chr(10) + "      --ticket-secret-hex <TICKET_SECRET_HEX>  [env: LUMEDESK_RELAY_TICKET_SECRET=]" + chr(10) + "      --ticket-secret-file <FILE>              [env: LUMEDESK_RELAY_TICKET_SECRET_FILE=]" + chr(10) + "      --key-file <KEY_FILE>                    [env: LUMEDESK_RELAY_KEY_FILE=]" + chr(10) + "      --check-only" + chr(10) + "      --rate-limit <BYTES_PER_SEC>             [env: LUMEDESK_RELAY_RATE_LIMIT=] [default: 8388608, 0 = off]" + chr(10) + "      --rate-burst <BYTES>                     [env: LUMEDESK_RELAY_RATE_BURST=] [default: 16777216]" + chr(10) + "      --control-file <PATH>                    rate=, burst=, block=<64 hex> read every second; who uses the relay goes to <PATH>.usage" + chr(10) + "      --blocks-file <PATH>                     the coordinator's relay-blocks.txt; no login is accepted until it was read (default: next to --control-file or --key-file, not required)" + chr(10) + "      --replay-file <REPLAY_FILE>              [env: LUMEDESK_RELAY_REPLAY_FILE=]" + chr(10) + "  -h, --help"
+
+# ---- Log
+
+priv fn two(n) = if n < 10 then "0" + str(n) else str(n)
+
+# Dias desde 1970-01-01 -> {a, m, d} (algoritmo civil de Howard Hinnant).
+priv fn civil(z0) =
+    let z = z0 + 719468 in
+    let era = (if z >= 0 then z else z - 146096) / 146097 in
+    let doe = z - era * 146097 in
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+    let y = yoe + era * 400 in
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+    let mp = (5 * doy + 2) / 153 in
+    let d = doy - (153 * mp + 2) / 5 + 1 in
+    let m = if mp < 10 then mp + 3 else mp - 9 in
+    {a: if m <= 2 then y + 1 else y, m: m, d: d}
+
+fn rfc3339(t) =
+    let days = t / 86400 in
+    let s = t % 86400 in
+    let c = civil(days) in
+    str(c.a) + "-" + two(c.m) + "-" + two(c.d) + "T" + two(s / 3600) + ":" + two(s / 60 % 60) + ":" + two(s % 60) + "Z"
+
+priv fn line(level, msg) = rfc3339(os_unix_time()) + " " + level + " lumedesk_relay: " + msg
+
+# ---- Execução
+
+priv fn identity_of(key_file) =
+    let r = storage.resolve_store(tally(), key_file) in
+    if not r.ok then
+        {ok: false, err: "failed to open the relay key store: " + r.err, id: (identity.fail("")).id, note: ""}
+    else
+        let c = storage.load_or_create(r) in
+        if c.ok then
+            {ok: true, err: "", id: c.id, note: r.note}
+        else
+            {ok: false, err: "failed to load the relay identity: " + c.err, id: c.id, note: r.note}
+
+fn ip_of(s) = address.ip_text(s.ip)
+
+# Prepara a pasta privada do cache de replay (ignora falha: o cache fica só em memória).
+# A pasta do --replay-file só é criada (privada) se não existe; uma pasta que já existe nunca tem as
+# permissões trocadas (antes, --replay-file /var/lib/x fazia chmod 0700 em /var/lib; auditoria 16/11/2026).
+fn prepare_replay(path) =
+    let p = storage.parent(path) in
+    if p == "" or fs_path_exists(p) then
+        true
+    else
+        storage.prepare_dir({private: true}, p)
+
+# Até prazo_ms (relógio monotônico); -1 = para sempre. Devolve o código de saída.
+priv fn execute_until(args, env, register, deadline) =
+    let f = configure(args, env) in
+    if not f.ok then
+        (let z = register(line("ERROR", f.err)) in 2)
+    else
+        let c = f.c in
+        if c.help then
+            (let z = register(help()) in 0)
+        else if c.key_material == "" and c.secret_file == "" then
+            (let z = register(line("ERROR", "--ticket-secret-hex or --ticket-secret-file (or LUMEDESK_RELAY_TICKET_SECRET / LUMEDESK_RELAY_TICKET_SECRET_FILE) is required")) in 2)
+        else
+            let sf = if c.secret_file != "" then ticketing.read_secret_file(c.secret_file) else {ok: true, err: "", hex: c.key_material} in
+            let sg = ticketing.read_key_material(sf.hex) in
+            if not sf.ok then
+                (let z = register(line("ERROR", sf.err)) in 1)
+            else if not sg.ok then
+                (let z = register(line("ERROR", "ticket_secret_hex must be exactly 64 hex characters (32 bytes)")) in 1)
+            else
+                let i = identity_of(c.key_file) in
+                let z0 = if i.note != "" then register(line("WARN", i.note)) else 0 in
+                if not i.ok then
+                    (let z = register(line("ERROR", i.err)) in 1)
+                else
+                    let z1 = register(line("INFO", "relay identity loaded; pass this key to the coordinator with --relay id=" + identity.id_text(identity.id_of(i.id)) + " relay_public_key=" + oct_to_hex(i.id.pub_exchange))) in
+                    if c.check_only then
+                        (let z = register(line("INFO", "relay configuration verified")) in 0)
+                    else
+                        serve(c, sg.key_material, i.id, register, deadline)
+
+priv fn serve(c, key_material, id, register, deadline) =
+    let base = server.relay_srv_config({sec: id.exchange, pub: id.pub_exchange}, key_material, ip_of(c.l), c.l.port) in
+    let pr = if c.replay_file != "" then prepare_replay(c.replay_file) else false in
+    let cfg = {base with ip_stun: ip_of(c.s), port_stun: if c.node_stun then 0 - 1 else c.s.port, rate: toint(c.rate), burst: toint(c.burst), replay_fname: c.replay_file} in
+    let a = server.open_cfg(cfg) in
+    if not a.ok then
+        (let z = register(line("ERROR", "failed to bind " + address.socket_text(c.l) + ": " + a.err)) in 1)
+    else
+        let z1 = if c.node_stun then 0 else if a.srv.ufd >= 0 then register(line("INFO", "STUN responder listening listen=" + address.socket_text(c.s))) else register(line("WARN", "STUN responder disabled listen=" + address.socket_text(c.s))) in
+        let z2 = register(line("INFO", "lumedesk-relay listening listen=" + address.socket_text(c.l))) in
+        let t = with_tls_listener(c, a.srv) in
+        if not t.ok then
+            (let e = register(line("ERROR", "relay over TLS: " + t.err)) in let z = server.relay_srv_shut(a.srv) in 1)
+        else
+            let z4 = if c.tls_listen != "" then register(line("INFO", "relay over TLS listening listen=" + c.tls_listen + " certificate=" + t.fp)) else 0 in
+            let s = relay_main_loop(server.relay_srv_hold(t.srv, c.blocks_file != ""), deadline, {file: c.control_file, blocks: if c.blocks_file != "" then c.blocks_file else relay_blocks_path(c), strict: c.blocks_file != "", usage_at: 0, have: false, lines: "", text: "", bad: false}, 0, register, {at: server.relay_srv_now_ms() + stats_every_ms(), last: ""}) in
+            let z3 = server.relay_srv_shut(s) in
+            0
+
+# --tls-listen <ip:port> (443 for networks that only allow HTTPS; clients turn TLS on for :443): the operator's
+# certificate with --tls-cert/--tls-key, else a self-signed one kept in the config folder (the relay protocol
+# inside authenticates the relay by its key, so clients do not pin this certificate).
+priv fn with_tls_listener(c, srv) =
+    if c.tls_listen == "" then
+        {ok: true, err: "", srv: srv, fp: ""}
+    else
+        let l = address.read_socket(c.tls_listen) in
+        let b = storage.base_config() in
+        let dir = if c.key_file != "" then storage.join_path(relay_main_dir_of(c.key_file), "relay-tls") else storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "relay-tls") in
+        let z = if c.tls_cert == "" then fs_mkdir_private(dir) else 1 in
+        let t = certificate.load_or_generate({cert_file: c.tls_cert, keyfile: c.tls_key, dir: dir, names: ["lumedesk-relay"], now: os_unix_time()}) in
+        if not l.ok then {ok: false, err: "invalid --tls-listen address", srv: srv, fp: ""}
+        else if not t.ok then {ok: false, err: t.err, srv: srv, fp: ""}
+        else if c.control_upstream != "" and not (address.read_socket(c.control_upstream)).ok then {ok: false, err: "invalid --control-upstream address", srv: srv, fp: ""}
+        else (let w = server.relay_srv_with_tls(srv, ip_of(l.sock), l.sock.port, t.chain, t.p256) in {ok: w.ok, err: w.err, srv: if c.control_upstream != "" then server.relay_srv_with_control_upstream(w.srv, c.control_upstream) else w.srv, fp: t.fp})
+
+# Request 137: with --control-file, every control_every_ms() the relay reads the file again (limits and blocked keys)
+# and writes who is using it to <file>.usage (key, since, bytes, dropped).
+# Reading is every second, so a device the coordinator blocks (relay-blocks.txt, on the volume both share) loses its
+# relay session at once; the usage file is still written every usage_every_ms().
+fn control_every_ms() = 1000
+
+fn usage_every_ms() = 5000
+
+fn relay_control_max() = 1048576
+
+# relay-blocks.txt lives next to the control file, or else the key file; "" = neither was given.
+fn relay_blocks_path(c) =
+    let near = if c.control_file != "" then c.control_file else c.key_file in
+    if near == "" then "" else storage.join_path(relay_main_dir_of(near), "relay-blocks.txt")
+
+# Fails safe (infra review, 11/12/2026): a missing or damaged list keeps the last good one and is logged, once when it
+# breaks and once when it is good again. "Nobody is blocked" is only ever read from a whole file that says so. Without
+# --blocks-file, a relay that never saw the list does not complain: it may have no coordinator next to it.
+fn blocks_turn(ctl, f, register) =
+    if ctl.blocks == "" then ctl
+    else if f.has and ctl.have and not ctl.bad and f.t == ctl.text then ctl
+    else
+        let r = if f.has then server.relay_srv_blocks_read(f.t) else {ok: false, lines: ""} in
+        if r.ok then
+            (let z = if ctl.bad or ctl.lines != r.lines or not ctl.have then register(line("INFO", "list of blocked devices loaded from " + ctl.blocks)) else 0 in {ctl with have: true, bad: false, lines: r.lines, text: f.t})
+        else if ctl.bad or (not ctl.have and not f.has and not ctl.strict) then ctl
+        else
+            (let z = register(line("ERROR", "list of blocked devices " + ctl.blocks + (if f.has then " is damaged" else " is missing") + (if ctl.have then "; keeping the last good one" else if ctl.strict then "; no login is accepted until it is readable" else "; no list was ever read"))) in {ctl with bad: true})
+
+fn test_relay_blocks_fail_safe() =
+    let quiet = fn(l) => 0 in
+    let good = "# lumedesk-blocks 1\nblock=" + oct_to_hex(oct_repeat(9, 32)) + "\n# end 1\n" in
+    let c0 = {file: "", blocks: "/data/relay-blocks.txt", strict: true, usage_at: 0, have: false, lines: "", text: "", bad: false} in
+    let none = blocks_turn(c0, {has: false, t: ""}, quiet) in
+    let c1 = blocks_turn(none, {has: true, t: good}, quiet) in
+    let gone = blocks_turn(c1, {has: false, t: ""}, quiet) in
+    let cut = blocks_turn(gone, {has: true, t: slice(good, 0, 30)}, quiet) in
+    let empty = blocks_turn(cut, {has: true, t: "# lumedesk-blocks 1\n# end 0\n"}, quiet) in
+    not none.have and none.bad and c1.have and not c1.bad and c1.lines != "" and gone.bad and gone.lines == c1.lines and cut.lines == c1.lines and empty.have and empty.lines == "" and not empty.bad
+
+priv fn control_text(p) =
+    if p != "" and fs_path_exists(p) == 1 and fs_size(p) <= relay_control_max() then
+        {has: true, t: fs_read_file(p)}
+    else
+        {has: false, t: ""}
+
+# The relay's activity in the log (infra review, 10/12/2026): at most one line a minute, only when a counter moved.
+fn stats_every_ms() = 60000
+
+priv fn stats_turn(srv, register, lg, now) =
+    if now < lg.at then lg
+    else (let l = server.relay_srv_stats_line(srv.stats, srv.px) in let z = if l != lg.last then register(line("INFO", l)) else 0 in {at: now + stats_every_ms(), last: l})
+
+priv fn relay_main_loop(srv, deadline, ctl, ctl_at, register, lg) =
+    let now = server.relay_srv_now_ms() in
+    let lg2 = stats_turn(srv, register, lg, now) in
+    if deadline >= 0 and now >= deadline then
+        srv
+    else if (ctl.file != "" or ctl.blocks != "") and now >= ctl_at then
+        let a = control_text(ctl.file) in
+        let ctl1 = blocks_turn(ctl, control_text(ctl.blocks), register) in
+        let s0 = if a.has or ctl1.have then server.relay_srv_control(srv, a.t + "\n" + ctl1.lines) else srv in
+        let s1 = if ctl1.have then server.relay_srv_hold(s0, false) else s0 in
+        let usage = ctl.file != "" and now >= ctl.usage_at in
+        let w = if usage then fs_write_sync(ctl.file + ".usage", server.relay_srv_usage(s1)) else 1 in
+        relay_main_loop(server.relay_srv_step(s1, 1000), deadline, if usage then {ctl1 with usage_at: now + usage_every_ms()} else ctl1, now + control_every_ms(), register, lg2)
+    else
+        relay_main_loop(server.relay_srv_step(srv, 1000), deadline, ctl, ctl_at, register, lg2)
+
+fn arguments() = seq_map(seq_range(1, os_arg_count()), fn(i) => os_arg_at(i))
+
+fn environment(display_name) = os_getenv(display_name)
+
+fn to_stdout(l) = emit(l + chr(10))
+
+fn main_prog_execute() = relay_execute_with(arguments())
+
+# The relay role with an explicit argument list (the single app passes what follows `lumedesk relay`).
+fn relay_execute_with(xs) = execute_until(xs, environment, to_stdout, 0 - 1)
+
+# ---- Testes
+
+priv fn no_env(n) = ""
+
+fn env_of(pairs) = fn(n) => seq_fold(pairs, "", fn(acc, p) => if p.n == n then p.v else acc)
+
+priv fn key_material_hex() = oct_to_hex(oct_repeat(7, 32))
+
+fn test_pri_defaults() =
+    let f = configure(["--ticket-secret-hex", key_material_hex()], no_env) in
+    f.ok and address.socket_text(f.c.l) == "0.0.0.0:8443" and address.socket_text(f.c.s) == "0.0.0.0:8443" and f.c.rate == "8388608" and f.c.burst == "16777216" and not f.c.node_stun and not f.c.check_only
+
+fn test_pri_flags_e_equal() =
+    let f = configure(["--listen=127.0.0.1:9000", "--stun-listen", "127.0.0.1:3478", "--no-stun", "--check-only", "--key-file", "/tmp/r.key", "--rate-limit=0", "--replay-file", "/tmp/x"], no_env) in
+    f.ok and address.socket_text(f.c.l) == "127.0.0.1:9000" and address.socket_text(f.c.s) == "127.0.0.1:3478" and f.c.node_stun and f.c.check_only and f.c.key_file == "/tmp/r.key" and f.c.rate == "0" and f.c.replay_file == "/tmp/x"
+
+fn test_pri_env_and_precedence() =
+    let e = env_of([{n: "LUMEDESK_RELAY_LISTEN", v: "10.0.0.1:443"}, {n: "LUMEDESK_RELAY_TICKET_SECRET", v: key_material_hex()}, {n: "LUMEDESK_RELAY_KEY_FILE", v: "/k"}]) in
+    let f = configure(Nil, e) in
+    let g = configure(["--listen", "10.0.0.2:444"], e) in
+    f.ok and address.socket_text(f.c.l) == "10.0.0.1:443" and f.c.key_material == key_material_hex() and f.c.key_file == "/k" and address.socket_text(g.c.l) == "10.0.0.2:444"
+
+fn test_pri_errors_of_flag() = (configure(["--listen"], no_env)).err == "a value is required for '--listen'" and (configure(["--banana"], no_env)).err == "unexpected argument '--banana'" and (configure(["--listen", "host:80"], no_env)).err == "invalid value 'host:80' for '--listen'" and (configure(["--rate-limit", "-5"], no_env)).err == "invalid value '-5' for '--rate-limit'" and (configure(["--help"], no_env)).c.help
+
+priv fn store() = fn(l) => 0
+
+fn test_pri_codes_of_out() = execute_until(Nil, no_env, store(), 0) == 2 and execute_until(["--ticket-secret-hex", "+7" + slice(key_material_hex(), 2, 64)], no_env, store(), 0) == 1 and execute_until(["--banana"], no_env, store(), 0) == 2 and execute_until(["-h"], no_env, store(), 0) == 0
+
+fn test_pri_rfc3339() = rfc3339(0) == "1970-01-01T00:00:00Z" and rfc3339(951782400) == "2000-02-29T00:00:00Z" and rfc3339(1763337599) == "2025-11-16T23:59:59Z" and rfc3339(4107542400) == "2100-03-01T00:00:00Z"
+
+fn key_tmp() = "/tmp/lumedesk-relay-teste-" + str(os_getpid()) + ".key"
+
+# --check-only: carrega (ou cria) a identidade no arquivo, loga a chave e sai com 0.
+fn test_pri_check_only() =
+    let k = key_tmp() in
+    let r1 = execute_until(["--check-only", "--key-file", k, "--ticket-secret-hex", key_material_hex()], no_env, store(), 0) in
+    let i = identity_of(k) in
+    let r2 = execute_until(["--check-only", "--key-file", k, "--ticket-secret-hex", key_material_hex()], no_env, store(), 0) in
+    let i2 = identity_of(k) in
+    let z = fs_remove(k) in
+    r1 == 0 and r2 == 0 and i.ok and i2.ok and i.id.pub_exchange == i2.id.pub_exchange and fs_mode(k) == 0 - 1
+
+# O programa sobe o relay de verdade (processo filho) e um cliente faz login
+# com um ticket para a chave que o relay carregou do arquivo.
+fn port_pri() = test_ports.range(2)
+
+fn pid_relay(k, p, ms) =
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => execute_until(["--listen", "127.0.0.1:" + str(p), "--no-stun", "--key-file", k, "--ticket-secret-hex", key_material_hex(), "--replay-file", ""], no_env, store(), server.relay_srv_now_ms() + ms)))
+    else
+        pid
+
+fn test_pri_serve_of_truth() =
+    let k = key_tmp() + ".serve" in
+    let i = identity_of(k) in
+    let p = port_pri() in
+    let pid = pid_relay(k, p, 2500) in
+    let s = os_sleep_ms(300) in
+    let ck = relay_connection.kp(1) in
+    let g = {host_port: "127.0.0.1:" + str(p), exchange_key: i.id.pub_exchange, ticket: ticketing.bytes(ticketing.do_emit(oct_repeat(7, 32), oct_repeat(1, 16), ck.pub, i.id.pub_exchange, os_unix_time() + 300))} in
+    let c = relay_connection.relay_connection_connect(g, server.relay_srv_now_ms()) in
+    let b = relay_connection.pump(c.cr, relay_connection.relay_connection_id_of(ck), 600) in
+    let z = relay_connection.relay_connection_shut(b.cr) in
+    let w = os_waitpid(pid) in
+    let r = fs_remove(k) in
+    i.ok and c.ok and relay_connection.has(b.event_list, "conectado")
+
+# Taxa e rajada acima do teto são recusadas na partida.
+fn test_pri_rate_having_ceiling() =
+    let s = ["--ticket-secret-hex", key_material_hex()] in
+    not (configure(seq_concat(s, ["--rate-limit", "99999999999999999"]), no_env)).ok and not (configure(seq_concat(s, ["--rate-burst", "999999999999999999"]), no_env)).ok and (configure(seq_concat(s, ["--rate-limit", "10000000000"]), no_env)).ok
+
+# --replay-file numa pasta que já existe não mexe nas permissões dela.
+fn test_pri_replay_non_touches_on_dir_existing() =
+    let d = "/tmp/lumedesk-pri-" + str(os_getpid()) in
+    let c = storage.prepare_dir({private: false}, d) in
+    let before = fs_mode(d) in
+    let ok = prepare_replay(d + "/replay.txt") in
+    ok and fs_mode(d) == before
+
+# --ticket-secret-file: the two flags together are refused; a flag beats the environment and the file
+# beats the hex text at the same level; --check-only works with a private file and fails with an open one.
+fn test_pri_ticket_secret_file() =
+    let d = "/tmp/lumedesk-pri-sf-" + str(os_getpid()) in
+    let m = fs_mkdir_private(d) in
+    let sf = d + "/ticket.hex" in
+    let w = fs_write_private(sf, key_material_hex() + chr(10)) in
+    let both = configure(["--ticket-secret-hex", key_material_hex(), "--ticket-secret-file", sf], no_env) in
+    let e = env_of([{n: "LUMEDESK_RELAY_TICKET_SECRET", v: "zz"}, {n: "LUMEDESK_RELAY_TICKET_SECRET_FILE", v: sf}]) in
+    let from_env = configure(Nil, e) in
+    let flag_wins = configure(["--ticket-secret-hex", key_material_hex()], e) in
+    let ok_run = execute_until(["--check-only", "--key-file", d + "/r.key", "--ticket-secret-file", sf], no_env, store(), 0) in
+    let c = fs_chmod(sf, 420) in
+    let open_run = execute_until(["--check-only", "--key-file", d + "/r.key", "--ticket-secret-file", sf], no_env, store(), 0) in
+    let missing_run = execute_until(["--check-only", "--key-file", d + "/r.key", "--ticket-secret-file", d + "/none"], no_env, store(), 0) in
+    let z1 = fs_remove(sf) in
+    let z2 = fs_remove(d + "/r.key") in
+    let z3 = fs_rmdir(d) in
+    w == 1 and not both.ok and both.err == "the argument '--ticket-secret-hex' cannot be used with '--ticket-secret-file'" and from_env.ok and from_env.c.secret_file == sf and from_env.c.key_material == "" and flag_wins.c.key_material == key_material_hex() and flag_wins.c.secret_file == "" and ok_run == 0 and open_run == 1 and missing_run == 1
+
+# The folder of a file path ("/data/relay.key" -> "/data", "relay.key" -> "."): with --key-file the TLS certificate
+# lives next to the relay key (in a container only /data is writable, and there is no home folder).
+fn relay_main_dir_of(p) =
+    let i = seq_fold(seq_range(0, count(p)), 0 - 1, fn(acc, k) => if at(p, k) == "/" or at(p, k) == "\\" then k else acc) in
+    if i < 0 then "." else if i == 0 then slice(p, 0, 1) else slice(p, 0, i)
+
+fn test_relay_main_dir_of() = relay_main_dir_of("/data/relay.key") == "/data" and relay_main_dir_of("relay.key") == "." and relay_main_dir_of("/relay.key") == "/" and relay_main_dir_of("C:\\x\\relay.key") == "C:\\x"

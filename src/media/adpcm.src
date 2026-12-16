@@ -1,0 +1,125 @@
+# adpcm.src — IMA ADPCM for the session audio (items 57 and 58), without I/O
+#
+# 16-bit signed little-endian interleaved PCM in, 4 bits per sample out (4:1), any 1 to 8 channels. One packet:
+#   per channel: predictor (int16 LE), step index (1 byte), 0 (1 byte)
+#   then, frame after frame, one nibble per channel, two nibbles per byte (low nibble first); an odd count of
+#   nibbles ends with a zero high nibble.
+# Every packet starts from its own header, so a lost packet costs only its own 20 ms.
+#
+#   adp_encode(pcm, channels) -> bytes            (pcm: a buffer or string of 2 * channels * frames bytes)
+#   adp_decode(data, channels, frames) -> {ok, pcm (buffer)}
+#   adp_frames_max() = 9600 (200 ms at 48 kHz), checked before allocating
+
+use seq
+
+fn adp_frames_max() = 9600
+
+fn adp_channels_max() = 8
+
+law adp_limits() = adp_frames_max() * adp_channels_max() * 2 <= 153600
+
+fn adp_steps() = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767]
+
+priv fn index_adjust(code) = let c = bit_and(code, 7) in if c < 4 then 0 - 1 else (c - 3) * 2
+
+priv fn clamp(v, lo, hi) = if v < lo then lo else if v > hi then hi else v
+
+priv fn s16(b, i) = let v = buf_get(b, i) + 256 * buf_get(b, i + 1) in if v >= 32768 then v - 65536 else v
+
+priv fn put16(b, i, v) =
+    let u = if v < 0 then v + 65536 else v in
+    let a = buf_set(b, i, bit_and(u, 255)) in
+    let z = buf_set(b, i + 1, oct_lsr_adp(u, 8)) in
+    0
+
+priv fn oct_lsr_adp(u, n) = bit_and(bit_shr(u, n), 255)
+
+# The difference a code stands for, at that step.
+priv fn delta(step, code) =
+    let d0 = bit_shr(step, 3) in
+    let d1 = if bit_and(code, 4) != 0 then d0 + step else d0 in
+    let d2 = if bit_and(code, 2) != 0 then d1 + bit_shr(step, 1) else d1 in
+    let d3 = if bit_and(code, 1) != 0 then d2 + bit_shr(step, 2) else d2 in
+    if bit_and(code, 8) != 0 then
+        0 - d3
+    else
+        d3
+
+# The code nearest to the difference diff at step (the reference encoder of the IMA recommendation).
+priv fn code_of(step, diff) =
+    let neg = diff < 0 in
+    let d = if neg then 0 - diff else diff in
+    let b4 = d >= step in
+    let r1 = if b4 then d - step else d in
+    let b2 = r1 >= bit_shr(step, 1) in
+    let r2 = if b2 then r1 - bit_shr(step, 1) else r1 in
+    let b1 = r2 >= bit_shr(step, 2) in
+    (if neg then 8 else 0) + (if b4 then 4 else 0) + (if b2 then 2 else 0) + (if b1 then 1 else 0)
+
+# The state of each channel lives in a buffer (predictor int16 LE, then the step index), 4 bytes per channel.
+priv fn advance(sb, c, code, steps) =
+    let p0 = s16(sb, 4 * c) in
+    let i0 = buf_get(sb, 4 * c + 2) in
+    let p = clamp(p0 + delta(seq_nth(steps, i0), code), 0 - 32768, 32767) in
+    let z = put16(sb, 4 * c, p) in
+    let y = buf_set(sb, 4 * c + 2, clamp(i0 + index_adjust(code), 0, 88)) in
+    p
+
+priv fn header_size(ch) = 4 * ch
+
+fn adp_size(channels, frames) = header_size(channels) + (channels * frames + 1) / 2
+
+# pcm is a buffer (what audio_capture_read gives).
+fn adp_encode(pcm, channels) =
+    let frames = if channels < 1 then 0 else buf_len(pcm) / (2 * channels) in
+    if channels < 1 or channels > adp_channels_max() or frames < 1 or frames > adp_frames_max() then ""
+    else
+        let steps = adp_steps() in
+        let out = buf_new(adp_size(channels, frames)) in
+        let sb = buf_new(4 * channels) in
+        let h = seq_fold(seq_range(0, channels), 0, fn(acc, c) => put16(out, 4 * c, s16(pcm, 2 * c)) + put16(sb, 4 * c, s16(pcm, 2 * c))) in
+        let r = seq_fold(seq_range(0, frames * channels), 0, fn(acc, k) => enc_one(k, pcm, out, sb, channels, steps)) in
+        buf_to_str(out, 0, buf_len(out))
+
+priv fn enc_one(k, pcm, out, sb, channels, steps) =
+    let c = k % channels in
+    let code = code_of(seq_nth(steps, buf_get(sb, 4 * c + 2)), s16(pcm, 2 * k) - s16(sb, 4 * c)) in
+    let pos = header_size(channels) + k / 2 in
+    let z = buf_set(out, pos, if k % 2 == 0 then code else buf_get(out, pos) + 16 * code) in
+    advance(sb, c, code, steps)
+
+fn adp_decode(data, channels, frames) =
+    if channels < 1 or channels > adp_channels_max() or frames < 1 or frames > adp_frames_max() or count(data) != adp_size(channels, frames) then {ok: false, pcm: buf_new(0)}
+    else
+        let steps = adp_steps() in
+        let d = buf_from_str(data) in
+        let pcm = buf_new(2 * channels * frames) in
+        let sb = buf_new(4 * channels) in
+        let h = seq_fold(seq_range(0, channels), 0, fn(acc, c) => let z = put16(sb, 4 * c, s16(d, 4 * c)) in let y = buf_set(sb, 4 * c + 2, clamp(buf_get(d, 4 * c + 2), 0, 88)) in 0) in
+        let r = seq_fold(seq_range(0, frames * channels), 0, fn(acc, k) => dec_one(k, d, pcm, sb, channels, steps)) in
+        {ok: true, pcm: pcm}
+
+priv fn dec_one(k, d, pcm, sb, channels, steps) =
+    let c = k % channels in
+    let b = buf_get(d, header_size(channels) + k / 2) in
+    let code = if k % 2 == 0 then bit_and(b, 15) else bit_and(bit_shr(b, 4), 15) in
+    put16(pcm, 2 * k, advance(sb, c, code, steps))
+
+priv fn wave(f, frames) =
+    let pcm = buf_new(4 * frames) in
+    let z = seq_fold(seq_range(0, frames), 0, fn(acc, i) => let v = f(i) in put16(pcm, 4 * i, v) + put16(pcm, 4 * i + 2, 0 - v)) in
+    pcm
+
+# The largest |error| over the samples k0..k1-1 (both channels interleaved).
+priv fn worst(pcm, d, k0, k1) = seq_fold(seq_range(k0, k1), 0, fn(acc, k) => let x = s16(pcm, 2 * k) - s16(d, 2 * k) in let a = if x < 0 then 0 - x else x in if a > acc then a else acc)
+
+# A triangle wave (what sound looks like) comes back within 200; a full-scale jump of a sawtooth cannot be followed
+# in one sample by 4 bits (the step adapts), but 18 frames later the error is small again.
+fn test_adp_round_trip() =
+    let frames = 480 in
+    let tri = wave(fn(i) => let t = (i * 61) % 4000 in if t < 2000 then t - 1000 else 3000 - t, frames) in
+    let saw = wave(fn(i) => ((i * 97) % 4000) - 2000, frames) in
+    let e = adp_encode(tri, 2) in
+    let d = adp_decode(e, 2, frames) in
+    let ds = adp_decode(adp_encode(saw, 2), 2, frames) in
+    count(e) == adp_size(2, frames) and d.ok and worst(tri, d.pcm, 0, 2 * frames) < 200 and worst(saw, ds.pcm, 2 * 60, 2 * 82) < 300 and not (adp_decode(e, 2, frames + 1)).ok and adp_encode(buf_new(0), 2) == ""

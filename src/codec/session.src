@@ -1,0 +1,744 @@
+# sessao.src — mensagens de lumedesk.v1 (session.proto) sobre o protobuf.src
+#
+# Pacote protobuf "lumedesk.v1" (see wire.src). Números de campo e tipos
+# nunca mudam; números retirados nunca são reutilizados.
+#
+# Cada mensagem tem:
+# - ses_esq(nome): o esquema usado para validar a decodificação;
+# - ses_e_<msg>(r): codifica um registro nos bytes do corpo (igual ao prost);
+# - ses_d_<msg>(m): lê uma mensagem já decodificada para um registro.
+# Submensagens opcionais (Capabilities, DevicePosture) levam um campo
+# tem_<nome> no registro, porque presença com corpo vazio é distinta de ausência.
+#
+# Prefixo dos nomes: ses_.
+
+use seq
+use protobuf
+
+fn ses_version_protocol() = 1
+
+# Version 2 adds the SRP exchange (60-63) before HelloAck; an agent still answers version 1 (Rust clients).
+fn ses_version_srp() = 2
+
+# ---- Números dos campos do oneof Envelope.payload
+
+fn ses_hello() = 1
+fn ses_hello_ack() = 2
+fn ses_ping() = 3
+fn ses_pong() = 4
+fn ses_error() = 5
+fn ses_request_keyframe() = 6
+fn ses_frame_ack() = 7
+fn ses_invalidate_ref_frames() = 8
+fn ses_video_frame() = 10
+fn ses_audio_frame() = 11
+fn ses_display_list() = 12
+fn ses_select_display() = 13
+fn ses_key_event() = 20
+fn ses_pointer_event() = 21
+fn ses_clipboard_event() = 30
+fn ses_file_transfer_offer() = 31
+fn ses_file_transfer_chunk() = 32
+fn ses_file_transfer_ack() = 33
+fn ses_chat_message() = 40
+fn ses_terminal_data() = 41
+fn ses_terminal_resize() = 42
+fn ses_mfa_required() = 50
+fn ses_mfa_response() = 51
+# Session protocol v2: SRP-6a password exchange before HelloAck, LumeDesk only.
+fn ses_srp_start() = 60
+fn ses_srp_challenge() = 61
+fn ses_srp_proof() = 62
+fn ses_srp_confirm() = 63
+
+# Live session sharing (14 §3.9, session/live_share.src): the operator asks for a code (70) and the agent answers
+# with the share id, the code and when it expires (71). A guest puts "<share id>:<code>" in Hello field 200.
+fn ses_share_create() = 70
+
+fn ses_share_info() = 71
+
+# Item 30 (switch sides): the technician asks the computer being helped to connect back to the technician's own
+# computer (target = its nine-digit ID or name.lume). The agent only shows the question to the person there; the
+# connection back still goes through the technician's password or consent. Older agents ignore field 72.
+fn ses_switch_sides() = 72
+
+# Items 57/58: the viewer asks for the sound of the agent (on, channels 2 or 6, mute the agent's speakers).
+fn ses_audio_control() = 73
+
+# Item 31: the viewer draws over the agent's screen (session/annotate.src). Older agents ignore field 74.
+fn ses_annotation() = 74
+
+# Item 83: speed test inside the session. The viewer sends data (up) and asks for want bytes back (down); the agent
+# answers with got = the bytes it received and want zero bytes. Both at most ses_speed_max().
+fn ses_speed_test() = 75
+
+fn ses_speed_max() = 1048576
+
+# Items 16 and 56 (tabs and the grid of previews): the viewer gives the agent a ceiling for this session's video,
+# max_bitrate_bps (0 = no ceiling) and max_fps (0 = no picture at all: a hidden tab; ses_budget_free() = no ceiling).
+# The agent never goes above its own QoS; older agents ignore field 76.
+fn ses_video_budget() = 76
+
+fn ses_budget_free() = 255
+
+fn ses_e_budget(b) = pb_msg_of([pb_e_u32(1, b.max_bitrate_bps), pb_e_u32(2, b.max_fps)])
+
+fn ses_d_budget(m) = {max_bitrate_bps: pb_u32(m, 1), max_fps: pb_u32(m, 2)}
+
+# Item 99 (the viewer's security key used on the remote computer): one message both ways. The viewer offers its key
+# (kind offer); the agent hands it a CTAP2 request Windows built for a dialog on the remote computer (kind make or
+# get, id chosen by the agent) or cancels one (kind cancel); the viewer answers with the key's CTAP status and the
+# CBOR of its answer (kind answer, same id). Both bodies at most ses_seckey_max() bytes (one CTAPHID message).
+fn ses_security_key() = 77
+
+fn ses_seckey_offer() = 1
+
+fn ses_seckey_make() = 2
+
+fn ses_seckey_get() = 3
+
+fn ses_seckey_cancel() = 4
+
+fn ses_seckey_answer() = 5
+
+fn ses_seckey_max() = 7609
+
+fn ses_e_seckey(s) = pb_msg_of([pb_e_u32(1, s.id), pb_e_u32(2, s.kind), pb_e_bytes(3, s.data), pb_e_u32(4, s.status)])
+
+fn ses_d_seckey(m) = {id: pb_u32(m, 1), kind: pb_u32(m, 2), data: pb_bytes(m, 3), status: pb_u32(m, 4)}
+
+fn ses_seckey_ok(s) = s.kind >= ses_seckey_offer() and s.kind <= ses_seckey_answer() and count(s.data) <= ses_seckey_max() and s.status >= 0 and s.status <= 255
+
+fn test_ses_seckey() =
+    let s = {id: 7, kind: ses_seckey_get(), data: "\xa2\x01\x63abc", status: 0} in
+    let d = ses_d_seckey(pb_open(ses_e_seckey(s))) in
+    d == s and ses_seckey_ok(d) and not ses_seckey_ok({d with kind: 9}) and not ses_seckey_ok({d with status: 256}) and (ses_d_seckey(pb_open(""))).kind == 0 and not ses_seckey_ok(ses_d_seckey(pb_open("")))
+
+law ses_speed_fits() = ses_speed_max() * 2 < 16777216
+
+fn ses_switch_max() = 255
+
+fn ses_e_switch(target) = pb_msg_of([pb_e_str(1, target)])
+
+fn ses_d_switch(m) = pb_str(m, 1)
+
+fn test_ses_switch() = ses_d_switch(pb_open(ses_e_switch("123456789"))) == "123456789"
+
+# 13/12/2026: 72-75 were missing here, so SwitchSides, AudioControl, Annotation and SpeedTest decoded as unknown
+# (n = 0) and were dropped on arrival (test_ses_extension_variants).
+fn ses_variants() = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 20, 21, 30, 31, 32, 33, 40, 41, 42, 50, 51, 60, 61, 62, 63, 70, 71, 72, 73, 74, 75, 76, 77]
+
+fn ses_name_variant(n) =
+    if n == 1 then
+        "Hello"
+    else if n == 2 then
+        "HelloAck"
+    else if n == 3 then
+        "Ping"
+    else if n == 4 then
+        "Pong"
+    else if n == 5 then
+        "Error"
+    else if n == 6 then
+        "RequestKeyframe"
+    else if n == 7 then
+        "FrameAck"
+    else if n == 8 then
+        "InvalidateReferenceFrames"
+    else if n == 10 then
+        "VideoFrame"
+    else if n == 11 then
+        "AudioFrame"
+    else if n == 12 then
+        "DisplayList"
+    else if n == 13 then
+        "SelectDisplay"
+    else if n == 20 then
+        "KeyEvent"
+    else if n == 21 then
+        "PointerEvent"
+    else if n == 30 then
+        "ClipboardEvent"
+    else if n == 31 then
+        "FileTransferOffer"
+    else if n == 32 then
+        "FileTransferChunk"
+    else if n == 33 then
+        "FileTransferAck"
+    else if n == 40 then
+        "ChatMessage"
+    else if n == 41 then
+        "TerminalData"
+    else if n == 42 then
+        "TerminalResize"
+    else if n == 50 then
+        "MfaRequired"
+    else if n == 51 then
+        "MfaResponse"
+    else if n == 60 then
+        "SrpStart"
+    else if n == 61 then
+        "SrpChallenge"
+    else if n == 62 then
+        "SrpProof"
+    else if n == 63 then
+        "SrpConfirm"
+    else if n == 70 then
+        "ShareCreate"
+    else if n == 71 then
+        "ShareInfo"
+    else if n == 72 then
+        "SwitchSides"
+    else if n == 73 then
+        "AudioControl"
+    else if n == 74 then
+        "Annotation"
+    else if n == 75 then
+        "SpeedTest"
+    else if n == 76 then
+        "VideoBudget"
+    else if n == 77 then
+        "SecurityKey"
+    else
+        ""
+
+# ---- Enums (abertos: valores desconhecidos são preservados como inteiros)
+
+fn ses_codec_unspecified() = 0
+fn ses_codec_h264() = 1
+fn ses_codec_h265() = 2
+fn ses_codec_av1() = 3
+fn ses_codec_vp9() = 4
+
+# Item 53: full colour (4:4:4) as two H.264 4:2:0 pictures (media/avc444.src). A viewer offers it among its decoders
+# only when it wants it; VideoFrame field 200 carries the auxiliary picture's access unit. Older peers never list
+# the value, so they keep plain H.264.
+fn ses_codec_h264_444() = 200
+
+fn ses_error_unspecified() = 0
+fn ses_error_unsupported_version() = 1
+fn ses_error_unauthorized() = 2
+fn ses_error_node_common_codec() = 3
+fn ses_error_internal() = 4
+fn ses_error_policy_denied() = 5
+fn ses_error_mfa_failed() = 6
+fn ses_error_posture_rejected() = 7
+
+fn ses_clip_unspecified() = 0
+fn ses_clip_utf8_text() = 1
+fn ses_clip_html() = 2
+fn ses_clip_file_list() = 3
+
+# ---- Esquemas
+
+fn ses_left_envelope() = [pb_fm(1, "msg", "Hello"), pb_fm(2, "msg", "HelloAck"), pb_fm(3, "msg", "Ping"), pb_fm(4, "msg", "Pong"), pb_fm(5, "msg", "Error"), pb_fm(6, "msg", "RequestKeyframe"), pb_fm(7, "msg", "FrameAck"), pb_fm(8, "msg", "InvalidateReferenceFrames"), pb_fm(10, "msg", "VideoFrame"), pb_fm(11, "msg", "AudioFrame"), pb_fm(12, "msg", "DisplayList"), pb_fm(13, "msg", "SelectDisplay"), pb_fm(20, "msg", "KeyEvent"), pb_fm(21, "msg", "PointerEvent"), pb_fm(30, "msg", "ClipboardEvent"), pb_fm(31, "msg", "FileTransferOffer"), pb_fm(32, "msg", "FileTransferChunk"), pb_fm(33, "msg", "FileTransferAck"), pb_fm(40, "msg", "ChatMessage"), pb_fm(41, "msg", "TerminalData"), pb_fm(42, "msg", "TerminalResize"), pb_fm(50, "msg", "MfaRequired"), pb_fm(51, "msg", "MfaResponse"), pb_fm(60, "msg", "SrpStart"), pb_fm(61, "msg", "SrpChallenge"), pb_fm(62, "msg", "SrpProof"), pb_fm(63, "msg", "SrpConfirm")]
+
+fn ses_left(display_name) =
+    if display_name == "Envelope" then
+        ses_left_envelope()
+    else if display_name == "Hello" then
+        [pb_f(1, "u32"), pb_f(2, "bytes"), pb_f(3, "str"), pb_fm(4, "msg", "Capabilities"), pb_f(5, "str"), pb_fm(6, "msg", "DevicePosture")]
+    else if display_name == "DevicePosture" then
+        [pb_f(1, "str"), pb_f(2, "u32"), pb_f(3, "u32"), pb_f(4, "u32")]
+    else if display_name == "MfaRequired" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "u32")]
+    else if display_name == "MfaResponse" then
+        [pb_f(1, "str"), pb_f(2, "str")]
+    else if display_name == "SrpStart" or display_name == "SrpProof" or display_name == "SrpConfirm" then
+        [pb_f(1, "bytes")]
+    else if display_name == "SrpChallenge" then
+        [pb_f(1, "bytes"), pb_f(2, "bytes"), pb_f(3, "u32")]
+    else if display_name == "HelloAck" then
+        [pb_f(1, "u32"), pb_f(2, "bytes"), pb_f(3, "str"), pb_fm(4, "msg", "Capabilities"), pb_f(5, "enum")]
+    else if display_name == "Capabilities" then
+        [pb_f(1, "rep_enum"), pb_f(2, "rep_enum")]
+    else if display_name == "Ping" then
+        [pb_f(1, "u64"), pb_f(2, "u64")]
+    else if display_name == "Pong" then
+        [pb_f(1, "u64"), pb_f(2, "u64")]
+    else if display_name == "RequestKeyframe" then
+        Nil
+    else if display_name == "FrameAck" then
+        [pb_f(1, "u64"), pb_f(2, "u64"), pb_f(3, "u32"), pb_f(4, "u32")]
+    else if display_name == "InvalidateReferenceFrames" then
+        [pb_f(1, "u64"), pb_f(2, "u64")]
+    else if display_name == "Error" then
+        [pb_f(1, "enum"), pb_f(2, "str")]
+    else if display_name == "VideoFrame" then
+        [pb_f(1, "u64"), pb_f(2, "u64"), pb_f(3, "u32"), pb_f(4, "enum"), pb_f(5, "bool"), pb_f(6, "u32"), pb_f(7, "u32"), pb_f(8, "u32"), pb_f(9, "bytes")]
+    else if display_name == "AudioFrame" then
+        [pb_f(1, "u64"), pb_f(2, "u64"), pb_f(3, "u32"), pb_f(4, "u32"), pb_f(5, "bytes")]
+    else if display_name == "DisplayDescriptor" then
+        [pb_f(1, "u32"), pb_f(2, "str"), pb_f(3, "u32"), pb_f(4, "u32"), pb_f(5, "i32"), pb_f(6, "i32"), pb_f(7, "u32"), pb_f(8, "bool")]
+    else if display_name == "DisplayList" then
+        [pb_fm(1, "rep_msg", "DisplayDescriptor"), pb_f(2, "u32")]
+    else if display_name == "SelectDisplay" then
+        [pb_f(1, "u32")]
+    else if display_name == "KeyEvent" then
+        [pb_f(1, "u32"), pb_f(2, "u32"), pb_f(3, "bool"), pb_f(4, "u32")]
+    else if display_name == "PointerEvent" then
+        [pb_f(1, "u32"), pb_f(2, "u32"), pb_f(3, "u32"), pb_f(4, "u32"), pb_f(5, "i32"), pb_f(6, "i32")]
+    else if display_name == "ClipboardEvent" then
+        [pb_f(1, "enum"), pb_f(2, "bytes"), pb_f(3, "bytes")]
+    else if display_name == "FileTransferOffer" then
+        [pb_f(1, "u64"), pb_f(2, "str"), pb_f(3, "u64"), pb_f(4, "bytes"), pb_f(5, "u64")]
+    else if display_name == "FileTransferChunk" then
+        [pb_f(1, "u64"), pb_f(2, "u64"), pb_f(3, "bytes"), pb_f(4, "bool")]
+    else if display_name == "FileTransferAck" then
+        [pb_f(1, "u64"), pb_f(2, "u64"), pb_f(3, "bool"), pb_f(4, "bool")]
+    else if display_name == "ChatMessage" then
+        [pb_f(1, "u64"), pb_f(2, "str"), pb_f(3, "u64"), pb_f(4, "str")]
+    else if display_name == "TerminalData" then
+        [pb_f(1, "u32"), pb_f(2, "bytes")]
+    else if display_name == "TerminalResize" then
+        [pb_f(1, "u32"), pb_f(2, "u32"), pb_f(3, "u32")]
+    else
+        Nil
+
+# ---- Envelope
+
+# Corpo do Envelope com a variante n (0 = sem payload, Envelope vazio).
+fn ses_e_envelope(n, msg_body) = if n == 0 then "" else pb_e_msg(n, msg_body)
+
+# Decodifica um Envelope: {ok, n (variante, 0 = nenhuma/desconhecida), corpo, err}.
+# Campo desconhecido (versão futura) dá n = 0, que os laços ignoram (02 §3.3).
+fn ses_d_envelope(s) =
+    let r = pb_decode(s, ses_left_envelope(), ses_left) in
+    if not r.ok then
+        {ok: false, n: 0, msg_body: "", err: r.err}
+    else
+        let o = pb_oneof(r.m, ses_variants()) in
+        {ok: true, n: o.n, msg_body: o.b, err: ""}
+
+# ---- Hello / HelloAck / Capabilities / DevicePosture
+
+fn ses_e_capabilities(c) = pb_msg_of([pb_e_packed_enum(1, c.decoders), pb_e_packed_enum(2, c.encoders)])
+
+fn ses_d_capabilities(m) = {decoders: pb_rep_enum(m, 1), encoders: pb_rep_enum(m, 2)}
+
+fn ses_e_posture(p) = pb_msg_of([pb_e_str(1, p.os_family), pb_e_u32(2, p.os_major), pb_e_u32(3, p.os_minor), pb_e_u32(4, p.os_patch)])
+
+fn ses_d_posture(m) = {os_family: pb_str(m, 1), os_major: pb_u32(m, 2), os_minor: pb_u32(m, 3), os_patch: pb_u32(m, 4)}
+
+fn ses_caps_empty() = {decoders: Nil, encoders: Nil}
+
+fn ses_posture_empty() = {os_family: "", os_major: 0, os_minor: 0, os_patch: 0}
+
+fn ses_e_hello(h) = pb_msg_of([pb_e_u32(1, h.protocol_version), pb_e_bytes(2, h.device_public_key), pb_e_str(3, h.device_name), (if h.has_capabilities then pb_e_msg(4, ses_e_capabilities(h.capabilities)) else ""), pb_e_str(5, h.access_password), (if h.has_posture then pb_e_msg(6, ses_e_posture(h.posture)) else "")])
+
+# Hello with the guest ticket (field 200, only on the wire when there is one, so a normal Hello is unchanged).
+fn ses_e_hello_share(h, share) = ses_e_hello(h) + (if share == "" then "" else pb_e_str(200, share))
+
+fn ses_e_share_create(s) = pb_msg_of([pb_e_bool(1, s.writable), pb_e_u32(2, s.ttl_secs)])
+
+fn ses_d_share_create(m) = {writable: pb_bool(m, 1), ttl_secs: pb_u32(m, 2)}
+
+fn ses_e_share_info(s) = pb_msg_of([pb_e_str(1, s.share_id), pb_e_str(2, s.code), pb_e_u64(3, s.expires_unix), pb_e_bool(4, s.writable)])
+
+fn ses_d_share_info(m) = {share_id: pb_str(m, 1), code: pb_str(m, 2), expires_unix: pb_u64(m, 3), writable: pb_bool(m, 4)}
+
+fn ses_d_hello(m) = {protocol_version: pb_u32(m, 1), device_public_key: pb_bytes(m, 2), device_name: pb_str(m, 3), has_capabilities: pb_has(m, 4), capabilities: ses_d_capabilities(pb_msg(m, 4)), access_password: pb_str(m, 5), has_posture: pb_has(m, 6), posture: ses_d_posture(pb_msg(m, 6)), share: pb_str(m, 200)}
+
+fn ses_e_hello_ack(h) = pb_msg_of([pb_e_u32(1, h.protocol_version), pb_e_bytes(2, h.device_public_key), pb_e_str(3, h.device_name), (if h.has_capabilities then pb_e_msg(4, ses_e_capabilities(h.capabilities)) else ""), pb_e_enum(5, h.selected_codec)])
+
+fn ses_d_hello_ack(m) = {protocol_version: pb_u32(m, 1), device_public_key: pb_bytes(m, 2), device_name: pb_str(m, 3), has_capabilities: pb_has(m, 4), capabilities: ses_d_capabilities(pb_msg(m, 4)), selected_codec: pb_enum(m, 5)}
+
+# ---- MFA
+
+fn ses_e_mfa_required(r) = pb_msg_of([pb_e_str(1, r.challenge_id), pb_e_str(2, r.method), pb_e_u32(3, r.attempts_left)])
+
+fn ses_d_mfa_required(m) = {challenge_id: pb_str(m, 1), method: pb_str(m, 2), attempts_left: pb_u32(m, 3)}
+
+fn ses_e_mfa_response(r) = pb_msg_of([pb_e_str(1, r.challenge_id), pb_e_str(2, r.code)])
+
+fn ses_d_mfa_response(m) = {challenge_id: pb_str(m, 1), code: pb_str(m, 2)}
+
+# SrpStart{a_pub}, SrpProof{m1}, SrpConfirm{m2}: one bytes field; SrpChallenge{salt, b_pub, iterations}.
+fn ses_e_srp_bytes(b) = pb_msg_of([pb_e_bytes(1, b)])
+
+fn ses_d_srp_bytes(m) = pb_bytes(m, 1)
+
+fn ses_e_srp_challenge(c) = pb_msg_of([pb_e_bytes(1, c.salt), pb_e_bytes(2, c.b_pub), pb_e_u32(3, c.iterations)])
+
+fn ses_d_srp_challenge(m) = {salt: pb_bytes(m, 1), b_pub: pb_bytes(m, 2), iterations: pb_u32(m, 3)}
+
+# ---- Controle
+
+fn ses_e_ping(p) = pb_msg_of([pb_e_u64(1, p.sequence), pb_e_u64(2, p.sent_at_micros)])
+
+fn ses_d_ping(m) = {sequence: pb_u64(m, 1), sent_at_micros: pb_u64(m, 2)}
+
+fn ses_e_pong(p) = pb_msg_of([pb_e_u64(1, p.sequence), pb_e_u64(2, p.ping_sent_at_micros)])
+
+fn ses_d_pong(m) = {sequence: pb_u64(m, 1), ping_sent_at_micros: pb_u64(m, 2)}
+
+# Pong que responde a um Ping (02 §5.5): ecoa sequence e sent_at_micros sem alteração.
+fn ses_pong_of(p) = {sequence: p.sequence, ping_sent_at_micros: p.sent_at_micros}
+
+fn ses_e_request_keyframe(r) = ""
+
+fn ses_e_frame_ack(a) = pb_msg_of([pb_e_u64(1, a.frame_sequence), pb_e_u64(2, a.captured_at_micros), pb_e_u32(3, a.decode_micros), pb_e_u32(4, a.queue_depth)])
+
+fn ses_d_frame_ack(m) = {frame_sequence: pb_u64(m, 1), captured_at_micros: pb_u64(m, 2), decode_micros: pb_u32(m, 3), queue_depth: pb_u32(m, 4)}
+
+fn ses_e_invalidate(r) = pb_msg_of([pb_e_u64(1, r.first_lost_sequence), pb_e_u64(2, r.last_lost_sequence)])
+
+fn ses_d_invalidate(m) = {first_lost_sequence: pb_u64(m, 1), last_lost_sequence: pb_u64(m, 2)}
+
+fn ses_e_error(e) = pb_msg_of([pb_e_enum(1, e.code), pb_e_str(2, e.message)])
+
+fn ses_d_error(m) = {code: pb_enum(m, 1), message: pb_str(m, 2)}
+
+# ---- Mídia
+
+fn ses_e_video_frame(v) = pb_msg_of([pb_e_u64(1, v.sequence), pb_e_u64(2, v.captured_at_micros), pb_e_u32(3, v.host_processing_micros), pb_e_enum(4, v.codec), pb_e_bool(5, v.keyframe), pb_e_u32(6, v.display_index), pb_e_u32(7, v.width), pb_e_u32(8, v.height), pb_e_bytes(9, v.data)])
+
+fn ses_d_video_frame(m) = {sequence: pb_u64(m, 1), captured_at_micros: pb_u64(m, 2), host_processing_micros: pb_u32(m, 3), codec: pb_enum(m, 4), keyframe: pb_bool(m, 5), display_index: pb_u32(m, 6), width: pb_u32(m, 7), height: pb_u32(m, 8), data: pb_bytes(m, 9), aux: pb_bytes(m, 200)}
+
+fn ses_e_video_frame_aux(v, aux) = ses_e_video_frame(v) + (if aux == "" then "" else pb_e_bytes(200, aux))
+
+fn test_ses_video_aux() =
+    let v = {sequence: 3, captured_at_micros: 1, host_processing_micros: 2, codec: ses_codec_h264_444(), keyframe: true, display_index: 0, width: 4, height: 2, data: "main"} in
+    let d = ses_d_video_frame(pb_open(ses_e_video_frame_aux(v, "aux"))) in
+    let plain = ses_d_video_frame(pb_open(ses_e_video_frame(v))) in
+    d.data == "main" and d.aux == "aux" and d.codec == 200 and plain.aux == "" and ses_negotiate_codec([200, 1], [1]) == 1 and ses_negotiate_codec([200, 1], [200, 1]) == 200
+
+fn ses_e_audio_frame(a) = pb_msg_of([pb_e_u64(1, a.sequence), pb_e_u64(2, a.captured_at_micros), pb_e_u32(3, a.sample_rate), pb_e_u32(4, a.channels), pb_e_bytes(5, a.opus_data)])
+
+# LumeDesk extension of AudioFrame: 200 = codec (0 Opus, 1 IMA ADPCM), 201 = the packet before (redundancy), 202 =
+# frames in the packet. Older viewers see codec 0 and drop what they cannot play.
+fn ses_e_audio_frame_ext(a) = pb_msg_of([pb_e_u64(1, a.sequence), pb_e_u64(2, a.captured_at_micros), pb_e_u32(3, a.sample_rate), pb_e_u32(4, a.channels), pb_e_bytes(5, a.opus_data), pb_e_u32(200, a.codec), pb_e_bytes(201, a.previous), pb_e_u32(202, a.frames)])
+
+fn ses_d_audio_frame_ext(m) = {sequence: pb_u64(m, 1), captured_at_micros: pb_u64(m, 2), sample_rate: pb_u32(m, 3), channels: pb_u32(m, 4), opus_data: pb_bytes(m, 5), codec: pb_u32(m, 200), previous: pb_bytes(m, 201), frames: pb_u32(m, 202)}
+
+fn ses_e_speed(s) = pb_msg_of([pb_e_u32(1, s.seq), pb_e_u32(2, s.want), pb_e_bytes(3, s.data), pb_e_u32(4, s.got)])
+
+fn ses_d_speed(m) = {seq: pb_u32(m, 1), want: pb_u32(m, 2), data: pb_bytes(m, 3), got: pb_u32(m, 4)}
+
+fn test_ses_speed() =
+    let d = ses_d_speed(pb_open(ses_e_speed({seq: 3, want: 10, data: "abc", got: 0}))) in
+    d.seq == 3 and d.want == 10 and d.data == "abc" and d.got == 0
+
+fn ses_e_annotation(a) = pb_msg_of([pb_e_bytes(1, a.points), pb_e_u32(2, a.color), pb_e_bool(3, a.clear)])
+
+fn ses_d_annotation(m) = {points: pb_bytes(m, 1), color: pb_u32(m, 2), clear: pb_bool(m, 3)}
+
+fn ses_e_audio_control(c) = pb_msg_of([pb_e_bool(1, c.on), pb_e_u32(2, c.channels), pb_e_bool(3, c.mute_host), pb_e_bool(4, c.opus)])
+
+fn ses_d_audio_control(m) = {on: pb_bool(m, 1), channels: pb_u32(m, 2), mute_host: pb_bool(m, 3), opus: pb_bool(m, 4)}
+
+fn test_ses_audio_ext() =
+    let a = ses_d_audio_frame_ext(pb_open(ses_e_audio_frame_ext({sequence: 3, captured_at_micros: 9, sample_rate: 48000, channels: 2, opus_data: "ab", codec: 1, previous: "cd", frames: 960}))) in
+    let c = ses_d_audio_control(pb_open(ses_e_audio_control({on: true, channels: 6, mute_host: true, opus: false}))) in
+    a.codec == 1 and a.previous == "cd" and a.frames == 960 and a.opus_data == "ab" and c.on and c.channels == 6 and c.mute_host
+
+fn ses_d_audio_frame(m) = {sequence: pb_u64(m, 1), captured_at_micros: pb_u64(m, 2), sample_rate: pb_u32(m, 3), channels: pb_u32(m, 4), opus_data: pb_bytes(m, 5)}
+
+# ---- Monitores
+
+fn ses_e_display(d) = pb_msg_of([pb_e_u32(1, d.index), pb_e_str(2, d.name), pb_e_u32(3, d.width), pb_e_u32(4, d.height), pb_e_i32(5, d.origin_x), pb_e_i32(6, d.origin_y), pb_e_u32(7, d.scale_percent), pb_e_bool(8, d.primary)])
+
+fn ses_d_display(m) = {index: pb_u32(m, 1), name: pb_str(m, 2), width: pb_u32(m, 3), height: pb_u32(m, 4), origin_x: pb_i32(m, 5), origin_y: pb_i32(m, 6), scale_percent: pb_u32(m, 7), primary: pb_bool(m, 8)}
+
+fn ses_e_displays(ds) = match ds
+    Nil        => Nil
+    Cons(d, t) => Cons(ses_e_display(d), ses_e_displays(t))
+
+fn ses_d_displays(ms) = match ms
+    Nil        => Nil
+    Cons(m, t) => Cons(ses_d_display(m), ses_d_displays(t))
+
+fn ses_e_display_list(l) = pb_msg_of([pb_e_rep(1, ses_e_displays(l.displays)), pb_e_u32(2, l.active_display_index)])
+
+fn ses_d_display_list(m) = {displays: ses_d_displays(pb_rep_msg(m, 1)), active_display_index: pb_u32(m, 2)}
+
+# Request 51 (LumeDesk addition): width (2) and height (3) ask the agent to set that monitor to w x h; restore (4) puts
+# back the resolution it had before. Absent fields (older viewers) mean "just select". Zero fields are not written, so a
+# plain selection stays byte for byte as before.
+fn ses_e_select_display(s) = pb_msg_of(seq_concat(seq_concat([pb_e_u32(1, s.display_index)], if s.width > 0 and s.height > 0 then [pb_e_u32(2, s.width), pb_e_u32(3, s.height)] else Nil), if s.restore then [pb_e_bool(4, true)] else Nil))
+
+# Item 36 (show one program): a display_index from ses_window_base() up is a window of the agent, not a monitor
+# (index = base + the window's handle). The agent lists its windows as more DisplayDescriptors ("Window: <title>");
+# older viewers just show them as more monitors, older agents never list them.
+fn ses_window_base() = 2000
+
+fn ses_is_window(i) = i >= ses_window_base()
+
+fn ses_select_only(i) = {display_index: i, width: 0, height: 0, restore: false}
+
+fn ses_d_select_display(m) = {display_index: pb_u32(m, 1), width: pb_u32(m, 2), height: pb_u32(m, 3), restore: pb_bool(m, 4), profile: let p = pb_u32(m, 200) in if p > ses_profile_auto() then 0 else p}
+
+# Item 50 (picture profile chosen by the user): field 200 of SelectDisplay, ignored by older agents. 0 = no change,
+# 1 = text (sharp, at most 30 fps), 2 = video/game (fluid, never the extra sharp frame), 3 = saver (at most 8 fps),
+# 4 = automatic again. Sent with the monitor being shown, so it never changes the monitor.
+fn ses_profile_text() = 1
+
+fn ses_profile_motion() = 2
+
+fn ses_profile_saver() = 3
+
+fn ses_profile_auto() = 4
+
+fn ses_e_select_profile(index, profile) = pb_msg_of([pb_e_u32(1, index), pb_e_u32(200, profile)])
+
+# ---- Entrada
+
+fn ses_e_key_event(k) = pb_msg_of([pb_e_u32(1, k.hid_usage), pb_e_u32(2, k.keysym), pb_e_bool(3, k.pressed), pb_e_u32(4, k.modifiers)])
+
+fn ses_d_key_event(m) = {hid_usage: pb_u32(m, 1), keysym: pb_u32(m, 2), pressed: pb_bool(m, 3), modifiers: pb_u32(m, 4)}
+
+fn ses_e_pointer_event(p) = pb_msg_of([pb_e_u32(1, p.display_index), pb_e_u32(2, p.x), pb_e_u32(3, p.y), pb_e_u32(4, p.buttons), pb_e_i32(5, p.wheel_x), pb_e_i32(6, p.wheel_y)])
+
+fn ses_d_pointer_event(m) = {display_index: pb_u32(m, 1), x: pb_u32(m, 2), y: pb_u32(m, 3), buttons: pb_u32(m, 4), wheel_x: pb_i32(m, 5), wheel_y: pb_i32(m, 6), relative: pb_bool(m, 200), dx: pb_i32(m, 201), dy: pb_i32(m, 202)}
+
+# Item 34 (relative mouse, for games): field 200 = true makes the agent move the pointer by (dx, dy) pixels (201,
+# 202) instead of to (x, y); older agents ignore the fields and get only the buttons. A move is at most 4096 pixels.
+fn ses_rel_max() = 4096
+
+fn ses_e_pointer_rel(display_index, dx, dy, buttons) = pb_msg_of([pb_e_u32(1, display_index), pb_e_u32(4, buttons), pb_e_bool(200, true), pb_e_i32(201, dx), pb_e_i32(202, dy)])
+
+fn test_ses_pointer_rel() =
+    let p = ses_d_pointer_event(pb_open(ses_e_pointer_rel(1, 0 - 5, 7, 1))) in
+    p.relative and p.dx == 0 - 5 and p.dy == 7 and p.buttons == 1 and not (ses_d_pointer_event(pb_open(ses_e_pointer_event({display_index: 0, x: 1, y: 2, buttons: 0, wheel_x: 0, wheel_y: 0})))).relative
+
+# ---- Clipboard e arquivos
+
+fn ses_e_clipboard(c) = pb_msg_of([pb_e_enum(1, c.format), pb_e_bytes(2, c.data), pb_e_bytes(3, c.content_sha256)])
+
+fn ses_d_clipboard(m) = {format: pb_enum(m, 1), data: pb_bytes(m, 2), content_sha256: pb_bytes(m, 3)}
+
+fn ses_e_file_offer(o) = pb_msg_of([pb_e_u64(1, o.transfer_id), pb_e_str(2, o.relative_path), pb_e_u64(3, o.total_bytes), pb_e_bytes(4, o.file_sha256), pb_e_u64(5, o.resume_offset)])
+
+fn ses_d_file_offer(m) = {transfer_id: pb_u64(m, 1), relative_path: pb_str(m, 2), total_bytes: pb_u64(m, 3), file_sha256: pb_bytes(m, 4), resume_offset: pb_u64(m, 5)}
+
+fn ses_e_file_chunk(c) = pb_msg_of([pb_e_u64(1, c.transfer_id), pb_e_u64(2, c.offset), pb_e_bytes(3, c.data), pb_e_bool(4, c.eof)])
+
+fn ses_d_file_chunk(m) = {transfer_id: pb_u64(m, 1), offset: pb_u64(m, 2), data: pb_bytes(m, 3), eof: pb_bool(m, 4)}
+
+fn ses_e_file_ack(a) = pb_msg_of([pb_e_u64(1, a.transfer_id), pb_e_u64(2, a.next_offset), pb_e_bool(3, a.completed), pb_e_bool(4, a.verified)])
+
+fn ses_d_file_ack(m) = {transfer_id: pb_u64(m, 1), next_offset: pb_u64(m, 2), completed: pb_bool(m, 3), verified: pb_bool(m, 4)}
+
+# Item 39 (delta transfer, extension fields ignored by older peers): the receiver's first FileTransferAck may carry
+# the salted 16-byte hashes of the 64 KiB blocks of the file it already has under that name (field 200) and the salt
+# (field 201); a FileTransferChunk with field 200 = n > 0 and no data means "these n bytes are the receiver's own,
+# at the same offset". The final SHA-256 of the whole file is still checked, so a wrong copy only fails the file.
+fn ses_file_basis_max_blocks() = 4000
+
+fn ses_e_file_basis(hashes, salt) = pb_e_bytes(200, hashes) + pb_e_bytes(201, salt)
+
+fn ses_d_file_basis(m) =
+    let h = pb_bytes(m, 200) in
+    let s = pb_bytes(m, 201) in
+    if count(h) % 16 != 0 or count(h) > 16 * ses_file_basis_max_blocks() or count(s) != 16 then
+        {hashes: "", salt: ""}
+    else
+        {hashes: h, salt: s}
+
+fn ses_e_file_copy(n) = pb_e_u64(200, n)
+
+fn ses_d_file_copy(m) = pb_u64(m, 200)
+
+fn test_ses_file_delta() =
+    let a = ses_e_file_ack({transfer_id: 9, next_offset: 0, completed: false, verified: false}) + ses_e_file_basis(oct_repeat(7, 32), oct_repeat(1, 16)) in
+    let b = ses_d_file_basis(pb_open(a)) in
+    let bad = ses_d_file_basis(pb_open(ses_e_file_basis(oct_repeat(7, 31), oct_repeat(1, 16)))) in
+    let c = ses_e_file_chunk({transfer_id: 9, offset: 65536, data: "", eof: false}) + ses_e_file_copy(65536) in
+    (ses_d_file_ack(pb_open(a))).transfer_id == 9 and count(b.hashes) == 32 and b.salt == oct_repeat(1, 16) and bad.hashes == "" and ses_d_file_copy(pb_open(c)) == 65536 and (ses_d_file_chunk(pb_open(c))).data == "" and ses_d_file_copy(pb_open(ses_e_file_chunk({transfer_id: 9, offset: 0, data: "x", eof: true}))) == 0
+
+# ---- Chat e terminal (definidos, sem I/O na versão Rust)
+
+fn ses_e_chat(c) = pb_msg_of([pb_e_u64(1, c.message_id), pb_e_str(2, c.sender_name), pb_e_u64(3, c.sent_at_micros), pb_e_str(4, c.body)])
+
+fn ses_d_chat(m) = {message_id: pb_u64(m, 1), sender_name: pb_str(m, 2), sent_at_micros: pb_u64(m, 3), body: pb_str(m, 4)}
+
+fn ses_e_terminal_data(t) = pb_msg_of([pb_e_u32(1, t.session_id), pb_e_bytes(2, t.data)])
+
+fn ses_d_terminal_data(m) = {session_id: pb_u32(m, 1), data: pb_bytes(m, 2)}
+
+fn ses_e_terminal_resize(t) = pb_msg_of([pb_e_u32(1, t.session_id), pb_e_u32(2, t.cols), pb_e_u32(3, t.rows)])
+
+fn ses_d_terminal_resize(m) = {session_id: pb_u32(m, 1), cols: pb_u32(m, 2), rows: pb_u32(m, 3)}
+
+# ---- Negociação de codec (02 §6.1, critério B7)
+# Primeiro codec do host (na ordem de preferência dele) que o cliente decodifica;
+# UNSPECIFIED (0) é ignorado. Sem comum: 0 (None no Rust).
+
+fn ses_contains(xs, v) = match xs
+    Nil        => false
+    Cons(h, t) => h == v or ses_contains(t, v)
+
+fn ses_negotiate_codec(host, client) = match host
+    Nil        => 0
+    Cons(h, t) => if h != 0 and ses_contains(client, h) then h else ses_negotiate_codec(t, client)
+
+law negotiation_never_unspecified(h: int) = if h != 0 then h != 0 else 1 == 1
+
+# ---- Vetores derivados à mão da session.proto e da codificação protobuf (varint, tag = campo << 3 | tipo)
+# Cada hex abaixo foi montado campo a campo a partir da especificação; campos com valor padrão não vão ao fio.
+# Envelope: o campo do oneof é a variante (ex.: ping = 3 -> tag 1a; key_event = 20 -> tag a2 01).
+
+fn ses_checks(n, msg_body, expected) = ses_e_envelope(n, msg_body) == expected
+
+fn ses_open(b) = let e = ses_d_envelope(b) in {ok: e.ok, n: e.n, m: pb_open(e.msg_body)}
+
+fn ses_key32() = oct_range(0, 32)
+
+fn ses_challenge() = "00112233445566778899aabbccddeeff"
+
+fn ses_hello_ex() = {protocol_version: 1, device_public_key: ses_key32(), device_name: "lumedesk-client", has_capabilities: true, capabilities: {decoders: [1], encoders: Nil}, access_password: "Senha-çé1", has_posture: true, posture: {os_family: "windows", os_major: 10, os_minor: 0, os_patch: 26200}, share: ""}
+
+# 0a 58 | 08 01 versão | 12 20 chave | 1a 0f nome | 22 03 [0a 01 01] decoders=[H264] | 2a 0b senha (UTF-8) |
+# 32 0f [0a 07 "windows", 10 0a, 20 d8 cc 01] (os_minor 0 omitido)
+fn ses_hello_bytes() = oct_hex("0a5808011220") + ses_key32() + oct_hex("1a0f") + "lumedesk-client" + oct_hex("22030a01012a0b") + "Senha-çé1" + oct_hex("320f0a07") + "windows" + oct_hex("100a20d8cc01")
+
+fn ses_hello_ack_ex() = {protocol_version: 1, device_public_key: oct_repeat(255, 32), device_name: "lumedesk-agent", has_capabilities: true, capabilities: {decoders: Nil, encoders: [1, 3]}, selected_codec: 1}
+
+# 12 3c | 08 01 | 12 20 chave | 1a 0e nome | 22 04 [12 02 01 03] encoders=[H264, AV1] | 28 01 selected
+fn ses_hello_ack_bytes() = oct_hex("123c08011220") + oct_repeat(255, 32) + oct_hex("1a0e") + "lumedesk-agent" + oct_hex("2204120201032801")
+
+fn ses_video_ex() = {sequence: 1, captured_at_micros: 1700000000654321, host_processing_micros: 4200, codec: 1, keyframe: true, display_index: 0, width: 1920, height: 1080, data: oct_hex("000000016742001fff80"), aux: ""}
+
+# 52 24 | 08 01 | 10 f1f7a0c1c1c48203 | 18 e820 | 20 01 | 28 01 | (display 0 omitido) | 38 800f | 40 b808 | 4a 0a dados
+fn ses_video_bytes() = oct_hex("5224080110f1f7a0c1c1c4820318e8202001280138800f40b8084a0a000000016742001fff80")
+
+fn ses_monitors_ex() = {displays: [{index: 0, name: "\\\\.\\DISPLAY1", width: 2560, height: 1440, origin_x: 0, origin_y: 0, scale_percent: 125, primary: true}, {index: 1, name: "Monitor 2", width: 1920, height: 1080, origin_x: 0 - 1920, origin_y: 0 - 360, scale_percent: 100, primary: false}], active_display_index: 1}
+
+# 62 49 | 0a 18 [12 0c nome, 18 8014, 20 a00b, 38 7d, 40 01] | 0a 2b [08 01, 12 09 nome, 18 800f, 20 b808,
+# 28 int32 -1920 em 10 bytes, 30 int32 -360 em 10 bytes, 38 64] | 10 01 ativo
+fn ses_monitors_bytes() = oct_hex("62490a18120c") + "\\\\.\\DISPLAY1" + oct_hex("18801420a00b387d40010a2b08011209") + "Monitor 2" + oct_hex("18800f20b8082880f1ffffffffffffff013098fdffffffffffffff0138641001")
+
+fn test_vector_empty() = ses_checks(0, "", "") and (ses_open("")).n == 0
+
+fn test_vector_ping() = ses_checks(ses_ping(), ses_e_ping({sequence: 7, sent_at_micros: 1700000000123456}), oct_hex("1a0b080710c0c480c1c1c48203"))
+
+fn test_vector_ping_zero() = ses_checks(ses_ping(), ses_e_ping({sequence: 0, sent_at_micros: 0}), oct_hex("1a00"))
+
+# u64::MAX em 10 bytes; 2^63 = 80..80 01
+fn test_vector_pong_max() = ses_checks(ses_pong(), ses_e_pong({sequence: 0 - 1, ping_sent_at_micros: bit_shl(1, 63)}), oct_hex("221608ffffffffffffffffff011080808080808080808001"))
+
+fn test_vector_hello() = ses_checks(ses_hello(), ses_e_hello(ses_hello_ex()), ses_hello_bytes())
+
+fn test_vector_hello_ack() = ses_checks(ses_hello_ack(), ses_e_hello_ack(ses_hello_ack_ex()), ses_hello_ack_bytes())
+
+fn test_vector_error() = ses_checks(ses_error(), ses_e_error({code: ses_error_unauthorized(), message: "wrong password"}), oct_hex("2a120802120e") + "wrong password")
+
+fn test_vector_ask_keyframe() = ses_checks(ses_request_keyframe(), ses_e_request_keyframe({}), oct_hex("3200"))
+
+fn test_vector_frame_ack() = ses_checks(ses_frame_ack(), ses_e_frame_ack({frame_sequence: 300, captured_at_micros: 1700000000000000, decode_micros: 4294967295, queue_depth: 2}), oct_hex("3a1408ac02108080f9c0c1c4820318ffffffff0f2002"))
+
+fn test_vector_invalidate_refs() = ses_checks(ses_invalidate_ref_frames(), ses_e_invalidate({first_lost_sequence: 10, last_lost_sequence: 12}), oct_hex("4204080a100c"))
+
+fn test_vector_video_frame() = ses_checks(ses_video_frame(), ses_e_video_frame(ses_video_ex()), ses_video_bytes())
+
+fn test_vector_audio_frame() = ses_checks(ses_audio_frame(), ses_e_audio_frame({sequence: 2, captured_at_micros: 5, sample_rate: 48000, channels: 2, opus_data: oct_hex("010203")}), oct_hex("5a0f080210051880f70220022a03010203"))
+
+fn test_vector_list_monitors() = ses_checks(ses_display_list(), ses_e_display_list(ses_monitors_ex()), ses_monitors_bytes())
+
+fn test_ses_select_profile() =
+    let d = ses_d_select_display(pb_open(ses_e_select_profile(1, ses_profile_text()))) in
+    d.display_index == 1 and d.profile == 1 and (ses_d_select_display(pb_open(ses_e_select_display(ses_select_only(1))))).profile == 0 and (ses_d_select_display(pb_open(ses_e_select_profile(0, 99)))).profile == 0
+
+fn test_vector_select_monitor() = ses_checks(ses_select_display(), ses_e_select_display(ses_select_only(1)), oct_hex("6a020801"))
+
+fn test_vector_keypress() = ses_checks(ses_key_event(), ses_e_key_event({hid_usage: 4, keysym: 97, pressed: true, modifiers: 129}), oct_hex("a20109080410611801208101"))
+
+# display 0 e wheel_x 0 omitidos; wheel_y -120 como int32 em 10 bytes
+fn test_vector_pointer() = ses_checks(ses_pointer_event(), ses_e_pointer_event({display_index: 0, x: 65535, y: 32768, buttons: 1, wheel_x: 0, wheel_y: 0 - 120}), oct_hex("aa011510ffff031880800220013088ffffffffffffffff01"))
+
+fn test_vector_clipboard() = ses_checks(ses_clipboard_event(), ses_e_clipboard({format: ses_clip_utf8_text(), data: "olá", content_sha256: oct_repeat(171, 32)}), oct_hex("f2012a08011204") + "olá" + oct_hex("1a20") + oct_repeat(171, 32))
+
+fn test_vector_offer_file() = ses_checks(ses_file_transfer_offer(), ses_e_file_offer({transfer_id: 99, relative_path: "relatório.pdf", total_bytes: 1073741824, file_sha256: oct_repeat(17, 32), resume_offset: 65536}), oct_hex("fa013e0863120e") + "relatório.pdf" + oct_hex("1880808080042220") + oct_repeat(17, 32) + oct_hex("28808004"))
+
+fn test_vector_chunk_file() = ses_checks(ses_file_transfer_chunk(), ses_e_file_chunk({transfer_id: 99, offset: 65536, data: oct_hex("00ff00ff"), eof: true}), oct_hex("82020e0863108080041a0400ff00ff2001"))
+
+fn test_vector_ack_file() = ses_checks(ses_file_transfer_ack(), ses_e_file_ack({transfer_id: 99, next_offset: 131072, completed: true, verified: true}), oct_hex("8a020a08631080800818012001"))
+
+fn test_vector_chat() = ses_checks(ses_chat_message(), ses_e_chat({message_id: 1, sender_name: "Op", sent_at_micros: 2, body: "oi"}), oct_hex("c2020c080112024f70180222026f69"))
+
+fn test_vector_terminal_data() = ses_checks(ses_terminal_data(), ses_e_terminal_data({session_id: 3, data: "ls\r"}), oct_hex("ca0207080312036c730d"))
+
+fn test_vector_terminal_size() = ses_checks(ses_terminal_resize(), ses_e_terminal_resize({session_id: 3, cols: 120, rows: 40}), oct_hex("d20206080310781828"))
+
+fn test_vector_mfa_request() = ses_checks(ses_mfa_required(), ses_e_mfa_required({challenge_id: ses_challenge(), method: "totp", attempts_left: 3}), oct_hex("92032a0a20") + ses_challenge() + oct_hex("1204") + "totp" + oct_hex("1803"))
+
+fn test_vector_mfa_reply() = ses_checks(ses_mfa_response(), ses_e_mfa_response({challenge_id: ses_challenge(), code: "123456"}), oct_hex("9a032a0a20") + ses_challenge() + oct_hex("1206") + "123456")
+
+# Decodificação dos bytes derivados da especificação e reconstrução idêntica (ida e volta tipada).
+
+fn test_decode_pong_max() =
+    let v = ses_open(oct_hex("221608ffffffffffffffffff011080808080808080808001")) in
+    let p = ses_d_pong(v.m) in
+    v.ok and v.n == ses_pong() and p.sequence == 0 - 1 and p.ping_sent_at_micros == bit_shl(1, 63)
+
+fn test_decode_hello() =
+    let v = ses_open(ses_hello_bytes()) in
+    v.ok and v.n == ses_hello() and ses_d_hello(v.m) == ses_hello_ex()
+
+fn test_decode_hello_ack() =
+    let v = ses_open(ses_hello_ack_bytes()) in
+    v.ok and ses_d_hello_ack(v.m) == ses_hello_ack_ex()
+
+fn test_decode_negative_monitors() =
+    let v = ses_open(ses_monitors_bytes()) in
+    v.ok and ses_d_display_list(v.m) == ses_monitors_ex()
+
+fn test_decode_negative_pointer() =
+    let v = ses_open(oct_hex("aa011510ffff031880800220013088ffffffffffffffff01")) in
+    (ses_d_pointer_event(v.m)).wheel_y == 0 - 120
+
+fn test_decode_video_and_reencode() =
+    let v = ses_open(ses_video_bytes()) in
+    let f = ses_d_video_frame(v.m) in
+    f == ses_video_ex() and ses_checks(ses_video_frame(), ses_e_video_frame(f), ses_video_bytes())
+
+fn test_decode_chunk_with_nul() =
+    let v = ses_open(oct_hex("82020e0863108080041a0400ff00ff2001")) in
+    oct_to_hex((ses_d_file_chunk(v.m)).data) == "00ff00ff"
+
+fn test_decode_request_keyframe() = let v = ses_open(oct_hex("3200")) in v.ok and v.n == ses_request_keyframe()
+
+fn test_decode_error() =
+    let v = ses_open(oct_hex("2a120802120e") + "wrong password") in
+    ses_d_error(v.m) == {code: 2, message: "wrong password"}
+
+# Variante desconhecida (versão futura) decodifica como payload nenhum (02 §3.3).
+fn test_variant_unknown_becomes_none() = let e = ses_d_envelope(oct_hex("c2030101")) in e.ok and e.n == 0
+
+# Submensagem conhecida malformada derruba o Envelope inteiro (como o prost).
+fn test_submessage_malformed() = not (ses_d_envelope(oct_hex("1a020a00"))).ok
+
+fn test_string_invalid_node_hello() = (ses_d_envelope(oct_hex("0a031a01ff"))).err == "utf8_invalido"
+
+# B7: negociação de codec.
+fn test_negotiate_host_preference() = ses_negotiate_codec([3, 1], [1, 3]) == 3
+
+fn test_negotiate_no_common() = ses_negotiate_codec([1], [2, 4]) == 0
+
+fn test_negotiate_ignores_unspecified() = ses_negotiate_codec([0, 1], [0, 1]) == 1 and ses_negotiate_codec([0], [0]) == 0
+
+fn test_pong_echoes_ping() = ses_pong_of({sequence: 9, sent_at_micros: 77}) == {sequence: 9, ping_sent_at_micros: 77}
+
+# 16 §1: the SRP messages round-trip inside the envelope.
+fn test_ses_srp_messages() =
+    let ch = ses_e_envelope(ses_srp_challenge(), ses_e_srp_challenge({salt: oct_repeat(1, 16), b_pub: oct_repeat(2, 384), iterations: 100000})) in
+    let e = ses_d_envelope(ch) in
+    let c = ses_d_srp_challenge(pb_open(e.msg_body)) in
+    let s = ses_d_envelope(ses_e_envelope(ses_srp_start(), ses_e_srp_bytes(oct_repeat(3, 384)))) in
+    e.ok and e.n == 61 and c.iterations == 100000 and count(c.b_pub) == 384 and c.salt == oct_repeat(1, 16) and s.ok and s.n == 60 and ses_d_srp_bytes(pb_open(s.msg_body)) == oct_repeat(3, 384)
+
+# Sharing: ShareCreate / ShareInfo round trip; the guest ticket rides in Hello field 200 and a Hello without it is
+# byte for byte the old one.
+fn test_ses_share_messages() =
+    let c = ses_d_share_create(pb_open(ses_e_share_create({writable: true, ttl_secs: 900}))) in
+    let i = ses_d_share_info(pb_open(ses_e_share_info({share_id: "a1b2c3d4", code: "K7Q2X9LMPA4T", expires_unix: 1800000000, writable: false}))) in
+    let h = ses_d_hello(pb_open(ses_e_hello_share(ses_hello_ex(), "a1b2c3d4:K7Q2X9LMPA4T"))) in
+    c.writable and c.ttl_secs == 900 and i.share_id == "a1b2c3d4" and i.code == "K7Q2X9LMPA4T" and i.expires_unix == 1800000000 and not i.writable and h.share == "a1b2c3d4:K7Q2X9LMPA4T" and ses_e_hello_share(ses_hello_ex(), "") == ses_e_hello(ses_hello_ex()) and (ses_d_hello(pb_open(ses_e_hello(ses_hello_ex())))).share == ""
+
+fn test_ses_extension_variants() =
+    let n = fn(k) => (ses_d_envelope(ses_e_envelope(k, "\x08\x01"))).n in
+    n(72) == 72 and n(73) == 73 and n(74) == 74 and n(75) == 75 and n(76) == 76 and n(77) == 77 and n(78) == 0 and ses_name_variant(76) == "VideoBudget" and ses_name_variant(77) == "SecurityKey"
+
+fn test_ses_budget() =
+    let d = ses_d_budget(pb_open(ses_e_budget({max_bitrate_bps: 500000, max_fps: 0}))) in
+    d.max_bitrate_bps == 500000 and d.max_fps == 0 and (ses_d_budget(pb_open(""))).max_fps == 0

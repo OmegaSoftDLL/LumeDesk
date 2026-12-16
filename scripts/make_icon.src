@@ -1,0 +1,104 @@
+# make_icon.src — draws the LumeDesk icon and writes assets/lumedesk.ico and assets/lumedesk-256.png
+#
+#   lume run scripts/make_icon.src
+#
+# The design, on a 1024-unit grid: a rounded square with an indigo gradient, a light monitor in the middle and, on its
+# screen, an amber light ("lume" is light) glowing from the centre. Every pixel is the average of 4 x 4 samples, so
+# the edges are smooth at every size. The .ico holds 32-bit BMP images (BGRA with alpha, bottom-up, plus the empty
+# AND mask) at 16, 24, 32, 48, 64, 128 and 256 pixels; the PNG is the 256-pixel image over white, for documents.
+
+use seq
+use ../src/media/png
+
+priv fn le16(v) = chr(v % 256) + chr((v / 256) % 256)
+
+priv fn le32(v) = le16(v % 65536) + le16((v / 65536) % 65536)
+
+priv fn larger(a, b) = if a > b then a else b
+
+priv fn smaller(a, b) = if a < b then a else b
+
+# Inside a rounded rectangle (x0, y0)-(x1, y1) with corner radius r.
+priv fn in_rr(u, v, x0, y0, x1, y1, r) =
+    if u < x0 or u > x1 or v < y0 or v > y1 then
+        false
+    else
+        let dx = larger(larger(x0 + r - u, u - (x1 - r)), 0) in
+        let dy = larger(larger(y0 + r - v, v - (y1 - r)), 0) in
+        dx * dx + dy * dy <= r * r
+
+priv fn mix(a, b, t) = a + (b - a) * t / 1000
+
+# The colour of one sample at (u, v) on the 1024 grid: {a (0 or 1), r, g, b}.
+priv fn sample(u, v) =
+    if not in_rr(u, v, 0, 0, 1024, 1024, 230) then
+        {a: 0, r: 0, g: 0, b: 0}
+    else
+        let t = v * 1000 / 1024 in
+        let bg = {a: 1, r: mix(30, 67, t), g: mix(27, 56, t), b: mix(75, 202, t)} in
+        let screen = in_rr(u, v, 232, 292, 792, 652, 30) in
+        let frame = in_rr(u, v, 184, 244, 840, 700, 58) in
+        let neck = u >= 470 and u <= 554 and v >= 700 and v <= 800 in
+        let base = in_rr(u, v, 344, 792, 680, 846, 27) in
+        if screen then
+            let d2 = (u - 512) * (u - 512) + (v - 472) * (v - 472) in
+            if d2 <= 62 * 62 then
+                {a: 1, r: 254, g: 243, b: 199}
+            else if d2 <= 170 * 170 then
+                (let k = (170 * 170 - d2) * 1000 / (170 * 170 - 62 * 62) in {a: 1, r: mix(17, 251, k), g: mix(24, 191, k), b: mix(39, 36, k)})
+            else
+                {a: 1, r: 17, g: 24, b: 39}
+        else if frame or neck or base then
+            {a: 1, r: 224, g: 231, b: 255}
+        else
+            bg
+
+# One pixel of an s x s image: 4 x 4 samples averaged, colour weighted by coverage; {b, g, r, a} as bytes.
+priv fn pixel(x, y, s) =
+    let acc = seq_fold(seq_range(0, 16), {n: 0, r: 0, g: 0, b: 0}, fn(acc, k) => let i = k % 4 in let j = k / 4 in let p = sample(((x * 4 + i) * 2 + 1) * 1024 / (8 * s), ((y * 4 + j) * 2 + 1) * 1024 / (8 * s)) in if p.a == 0 then acc else {n: acc.n + 1, r: acc.r + p.r, g: acc.g + p.g, b: acc.b + p.b}) in
+    if acc.n == 0 then
+        chr(0) + chr(0) + chr(0) + chr(0)
+    else
+        chr(acc.b / acc.n) + chr(acc.g / acc.n) + chr(acc.r / acc.n) + chr(acc.n * 255 / 16)
+
+# Rows top-down, each 4 x s bytes of BGRA.
+fn icon_rows(s) = seq_map(seq_range(0, s), fn(y) => seq_fold(seq_range(0, s), "", fn(acc, x) => acc + pixel(x, y, s)))
+
+# One BMP image for the .ico: BITMAPINFOHEADER (height doubled for the mask), pixels bottom-up, AND mask of zeros.
+fn icon_bmp(s, rows) =
+    let mask_row = (s + 31) / 32 * 4 in
+    let header = le32(40) + le32(s) + le32(2 * s) + le16(1) + le16(32) + le32(0) + le32(s * s * 4 + mask_row * s) + le32(0) + le32(0) + le32(0) + le32(0) in
+    header + seq_fold(seq_rev(rows), "", fn(acc, r) => acc + r) + seq_fold(seq_range(0, s * mask_row), "", fn(acc, i) => acc + chr(0))
+
+fn icon_file(images) =
+    let n = count(images) in
+    let dir = le16(0) + le16(1) + le16(n) in
+    let start = 6 + 16 * n in
+    let e = seq_fold(images, {entries: "", off: start}, fn(acc, im) => {entries: acc.entries + chr(if im.s >= 256 then 0 else im.s) + chr(if im.s >= 256 then 0 else im.s) + chr(0) + chr(0) + le16(1) + le16(32) + le32(count(im.bmp)) + le32(acc.off), off: acc.off + count(im.bmp)}) in
+    dir + e.entries + seq_fold(images, "", fn(acc, im) => acc + im.bmp)
+
+# The 256-pixel image over white, as BGRA rows for the PNG encoder (which keeps only RGB).
+priv fn over_white(row) = seq_fold(seq_range(0, count(row) / 4), "", fn(acc, i) => let a = ord(at(row, 4 * i + 3)) in acc + chr((ord(at(row, 4 * i)) * a + 255 * (255 - a)) / 255) + chr((ord(at(row, 4 * i + 1)) * a + 255 * (255 - a)) / 255) + chr((ord(at(row, 4 * i + 2)) * a + 255 * (255 - a)) / 255) + chr(255))
+
+fn main_prog() =
+    let m = fs_mkdir("assets") in
+    let images = seq_map([16, 24, 32, 48, 64, 128, 256], fn(s) => let r = icon_rows(s) in {s: s, rows: r, bmp: icon_bmp(s, r)}) in
+    let ico = icon_file(images) in
+    let big = seq_nth(images, 6) in
+    let png_bytes = png.png_of_bgra(seq_fold(big.rows, "", fn(acc, r) => acc + over_white(r)), 256, 256, 256) in
+    let a = fs_write_sync("assets/lumedesk.ico", ico) in
+    let b = fs_write_sync("assets/lumedesk-256.png", png_bytes) in
+    let z = emit("assets/lumedesk.ico: " + str(count(ico)) + " bytes (7 sizes); assets/lumedesk-256.png: " + str(count(png_bytes)) + " bytes" + chr(10)) in
+    if a == 1 and b == 1 then 0 else 1
+
+fn test_icon_header() =
+    let one = {s: 16, rows: Nil, bmp: "x"} in
+    let f = icon_file([one]) in
+    count(f) == 6 + 16 + 1 and slice(f, 0, 6) == "\x00\x00\x01\x00\x01\x00" and ord(at(f, 6)) == 16 and slice(f, 18, 22) == "\x16\x00\x00\x00"
+
+fn test_icon_pixels() =
+    let corner = pixel(0, 0, 64) in
+    let centre = pixel(32, 29, 64) in
+    ord(at(corner, 3)) == 0 and ord(at(centre, 3)) == 255 and ord(at(centre, 2)) > 200
+
+print str(os_exit(main_prog()))

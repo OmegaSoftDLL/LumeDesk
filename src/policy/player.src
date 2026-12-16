@@ -1,0 +1,149 @@
+# player.src — playback of a session recording (.ldrec, and the legacy .odrec), without I/O
+#
+#   player_open(bytes, max_w, max_h) -> {ok, err, p}   the VideoFrame records (H.264 Annex B in field 9), with their
+#                                                       times relative to the first frame
+#   player_step(p, now_ms) -> {p, pictures, consumed, done}   decodes every frame whose time has come (at most
+#                                                       max_per_step() per call, so a long gap never blocks a turn)
+#   player_pause(p, now_ms) (toggles) ; player_speed(p, k, now_ms) (k = 1, 2 or 4) ; player_seek(p, t_ms, now_ms)
+#   player_time(p, now_ms) -> ms into the recording ; player_length(p) -> ms
+#
+# A seek goes back to the last keyframe at or before the target and decodes forward from it, showing nothing before
+# the target (a delta is never decoded without its keyframe, 07 §4.14). Records that are not frames are skipped; a
+# recording without any keyframe opens with an error instead of showing garbage.
+
+use seq
+use ../codec/protobuf
+use ../codec/session
+use ../media/h264
+use ../media/h264_reader
+use recording
+
+fn max_per_step() = 8
+
+fn speed_ok(k) = k == 1 or k == 2 or k == 4
+
+law speed_bounded(k: int) = if k >= 1 and k <= 4 then k * 1000 <= 4000 else 1 == 1
+
+law step_bounded(n: int) = if n >= 0 and n < 8 then n + 1 <= max_per_step() else 1 == 1
+
+priv fn frames_of(regs) =
+    seq_rev(seq_fold(regs, Nil, fn(acc, r) => if r.type_tag != recording.t_frame() then acc else Cons({ts: r.ts, key: bit_and(r.flags, recording.f_keyframe()) != 0, data: (ses_d_video_frame(pb_open(r.payload))).data}, acc)))
+
+priv fn relative(xs, t0) = seq_map(xs, fn(f) => {f with ts: if f.ts >= t0 then f.ts - t0 else 0})
+
+priv fn first_key(xs) = match xs
+    Nil        => Nil
+    Cons(f, t) => if f.key then xs else first_key(t)
+
+# The frames from the last keyframe at or before the target (the first keyframe when none is that early).
+priv fn from_key(xs, target, best) = match xs
+    Nil        => best
+    Cons(f, t) => if f.ts > target then best else from_key(t, target, if f.key then xs else best)
+
+priv fn last_ts(xs, acc) = match xs
+    Nil        => acc
+    Cons(f, t) => last_ts(t, f.ts)
+
+priv fn empty_p() = {frames: Nil, rest: Nil, dec: h264_reader.new_limited(16, 16), max_w: 16, max_h: 16, len: 0, speed: 1, paused: false, base_rec: 0, base_now: 0, skip_until: 0, started: false}
+
+fn player_open(bytes, max_w, max_h) =
+    let r = recording.recording_parse(bytes) in
+    if not r.ok then
+        {ok: false, err: "not a session recording: " + r.err, p: empty_p()}
+    else
+        let fs = frames_of(r.registrations) in
+        let k = first_key(fs) in
+        if k == Nil then
+            {ok: false, err: "the recording has no keyframe", p: empty_p()}
+        else
+            let t0 = (seq_nth(k, 0)).ts in
+            let xs = relative(k, t0) in
+            {ok: true, err: "", p: {(empty_p()) with frames: xs, rest: xs, dec: h264_reader.new_limited(max_w, max_h), max_w: max_w, max_h: max_h, len: last_ts(xs, 0)}}
+
+fn player_length(p) = p.len
+
+# The clock starts at the first step, so opening a file and showing the window does not eat the beginning.
+fn player_time(p, now) =
+    if not p.started or p.paused then
+        p.base_rec
+    else
+        let t = p.base_rec + (now - p.base_now) * p.speed in
+        if t > p.len then p.len else t
+
+priv fn decode_due(p, t, n, pics) =
+    if n >= max_per_step() then
+        {p: p, pictures: pics, consumed: n}
+    else
+        match p.rest
+            Nil        => {p: p, pictures: pics, consumed: n}
+            Cons(f, r) => if f.ts > t then
+                    {p: p, pictures: pics, consumed: n}
+                else
+                    let d = h264_reader.decode_access_unit(p.dec, f.data) in
+                    let show = d.ok and d.relay_frame.w > 0 and f.ts >= p.skip_until in
+                    decode_due({p with rest: r, dec: d.st}, t, n + 1, if show then seq_concat(pics, [d.relay_frame]) else pics)
+
+fn player_step(p0, now) =
+    let p = if p0.started then p0 else {p0 with started: true, base_now: now} in
+    let r = decode_due(p, player_time(p, now), 0, Nil) in
+    {p: r.p, pictures: r.pictures, consumed: r.consumed, done: r.p.rest == Nil}
+
+fn player_pause(p, now) =
+    if p.paused then
+        {p with paused: false, base_now: now}
+    else
+        {p with paused: true, base_rec: player_time(p, now)}
+
+fn player_speed(p, k, now) =
+    if not speed_ok(k) then
+        p
+    else
+        {p with base_rec: player_time(p, now), base_now: now, speed: k}
+
+fn player_seek(p, target, now) =
+    let t = if target < 0 then 0 else if target > p.len then p.len else target in
+    {p with rest: from_key(p.frames, t, first_key(p.frames)), dec: h264_reader.new_limited(p.max_w, p.max_h), skip_until: t, base_rec: t, base_now: now, started: true}
+
+# ---- Tests
+
+priv fn rec_of(frames) =
+    let w0 = recording.writer() in
+    let r = seq_fold(frames, {w: w0.w, bytes: w0.bytes}, fn(acc, f) => let e = recording.register(acc.w, recording.t_frame(), if f.key then recording.f_keyframe() else 0, f.ts, ses_e_video_frame({sequence: 1, captured_at_micros: 0, host_processing_micros: 0, codec: ses_codec_h264(), keyframe: f.key, display_index: 0, width: 0, height: 0, data: f.data})) in {w: e.w, bytes: acc.bytes + e.bytes}) in
+    r.bytes
+
+# Times: frames are due by the clock times the speed; a pause stops the clock; a seek restarts at the keyframe.
+fn test_player_clock_and_seek() =
+    let bytes = rec_of([{ts: 1000, key: true, data: "a"}, {ts: 1500, key: false, data: "b"}, {ts: 2000, key: true, data: "c"}, {ts: 2500, key: false, data: "d"}]) in
+    let o = player_open(bytes, 64, 64) in
+    let s0 = player_step(o.p, 10000) in
+    let s1 = player_step(s0.p, 10499) in
+    let s2 = player_step(s1.p, 10500) in
+    let f = player_speed(s2.p, 2, 10500) in
+    let s3 = player_step(f, 10750) in
+    let pz = player_pause(s3.p, 10750) in
+    let s4 = player_step(pz, 99999) in
+    let k = player_seek(s4.p, 1200, 20000) in
+    o.ok and player_length(o.p) == 1500 and s0.consumed == 1 and s1.consumed == 0 and s2.consumed == 1 and s3.consumed == 1 and player_time(s3.p, 10750) == 1000 and s4.consumed == 0 and player_time(s4.p, 99999) == 1000 and count(k.rest) == 2 and (seq_nth(k.rest, 0)).ts == 1000 and player_time(k, 20000) == 1200
+
+fn test_player_refusals() =
+    let none = player_open(rec_of([{ts: 5, key: false, data: "x"}]), 64, 64) in
+    let bad = player_open("not a recording", 64, 64) in
+    not none.ok and none.err == "the recording has no keyframe" and not bad.ok and bad.err == "not a session recording: magic_invalido" and not speed_ok(3) and speed_ok(4)
+
+# Real H.264: an IDR and a P frame recorded, both decoded and shown; after a seek past the first frame, the IDR is
+# decoded again (needed for the P frame) but not shown.
+priv fn plane(n, k) = seq_fold(seq_range(0, n), "", fn(acc, i) => acc + chr((i * 7 + k) % 256))
+
+priv fn h264_with_qp_zero() = h264.with_qp((h264.new(16, 16, 30)).st, 0)
+
+priv fn h264_encode(st, y) = h264.encode_planes(st, y, plane(64, 3), plane(64, 5))
+
+fn test_player_pictures() =
+    let e0 = h264_with_qp_zero() in
+    let a = h264_encode(e0, plane(256, 0)) in
+    let b = h264_encode(a.st, plane(256, 9)) in
+    let o = player_open(rec_of([{ts: 0, key: true, data: a.data_bytes}, {ts: 40, key: false, data: b.data_bytes}]), 64, 64) in
+    let s = player_step(o.p, 0) in
+    let t = player_step(s.p, 40) in
+    let k = player_step(player_seek(t.p, 40, 100), 100) in
+    o.ok and count(s.pictures) == 1 and (seq_nth(s.pictures, 0)).w == 16 and count(t.pictures) == 1 and t.done and k.consumed == 2 and count(k.pictures) == 1

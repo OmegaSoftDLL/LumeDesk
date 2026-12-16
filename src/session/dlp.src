@@ -1,0 +1,282 @@
+# dlp.src — DLP e marca d'água, sem I/O
+#
+#   politica_padrao() -> {max_copia_do_host, max_cola_no_host, max_teclas_por_s}
+#   checar_clipboard(pol, direcao, n) -> {ok, err}; direcao "host_para_cliente" | "cliente_para_host"
+#       err "clipboard_bloqueado" (limite 0) | "clipboard_grande_demais"
+#   teclas(limite) -> k; tecla(k, agora_ms) -> {ok, k}   (token bucket)
+#   tarjar(quadro, w, h, x, y, rw, rh) -> quadro          (pinta [0,0,0,255], recortado ao quadro)
+#   texto_marca(usuario, ip, sessao, ts_ms); largura_texto(texto, escala)
+#   marcar(quadro, w, h, texto, opacidade, escala) -> {q, salvo}; restaurar(q, w, salvo) -> q
+# Quadros são buffers BGRA (buf_*), 4 bytes por pixel, linha a linha.
+#
+# Diferenças do Rust:
+#   - 9.2-1: o limite vale nas duas direções; o agente checa host -> cliente antes de mandar.
+#   - 9.2-14: limite de teclas com token bucket de verdade (capacidade = limite por segundo, recarga
+#     contínua). A janela fixa do Rust deixava passar 2 × o limite em ~1 ms na virada.
+#   - A fonte 5×7 e o desenho seguem a especificação: largura em caracteres Unicode,
+#     canto de baixo em sat_sub(h, th + 8), nada desenhado com w < tw + 16 ou h < th.
+
+use seq
+use ../codec/strings
+
+fn policy_default() = {max_copy_of_host: 65536, max_paste_node_host: 65536, max_keypresses_per_s: 50}
+
+fn check_clipboard(pol, direction, n) =
+    let lim = if direction == "host_para_cliente" then pol.max_copy_of_host else pol.max_paste_node_host in
+    if lim == 0 then
+        {ok: false, err: "clipboard_bloqueado"}
+    else if n > lim then
+        {ok: false, err: "clipboard_grande_demais"}
+    else
+        {ok: true, err: ""}
+
+# ---- Teclas: token bucket em milésimos de tecla
+
+fn keypresses(max_allowed) = {max_allowed: max_allowed, tokens: max_allowed * 1000, t: 0 - 1}
+
+priv fn dlp_reload(tokens, dt, max_allowed)
+  requires tokens >= 0 and tokens <= max_allowed * 1000 and dt >= 0 and max_allowed >= 0 and max_allowed <= 10000
+  ensures result >= 0 and result <= max_allowed * 1000
+= let cap = max_allowed * 1000 in
+    if dt >= 1000 then
+        cap
+    else
+        (let f = tokens + dt * max_allowed in if f > cap then cap else f)
+
+priv fn keypress(k, now) =
+    if k.max_allowed <= 0 then
+        {ok: true, k: k}
+    else
+        let dt = if k.t < 0 or now < k.t then 0 else now - k.t in
+        let f = dlp_reload(k.tokens, dt, k.max_allowed) in
+        if f >= 1000 then {ok: true, k: {k with tokens: f - 1000, t: now}} else {ok: false, k: {k with tokens: f, t: now}}
+
+law reload_non_overflows(f: int, d: int, l: int) =
+  if f >= 0 and l >= 0 and l <= 10000 and f <= l * 1000 and d >= 0 then dlp_reload(f, d, l) <= l * 1000 else 1 == 1
+
+# ---- Pixels
+
+priv fn pos(w, x, y) = (y * w + x) * 4
+
+fn paint(q, w, x, y, b, g, r) = buf_set(buf_set(buf_set(buf_set(q, pos(w, x, y), b), pos(w, x, y) + 1, g), pos(w, x, y) + 2, r), pos(w, x, y) + 3, 255)
+
+fn cutoff(a, lo, hi) = if a < lo then lo else if a > hi then hi else a
+
+# Request 133: the masked areas of the policy painted black on a captured picture (BGRA string, stride_px pixels a
+# row) before it is encoded: one black row is built per area and copied over each of its rows, clipped to the picture.
+fn dlp_mask(bgra, stride_px, w, h, rects) =
+    if rects == Nil or w <= 0 or h <= 0 or count(bgra) < 4 * stride_px * h then
+        bgra
+    else
+        let b = buf_from_str(bgra) in
+        let done = seq_fold(rects, b, fn(acc, r) =>
+            let x0 = cutoff(r.x, 0, w) in
+            let y0 = cutoff(r.y, 0, h) in
+            let x1 = cutoff(r.x + r.w, 0, w) in
+            let y1 = cutoff(r.y + r.h, 0, h) in
+            if x1 <= x0 or y1 <= y0 then
+                acc
+            else
+                let row = seq_fold(seq_range(0, x1 - x0), "", fn(s, i) => s + "\0\0\0\xff") in
+                seq_fold(seq_range(y0, y1), acc, fn(a, yy) => let z = buf_copy(a, (yy * stride_px + x0) * 4, row, 0, count(row)) in a)) in
+        buf_to_str(done, 0, buf_len(done))
+
+fn test_dlp_mask() =
+    let q = dlp_mask("\x01\x01\x01\x01\x02\x02\x02\x02\x03\x03\x03\x03\x04\x04\x04\x04", 2, 2, 2, [{x: 1, y: 0, w: 5, h: 1}]) in
+    q == "\x01\x01\x01\x01\0\0\0\xff\x03\x03\x03\x03\x04\x04\x04\x04" and dlp_mask("ab", 1, 1, 1, Nil) == "ab"
+
+fn redact(q, w, h, x, y, rw, rh) =
+    let x0 = cutoff(x, 0, w) in
+    let y0 = cutoff(y, 0, h) in
+    let x1 = cutoff(x + rw, 0, w) in
+    let y1 = cutoff(y + rh, 0, h) in
+    seq_loop(y0, y1, q, fn(yy, a) => seq_loop(x0, x1, a, fn(xx, b) => paint(b, w, xx, yy, 0, 0, 0)))
+
+# ---- Fonte 5×7: 7 linhas de 5 bits (bit 4 = coluna da esquerda)
+
+fn glyph(c) =
+    if c >= 97 and c <= 122 then glyph(c - 32)
+    else if c == 48 then [14, 17, 19, 21, 25, 17, 14]
+    else if c == 49 then [4, 12, 4, 4, 4, 4, 14]
+    else if c == 50 then [14, 17, 1, 2, 4, 8, 31]
+    else if c == 51 then [31, 2, 4, 2, 1, 17, 14]
+    else if c == 52 then [2, 6, 10, 18, 31, 2, 2]
+    else if c == 53 then [31, 16, 30, 1, 1, 17, 14]
+    else if c == 54 then [6, 8, 16, 30, 17, 17, 14]
+    else if c == 55 then [31, 1, 2, 4, 8, 8, 8]
+    else if c == 56 then [14, 17, 17, 14, 17, 17, 14]
+    else if c == 57 then [14, 17, 17, 15, 1, 2, 12]
+    else if c == 65 then [14, 17, 17, 31, 17, 17, 17]
+    else if c == 66 then [30, 17, 17, 30, 17, 17, 30]
+    else if c == 67 then [14, 17, 16, 16, 16, 17, 14]
+    else if c == 68 then [28, 18, 17, 17, 17, 18, 28]
+    else if c == 69 then [31, 16, 16, 30, 16, 16, 31]
+    else if c == 70 then [31, 16, 16, 30, 16, 16, 16]
+    else if c == 71 then [14, 17, 16, 23, 17, 17, 15]
+    else if c == 72 then [17, 17, 17, 31, 17, 17, 17]
+    else if c == 73 then [14, 4, 4, 4, 4, 4, 14]
+    else if c == 74 then [7, 2, 2, 2, 2, 18, 12]
+    else if c == 75 then [17, 18, 20, 24, 20, 18, 17]
+    else if c == 76 then [16, 16, 16, 16, 16, 16, 31]
+    else if c == 77 then [17, 27, 21, 21, 17, 17, 17]
+    else if c == 78 then [17, 17, 25, 21, 19, 17, 17]
+    else if c == 79 then [14, 17, 17, 17, 17, 17, 14]
+    else if c == 80 then [30, 17, 17, 30, 16, 16, 16]
+    else if c == 81 then [14, 17, 17, 17, 21, 18, 13]
+    else if c == 82 then [30, 17, 17, 30, 20, 18, 17]
+    else if c == 83 then [15, 16, 16, 14, 1, 1, 30]
+    else if c == 84 then [31, 4, 4, 4, 4, 4, 4]
+    else if c == 85 then [17, 17, 17, 17, 17, 17, 14]
+    else if c == 86 then [17, 17, 17, 17, 17, 10, 4]
+    else if c == 87 then [17, 17, 17, 21, 21, 21, 10]
+    else if c == 88 then [17, 17, 10, 4, 10, 17, 17]
+    else if c == 89 then [17, 17, 17, 10, 4, 4, 4]
+    else if c == 90 then [31, 1, 2, 4, 8, 16, 31]
+    else if c == 32 then [0, 0, 0, 0, 0, 0, 0]
+    else if c == 124 then [4, 4, 4, 4, 4, 4, 4]
+    else if c == 46 then [0, 0, 0, 0, 0, 12, 12]
+    else if c == 58 then [0, 12, 12, 0, 12, 12, 0]
+    else if c == 45 then [0, 0, 0, 31, 0, 0, 0]
+    else if c == 95 then [0, 0, 0, 0, 0, 0, 31]
+    else if c == 64 then [14, 17, 1, 13, 21, 21, 14]
+    else if c == 47 then [1, 2, 2, 4, 8, 8, 16]
+    else [21, 0, 17, 0, 17, 0, 21]
+
+fn progress() = 6
+
+fn margin() = 8
+
+# Um código por caractere Unicode (os bytes de continuação UTF-8 não contam); fora do ASCII vira -1 (caixa).
+fn characters(t) = seq_map(seq_filter(seq_range(0, count(t)), fn(i) => bit_and(ord(at(t, i)), 192) != 128), fn(i) => let b = ord(at(t, i)) in if b < 128 then b else 0 - 1)
+
+fn width_text(t, scale) = let n = count(characters(t)) in if n == 0 then 0 else (n * progress() - 1) * scale
+
+fn text_height(scale) = 7 * scale
+
+fn text_mark(user_name, ip, session, ts_ms) = user_name + " | " + ip + " | " + session + " | " + str(ts_ms)
+
+# c + ((255 - c)·α + 127) / 255
+fn mix_in(c, alpha)
+  requires c >= 0 and c <= 255 and alpha >= 0 and alpha <= 255
+  ensures result >= c and result <= 255
+= c + ((255 - c) * alpha + 127) / 255
+
+# Pixel fora do quadro é ignorado (07 §4.17: blend_white).
+fn lighten(q, w, h, x, y, alpha) =
+    if x < 0 or x >= w or y < 0 or y >= h then
+        q
+    else
+        let p = pos(w, x, y) in
+        let b = mix_in(buf_get(q, p), alpha) in
+        let g = mix_in(buf_get(q, p + 1), alpha) in
+        let r = mix_in(buf_get(q, p + 2), alpha) in
+        paint(q, w, x, y, b, g, r)
+
+fn bit_aceso(line, col) = bit_and(bit_shr(line, 4 - col), 1) == 1
+
+fn draw_glyph(q, w, h, x0, y0, g, alpha, scale) =
+    seq_loop(0, 7, q, fn(ly, a) => let line = seq_nth(g, ly) in seq_loop(0, 5, a, fn(lx, b) => if bit_aceso(line, lx) then seq_loop(0, scale, b, fn(dy, c) => seq_loop(0, scale, c, fn(dx, d) => lighten(d, w, h, x0 + lx * scale + dx, y0 + ly * scale + dy, alpha))) else b))
+
+fn draw_text(q, w, h, x0, y0, t, alpha, scale) =
+    let cs = characters(t) in
+    seq_loop(0, count(cs), q, fn(i, a) => draw_glyph(a, w, h, x0 + i * progress() * scale, y0, glyph(seq_nth(cs, i)), alpha, scale))
+
+# Guarda os pixels de uma caixa (linhas de bytes) para restaurar depois do encode; linhas fora do quadro ficam de fora.
+priv fn save(q, w, h, x, y, cw, ch) = {x: x, y: y, cw: cw, lines: seq_map(seq_filter(seq_range(0, ch), fn(i) => y + i < h), fn(i) => buf_to_str(q, pos(w, x, y + i), cw * 4))}
+
+fn hand_back(q, w, s) =
+    seq_loop(0, count(s.lines), q, fn(i, a) => let line = seq_nth(s.lines, i) in seq_loop(0, count(line), a, fn(k, b) => buf_set(b, pos(w, s.x, s.y + i) + k, ord(at(line, k)))))
+
+# Desenha nos cantos superior esquerdo e inferior direito; não desenha com opacidade 0 nem em quadro
+# pequeno demais (w < tw + 16 ou h < th).
+# The forensic watermark of the policy ("watermark": true) on a captured picture before it is encoded (12/12/2026: the
+# decision reached the agent but no frame was marked). Only pictures whose rows are exactly w pixels wide.
+fn dlp_watermark(bgra, stride_px, w, h, t, alpha) =
+    if alpha <= 0 or stride_px != w or count(bgra) < 4 * w * h then bgra else (let q = (mark_as(buf_from_str(bgra), w, h, t, alpha, 2)).q in buf_to_str(q, 0, buf_len(q)))
+
+priv fn mark_as(q, w, h, t, alpha, scale) =
+    let tw = width_text(t, scale) in
+    let th = text_height(scale) in
+    if alpha <= 0 or tw == 0 or w < tw + 2 * margin() or h < th then
+        {q: q, saved: Nil}
+    else
+        let x2 = w - tw - margin() in
+        let y2 = if h > th + margin() then h - th - margin() else 0 in
+        let s1 = save(q, w, h, margin(), margin(), tw, th) in
+        let s2 = save(q, w, h, x2, y2, tw, th) in
+        let q1 = draw_text(q, w, h, margin(), margin(), t, alpha, scale) in
+        {q: draw_text(q1, w, h, x2, y2, t, alpha, scale), saved: [s1, s2]}
+
+priv fn restore(q, w, saved) = seq_fold(seq_rev(saved), q, fn(a, s) => hand_back(a, w, s))
+
+# ---- Testes
+
+fn relay_frame_gray(w, h, v) = seq_loop(0, w * h * 4, buf_new(w * h * 4), fn(i, b) => buf_set(b, i, v))
+
+priv fn px(q, w, x, y, c) = buf_get(q, pos(w, x, y) + c)
+
+# 40: cópia do host bloqueada com limite 0; colagem de 12 ok e de 32 bloqueada com limite 16.
+fn test_dlp_clipboard() =
+    let p = {max_copy_of_host: 0, max_paste_node_host: 16, max_keypresses_per_s: 2} in
+    let a = check_clipboard(p, "host_para_cliente", 1) in
+    let b = check_clipboard(p, "cliente_para_host", 12) in
+    let c = check_clipboard(p, "cliente_para_host", 32) in
+    not a.ok and a.err == "clipboard_bloqueado" and b.ok and not c.ok and c.err == "clipboard_grande_demais"
+
+# §9.2-1: o padrão limita as duas direções a 64 KiB.
+fn test_dlp_two_directions() =
+    let p = policy_default() in
+    (check_clipboard(p, "host_para_cliente", 65536)).ok and not (check_clipboard(p, "host_para_cliente", 65537)).ok and not (check_clipboard(p, "cliente_para_host", 65537)).ok
+
+# 40: 2 teclas por segundo; o limite 0 não limita.
+fn test_dlp_keys() =
+    let k0 = keypresses(2) in
+    let a = keypress(k0, 0) in
+    let b = keypress(a.k, 1) in
+    let c = keypress(b.k, 2) in
+    let d = keypress(c.k, 600) in
+    let z = keypress(keypresses(0), 0) in
+    a.ok and b.ok and not c.ok and d.ok and z.ok
+
+# §9.2-14: na virada da janela não passam 2 × o limite.
+fn test_dlp_keys_no_burst_on_rollover() =
+    let k = seq_fold(seq_range(0, 2), {k: keypresses(2), n: 0}, fn(acc, i) => let r = keypress(acc.k, 999) in {k: r.k, n: if r.ok then acc.n + 1 else acc.n}) in
+    let k2 = seq_fold(seq_range(0, 2), k, fn(acc, i) => let r = keypress(acc.k, 1000) in {k: r.k, n: if r.ok then acc.n + 1 else acc.n}) in
+    k2.n <= 2
+
+# 40: a tarja pinta [0,0,0,255], recortada ao quadro.
+fn test_dlp_black_bar() =
+    let q = redact(relay_frame_gray(4, 4, 200), 4, 4, 2, 2, 10, 10) in
+    px(q, 4, 3, 3, 0) == 0 and px(q, 4, 3, 3, 3) == 255 and px(q, 4, 2, 2, 2) == 0 and px(q, 4, 1, 1, 0) == 200
+
+# 40: texto da marca d'água.
+fn test_dlp_text() = text_mark("alice", "100.64.0.5", "sess-42", 99000) == "alice | 100.64.0.5 | sess-42 | 99000"
+
+# 41: mistura de 128 sobre 100 dá 178; largura de "abc" em escala 2 é 34.
+fn test_dlp_blend_and_width() = mix_in(100, 128) == 178 and width_text("abc", 2) == 34 and mix_in(255, 255) == 255 and mix_in(0, 0) == 0
+
+# 41: desenha nos dois cantos; quadro estreito fica intocado; aplicar e restaurar devolvem o quadro exato.
+fn test_dlp_mark_and_restore() =
+    let w = 80 in
+    let h = 40 in
+    let q0 = relay_frame_gray(w, h, 100) in
+    let orig = buf_to_str(q0, 0, w * h * 4) in
+    let m = mark_as(q0, w, h, "1", 128, 2) in
+    let corner1 = px(m.q, w, 8 + 2 * 2, 8, 0) in
+    let corner2 = px(m.q, w, w - width_text("1", 2) - 8 + 2 * 2, h - 14 - 8, 0) in
+    let background = px(m.q, w, 0, 0, 0) in
+    let r = restore(m.q, w, m.saved) in
+    let narrow = mark_as(relay_frame_gray(20, 40, 100), 20, 40, "abc", 128, 2) in
+    corner1 == 178 and corner2 == 178 and background == 100 and buf_to_str(r, 0, w * h * 4) == orig and narrow.saved == Nil
+
+# Caractere desconhecido vira a caixa pontilhada; minúscula vira maiúscula.
+fn test_dlp_glyphs() = glyph(ord("#")) == [21, 0, 17, 0, 17, 0, 21] and glyph(ord("a")) == glyph(ord("A")) and count(glyph(ord("@"))) == 7
+
+# 07 §5.7: '/' da tabela; minúscula como maiúscula; caractere não-ASCII conta como um e vira a caixa.
+fn test_dlp_spec_font() = glyph(47) == [1, 2, 2, 4, 8, 8, 16] and glyph(83) == [15, 16, 16, 14, 1, 1, 30] and width_text("é", 1) == 5 and characters("aé") == [97, 0 - 1]
+
+# 07 §4.17: com th <= h < th + 16 desenha, e o canto de baixo vai para y = sat_sub(h, th + 8).
+fn test_dlp_short_frame() =
+    let m = mark_as(relay_frame_gray(80, 15, 100), 80, 15, "1", 128, 2) in
+    let short = mark_as(relay_frame_gray(80, 13, 100), 80, 13, "1", 128, 2) in
+    m.saved != Nil and (seq_nth(m.saved, 1)).y == 0 and short.saved == Nil

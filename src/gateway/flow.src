@@ -1,0 +1,122 @@
+# fluxo.src — contrapressão e encaminhamento de vídeo do gateway, sem I/O
+#
+#   gate() ; enviado(g, id, agora) ; flow_ack(g, id, agora) ; descartar_delta(g, agora) ; sonda(g, agora) ; travado(g, agora)
+#   relay() ; encaminhar(r, quadro, agora) -> {r, acoes}
+#       quadro: {sequence, keyframe, width, height, captured_at_micros, host_processing_micros}
+#       acoes: [{k: "pedir_keyframe"} | {k: "video_config", width, height} | {k: "enviar", frame_id, keyframe, ts}]
+#   lacuna(r) -> r     (a fila de vídeo transbordou)
+# Tempos em ms.
+
+use seq
+
+fn capacity() = 128
+
+fn desync_ms() = 250
+
+fn rtt_max_ms() = 10000
+
+fn frozen_ms() = 4000
+
+fn interval_keyframe_ms() = 250
+
+fn interval_probe_ms() = 2000
+
+priv fn gate() = {in_flight: Nil, last_ack: 0 - 1, ack_at: 0 - 1, rtt: 20}
+
+priv fn sent(g, id, now) =
+    let g1 = if g.in_flight == Nil then {g with ack_at: now} else if count(g.in_flight) >= capacity() then {g with in_flight: seq_drop(g.in_flight, 1)} else g in
+    {g1 with in_flight: seq_concat(g1.in_flight, [{id: id, t: now}])}
+
+priv fn no_first(xs, id) = match xs
+    Nil        => {found: false, t: 0, xs: Nil}
+    Cons(h, t) => if h.id == id then
+            {found: true, t: h.t, xs: t}
+        else
+            let r = no_first(t, id) in
+            {found: r.found, t: r.t, xs: Cons(h, r.xs)}
+
+fn smooth(rtt, sample)
+  requires rtt >= 0 and sample >= 0 and rtt <= 10000 and sample <= 10000
+  ensures result >= 0 and result <= 10000
+= (rtt * 7 + sample) / 8
+
+law rtt_limited(r: int, a: int) = if r >= 0 and a >= 0 and r <= 10000 and a <= 10000 then smooth(r, a) <= 10000 else 1 == 1
+
+# ACK por quadro (não cumulativo); id desconhecido só conta como sinal de vida.
+fn flow_ack(g, id, now) =
+    let r = no_first(g.in_flight, id) in
+    let sample = now - r.t in
+    {in_flight: r.xs, last_ack: id, ack_at: now, rtt: if r.found and sample >= 0 and sample <= rtt_max_ms() then smooth(g.rtt, sample) else g.rtt}
+
+fn discard_delta(g, now) = g.in_flight != Nil and now - (seq_nth(g.in_flight, 0)).t > g.rtt + desync_ms()
+
+priv fn probe(g, now) = {g with ack_at: now}
+
+fn frozen(g, now) = g.in_flight != Nil and now - g.ack_at >= frozen_ms()
+
+# ---- Encaminhamento (§4.6)
+
+fn relay() = {g: gate(), next_id: 0, waiting_keyframe: true, seq_esperada: 0 - 1, last_request: 0 - 1, video: {w: 0 - 1, h: 0 - 1}, sent_list: 0, discarded: 0, host_ms: 0, gap: false}
+
+priv fn gap(r) = {r with gap: true, discarded: r.discarded + 1}
+
+fn request_due(r, now, period) = r.last_request < 0 or now - r.last_request >= period
+
+fn forward(r0, q, now) =
+    let r1 = if r0.gap then {r0 with gap: false, waiting_keyframe: true} else r0 in
+    let r2 = if r1.seq_esperada >= 0 and q.sequence != r1.seq_esperada and not q.keyframe then {r1 with waiting_keyframe: true} else r1 in
+    let r3 = {r2 with seq_esperada: q.sequence +% 1} in
+    let stopped = frozen(r3.g, now) in
+    let cause = if q.keyframe then 0 else if stopped then interval_probe_ms() else if r3.waiting_keyframe then interval_keyframe_ms() else if discard_delta(r3.g, now) then interval_keyframe_ms() else 0 in
+    if cause > 0 then
+        let due = request_due(r3, now, cause) in
+        {r: {r3 with discarded: r3.discarded + 1, waiting_keyframe: true, last_request: if due then now else r3.last_request}, action_list: if due then [{k: "pedir_keyframe", width: 0, height: 0, frame_id: 0, keyframe: false, ts: 0}] else Nil}
+    else
+        let r4 = if q.keyframe then {r3 with waiting_keyframe: false, g: if stopped then probe(r3.g, now) else r3.g} else r3 in
+        let changed = r4.video.w != q.width or r4.video.h != q.height in
+        let id = r4.next_id in
+        let cfg = if changed then [{k: "video_config", width: q.width, height: q.height, frame_id: 0, keyframe: false, ts: 0}] else Nil in
+        {r: {r4 with video: {w: q.width, h: q.height}, next_id: bit_and(id + 1, 65535), g: sent(r4.g, id, now), sent_list: r4.sent_list + 1, host_ms: q.host_processing_micros / 1000}, action_list: seq_concat(cfg, [{k: "enviar", width: 0, height: 0, frame_id: id, keyframe: q.keyframe, ts: q.captured_at_micros}])}
+
+# ---- Testes
+
+# 5: ACK em 12 ms mantém o RTT <= 20; quadro sem ACK há mais de RTT + 250 ms -> descartar delta; travado só após 4 s.
+fn test_flx_rtt_and_backpressure() =
+    let g = flow_ack(sent(gate(), 1, 0), 1, 12) in
+    let s = sent(g, 2, 100) in
+    g.rtt <= 20 and not discard_delta(s, 100 + g.rtt + 250) and discard_delta(s, 101 + g.rtt + 250) and not frozen(s, 3999 + 100) and frozen(s, 4000 + 100)
+
+# 7: quadro depois de ociosidade não é travamento imediato; a sonda reinicia o relógio.
+fn test_flx_idle_and_probe() =
+    let g = flow_ack(sent(gate(), 1, 0), 1, 10) in
+    let after = sent(g, 2, 60000) in
+    not frozen(after, 60001) and frozen(after, 64000) and not frozen(probe(after, 64000), 67999)
+
+# 8: ACK por quadro: o 7 com 1..6 em voo deixa 6; duplicado e fora de ordem só mexem na própria entrada; id
+# desconhecido não altera a fila.
+fn test_flx_ack_per_frame() =
+    let g = seq_fold(seq_range(1, 8), gate(), fn(acc, i) => sent(acc, i, i)) in
+    let a7 = flow_ack(g, 7, 20) in
+    let dup = flow_ack(a7, 7, 21) in
+    let outside = flow_ack(dup, 3, 22) in
+    let desc = flow_ack(outside, 999, 23) in
+    count(a7.in_flight) == 6 and count(dup.in_flight) == 6 and seq_map(outside.in_flight, fn(x) => x.id) == [1, 2, 4, 5, 6] and count(desc.in_flight) == 5 and desc.last_ack == 999
+
+fn q(s, k, w) = {sequence: s, keyframe: k, width: w, height: 360, captured_at_micros: s * 1000000, host_processing_micros: 4200}
+
+# §4.6: o primeiro enviado é keyframe com video-config antes; delta antes do keyframe pede keyframe (limitado a
+# 250 ms); lacuna de sequência volta a esperar keyframe; ids sequenciais com wrapping.
+fn test_flx_forward() =
+    let a = forward(relay(), q(0, false, 640), 0) in
+    let a2 = forward(a.r, q(1, false, 640), 100) in
+    let b = forward(a2.r, q(2, true, 640), 300) in
+    let c = forward(b.r, q(3, false, 640), 310) in
+    let jump = forward(c.r, q(9, false, 640), 320) in
+    let w = forward({relay() with next_id: 65535, waiting_keyframe: false}, q(0, true, 640), 0) in
+    seq_map(a.action_list, fn(x) => x.k) == ["pedir_keyframe"] and a2.action_list == Nil and seq_map(b.action_list, fn(x) => x.k) == ["video_config", "enviar"] and (seq_nth(b.action_list, 1)).frame_id == 0 and (seq_nth(b.action_list, 1)).keyframe and seq_map(c.action_list, fn(x) => x.k) == ["enviar"] and (seq_nth(c.action_list, 0)).frame_id == 1 and c.r.host_ms == 4 and jump.r.waiting_keyframe and w.r.next_id == 0 and c.r.sent_list == 2 and a2.r.discarded == 2
+
+# Transbordo da fila de vídeo: volta a esperar keyframe.
+fn test_flx_gap() =
+    let r = (forward({relay() with waiting_keyframe: false}, q(0, true, 640), 0)).r in
+    let d = forward(gap(r), q(1, false, 640), 10) in
+    d.r.waiting_keyframe and seq_map(d.action_list, fn(x) => x.k) == ["pedir_keyframe"] and d.r.discarded == 2

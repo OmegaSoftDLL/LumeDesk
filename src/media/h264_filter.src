@@ -1,0 +1,474 @@
+# h264_filtro.src — filtro de desbloqueio do H.264 (ITU-T H.264 §8.7), comum ao codificador e ao decodificador
+#
+#   filtrar(fig) -> fig     filtra a figura inteira no lugar, macrobloco a macrobloco em ordem raster (§8.7)
+#   params(fig, mb0, mb1, idc, alfa, beta, croma)   grava os parâmetros da fatia nos macroblocos [mb0, mb1)
+#
+# fig = {mbw, mbh, y, u, v, nz, tipo, qpf, fpar, mv} (mv: vetores por bloco 4x4, ver h264_inter):
+#   y/u/v   planos de largura 16 * mbw e 8 * mbw (com a borda até o múltiplo de 16)
+#   nz      TotalCoeff por bloco 4x4 (24 por macrobloco; luma em raster nos 16 primeiros)
+#   tipo    1 = Intra16x16 ou I_PCM, 3 = Intra4x4, outro valor = inter (P_Skip)
+#   qpf     QP de desbloqueio do macrobloco: QPY, ou 0 no I_PCM (§8.7.2.2)
+#   fpar    8 bytes por macrobloco, da fatia que o contém: disable_deblocking_filter_idc,
+#           slice_alpha_c0_offset_div2 + 6, slice_beta_offset_div2 + 6, chroma_qp_index_offset + 12; bytes 4..7: first_mb da fatia
+#
+# Só quadros (sem campos nem MBAFF) e 4:2:0, como no Constrained Baseline. idc 2 (21/11/2026): as bordas entre fatias
+# não são filtradas (fpar guarda o primeiro macrobloco da fatia).
+# bS (§8.7.2.1): 4 na borda de macrobloco com lado intra, 3 nas bordas internas com lado intra, 2 quando um dos
+# blocos 4x4 tem coeficiente, 1 quando os vetores diferem em 4 quartos de amostra ou mais (x ou y), senão 0. Com uma
+# só referência (refIdx 0 em todo inter), a condição de referências diferentes nunca ocorre. fig.mv: h264_inter.
+
+use std/h264
+use h264_residual
+use h264_inter
+
+# Tabela 8-16, alfa' e beta' por indexA/indexB (0..51): os 16 primeiros são 0.
+# alfa': 4 4 5 6 7 8 9 10 12 13 15 17 20 22 25 28 32 36 40 45 50 56 63 71 80 90 101 113 127 144 162 182 203 226 255 255
+fn df_tab_alfa() = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x04\x04\x05\x06\x07\x08\x09\x0a\x0c\x0d\x0f\x11\x14\x16\x19\x1c\x20\x24\x28\x2d\x32\x38\x3f\x47\x50\x5a\x65\x71\x7f\x90\xa2\xb6\xcb\xe2\xff\xff"
+
+# beta': 2 2 2 3 3 3 3 4 4 4 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13 14 14 15 15 16 16 17 17 18 18
+fn df_tab_beta() = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02\x02\x02\x03\x03\x03\x03\x04\x04\x04\x06\x06\x07\x07\x08\x08\x09\x09\x0a\x0a\x0b\x0b\x0c\x0c\x0d\x0d\x0e\x0e\x0f\x0f\x10\x10\x11\x11\x12\x12"
+
+# Tabela 8-17, tC0 por indexA (0..51) para bS = 1, 2 e 3: os 17 primeiros são 0 nas três colunas.
+fn df_tab_tc1() = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x02\x02\x02\x02\x03\x03\x03\x04\x04\x04\x05\x06\x06\x07\x08\x09\x0a\x0b\x0d"
+
+fn df_tab_tc2() = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x02\x02\x02\x02\x03\x03\x03\x04\x04\x05\x05\x06\x07\x08\x08\x0a\x0b\x0c\x0d\x0f\x11"
+
+fn df_tab_tc3() = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x02\x02\x02\x02\x03\x03\x03\x04\x04\x04\x05\x06\x06\x07\x08\x09\x0a\x0b\x0d\x0e\x10\x12\x14\x17\x19"
+
+fn df_byte(s, i) = ord(at(s, i))
+
+fn df_clip3(a, b, v) = if v < a then a else if v > b then b else v
+
+fn df_abs(v) = if v < 0 then 0 - v else v
+
+fn df_clip1(v) = if v < 0 then 0 else if v > 255 then 255 else v
+
+fn df_intra(t) = t == 1 or t == 3
+
+# ---- Parâmetros por macrobloco
+
+fn params(fig, mb0, mb1, idc, alpha, beta, chroma) = params_go(fig, mb0, mb1, mb0, idc, alpha, beta, chroma)
+
+# fpar: 8 bytes per macroblock; bytes 4..7 hold the first macroblock of its slice (int32 LE), so idc 2 can tell
+# whether a neighbour is in the same slice (slices are raster runs: same slice when neighbour >= first).
+fn fpar_size() = 8
+
+fn params_go(fig, mb0, mb1, first, idc, alpha, beta, chroma) =
+    if mb0 >= mb1 then
+        fig
+    else
+        let o = 8 * mb0 in
+        let q0 = buf_set(fig.fpar, o, idc) in
+        let q1 = buf_set(fig.fpar, o + 1, alpha + 6) in
+        let q2 = buf_set(fig.fpar, o + 2, beta + 6) in
+        let q3 = buf_set(fig.fpar, o + 3, chroma + 12) in
+        let f0 = buf_set(fig.fpar, o + 4, bit_and(first, 255)) in
+        let f1 = buf_set(fig.fpar, o + 5, bit_and(bit_shr(first, 8), 255)) in
+        let f2 = buf_set(fig.fpar, o + 6, bit_and(bit_shr(first, 16), 255)) in
+        let f3 = buf_set(fig.fpar, o + 7, bit_and(bit_shr(first, 24), 255)) in
+        let z = h264_residual.fill_double(fig.fpar, o, 8, 8 * (mb1 - mb0)) in
+        fig
+
+fn df_idc(fig, mb) = buf_get(fig.fpar, 8 * mb)
+
+fn df_first(fig, mb) = buf_get(fig.fpar, 8 * mb + 4) + 256 * buf_get(fig.fpar, 8 * mb + 5) + 65536 * buf_get(fig.fpar, 8 * mb + 6) + 16777216 * buf_get(fig.fpar, 8 * mb + 7)
+
+# A macroblock edge is filtered with idc 0 always, with idc 2 only when the neighbour is in the same slice (8.7).
+fn df_same(fig, mb, nb) = df_idc(fig, mb) != 2 or nb >= df_first(fig, mb)
+
+fn df_alfa(fig, mb) = buf_get(fig.fpar, 8 * mb + 1) - 6
+
+fn df_beta(fig, mb) = buf_get(fig.fpar, 8 * mb + 2) - 6
+
+fn df_chroma(fig, mb) = buf_get(fig.fpar, 8 * mb + 3) - 12
+
+# Limiares de uma borda (§8.7.2.2): qPav, indexA/indexB com os deslocamentos da fatia do macrobloco q.
+fn df_thresholds(qpav, fig, mbq) =
+    let ia = df_clip3(0, 51, qpav + 2 * df_alfa(fig, mbq)) in
+    let ib = df_clip3(0, 51, qpav + 2 * df_beta(fig, mbq)) in
+    {al: df_byte(df_tab_alfa(), ia), be: df_byte(df_tab_beta(), ib), t1: df_byte(df_tab_tc1(), ia), t2: df_byte(df_tab_tc2(), ia), t3: df_byte(df_tab_tc3(), ia)}
+
+fn df_tc0(l, bs) = if bs == 1 then l.t1 else if bs == 2 then l.t2 else l.t3
+
+# ---- Filtro de uma linha de amostras através da borda (§8.7.2.3, §8.7.2.4)
+# o = índice de q0, d = passo através da borda (1 na vertical, a largura do plano na horizontal).
+# Todas as amostras são lidas antes de qualquer escrita.
+
+fn df_line(b, o, d, bs, l, luma) =
+    let p0 = buf_get(b, o - d) in
+    let q0 = buf_get(b, o) in
+    let p1 = buf_get(b, o - 2 * d) in
+    let q1 = buf_get(b, o + d) in
+    if df_abs(p0 - q0) >= l.al or df_abs(p1 - p0) >= l.be or df_abs(q1 - q0) >= l.be then
+        b
+    else if bs < 4 then
+        df_weak(b, o, d, p0, q0, p1, q1, df_tc0(l, bs), l.be, luma)
+    else
+        df_strong(b, o, d, p0, q0, p1, q1, l.al, l.be, luma)
+
+fn df_weak(b, o, d, p0, q0, p1, q1, tc0, be, luma) =
+    let p2 = if luma then buf_get(b, o - 3 * d) else 0 in
+    let q2 = if luma then buf_get(b, o + 2 * d) else 0 in
+    let ap = df_abs(p2 - p0) in
+    let aq = df_abs(q2 - q0) in
+    let tc = if luma then tc0 + (if ap < be then 1 else 0) + (if aq < be then 1 else 0) else tc0 + 1 in
+    let delta = df_clip3(0 - tc, tc, bit_shr(4 * (q0 - p0) + (p1 - q1) + 4, 3)) in
+    let m = bit_shr(p0 + q0 + 1, 1) in
+    let w0 = buf_set(b, o - d, df_clip1(p0 + delta)) in
+    let w1 = buf_set(b, o, df_clip1(q0 - delta)) in
+    let w2 = if luma and ap < be then buf_set(b, o - 2 * d, p1 + df_clip3(0 - tc0, tc0, bit_shr(p2 + m - 2 * p1, 1))) else b in
+    if luma and aq < be then
+        buf_set(b, o + d, q1 + df_clip3(0 - tc0, tc0, bit_shr(q2 + m - 2 * q1, 1)))
+    else
+        b
+
+fn df_strong(b, o, d, p0, q0, p1, q1, al, be, luma) =
+    if not luma then
+        let w0 = buf_set(b, o - d, bit_shr(2 * p1 + p0 + q1 + 2, 2)) in
+        buf_set(b, o, bit_shr(2 * q1 + q0 + p1 + 2, 2))
+    else
+        let p2 = buf_get(b, o - 3 * d) in
+        let q2 = buf_get(b, o + 2 * d) in
+        let p3 = buf_get(b, o - 4 * d) in
+        let q3 = buf_get(b, o + 3 * d) in
+        let near = df_abs(p0 - q0) < bit_shr(al, 2) + 2 in
+        let fp = df_abs(p2 - p0) < be and near in
+        let fq = df_abs(q2 - q0) < be and near in
+        let w0 = if fp then buf_set(b, o - d, bit_shr(p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4, 3)) else buf_set(b, o - d, bit_shr(2 * p1 + p0 + q1 + 2, 2)) in
+        let w1 = if fp then buf_set(b, o - 2 * d, bit_shr(p2 + p1 + p0 + q0 + 2, 2)) else b in
+        let w2 = if fp then buf_set(b, o - 3 * d, bit_shr(2 * p3 + 3 * p2 + p1 + p0 + q0 + 4, 3)) else b in
+        let w3 = if fq then buf_set(b, o, bit_shr(p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4, 3)) else buf_set(b, o, bit_shr(2 * q1 + q0 + p1 + 2, 2)) in
+        let w4 = if fq then buf_set(b, o + d, bit_shr(p0 + q0 + q1 + q2 + 2, 2)) else b in
+        if fq then buf_set(b, o + 2 * d, bit_shr(2 * q3 + 3 * q2 + q1 + q0 + p0 + 4, 3)) else b
+
+# ---- Borda inteira: n linhas a partir de o0, avançando `ao_longo` por linha; bS por trecho de 4 linhas de luma
+# (s0..s3); no croma 4:2:0 a linha k usa o trecho k / 2 (§8.7.2.1, amostra de croma -> luma 2k).
+
+fn df_stretch(s, k) = if k == 0 then s.s0 else if k == 1 then s.s1 else if k == 2 then s.s2 else s.s3
+
+fn df_border(b, o0, d, along, i, n, s, l, luma) =
+    if i >= n then
+        b
+    else
+        let bs = df_stretch(s, if luma then i / 4 else i / 2) in
+        let q = if bs > 0 then df_line(b, o0 + i * along, d, bs, l, luma) else b in
+        df_border(b, o0, d, along, i + 1, n, s, l, luma)
+
+# Borda inteira pelo builtin do runtime (use std/h264, lote de 19/11/2026): buf_h264_deblock_edge, com um bS e um
+# tC0 por trecho de 4 linhas de luma (2 de croma), igual a df_borda (referência normativa, conferida em
+# test_filtro_builtin). Os argumentos são montados aqui a partir das tabelas, então o builtin não recusa nada.
+fn df_edge(b, o0, d, along, n, s, l, luma) =
+    let r = buf_h264_deblock_edge(b, o0, d, along, n, [s.s0, s.s1, s.s2, s.s3], l.al, l.be, [df_tc0(l, s.s0), df_tc0(l, s.s1), df_tc0(l, s.s2), df_tc0(l, s.s3)], not luma) in
+    b
+
+fn df_any(s) = s.s0 > 0 or s.s1 > 0 or s.s2 > 0 or s.s3 > 0
+
+# ---- bS de uma borda: vertical (eixo 0) na coluna de blocos e, horizontal (eixo 1) na linha de blocos e.
+
+fn df_nz(fig, mb, bx, by) = buf_get(fig.nz, 24 * mb + 4 * by + bx)
+
+fn df_bs_stretch(fig, mbp, mbq, edge_mb, bpx, bpy, bqx, bqy) =
+    if df_intra(buf_get(fig.type_tag, mbp)) or df_intra(buf_get(fig.type_tag, mbq)) then
+        (if edge_mb then 4 else 3)
+    else if df_nz(fig, mbp, bpx, bpy) > 0 or df_nz(fig, mbq, bqx, bqy) > 0 then
+        2
+    else if df_abs(h264_inter.mv_comp(fig, mbp, 4 * bpy + bpx, 0) - h264_inter.mv_comp(fig, mbq, 4 * bqy + bqx, 0)) >= 4 or df_abs(h264_inter.mv_comp(fig, mbp, 4 * bpy + bpx, 1) - h264_inter.mv_comp(fig, mbq, 4 * bqy + bqx, 1)) >= 4 then
+        1
+    else
+        0
+
+fn df_bs(fig, mbp, mbq, e, axis) =
+    let bm = e == 0 in
+    let pe = if bm then 3 else e - 1 in
+    if axis == 0 then
+        {s0: df_bs_stretch(fig, mbp, mbq, bm, pe, 0, e, 0), s1: df_bs_stretch(fig, mbp, mbq, bm, pe, 1, e, 1), s2: df_bs_stretch(fig, mbp, mbq, bm, pe, 2, e, 2), s3: df_bs_stretch(fig, mbp, mbq, bm, pe, 3, e, 3)}
+    else
+        {s0: df_bs_stretch(fig, mbp, mbq, bm, 0, pe, 0, e), s1: df_bs_stretch(fig, mbp, mbq, bm, 1, pe, 1, e), s2: df_bs_stretch(fig, mbp, mbq, bm, 2, pe, 2, e), s3: df_bs_stretch(fig, mbp, mbq, bm, 3, pe, 3, e)}
+
+# ---- Macrobloco: bordas verticais de luma (esquerda para a direita), horizontais (de cima para baixo), depois as
+# de croma do mesmo jeito (§8.7). Borda de macrobloco só com o vizinho existente (idc 0 filtra entre fatias).
+
+fn df_luma(fig, mb, x0, y0, pw, e, axis, ok_mb) =
+    if e >= 4 then
+        fig
+    else if e == 0 and not ok_mb then
+        df_luma(fig, mb, x0, y0, pw, 1, axis, ok_mb)
+    else
+        let q = df_luma_edge(fig, mb, x0, y0, pw, e, axis) in
+        df_luma(fig, mb, x0, y0, pw, e + 1, axis, ok_mb)
+
+fn df_luma_edge(fig, mb, x0, y0, pw, e, axis) =
+    let mbp = if e > 0 then mb else if axis == 0 then mb - 1 else mb - fig.mbw in
+    let s = df_bs(fig, mbp, mb, e, axis) in
+    if not df_any(s) then
+        fig.y
+    else
+        let l = df_thresholds(bit_shr(buf_get(fig.qpf, mbp) + buf_get(fig.qpf, mb) + 1, 1), fig, mb) in
+        if l.al == 0 then fig.y else if axis == 0 then df_edge(fig.y, y0 * pw + x0 + 4 * e, 1, pw, 16, s, l, true) else df_edge(fig.y, (y0 + 4 * e) * pw + x0, pw, 1, 16, s, l, true)
+
+# Croma: bordas 0 e 4 (luma 0 e 8, e = 0 e 2); QPc de cada lado pelo deslocamento de croma da fatia de q.
+fn df_chroma_edge(fig, pl, mb, cx0, cy0, cw, e, axis) =
+    let mbp = if e > 0 then mb else if axis == 0 then mb - 1 else mb - fig.mbw in
+    let s = df_bs(fig, mbp, mb, e, axis) in
+    if not df_any(s) then
+        pl
+    else
+        let off = df_chroma(fig, mb) in
+        let qpav = bit_shr(h264_residual.qp_chroma(buf_get(fig.qpf, mbp), off) + h264_residual.qp_chroma(buf_get(fig.qpf, mb), off) + 1, 1) in
+        let l = df_thresholds(qpav, fig, mb) in
+        if l.al == 0 then pl else if axis == 0 then df_edge(pl, cy0 * cw + cx0 + 2 * e, 1, cw, 8, s, l, false) else df_edge(pl, (cy0 + 2 * e) * cw + cx0, cw, 1, 8, s, l, false)
+
+fn df_chroma_plane(fig, pl, mb, cx0, cy0, cw, left, upward) =
+    let a = if left then df_chroma_edge(fig, pl, mb, cx0, cy0, cw, 0, 0) else pl in
+    let b = df_chroma_edge(fig, pl, mb, cx0, cy0, cw, 2, 0) in
+    let c = if upward then df_chroma_edge(fig, pl, mb, cx0, cy0, cw, 0, 1) else pl in
+    df_chroma_edge(fig, pl, mb, cx0, cy0, cw, 2, 1)
+
+fn df_mb_ref(fig, mb) =
+    if df_idc(fig, mb) == 1 then
+        fig
+    else
+        let mbx = mb % fig.mbw in
+        let mby = mb / fig.mbw in
+        let pw = 16 * fig.mbw in
+        let left = mbx > 0 and df_same(fig, mb, mb - 1) in
+        let upward = mby > 0 and df_same(fig, mb, mb - fig.mbw) in
+        let a = df_luma(fig, mb, 16 * mbx, 16 * mby, pw, 0, 0, left) in
+        let b = df_luma(fig, mb, 16 * mbx, 16 * mby, pw, 0, 1, upward) in
+        let c = df_chroma_plane(fig, fig.u, mb, 8 * mbx, 8 * mby, pw / 2, left, upward) in
+        let d = df_chroma_plane(fig, fig.v, mb, 8 * mbx, 8 * mby, pw / 2, left, upward) in
+        fig
+
+# The normative filter above, macroblock by macroblock in ordinary Lume: the reference test_filter_mb_builtin checks
+# the builtin against.
+fn df_all_ref(fig, mb, n) = if mb >= n then fig else let q = df_mb_ref(fig, mb) in df_all_ref(fig, mb + 1, n)
+
+fn filter_by_ref(fig) = df_all_ref(fig, 0, fig.mbw * fig.mbh)
+
+# ---- Whole macroblock by the Lume builtin buf_h264_deblock_mb (std/h264, batch of 21/11/2026): the same edges, bS,
+# thresholds and order as df_mb_ref (8.7), in SSE2. cfg (400 bytes, int32 little endian): luma offset 0, luma stride
+# (4), Cb and Cr offsets 0 (8, 12), chroma stride (16), mbx (20), mby (24), width and height in macroblocks (28, 32),
+# idc (36), FilterOffsetA / B (40, 44: the *_div2 values x 2), chroma_qp_index_offset (48), flags (52: 1 the left,
+# 2 the top macroblock is in another slice); then one 112-byte record for this macroblock (64), the left one (176)
+# and the top one (288): intra (0), QPY (4), coefficient flags (8..23), reference identities (24..39, always 0: one
+# reference picture) and the int16 vectors (40 + 4 x block), all per 4x4 block in luma4x4BlkIdx order.
+# Each record is built once: the current one becomes the left one of the next macroblock, and row keeps the records
+# of the row above (only the first row of a range builds its top neighbours itself).
+fn df_put32(b, o, v) =
+    let a = buf_set(b, o, bit_and(v, 255)) in
+    let c = buf_set(b, o + 1, bit_and(bit_shr(v, 8), 255)) in
+    let d = buf_set(b, o + 2, bit_and(bit_shr(v, 16), 255)) in
+    buf_set(b, o + 3, bit_and(bit_shr(v, 24), 255))
+
+fn df_record(fig, mb, c, o) =
+    let intra = df_intra(buf_get(fig.type_tag, mb)) in
+    let a = df_put32(c, o, if intra then 1 else 0) in
+    let q = df_put32(c, o + 4, buf_get(fig.qpf, mb)) in
+    if intra then
+        c
+    else
+        df_blocks(fig, mb, c, o, 0)
+
+# Inter: the coefficient flag and the vector of each block (fig.mv is big endian in raster block order).
+fn df_blocks(fig, mb, c, o, k) =
+    if k >= 16 then
+        c
+    else
+        let r = 4 * (h264_residual.blk_y(k) / 4) + h264_residual.blk_x(k) / 4 in
+        let f = buf_set(c, o + 8 + k, if buf_get(fig.nz, 24 * mb + r) > 0 then 1 else 0) in
+        let m = h264_inter.it_off(mb, r, 0) in
+        let v = o + 40 + 4 * k in
+        let x0 = buf_set(c, v, buf_get(fig.mv, m + 1)) in
+        let x1 = buf_set(c, v + 1, buf_get(fig.mv, m)) in
+        let y0 = buf_set(c, v + 2, buf_get(fig.mv, m + 3)) in
+        let y1 = buf_set(c, v + 3, buf_get(fig.mv, m + 2)) in
+        df_blocks(fig, mb, c, o, k + 1)
+
+fn df_cfg(fig) =
+    let pw = 16 * fig.mbw in
+    let c = buf_new(400) in
+    let a = df_put32(c, 4, pw) in
+    let b = df_put32(c, 16, pw / 2) in
+    let d = df_put32(c, 28, fig.mbw) in
+    let e = df_put32(c, 32, fig.mbh) in
+    c
+
+fn df_mb(fig, c, row, mb, mb0) =
+    let w = fig.mbw in
+    let mbx = mb % w in
+    let mby = mb / w in
+    let l = if mbx == 0 then c else if mb > mb0 then buf_copy(c, 176, c, 64, 112) else df_record(fig, mb - 1, c, 176) in
+    let t = if mby == 0 then c else if mb - w >= mb0 then buf_copy(c, 288, row, 112 * mbx, 112) else df_record(fig, mb - w, c, 288) in
+    let r = df_record(fig, mb, c, 64) in
+    let s = buf_copy(row, 112 * mbx, c, 64, 112) in
+    let idc = df_idc(fig, mb) in
+    if idc == 1 then
+        0
+    else
+        let first = df_first(fig, mb) in
+        let p0 = df_put32(c, 20, mbx) in
+        let p1 = df_put32(c, 24, mby) in
+        let p2 = df_put32(c, 36, idc) in
+        let p3 = df_put32(c, 40, 2 * df_alfa(fig, mb)) in
+        let p4 = df_put32(c, 44, 2 * df_beta(fig, mb)) in
+        let p5 = df_put32(c, 48, df_chroma(fig, mb)) in
+        let p6 = df_put32(c, 52, (if mbx > 0 and mb - 1 < first then 1 else 0) + (if mby > 0 and mb - w < first then 2 else 0)) in
+        buf_h264_deblock_mb(fig.y, fig.u, fig.v, c)
+
+fn df_all(fig, c, row, mb, mb0, n) =
+    if mb >= n then
+        fig
+    else
+        let q = df_mb(fig, c, row, mb, mb0) in
+        df_all(fig, c, row, mb + 1, mb0, n)
+
+fn filter_by(fig) = filter_range(fig, 0, fig.mbw * fig.mbh)
+
+# Filters the macroblocks [mb0, mb1) only: one slice coded with idc 2, by the worker that coded it.
+# A range with the filter off everywhere (the P pictures of our encoder) has nothing to do.
+fn filter_range(fig, mb0, mb1) = if df_all_off(fig, mb0, mb1) then fig else df_all(fig, df_cfg(fig), buf_new(112 * fig.mbw), mb0, mb0, mb1)
+
+fn df_all_off(fig, mb, n) = if mb >= n then true else if df_idc(fig, mb) != 1 then false else df_all_off(fig, mb + 1, n)
+
+law df_clip3_range(a: int, b: int, v: int) = if a <= b then df_clip3(a, b, v) >= a and df_clip3(a, b, v) <= b else 1 == 1
+
+# ---- Testes: tabelas 8-16/8-17 e amostras derivadas à mão das fórmulas do §8.7.2.3 e §8.7.2.4
+
+# Tamanho 52 e os pontos de virada de cada coluna (pegam um zero a mais ou a menos na string).
+fn test_filter_tables() =
+    let a = df_tab_alfa() in
+    let b = df_tab_beta() in
+    let t1 = df_tab_tc1() in
+    let t2 = df_tab_tc2() in
+    let t3 = df_tab_tc3() in
+    count(a) == 52 and count(b) == 52 and count(t1) == 52 and count(t2) == 52 and count(t3) == 52 and df_byte(a, 15) == 0 and df_byte(a, 16) == 4 and df_byte(a, 26) == 15 and df_byte(a, 40) == 80 and df_byte(a, 51) == 255 and df_byte(b, 15) == 0 and df_byte(b, 16) == 2 and df_byte(b, 26) == 6 and df_byte(b, 51) == 18 and df_byte(t1, 22) == 0 and df_byte(t1, 23) == 1 and df_byte(t1, 51) == 13 and df_byte(t2, 20) == 0 and df_byte(t2, 21) == 1 and df_byte(t2, 51) == 17 and df_byte(t3, 16) == 0 and df_byte(t3, 17) == 1 and df_byte(t3, 40) == 7 and df_byte(t3, 51) == 25
+
+# Linha p3 p2 p1 p0 | q0 q1 q2 q3, qPav 26 sem deslocamentos: alfa 15, beta 6, tC0 1 (bS 2 e 3).
+fn line_test(p, q) =
+    let b = buf_new(8) in
+    let w = h264_residual.fills(b, 0, 4, p) in
+    h264_residual.fills(b, 4, 4, q)
+
+fn fig_test() = {fpar: buf_from_str("\0\x06\x06\x0c")}
+
+fn samples(b) = [buf_get(b, 0), buf_get(b, 1), buf_get(b, 2), buf_get(b, 3), buf_get(b, 4), buf_get(b, 5), buf_get(b, 6), buf_get(b, 7)]
+
+# bS 2, 100 | 106: tC = 1 + 1 + 1 = 3; delta = clip(3, (4*6 + (100 - 106) + 4) >> 3 = 2) = 2 -> p0 102, q0 104;
+# p1 = 100 + clip(1, (100 + 103 - 200) >> 1 = 1) = 101; q1 = 106 + clip(1, (106 + 103 - 212) >> 1 = -2) = 105.
+# bS 4 sem o forte (|p0 - q0| = 6 >= 15/4 + 2 = 5): p0 = (200 + 100 + 106 + 2) >> 2 = 102, q0 = (212 + 106 + 100 + 2) >> 2 = 105.
+# bS 4 forte, 100 | 104: p0 = 816 >> 3 = 102, p1 = 406 >> 2 = 101, p2 = 808 >> 3 = 101, q0 = 824 >> 3 = 103,
+# q1 = 414 >> 2 = 103, q2 = 832 >> 3 = 104. Croma bS 3 (tC = 2): p0 102, q0 104, p1/q1 intactos.
+# |p0 - q0| = 20 >= alfa: nada muda.
+fn test_filter_samples() =
+    let l = df_thresholds(26, fig_test(), 0) in
+    let a = df_line(line_test(100, 106), 4, 1, 2, l, true) in
+    let b = df_line(line_test(100, 106), 4, 1, 4, l, true) in
+    let c = df_line(line_test(100, 104), 4, 1, 4, l, true) in
+    let d = df_line(line_test(100, 106), 4, 1, 3, l, false) in
+    let e = df_line(line_test(100, 120), 4, 1, 4, l, true) in
+    l.al == 15 and l.be == 6 and l.t2 == 1 and l.t3 == 1 and samples(a) == [100, 100, 101, 102, 104, 105, 106, 106] and samples(b) == [100, 100, 100, 102, 105, 106, 106, 106] and samples(c) == [100, 101, 101, 102, 103, 103, 104, 104] and samples(d) == [100, 100, 100, 102, 104, 106, 106, 106] and samples(e) == [100, 100, 100, 100, 120, 120, 120, 120]
+
+# Deslocamentos da fatia: alfa_div2 = -6 leva indexA 26 a 14 (alfa 0, nada filtra); qPav 13 (I_PCM com QP 0 ao
+# lado de QP 26) também dá alfa 0: o modo sem perdas continua exato.
+fn test_filter_offsets() =
+    let f = {fpar: buf_from_str("\0\0\x06\x0c")} in
+    (df_thresholds(26, f, 0)).al == 0 and (df_thresholds(13, fig_test(), 0)).al == 0 and (df_thresholds(51, {fpar: buf_from_str("\0\x0c\x0c\x0c")}, 0)).be == 18
+
+# df_aresta (builtin) = df_borda (normativa) em bordas vertical e horizontal, luma e croma, bS 0 a 3 por trecho ou 4
+# na borda toda, indexA/indexB de 0 a 51, sobre faixas com ruído pequeno (o filtro age) e ruído puro.
+fn df_lcg(s) = (s *% 1664525 +% 1013904223) % 4294967296
+
+fn df_fills(b, n, i, s, ranges) =
+    if i >= n then
+        s
+    else
+        let base = if ranges then (if (i % 24 / 7 + i / 24 / 5) % 3 == 0 then 40 else 180) + bit_shr(s, 16) % 9 else bit_shr(s, 16) % 256 in
+        let q = buf_set(b, i, base) in
+        df_fills(b, n, i + 1, df_lcg(s), ranges)
+
+fn df_equal(a, b, n, i) = if i >= n then true else buf_get(a, i) == buf_get(b, i) and df_equal(a, b, n, i + 1)
+
+fn df_bs3(v) = if v == 4 then 3 else v
+
+fn df_one(s) =
+    let a = buf_new(576) in
+    let b = buf_new(576) in
+    let ranges = bit_shr(s, 3) % 4 != 0 in
+    let z1 = df_fills(a, 576, 0, s, ranges) in
+    let z2 = df_fills(b, 576, 0, s, ranges) in
+    let vert = bit_shr(s, 8) % 2 == 0 in
+    let luma = bit_shr(s, 9) % 2 == 0 in
+    let ia = bit_shr(s, 10) % 52 in
+    let ib = bit_shr(df_lcg(s), 10) % 52 in
+    let t = df_lcg(df_lcg(s)) in
+    let sb = if bit_shr(t, 20) % 4 == 0 then {s0: 4, s1: 4, s2: 4, s3: 4} else {s0: df_bs3(bit_shr(t, 4) % 5), s1: df_bs3(bit_shr(t, 8) % 5), s2: df_bs3(bit_shr(t, 12) % 5), s3: df_bs3(bit_shr(t, 16) % 5)} in
+    let l = {al: df_byte(df_tab_alfa(), ia), be: df_byte(df_tab_beta(), ib), t1: df_byte(df_tab_tc1(), ia), t2: df_byte(df_tab_tc2(), ia), t3: df_byte(df_tab_tc3(), ia)} in
+    let n = if luma then 16 else 8 in
+    let o0 = if vert then 96 + 8 else 192 + 4 in
+    let d = if vert then 1 else 24 in
+    let al = if vert then 24 else 1 in
+    let ra = df_border(a, o0, d, al, 0, n, sb, l, luma) in
+    let rb = df_edge(b, o0, d, al, n, sb, l, luma) in
+    df_equal(a, b, 576, 0)
+
+fn df_several(n, s) = if n <= 0 then true else df_one(s) and df_several(n - 1, df_lcg(df_lcg(df_lcg(s))))
+
+fn test_filter_builtin() = df_several(3000, 31337)
+
+# filter_range (builtin) = df_all_ref (normative) on random 5 x 4 macroblock pictures: random samples near two levels,
+# macroblock types (Intra16x16, Intra4x4, inter), TotalCoeff, vectors, QPs from 0 to 51, slice offsets, idc 0 in one
+# slice, and idc 2 with the picture cut into two slices at a random macroblock.
+fn df_rand_fig(s) =
+    let w = 5 in
+    let h = 4 in
+    let n = w * h in
+    let mk = fn(m) => buf_new(m) in
+    let fig = {mbw: w, mbh: h, y: mk(256 * n), u: mk(64 * n), v: mk(64 * n), nz: mk(24 * n), type_tag: mk(n), m4: mk(16 * n), qpf: mk(n), fpar: mk(8 * n), mv: mk(64 * n)} in
+    let s1 = df_fills(fig.y, 256 * n, 0, s, true) in
+    let s2 = df_fills(fig.u, 64 * n, 0, s1, true) in
+    let s3 = df_fills(fig.v, 64 * n, 0, s2, true) in
+    let s4 = df_meta(fig, 0, n, s3) in
+    let cut = bit_shr(s4, 12) % n in
+    let idc2 = bit_shr(s4, 20) % 2 == 0 in
+    let alpha = bit_shr(s4, 8) % 7 - 3 in
+    let beta = bit_shr(s4, 16) % 7 - 3 in
+    let chroma = bit_shr(s4, 24) % 9 - 4 in
+    let p = if idc2 then (let a = params(fig, 0, cut, 2, alpha, beta, chroma) in params(fig, cut, n, 2, alpha, beta, chroma)) else params(fig, 0, n, 0, alpha, beta, chroma) in
+    fig
+
+fn df_meta(fig, mb, n, s) =
+    if mb >= n then
+        s
+    else
+        let t = bit_shr(s, 7) % 3 in
+        let a = buf_set(fig.type_tag, mb, if t == 0 then 1 else if t == 1 then 3 else 0) in
+        let q = buf_set(fig.qpf, mb, bit_shr(s, 10) % 52) in
+        let z = df_inter_meta(fig, mb, 0, df_lcg(s)) in
+        df_meta(fig, mb + 1, n, df_lcg(z))
+
+fn df_inter_meta(fig, mb, k, s) =
+    if k >= 16 then
+        s
+    else
+        let a = buf_set(fig.nz, 24 * mb + k, if bit_shr(s, 9) % 4 == 0 then 1 + bit_shr(s, 11) % 16 else 0) in
+        let x = h264_inter.it_writes_comp(fig, h264_inter.it_off(mb, k, 0), bit_shr(s, 13) % 13 - 6) in
+        let y = h264_inter.it_writes_comp(fig, h264_inter.it_off(mb, k, 1), bit_shr(s, 17) % 13 - 6) in
+        df_inter_meta(fig, mb, k + 1, df_lcg(s))
+
+fn df_same_planes(a, b) = df_equal(a.y, b.y, buf_len(a.y), 0) and df_equal(a.u, b.u, buf_len(a.u), 0) and df_equal(a.v, b.v, buf_len(a.v), 0)
+
+fn df_mb_case(s) =
+    let a = df_rand_fig(s) in
+    let b = df_rand_fig(s) in
+    let ra = df_all_ref(a, 0, 20) in
+    let rb = filter_by(b) in
+    df_same_planes(a, b)
+
+fn df_mb_cases(n, s) = if n <= 0 then true else df_mb_case(s) and df_mb_cases(n - 1, df_lcg(df_lcg(s)))
+
+fn test_filter_mb_builtin() = df_mb_cases(60, 4242)
+
+# The cases above do filter: each of the first ones changes samples (a test where nothing is filtered proves nothing).
+fn df_changes(s) = let a = df_rand_fig(s) in let r = filter_by(a) in not df_same_planes(a, df_rand_fig(s))
+
+fn test_filter_mb_changes() = df_changes(4242) and df_changes(df_lcg(df_lcg(4242))) and df_changes(df_lcg(df_lcg(df_lcg(df_lcg(4242)))))

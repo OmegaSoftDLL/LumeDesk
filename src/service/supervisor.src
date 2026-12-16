@@ -1,0 +1,163 @@
+# supervisor.src — supervisor do serviço Windows, sem I/O
+#
+#   novo() ; observar(st, sessao, agora_ms) -> {st, acao}      sessao -1 = nenhuma (0xFFFFFFFF)
+#   lancado(st, s, pid, agora_ms) ; falhou(st, agora_ms) ; parado(st)
+#   worker_saiu(st, s, agora_ms) -> {st, acao}
+#   recebeu(st, agora_ms) ; calado(st, agora_ms) -> bool           heartbeat (sinal de vida do worker)
+#   muda_sessao(motivo_wts) -> {conhecido, muda}                   SessionChange (§3.2)
+#   avaliar_hello(hello, sessao, pid_lancado, pid_cliente) -> {aceito, erro}
+#   instancia(pid_servico, contador) ; sddl_pipe()
+# acao: {k: "lancar", sessao} | {k: "parar"} | {k: "nada"}
+#
+# Melhorias sobre o Rust:
+#   - item 5: falha ao lançar não retenta a cada 2 s para sempre: espera 2 s, 4 s, 8 s... até 60 s; uma sessão nova
+#     zera a espera.
+#   - item 3: o handshake confere o PID que o pipe informa (GetNamedPipeClientProcessId) e o PID do hello contra o
+#     PID lançado, além da sessão e da versão.
+#   - item 4: o laço encerra o worker que não conectou (a ação "parar" vale também para um worker lançado e calado).
+#   - item 9: sem mensagem do worker por 10 s (WorkerStatus ou Heartbeat) ele é tratado como travado.
+#   - item 2: o pipe nasce com DACL só para SYSTEM ("D:P(A;;GA;;;SY)"), além de FIRST_PIPE_INSTANCE e
+#     REJECT_REMOTE_CLIENTS (o worker roda como SYSTEM na sessão do usuário; administradores não precisam do pipe).
+
+use seq
+
+fn tick_ms() = 2000
+
+priv fn backoff_max_ms() = 60000
+
+fn silent_ms() = 10000
+
+fn conn_worker_ms() = 15000
+
+fn wait_stopped_ms() = 2000
+
+fn sddl_pipe() = "D:P(A;;GA;;;SY)"
+
+fn instance(pid, counter) = str(pid) + "." + str(counter)
+
+priv fn nothing() = {k: "nada", session: 0 - 1}
+
+priv fn launch(s) = {k: "lancar", session: s}
+
+priv fn stop() = {k: "parar", session: 0 - 1}
+
+fn supervisor_new() = {is_active: 0 - 1, session_worker: 0 - 1, alive: false, pid: 0, counter: 0, failures: 0, next_ms: 0, session_fail: 0 - 1, last_msg_ms: 0}
+
+# 2 s, 4 s, 8 s ... limitado a 60 s (falhas >= 1).
+fn wait_fail(failures)
+  requires failures >= 1
+  ensures result >= 2000 and result <= 60000
+= if failures <= 1 then
+        2000
+    else if failures == 2 then
+        4000
+    else if failures == 3 then
+        8000
+    else if failures == 4 then
+        16000
+    else if failures == 5 then
+        32000
+    else
+        60000
+
+law wait_limited(f: int) = if f >= 1 then wait_fail(f) <= 60000 else 1 == 1
+
+# observe_active_session (§4.4) com o backoff: só relança na sessão que falhou depois da espera.
+fn observe(st0, s, now) =
+    let st = {st0 with is_active: s} in
+    if s < 0 then
+        {st: st, action: if st.alive then stop() else nothing()}
+    else if st.alive and st.session_worker == s then
+        {st: st, action: nothing()}
+    else if st.failures > 0 and st.session_fail == s and now < st.next_ms then
+        {st: st, action: nothing()}
+    else
+        {st: st, action: launch(s)}
+
+fn launched(st, s, pid, now) = {st with session_worker: s, alive: true, pid: pid, failures: 0, session_fail: 0 - 1, last_msg_ms: now}
+
+fn failed(st, now) =
+    let f = if st.session_fail == st.is_active then st.failures + 1 else 1 in
+    {st with alive: false, session_worker: 0 - 1, pid: 0, failures: f, session_fail: st.is_active, next_ms: now + wait_fail(f)}
+
+fn stopped(st) = {st with alive: false, session_worker: 0 - 1, pid: 0}
+
+fn next_counter(st) = {st with counter: st.counter + 1}
+
+fn session_of_worker(st) = if st.alive then st.session_worker else 0 - 1
+
+# observe_worker_exited (§4.4).
+fn worker_exited(st0, s, now) =
+    let st = if st0.session_worker == s then {st0 with alive: false, pid: 0} else st0 in
+    {st: st, action: if st.is_active == s then launch(s) else nothing()}
+
+fn received(st, now) = {st with last_msg_ms: now}
+
+fn silent(st, now) = st.alive and now - st.last_msg_ms >= silent_ms()
+
+# §3.2: motivos WTS 1..8; lock (7) e unlock (8) não mudam a sessão ativa; outros são ignorados.
+fn muda_session(m) =
+    if m >= 1 and m <= 6 then
+        {known: true, muda: true}
+    else if m == 7 or m == 8 then
+        {known: true, muda: false}
+    else
+        {known: false, muda: false}
+
+# Handshake (§4.6 e §9 item 3).
+fn evaluate_hello(h, session, pid_launched, pid_client) =
+    if h.protocol_version != 1 then
+        {was_accepted: false, error_info: "worker reported protocol " + str(h.protocol_version) + " (expected 1)"}
+    else if h.session_id != session then
+        {was_accepted: false, error_info: "worker reported session " + str(h.session_id) + " (expected " + str(session) + ")"}
+    else if pid_client != pid_launched or h.pid != pid_launched then
+        {was_accepted: false, error_info: "pipe client pid " + str(pid_client) + " / hello pid " + str(h.pid) + " is not the launched worker " + str(pid_launched)}
+    else
+        {was_accepted: true, error_info: ""}
+
+# ---- Testes
+
+# 5: primeira sessão -> lançar; depois de lançado, a mesma sessão -> nada.
+fn test_sup_first_session() =
+    let a = observe(supervisor_new(), 1, 0) in
+    let b = observe(launched(a.st, 1, 100, 0), 1, 10) in
+    a.action == launch(1) and b.action == nothing()
+
+# 6: sessão 1 -> 2 relança na 2.
+fn test_sup_exchange_session() = (observe(launched((observe(supervisor_new(), 1, 0)).st, 1, 100, 0), 2, 5)).action == launch(2)
+
+# 7: sem sessão com worker vivo -> parar; de novo sem sessão -> nada.
+fn test_sup_no_session() =
+    let a = observe(launched(supervisor_new(), 1, 100, 0), 0 - 1, 0) in
+    let b = observe(stopped(a.st), 0 - 1, 0) in
+    a.action == stop() and b.action == nothing()
+
+# 8: worker da sessão ativa morre -> relança nela; worker de sessão antiga morre depois da troca -> nada, e o novo
+# segue sendo o da sessão 2.
+fn test_sup_worker_exited() =
+    let a = worker_exited(launched((observe(supervisor_new(), 1, 0)).st, 1, 100, 0), 1, 0) in
+    let s2 = launched((observe(launched((observe(supervisor_new(), 1, 0)).st, 1, 100, 0), 2, 0)).st, 2, 200, 0) in
+    let b = worker_exited(s2, 1, 0) in
+    a.action == launch(1) and b.action == nothing() and session_of_worker(b.st) == 2
+
+# 9: lock/unlock não mudam a sessão; console connect, remote disconnect e logoff mudam; outros são ignorados.
+fn test_sup_events_wts() = not (muda_session(7)).muda and not (muda_session(8)).muda and (muda_session(1)).muda and (muda_session(4)).muda and (muda_session(6)).muda and not (muda_session(9)).known and (muda_session(7)).known
+
+# §9 item 5: backoff 2, 4, 8 ... 60 s; sessão nova não espera.
+fn test_sup_backoff() =
+    let a = failed((observe(supervisor_new(), 1, 0)).st, 1000) in
+    let too_early = observe(a, 1, 2999) in
+    let hour = observe(a, 1, 3000) in
+    let b = failed((observe(a, 1, 3000)).st, 3000) in
+    let another = observe(b, 2, 3001) in
+    wait_fail(1) == 2000 and wait_fail(2) == 4000 and wait_fail(3) == 8000 and wait_fail(5) == 32000 and wait_fail(6) == 60000 and wait_fail(40) == 60000 and too_early.action == nothing() and hour.action == launch(1) and b.next_ms == 7000 and another.action == launch(2)
+
+# §9 item 3: sessão, versão e PID conferidos.
+fn test_sup_handshake() =
+    let h = {protocol_version: 1, session_id: 2, pid: 500} in
+    (evaluate_hello(h, 2, 500, 500)).was_accepted and not (evaluate_hello(h, 3, 500, 500)).was_accepted and not (evaluate_hello({h with protocol_version: 2}, 2, 500, 500)).was_accepted and not (evaluate_hello(h, 2, 500, 777)).was_accepted and not (evaluate_hello({h with pid: 501}, 2, 500, 500)).was_accepted and (evaluate_hello(h, 3, 500, 500)).error_info == "worker reported session 2 (expected 3)"
+
+# §9 item 9: worker sem mensagem por 10 s está calado; mensagem recebida renova.
+fn test_sup_heartbeat() =
+    let st = launched(supervisor_new(), 1, 100, 0) in
+    not silent(st, 9999) and silent(st, 10000) and not silent(received(st, 9000), 10000) and not silent(stopped(st), 20000) and instance(4321, 7) == "4321.7" and sddl_pipe() == "D:P(A;;GA;;;SY)"

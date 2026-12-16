@@ -1,0 +1,111 @@
+# deskhub.src — DeskHub (várias telas numa grade), sem I/O
+#
+# Biblioteca (no Rust nenhum binário usa).
+#   validar_assinatura(s) -> {ok, err}; mais_nova(a, b); preferencia_encoder(s)
+#   alocar(total_bps, tiles) -> lista de {bps, fps}; tile: {visivel, focado, teto}
+#   grupo_ligar(primario, pares) -> g; alvos(g); grupo_desligar(g) -> {pares, g}
+
+use seq
+
+fn budget_default() = 20000000
+
+fn budget_max() = 100000000
+
+fn base_per_tile() = 100000
+
+fn ceiling_thumbnail() = 500000
+
+fn weight_focused() = 4
+
+priv fn max_batch() = 4
+
+priv fn on(xs, v) = seq_any(xs, fn(x) => x == v) == 1
+
+fn validate_signature(s) =
+    let res_ok = s.version == 1 or (s.width == 0 and s.height == 0) or (s.width >= 2 and s.width <= 16384 and s.height >= 2 and s.height <= 16384) in
+    if s.version != 1 and s.version != 2 then {ok: false, err: "versao"}
+    else if s.request_id == 0 then {ok: false, err: "request_id"}
+    else if not on([0, 1, 8, 15, 60], s.fps) then {ok: false, err: "fps"}
+    else if not on([30, 60], s.frame_rate) then {ok: false, err: "frame_rate"}
+    else if s.quality > 2 or s.preference > 2 or s.quality < 0 or s.preference < 0 then {ok: false, err: "qualidade"}
+    else if not res_ok then {ok: false, err: "resolucao"}
+    else if s.max_bitrate_bps < 0 or s.max_bitrate_bps > budget_max() then {ok: false, err: "bitrate"}
+    else {ok: true, err: ""}
+
+# (a − b) mod 2^32 lido como i32 > 0.
+fn more_new(a, b) = let d = bit_and(a - b, 4294967295) in d > 0 and d < 2147483648
+
+fn preference_encoder(s) = if on([1, 8, 15], s.fps) then 1 else s.preference
+
+fn fps_target(t) = if not t.visible then 0 else if t.focused then 60 else 15
+
+fn weight(t) = if t.focused then weight_focused() else 1
+
+priv fn smaller(a, b) = if a < b then a else b
+
+fn quota(pool, p, sum, space, resto)
+  requires pool >= 0 and pool <= 100000000 and p >= 1 and p <= 4 and sum >= p and space >= 0 and resto >= 0
+  ensures result >= 0 and result <= space and result <= resto
+= let q = pool * p / sum in
+    if q > space then
+        (if space > resto then resto else space)
+    else
+        (if q > resto then resto else q)
+
+# Uma rodada: o pool da rodada é dividido por peso entre os que ainda cabem.
+priv fn round(ts, bs, resto) =
+    let active_list = seq_filter(seq_range(0, count(ts)), fn(i) => (seq_nth(ts, i)).visible and seq_nth(bs, i) < (seq_nth(ts, i)).ceiling) in
+    let sum = seq_fold(active_list, 0, fn(a, i) => a + weight(seq_nth(ts, i))) in
+    if sum == 0 or resto <= 0 then
+        {bs: bs, resto: resto}
+    else
+        let pool = resto in
+        seq_fold(active_list, {bs: bs, resto: resto}, fn(acc, i) => let t = seq_nth(ts, i) in let b = seq_nth(acc.bs, i) in let q = quota(pool, weight(t), sum, t.ceiling - b, acc.resto) in {bs: seq_map(seq_range(0, count(acc.bs)), fn(j) => if j == i then b + q else seq_nth(acc.bs, j)), resto: acc.resto - q})
+
+priv fn allocate(total, ts) =
+    let shown = count(seq_filter(ts, fn(t) => t.visible)) in
+    if shown == 0 or total <= 0 then
+        seq_map(ts, fn(t) => {bps: 0, fps: fps_target(t)})
+    else
+        let tot = smaller(total, budget_max()) in
+        let base = smaller(tot / shown, base_per_tile()) in
+        let bs0 = seq_map(ts, fn(t) => if t.visible then smaller(base, t.ceiling) else 0) in
+        let resto0 = tot - seq_fold(bs0, 0, fn(a, b) => a + b) in
+        let end = seq_fold(seq_range(0, max_batch()), {bs: bs0, resto: resto0}, fn(acc, i) => round(ts, acc.bs, acc.resto)) in
+        seq_map(seq_range(0, count(ts)), fn(i) => {bps: seq_nth(end.bs, i), fps: fps_target(seq_nth(ts, i))})
+
+# Items 16 and 56: the allocation, for the client's tabs and grid (app/tab_strip.src).
+fn dkh_allocate(total, ts) = allocate(total, ts)
+
+fn group_enable(primary, members) = {enabled: true, primary: primary, members: members}
+
+priv fn targets(g) = if not g.enabled then Nil else Cons(g.primary, seq_filter(g.members, fn(p) => p != g.primary))
+
+fn group_disable(g) = {members: g.members, g: {enabled: false, primary: "", members: Nil}}
+
+law quota_fits_node_space(pool: int, p: int, s: int, e: int, r: int) = if pool >= 0 and pool <= 100000000 and p >= 1 and p <= 4 and s >= p and e >= 0 and r >= 0 then quota(pool, p, s, e, r) <= e else 1 == 1
+
+# ---- Testes
+
+fn signature() = {version: 2, request_id: 5, fps: 8, frame_rate: 60, quality: 1, preference: 2, width: 1280, height: 720, max_bitrate_bps: 4000000}
+
+# 42: assinatura v2 válida com preferência efetiva 1; request_id 2 mais novo que 1.
+fn test_hub_signature() =
+    let s = signature() in
+    (validate_signature(s)).ok and preference_encoder(s) == 1 and more_new(2, 1) and not more_new(1, 2) and more_new(0, 4294967295) and (validate_signature({s with width: 1})).err == "resolucao" and (validate_signature({s with request_id: 0})).err == "request_id" and (validate_signature({s with max_bitrate_bps: 100000001})).err == "bitrate" and (validate_signature({s with fps: 30})).err == "fps"
+
+# 42: 5 Mbit/s = 4 500 000 / 500 000 / 0 com fps 60 / 15 / 0.
+fn test_hub_allocation() =
+    let ts = [{visible: true, focused: true, ceiling: 8000000}, {visible: true, focused: false, ceiling: 500000}, {visible: false, focused: false, ceiling: 500000}] in
+    let a = allocate(5000000, ts) in
+    (seq_nth(a, 0)).bps == 4500000 and (seq_nth(a, 1)).bps == 500000 and (seq_nth(a, 2)).bps == 0 and (seq_nth(a, 0)).fps == 60 and (seq_nth(a, 1)).fps == 15 and (seq_nth(a, 2)).fps == 0
+
+fn test_hub_no_visible() =
+    let a = allocate(5000000, [{visible: false, focused: true, ceiling: 1000}]) in
+    (seq_nth(a, 0)).bps == 0 and (seq_nth(allocate(0, [{visible: true, focused: true, ceiling: 1000}]), 0)).bps == 0
+
+# 42: controle de grupo [d1, d2, d3]; desligar devolve 2 pares.
+fn test_hub_group() =
+    let g = group_enable("d1", ["d2", "d1", "d3"]) in
+    let d = group_disable(group_enable("d1", ["d2", "d3"])) in
+    targets(g) == ["d1", "d2", "d3"] and count(d.members) == 2 and targets(d.g) == Nil

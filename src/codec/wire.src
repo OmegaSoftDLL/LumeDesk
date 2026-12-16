@@ -1,0 +1,127 @@
+# wire.src — wire identifiers of LumeDesk
+#
+# The only place in the code with the protocol strings: hash and KDF domains, the Noise prologue, ALPN, SNI, mDNS,
+# web subprotocols and protobuf package names. Since 28/11/2026 (owner's decision: the Rust OmegaDesk is dropped and
+# compatibility with it is no longer required) they all say "lumedesk"; the old "omegadesk" forms are gone from the
+# wire.
+# What the user sees (.lume, ldk_, ldl_, .ldrec) also lives here, with the legacy form still accepted when reading
+# (old files, keys and an existing OmegaDesk installation, migrated once).
+
+# ---- Hash and KDF domains (01, 03, 05, 06, 08)
+
+fn domain_device_id() = "lumedesk-device-id-v1"
+# The X.509 serial number of the agent's certificate, derived from its identity (stable fingerprint across restarts).
+fn domain_x509_serial() = "lumedesk-x509-serial-v1"
+fn prologue_control() = "lumedesk-control-v1"
+fn domain_signature_noise() = "lumedesk-noise-ik-v1:"
+fn domain_rotation_node_key() = "lumedesk-node-key-rot-v1"
+fn domain_zkp_non_attended() = "lumedesk-unattended-zkp-v1"
+fn domain_tunnel() = "lumedesk-tunnel-v3:"
+fn domain_disco() = "lumedesk-disco-v1:"
+# Item 96: post-quantum step right after the Noise handshake (noise_pq_*): message magic and the key-mixing domain.
+fn magic_pq() = "LDPQ1"
+fn domain_pq_rekey() = "lumedesk-noise-pq-v1:"
+fn domain_support_handoff() = "lumedesk-support-handoff-v1"
+fn domain_login_relay() = "lumedesk-relay-login-v1:"
+fn domain_links_deployment() = "lumedesk-deployment-links-v1"
+fn domain_guid_iddcx() = "lumedesk-iddcx-v1:"
+
+# Prefix of the LAN transcript (04 §5): on the wire it is followed by one 0x00 byte, 26 bytes in all. Whoever builds
+# the transcript appends the 0x00.
+fn prefix_handshake_lan() = "lumedesk-lan-handshake-v1"
+
+# ---- Negotiation and discovery (01, 02, 04, 05, 12)
+
+fn alpn() = "lumedesk/1"
+# The control protocol inside TLS on 443, next to the relay (the relay hands these connections to the coordinator).
+fn alpn_control() = "lumedesk-control/1"
+fn name_server_tls() = "lumedesk"
+fn stun_software() = "lumedesk-v1"
+fn magic_tunnel() = "LDWG"
+# Item 96, tunnel-pq/1: the data packet whose keys also mix an ML-KEM-768 secret, and the two domains of that step.
+fn magic_tunnel_pq() = "LDWQ"
+fn domain_tunnel_pq() = "lumedesk-tunnel-pq-v1:"
+fn domain_tunnel_pq_ack() = "lumedesk-tunnel-pq-ack-v1:"
+# Item 72, tcp-proxy/1: a TCP connection carried as a reliable stream between two nodes (vpn/tcpq.src), and the
+# capability a node announces when it takes such streams.
+fn magic_tcp_stream() = "LDTQ"
+fn cap_tcp_proxy() = "tcp-proxy/1"
+fn kind_service_mdns() = "_lumedesk._udp.local."
+fn subprotocol_web_video() = "lumedesk-web-video/1"
+fn subprotocol_web_control() = "lumedesk-web-control/1"
+fn packet_proto_session() = "lumedesk.v1"
+fn packet_proto_control() = "lumedesk.control.v1"
+fn packet_proto_service() = "lumedesk.service.v1"
+
+# ---- Recording (07)
+
+# 22/11/2026 (owner: everything is Lume): new recordings start with LDREC002; ODREC001 files are still read.
+fn magic_recording() = "LDREC002"
+
+fn magic_recording_legacy() = "ODREC001"
+fn magic_header_recording() = "LumeDeskSession"
+
+# ---- Names the user sees: LumeDesk writes the new form and accepts the legacy one
+
+fn suffix_dns() = "lume"
+fn suffix_dns_legacy() = "omega"
+fn prefix_key_preauth() = "ldk_"
+fn prefix_key_preauth_legacy() = "odk_"
+fn prefix_link_deployment() = "ldl_"
+fn prefix_link_deployment_legacy() = "odl_"
+fn extension_recording() = "ldrec"
+fn extension_recording_legacy() = "odrec"
+
+# Local identity (01 §4.1, 13 §1.1 item 5): the new folder and keyring service; the legacy ones are read once, when
+# migrating an OmegaDesk installation.
+fn dir_config() = "lumedesk"
+fn dir_config_legacy() = "omegadesk"
+fn service_keyring() = "lumedesk"
+fn service_keyring_legacy() = "omegadesk"
+
+fn starts_with(s, p) = if count(s) < count(p) then false else slice(s, 0, count(p)) == p
+
+# Enrollment credential that takes the deployment-link path (06 §4).
+fn e_link_deployment(s) = starts_with(s, prefix_link_deployment()) or starts_with(s, prefix_link_deployment_legacy())
+
+fn e_key_preauth(s) = starts_with(s, prefix_key_preauth()) or starts_with(s, prefix_key_preauth_legacy())
+
+# ---- Limit of the mesh FQDN: label of up to 63 bytes + "." + suffix
+
+fn size_fqdn(label)
+  requires label >= 1 and label <= 63
+  ensures result <= 68
+= label + 5
+
+law fqdn_fits_node_limit(label: int) = if label >= 1 and label <= 63 then label + 5 <= 68 else 1 == 1
+
+# ---- Tests: fixed sizes
+
+fn test_domain_device_id_has_21_bytes() = count(domain_device_id()) == 21
+fn test_domain_noise_has_21_bytes() = count(domain_signature_noise()) == 21
+fn test_lan_prefix_with_nul_has_26_bytes() = count(prefix_handshake_lan()) + 1 == 26
+fn test_stun_software_has_11_bytes() = count(stun_software()) == 11
+fn test_magic_recording_has_8_bytes() = count(magic_recording()) == 8 and count(magic_recording_legacy()) == 8
+fn test_magic_tunnel_has_4_bytes() = count(magic_tunnel()) == 4
+fn test_suffix_dns_fits() = size_fqdn(63) == 68 and count(suffix_dns()) == 4
+fn test_link_new_and_legacy() = e_link_deployment("ldl_abc") and e_link_deployment("odl_abc")
+fn test_key_non_e_link() = not e_link_deployment("ldk_x_y") and e_key_preauth("ldk_x_y")
+fn test_key_legacy_accepts() = e_key_preauth("odk_x_y")
+fn test_text_short_non_matches() = not e_link_deployment("ld")
+
+# No wire string keeps the old product name (owner's decision of 28/11/2026).
+fn test_wire_no_legacy_name() =
+    let xs = [domain_device_id(), prologue_control(), domain_signature_noise(), domain_rotation_node_key(), domain_zkp_non_attended(), domain_tunnel(), domain_disco(), domain_login_relay(), domain_links_deployment(), domain_guid_iddcx(), prefix_handshake_lan(), alpn(), name_server_tls(), stun_software(), kind_service_mdns(), subprotocol_web_video(), subprotocol_web_control(), packet_proto_session(), packet_proto_control(), packet_proto_service()] in
+    count(xs) == 20 and wire_none_has(xs, "omega")
+
+priv fn has_part(s, p, i) =
+    if i + count(p) > count(s) then
+        false
+    else if slice(s, i, i + count(p)) == p then
+        true
+    else
+        has_part(s, p, i + 1)
+
+priv fn wire_none_has(xs, p) = match xs
+    Nil        => true
+    Cons(h, t) => not has_part(h, p, 0) and wire_none_has(t, p)

@@ -1,0 +1,71 @@
+# invite.src — one code to join a LumeDesk network: server address, server key and token together
+#
+#   invite_encode(server, server_key, token) -> "ldi_<base32>"    server_key = 64 bytes; token = ldk_... or ldl_...
+#   invite_decode(text) -> {ok, err, server, server_key, token}
+#
+# Today every machine needs --server, --server-key (128 hex digits) and a key or link typed by hand; with an invite a
+# person runs `lumedesk --join ldi_...` (node, client and quick support accept it). The code carries no secret beyond
+# the token already inside it; the server key is public and pins the coordinator (Noise IK), so a forged invite to
+# another server cannot impersonate this one. Lowercase base32 without padding: no characters that break in URLs,
+# chat or e-mail. At most max_invite() characters are read.
+
+use seq
+use octets
+use base32
+
+fn max_invite() = 1024
+
+law invite_bounded(n: int) = if n > 1024 then n > max_invite() else 1 == 1
+
+fn invite_prefix() = "ldi_"
+
+priv fn lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else at(s, i)))
+
+priv fn upper(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 97 and o <= 122 then chr(o - 32) else at(s, i)))
+
+fn invite_encode(server, server_key, token) = invite_prefix() + lower(no_padding(base32_encode("1\n" + server + "\n" + oct_to_hex(server_key) + "\n" + token)))
+
+priv fn parts(t) = seq_fold(seq_range(0, count(t)), {acc: Nil, cur: ""}, fn(st, i) => if at(t, i) == "\n" then {acc: seq_concat(st.acc, [st.cur]), cur: ""} else {st with cur: st.cur + at(t, i)})
+
+priv fn bad(e) = {ok: false, err: e, server: "", server_key: "", token: ""}
+
+fn invite_decode(text) =
+    let t = if count(text) > max_invite() then "" else text in
+    if count(t) <= count(invite_prefix()) or slice(t, 0, count(invite_prefix())) != invite_prefix() then
+        bad("not a LumeDesk invite (it starts with ldi_)")
+    else
+        let d = decode_msg(upper(slice(t, count(invite_prefix()), count(t)))) in
+        if not d.ok then
+            bad("the invite is damaged (copy it again)")
+        else
+            let p = parts(d.data_bytes) in
+            let xs = seq_concat(p.acc, [p.cur]) in
+            let k = if count(xs) == 4 then oct_of_hex(seq_nth(xs, 2)) else {ok: false, v: ""} in
+            if count(xs) != 4 or seq_nth(xs, 0) != "1" then bad("unknown invite version")
+            else if seq_nth(xs, 1) == "" or not k.ok or count(k.v) != 64 then bad("the invite is damaged (copy it again)")
+            else {ok: true, err: "", server: seq_nth(xs, 1), server_key: k.v, token: seq_nth(xs, 3)}
+
+fn test_invite_round_trip() =
+    let k = oct_repeat(7, 64) in
+    let i = invite_encode("coord.example.com:8080", k, "ldk_abc_def") in
+    let d = invite_decode(i) in
+    slice(i, 0, 4) == "ldi_" and d.ok and d.server == "coord.example.com:8080" and d.server_key == k and d.token == "ldk_abc_def" and lower(i) == i
+
+fn test_invite_refusals() =
+    let i = invite_encode("c:1", oct_repeat(7, 64), "ldk_x") in
+    not (invite_decode("ldk_x")).ok and not (invite_decode(slice(i, 0, count(i) - 3) + "!!!")).ok and not (invite_decode(invite_prefix() + lower(no_padding(base32_encode("2\nc:1\nab\nt"))))).ok and (invite_decode(seq_fold(seq_range(0, 1100), "", fn(acc, j) => acc + "a"))).err == "not a LumeDesk invite (it starts with ldi_)"
+
+# For a parser with --server / --server-key (hex) / --preauth-key: fills what is still empty from the invite.
+fn invite_apply(join, server, server_key_hex, preauth) =
+    if join == "" then
+        {ok: true, err: "", server: server, server_key: server_key_hex, preauth: preauth}
+    else
+        let d = invite_decode(join) in
+        if not d.ok then {ok: false, err: "invalid --join: " + d.err, server: server, server_key: server_key_hex, preauth: preauth}
+        else {ok: true, err: "", server: if server == "" then d.server else server, server_key: if server_key_hex == "" then oct_to_hex(d.server_key) else server_key_hex, preauth: if preauth == "" then d.token else preauth}
+
+fn test_invite_apply() =
+    let i = invite_encode("c:1", oct_repeat(7, 64), "ldk_t") in
+    let a = invite_apply(i, "", "", "") in
+    let b = invite_apply(i, "other:2", "", "") in
+    a.ok and a.server == "c:1" and a.preauth == "ldk_t" and b.server == "other:2" and not (invite_apply("ldi_x", "", "", "")).ok

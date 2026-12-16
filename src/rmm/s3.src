@@ -1,0 +1,79 @@
+# s3.src — the audit log sent to S3-compatible storage (AWS S3, MinIO, Wasabi...), without I/O
+#
+#   s3_signing_key(secret, date, region, service) -> 32 bytes
+#   s3_put(cfg, key, body, now_unix) -> {method, url, headers: [{k, v}], body, ms}
+#       cfg = {url, region, access, secret}: url = https://<bucket>.s3.<region>.amazonaws.com (virtual-hosted) or
+#       https://<host>/<bucket> (path style, MinIO); key = the object name (letters, digits, - _ . / only)
+#   s3_object_key(host_name, now_unix, offset) -> "lumedesk/audit/<host>/<YYYYMMDD>/<unix>-<offset>.jsonl"
+#
+# AWS Signature Version 4 with the payload hash signed (x-amz-content-sha256): the secret never travels, a captured
+# request cannot be changed, and it is refused by S3 after 15 minutes. Only https:// (the fetch child refuses others).
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+
+fn s3_max_part() = 5242880
+
+priv fn hex_sha(t) = oct_to_hex(crypto.crypto_sha256(t))
+
+priv fn hmac(k, t) = crypto.crypto_hmac_sha256(k, t)
+
+fn s3_signing_key(secret, date, region, service) = hmac(hmac(hmac(hmac("AWS4" + secret, date), region), service), "aws4_request")
+
+priv fn two(n) = if n < 10 then "0" + str(n) else str(n)
+
+# unix seconds -> "20261210T140509Z"
+fn s3_amz_date(u0) =
+    let u = if u0 < 0 then 0 else u0 in
+    let z = u / 86400 + 719468 in
+    let s = u % 86400 in
+    let era = z / 146097 in
+    let doe = z - era * 146097 in
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+    let mp = (5 * doy + 2) / 153 in
+    let d = doy - (153 * mp + 2) / 5 + 1 in
+    let m = if mp < 10 then mp + 3 else mp - 9 in
+    let y = yoe + era * 400 + (if m <= 2 then 1 else 0) in
+    str(y) + two(m) + two(d) + "T" + two(s / 3600) + two(s % 3600 / 60) + two(s % 60) + "Z"
+
+priv fn safe_char(c) =
+    let o = ord(c) in
+    o >= 48 and o <= 57 or o >= 65 and o <= 90 or o >= 97 and o <= 122 or c == "-" or c == "_" or c == "." or c == "/"
+
+fn s3_key_ok(k) = count(k) > 0 and count(k) <= 512 and at(k, 0) != "/" and seq_all(seq_range(0, count(k)), fn(i) => safe_char(at(k, i))) == 1
+
+fn s3_object_key(host_name, now_unix, offset) =
+    let h = seq_fold(seq_range(0, count(host_name)), "", fn(acc, i) => acc + (if safe_char(at(host_name, i)) and at(host_name, i) != "/" then at(host_name, i) else "_")) in
+    "lumedesk/audit/" + (if h == "" then "coordinator" else h) + "/" + slice(s3_amz_date(now_unix), 0, 8) + "/" + str(now_unix) + "-" + str(offset) + ".jsonl"
+
+# "https://host/path" -> {host, path} (path "" when absent).
+priv fn split_url(u) =
+    let rest = slice(u, 8, count(u)) in
+    let k = seq_fold(seq_range(0, count(rest)), 0 - 1, fn(acc, i) => if acc < 0 and at(rest, i) == "/" then i else acc) in
+    if k < 0 then {host: rest, path: ""} else {host: slice(rest, 0, k), path: slice(rest, k, count(rest))}
+
+fn s3_put(cfg, key, body, now_unix) =
+    let u = split_url(cfg.url) in
+    let base = if count(u.path) > 0 and at(u.path, count(u.path) - 1) == "/" then slice(u.path, 0, count(u.path) - 1) else u.path in
+    let uri = base + "/" + key in
+    let amz = s3_amz_date(now_unix) in
+    let date = slice(amz, 0, 8) in
+    let ph = hex_sha(body) in
+    let signed = "host;x-amz-content-sha256;x-amz-date" in
+    let canonical = "PUT\n" + uri + "\n\nhost:" + u.host + "\nx-amz-content-sha256:" + ph + "\nx-amz-date:" + amz + "\n\n" + signed + "\n" + ph in
+    let cred_scope = date + "/" + cfg.region + "/s3/aws4_request" in
+    let sts = "AWS4-HMAC-SHA256\n" + amz + "\n" + cred_scope + "\n" + hex_sha(canonical) in
+    let sig = oct_to_hex(hmac(s3_signing_key(cfg.secret, date, cfg.region, "s3"), sts)) in
+    {method: "PUT", url: "https://" + u.host + uri, headers: [{k: "x-amz-date", v: amz}, {k: "x-amz-content-sha256", v: ph}, {k: "Authorization", v: "AWS4-HMAC-SHA256 Credential=" + cfg.access + "/" + cred_scope + ", SignedHeaders=" + signed + ", Signature=" + sig}, {k: "Content-Type", v: "application/x-ndjson"}], body: body, ms: 30000}
+
+law s3_part_bounded(n: int) = if n > 5242880 then n > s3_max_part() else 1 == 1
+
+# The signing key of the AWS documentation example (secret wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY, 20120215,
+# us-east-1, iam).
+fn test_s3_signing_key() = oct_to_hex(s3_signing_key("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20120215", "us-east-1", "iam")) == "f4780e2d9f65fa895f9c67b32ce1baf0b0d8a43505a000a1a9e090d414db404d"
+
+fn test_s3_put() =
+    let r = s3_put({url: "https://minio.example:9000/logs/", region: "us-east-1", access: "AK", secret: "SK"}, "lumedesk/audit/a.jsonl", "x", 1765375509) in
+    r.url == "https://minio.example:9000/logs/lumedesk/audit/a.jsonl" and s3_amz_date(1765375509) == "20251210T140509Z" and slice((seq_nth(r.headers, 2)).v, 0, 51) == "AWS4-HMAC-SHA256 Credential=AK/20251210/us-east-1/s" and s3_key_ok("lumedesk/a-b_c.jsonl") and not s3_key_ok("/x") and not s3_key_ok("a b") and s3_object_key("srv/1", 1765375509, 42) == "lumedesk/audit/srv_1/20251210/1765375509-42.jsonl"

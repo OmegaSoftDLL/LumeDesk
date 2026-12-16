@@ -1,0 +1,166 @@
+# cores.src — conversão BGRA -> I420 / NV12, BT.601 faixa limitada, inteira
+#
+#   para_i420(bgra, stride_px, w, h) -> {ok, err, y, u, v}
+#   para_nv12(bgra, stride_px, w, h) -> {ok, err, y, uv}
+# Entrada: bytes B,G,R,A; stride_px = largura da linha da entrada em pixels; w/h = região a converter a partir do
+# canto superior esquerdo (ímpares descem para par). Luma por pixel: Y = clamp(((66R + 129G + 25B + 128) >> 8) + 16);
+# croma pela média de cada bloco 2x2 (soma + 2) >> 2: U = clamp(((-38R - 74G + 112B + 128) >> 8) + 128),
+# V = clamp(((112R - 94G - 18B + 128) >> 8) + 128); >> aritmético. Limites conferidos antes de alocar:
+# 2 <= w, h <= 8192 depois de arredondar, stride >= w e a entrada tem stride * h * 4 bytes.
+
+use seq
+
+fn max_dim() = 8192
+
+fn even(n) = n - n % 2
+
+fn clamp8(x) = if x < 0 then 0 else if x > 255 then 255 else x
+
+fn luma(r, g, b) = clamp8(bit_shr(66 * r + 129 * g + 25 * b + 128, 8) + 16)
+
+fn chroma_u(r, g, b) = clamp8(bit_shr(0 - 38 * r - 74 * g + 112 * b + 128, 8) + 128)
+
+fn chroma_v(r, g, b) = clamp8(bit_shr(112 * r - 94 * g - 18 * b + 128, 8) + 128)
+
+# Tamanho de um plano de luma: no máximo 8192 * 8192.
+fn size_luma(w, h)
+  requires w >= 0 and w <= 8192 and h >= 0 and h <= 8192
+  ensures result >= 0
+= w * h
+
+law luma_on_range(r: int, g: int, b: int) = if r >= 0 and r <= 255 and g >= 0 and g <= 255 and b >= 0 and b <= 255 then 66 * r + 129 * g + 25 * b + 128 >= 0 else 1 == 1
+
+fn cross_check(bgra, stride, w0, h0) =
+    let w = even(w0) in
+    let h = even(h0) in
+    if w < 2 or h < 2 or w > max_dim() or h > max_dim() then
+        {ok: false, err: "invalid_dimensions", w: 0, h: 0}
+    else if stride < w or stride > max_dim() or count(bgra) < stride * h0 * 4 then
+        {ok: false, err: "buffer_size", w: 0, h: 0}
+    else
+        {ok: true, err: "", w: w, h: h}
+
+priv fn px(src, stride, x, y, c) = buf_get(src, (y * stride + x) * 4 + c)
+
+# Plano Y: laços de cauda sobre buffers, sem alocar por pixel.
+fn line_y(src, dst, o, d, n) =
+    if n <= 0 then
+        dst
+    else
+        let q = buf_set(dst, d, luma(buf_get(src, o + 2), buf_get(src, o + 1), buf_get(src, o))) in
+        line_y(src, dst, o + 4, d + 1, n - 1)
+
+fn lines_y(src, dst, stride, w, yy, h) =
+    if yy >= h then
+        dst
+    else
+        let q = line_y(src, dst, yy * stride * 4, yy * w, w) in
+        lines_y(src, dst, stride, w, yy + 1, h)
+
+fn plane_y(src, stride, w, h) =
+    let b = lines_y(src, buf_new(size_luma(w, h)), stride, w, 0, h) in
+    buf_to_str(b, 0, size_luma(w, h))
+
+# Soma de um canal no bloco 2x2 que começa no byte o (linha de baixo em o + l).
+fn sum4(src, o, l, c) = bit_shr(buf_get(src, o + c) + buf_get(src, o + 4 + c) + buf_get(src, o + l + c) + buf_get(src, o + l + 4 + c) + 2, 2)
+
+fn line_uv(src, u, v, o, l, i, n, inter) =
+    if n <= 0 then
+        u
+    else
+        let r = sum4(src, o, l, 2) in
+        let g = sum4(src, o, l, 1) in
+        let b = sum4(src, o, l, 0) in
+        let q = if inter then let q1 = buf_set(u, 2 * i, chroma_u(r, g, b)) in buf_set(u, 2 * i + 1, chroma_v(r, g, b)) else let q1 = buf_set(u, i, chroma_u(r, g, b)) in buf_set(v, i, chroma_v(r, g, b)) in
+        line_uv(src, u, v, o + 8, l, i + 1, n - 1, inter)
+
+fn lines_uv(src, u, v, stride, cw, by, ch, inter) =
+    if by >= ch then
+        u
+    else
+        let q = line_uv(src, u, v, 2 * by * stride * 4, stride * 4, by * cw, cw, inter) in
+        lines_uv(src, u, v, stride, cw, by + 1, ch, inter)
+
+# Croma: (u, v) separados ou intercalados.
+fn planes_uv(src, stride, w, h, interleaved) =
+    let cw = w / 2 in
+    let ch = h / 2 in
+    let u = buf_new(if interleaved then cw * ch * 2 else cw * ch) in
+    let v = buf_new(if interleaved then 1 else cw * ch) in
+    let z = lines_uv(src, u, v, stride, cw, 0, ch, interleaved) in
+    if interleaved then
+        {u: buf_to_str(u, 0, cw * ch * 2), v: ""}
+    else
+        {u: buf_to_str(u, 0, cw * ch), v: buf_to_str(v, 0, cw * ch)}
+
+# BGRA -> I420 by the Lume builtin buf_bgra_to_i420 (stride in bytes; same BT.601 limited-range formulas and 2x2
+# chroma average as to_i420_ref below, which stays as the reference; test_cor_builtin_matches compares them).
+# The limits are checked before anything is allocated.
+fn to_i420(bgra, stride, w0, h0) =
+    let c = cross_check(bgra, stride, w0, h0) in
+    if not c.ok then
+        {ok: false, err: c.err, y: "", u: "", v: ""}
+    else
+        let n = c.w * c.h in
+        let dst = buf_new(n * 3 / 2) in
+        let r = buf_bgra_to_i420(buf_from_str(bgra), 4 * stride, c.w, c.h, dst) in
+        if r < 0 then {ok: false, err: "buffer_size", y: "", u: "", v: ""} else {ok: true, err: "", y: buf_to_str(dst, 0, n), u: buf_to_str(dst, n, n / 4), v: buf_to_str(dst, n + n / 4, n / 4)}
+
+fn to_i420_ref(bgra, stride, w0, h0) =
+    let c = cross_check(bgra, stride, w0, h0) in
+    if not c.ok then
+        {ok: false, err: c.err, y: "", u: "", v: ""}
+    else
+        let src = buf_from_str(bgra) in
+        let uv = planes_uv(src, stride, c.w, c.h, false) in
+        {ok: true, err: "", y: plane_y(src, stride, c.w, c.h), u: uv.u, v: uv.v}
+
+fn to_nv12(bgra, stride, w0, h0) =
+    let c = cross_check(bgra, stride, w0, h0) in
+    if not c.ok then
+        {ok: false, err: c.err, y: "", uv: ""}
+    else
+        let src = buf_from_str(bgra) in
+        {ok: true, err: "", y: plane_y(src, stride, c.w, c.h), uv: (planes_uv(src, stride, c.w, c.h, true)).u}
+
+# ---- Testes (valores calculados à mão pela fórmula da §4.11)
+
+fn pixel(r, g, b) = chr(b) + chr(g) + chr(r) + chr(255)
+
+fn repeats(s, n) = if n <= 0 then "" else s + repeats(s, n - 1)
+
+# Cores puras: preto (16,128,128), branco (235,128,128), vermelho (82,90,240), verde (144,54,34), azul (41,240,110).
+fn test_cor_primaries() = luma(0, 0, 0) == 16 and chroma_u(0, 0, 0) == 128 and chroma_v(0, 0, 0) == 128 and luma(255, 255, 255) == 235 and chroma_u(255, 255, 255) == 128 and chroma_v(255, 255, 255) == 128 and luma(255, 0, 0) == 82 and chroma_u(255, 0, 0) == 90 and chroma_v(255, 0, 0) == 240 and luma(0, 255, 0) == 144 and chroma_u(0, 255, 0) == 54 and chroma_v(0, 255, 0) == 34 and luma(0, 0, 255) == 41 and chroma_u(0, 0, 255) == 240 and chroma_v(0, 0, 255) == 110
+
+# Bloco 2x2 com vermelho, verde, azul e branco: média (R,G,B) = ((255+0+0+255+2)>>2, ...) = (128, 128, 128).
+fn test_cor_i420_block() =
+    let img = pixel(255, 0, 0) + pixel(0, 255, 0) + pixel(0, 0, 255) + pixel(255, 255, 255) in
+    let r = to_i420(img, 2, 2, 2) in
+    r.ok and r.y == chr(82) + chr(144) + chr(41) + chr(235) and r.u == chr(chroma_u(128, 128, 128)) and r.v == chr(chroma_v(128, 128, 128)) and chroma_u(128, 128, 128) == 128
+
+# Stride maior que a região e coluna/linha ímpar descartadas; NV12 intercala U e V.
+fn test_cor_stride_and_odd() =
+    let line = pixel(255, 0, 0) + pixel(255, 0, 0) + pixel(0, 0, 0) + pixel(9, 9, 9) in
+    let img = line + line + line in
+    let r = to_i420(img, 4, 3, 3) in
+    let n = to_nv12(img, 4, 2, 2) in
+    r.ok and count(r.y) == 4 and r.y == repeats(chr(82), 4) and r.u == chr(90) and r.v == chr(240) and n.ok and n.y == r.y and n.uv == chr(90) + chr(240)
+
+# Recusas antes de alocar: dimensão < 2 ou > 8192, stride menor que a largura, buffer curto.
+fn test_cor_rejections() = (to_i420("", 1, 1, 1)).err == "invalid_dimensions" and (to_i420("", 9000, 9000, 2)).err == "invalid_dimensions" and (to_i420(repeats(pixel(0, 0, 0), 4), 1, 2, 2)).err == "buffer_size" and (to_i420(repeats(pixel(0, 0, 0), 3), 2, 2, 2)).err == "buffer_size" and (to_nv12("", 2, 2, 2)).err == "buffer_size"
+
+# buf_bgra_to_i420 (to_i420) against to_i420_ref on random pictures: even and odd sizes, stride wider than the width.
+fn cor_lcg(s) = (s *% 1664525 +% 1013904223) % 4294967296
+
+fn cor_img(n, s) =
+    let b = buf_new(n) in
+    let z = seq_loop(0, n, s, fn(i, acc) => let m = cor_lcg(acc) in let w = buf_set(b, i, bit_and(bit_shr(m, 16), 255)) in m) in
+    buf_to_str(b, 0, n)
+
+fn cor_same(w, h, stride) =
+    let src = cor_img(stride * h * 4, w * 131 + h) in
+    let a = to_i420(src, stride, w, h) in
+    let b = to_i420_ref(src, stride, w, h) in
+    a.ok and b.ok and a.y == b.y and a.u == b.u and a.v == b.v
+
+fn test_cor_builtin_matches() = cor_same(64, 48, 64) and cor_same(66, 50, 70) and cor_same(33, 21, 40) and cor_same(2, 2, 2) and cor_same(176, 144, 180)

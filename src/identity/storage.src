@@ -1,0 +1,509 @@
+# armazenamento.src — onde a identidade do dispositivo fica guardada
+#
+# Um armazenamento é um registro {tipo, caminho, servico, privado, tem, dados}:
+#   - "arquivo": caminho no disco. Grava com fs_write_private: o temporário
+#     nasce com modo 0600 (no Windows, com acesso só do dono), recebe fsync e
+#     é renomeado por cima. Se `privado` é true, a pasta <config>/lumedesk é
+#     criada ou restringida com fs_mkdir_private (0700);
+#   - "memoria": para testes e identidades efêmeras. salvar devolve o
+#     registro novo, porque o Lume não tem estado mutável aqui;
+#   - "keyring": cofre de credenciais do SO pelo módulo keychain do Lume
+#     (Credential Manager no Windows), serviço "lumedesk", conta = caminho.
+#
+# carregar(st) -> {ok, err, tem, dados}; salvar(st, dados) -> {ok, err, st}.
+# resolver(conta, caminho) -> {ok, err, st, nota, legado}; legado é a lista de
+# armazenamentos legados a consultar, em ordem.
+# carregar_ou_criar(r) -> {ok, err, id, st, origem}, origem "existente",
+# "migrada" ou "nova".
+#
+# Migração (13 §1.1 item 5): sem identidade no local novo, lê uma vez o legado
+# da instalação Rust (keyring "omegadesk", se o padrão é keyring, depois
+# <config>/omegadesk/<conta>.key) e grava no local novo, mantendo o DeviceId.
+#
+# Uso: use ../identidade/armazenamento e armazenamento.resolver("agent", "").
+
+use tpm_seal
+use seq
+use keychain
+use text
+use ../codec/octets
+use ../codec/wire
+use identity
+use ../service/selfexe
+
+priv fn windows() = os_platform() == "windows"
+
+# Windows e macOS usam o keyring; os outros SOs, arquivo (01 §4.1).
+fn uses_keyring() = let p = os_platform() in p == "windows" or p == "macos" or p == "darwin"
+
+fn sep() = if windows() then "\\" else "/"
+
+fn is_sep(c) = c == "/" or c == "\\"
+
+fn join_path(a, b) = if a == "" then b else if is_sep(at(a, count(a) - 1)) then a + b else a + sep() + b
+
+# ---- Caminhos
+
+# Posição do último separador, ou -1.
+priv fn last_sep(s, i) = if i < 0 then 0 - 1 else if is_sep(at(s, i)) then i else last_sep(s, i - 1)
+
+fn parent(c) =
+    let k = last_sep(c, count(c) - 1) in
+    if k < 0 then
+        ""
+    else if k == 0 then
+        slice(c, 0, 1)
+    else
+        slice(c, 0, k)
+
+priv fn display_name(c) = let k = last_sep(c, count(c) - 1) in slice(c, k + 1, count(c))
+
+# <base> = XDG_CONFIG_HOME, senão APPDATA, senão HOME/.config. {ok, err, base}
+# Uma variável vazia conta como ausente. O Rust (var_os) aceitaria a vazia e
+# gravaria a chave num caminho relativo à pasta atual; a especificação XDG
+# Base Directory manda tratar a vazia como ausente, e assim fica aqui.
+# Portable mode (RustDesk-style, 14 §3.11): a file "lumedesk.portable" next to the executable keeps identity,
+# address book and settings in "data" beside it (never the user profile or the OS credential store), so the program
+# runs from a USB stick without installing. Without that file nothing changes.
+priv fn exe_dir() =
+    let p = selfexe.sxe_path() in
+    let a = if count(p) > 2 and (at(p, 1) == ":" or at(p, 0) == "/" or at(p, 0) == chr(92)) then p else fs_current_dir() + sep() + p in
+    parent(a)
+
+fn storage_portable() = fs_path_exists(join_path(exe_dir(), "lumedesk.portable")) == 1
+
+fn base_config() =
+    let x = os_getenv("XDG_CONFIG_HOME") in
+    if storage_portable() then
+        {ok: true, err: "", base: join_path(exe_dir(), "data")}
+    else if x != "" then
+        {ok: true, err: "", base: x}
+    else
+        let a = os_getenv("APPDATA") in
+        if a != "" then
+            {ok: true, err: "", base: a}
+        else
+            let h = os_getenv("HOME") in
+            if h != "" then
+                {ok: true, err: "", base: join_path(h, ".config")}
+            else
+                {ok: false, err: "no configuration directory found (XDG_CONFIG_HOME, APPDATA, or HOME)", base: ""}
+
+# ---- Construtores
+
+fn file(c) = {type_tag: "arquivo", path: c, service: "", private: false, has: false, data_bytes: ""}
+
+priv fn memory() = {type_tag: "memoria", path: "", service: "", private: false, has: false, data_bytes: ""}
+
+fn keyring(service, tally) = {type_tag: "keyring", path: tally, service: service, private: false, has: false, data_bytes: ""}
+
+# FileStore::in_config_dir: <base>/<pasta>/<conta>.key. {ok, err, st}
+fn file_in_dir(tally, dir) =
+    let b = base_config() in
+    if not b.ok then
+        {ok: false, err: b.err, st: file("")}
+    else
+        let f = file(join_path(join_path(b.base, dir), tally + ".key")) in
+        {ok: true, err: "", st: {f with private: true}}
+
+fn file_in_config(tally) = file_in_dir(tally, wire.dir_config())
+
+# {ok, err, st}
+priv fn default(tally) =
+    if uses_keyring() and not storage_portable() then
+        {ok: true, err: "", st: keyring(wire.service_keyring(), tally)}
+    else
+        file_in_config(tally)
+
+# ---- Carregar e salvar
+
+priv fn nothing() = {ok: true, err: "", has: false, data_bytes: ""}
+
+fn load_keyring_lume(st) =
+    let g = keychain_get(st.service, st.path) in
+    if g.ok == 1 then
+        {ok: true, err: "", has: true, data_bytes: g.value}
+    else if g.err == "not_found" then
+        nothing()
+    else
+        {ok: false, err: "keychain: " + g.err, has: false, data_bytes: ""}
+
+# Legado do OmegaDesk Rust: o crate keyring grava no Credential Manager com o alvo "<conta>.<serviço>" e set_secret
+# (bytes crus: o campo raw). Alvo ausente ou cofre indisponível (Linux) cai no formato do Lume; outro erro falha
+# fechado. Só leitura: a migração copia, nunca apaga o legado. Com LUME_KEYCHAIN_DIR (testes) o keychain_get_target
+# lê só do diretório e nunca toca o cofre real.
+fn load_keyring(st) =
+    if st.service != wire.service_keyring_legacy() then
+        load_keyring_lume(st)
+    else
+        let t = keychain_get_target(st.path + "." + st.service) in
+        if t.ok == 1 then
+            {ok: true, err: "", has: true, data_bytes: t.raw}
+        else if t.err == "not_found" or t.err == "unavailable" then
+            load_keyring_lume(st)
+        else
+            {ok: false, err: "keychain: " + t.err, has: false, data_bytes: ""}
+
+# Item 87: a secret sealed to the TPM (tpm_seal.src) is opened on the way in; one that does not open is an error,
+# never a reason to make a new identity.
+priv fn load(st) = let r = load_raw(st) in if r.ok and r.has and tpm_seal.tpm_sealed(r.data_bytes) then unsealed(r) else r
+
+priv fn unsealed(r) = let u = tpm_seal.tpm_unseal(r.data_bytes) in if u.ok then {r with data_bytes: u.plain} else {ok: false, err: "TPM: " + u.err, has: false, data_bytes: ""}
+
+# `lumedesk tpm on|off|status`: seals the stored identity to this computer's TPM, or opens it back to the plain form.
+fn storage_tpm(r, cmd) =
+    let c = load_raw(r.st) in
+    if not c.ok then {ok: false, msg: c.err}
+    else if not c.has then {ok: false, msg: "there is no identity yet: start LumeDesk once first"}
+    else if cmd == "status" then {ok: true, msg: if tpm_seal.tpm_sealed(c.data_bytes) then "the identity is sealed to this computer's TPM" else if tpm_seal.tpm_available() then "the identity is not sealed (a TPM is available: lumedesk tpm on)" else "the identity is not sealed (no TPM)"}
+    else if cmd == "on" and tpm_seal.tpm_sealed(c.data_bytes) then {ok: true, msg: "already sealed"}
+    else if cmd == "on" then
+        let s = tpm_seal.tpm_seal(c.data_bytes) in
+        let back = if s.ok then tpm_seal.tpm_unseal(s.data) else {ok: false, err: s.err, plain: ""} in
+        if not s.ok or not back.ok or back.plain != c.data_bytes then {ok: false, msg: "TPM: " + (if s.ok then back.err else s.err)}
+        else (let w = save(r.st, s.data) in {ok: w.ok, msg: if w.ok then "sealed: this identity now opens only on this computer" else w.err})
+    else if cmd == "off" and not tpm_seal.tpm_sealed(c.data_bytes) then {ok: true, msg: "not sealed"}
+    else if cmd == "off" then
+        (let u = tpm_seal.tpm_unseal(c.data_bytes) in if not u.ok then {ok: false, msg: "TPM: " + u.err} else (let w = save(r.st, u.plain) in {ok: w.ok, msg: if w.ok then "the identity is stored without the TPM again" else w.err}))
+    else {ok: false, msg: "usage: lumedesk tpm on | off | status"}
+
+priv fn load_raw(st) =
+    if st.type_tag == "memoria" then
+        {ok: true, err: "", has: st.has, data_bytes: st.data_bytes}
+    else if st.type_tag == "keyring" then
+        load_keyring(st)
+    else if fs_path_exists(st.path) then
+        {ok: true, err: "", has: true, data_bytes: fs_read_file(st.path)}
+    else
+        nothing()
+
+# Cria cada prefixo do caminho (fs_mkdir cria um nível e aceita pasta existente).
+fn create_dirs(c) =
+    let n = count(c) in
+    seq_loop(1, n + 1, true, fn(i, ok) => if i == n or is_sep(at(c, i)) then (let p = slice(c, 0, i) in if p == "" or is_sep(at(p, count(p) - 1)) or at(p, count(p) - 1) == ":" then ok else fs_mkdir(p) == 1 and ok) else ok) and fs_path_exists(c)
+
+fn fail_save(st, e) = {ok: false, err: e, st: st}
+
+# A pasta privada é a última; as de cima são criadas normalmente.
+fn prepare_dir(st, p) =
+    if p == "" then
+        true
+    else if st.private then
+        (parent(p) == "" or create_dirs(parent(p))) and fs_mkdir_private(p) == 1
+    else
+        create_dirs(p)
+
+fn save_file(st, data_bytes) =
+    let p = parent(st.path) in
+    if not prepare_dir(st, p) then
+        fail_save(st, "could not create " + p)
+    else if fs_write_private(st.path, data_bytes) != 1 then
+        fail_save(st, "could not write " + st.path)
+    else
+        {ok: true, err: "", st: st}
+
+fn save_keyring(st, data_bytes) =
+    let r = keychain_set(st.service, st.path, data_bytes) in
+    if r.ok == 1 then
+        {ok: true, err: "", st: st}
+    else
+        fail_save(st, "keychain: " + r.err)
+
+priv fn save(st, data_bytes) =
+    if st.type_tag == "memoria" then
+        {ok: true, err: "", st: {st with has: true, data_bytes: data_bytes}}
+    else if st.type_tag == "keyring" then
+        save_keyring(st, data_bytes)
+    else
+        save_file(st, data_bytes)
+
+# ---- resolve_store (01 §4.1)
+
+# Legado: keyring "omegadesk" (se o padrão é keyring e funciona), depois o arquivo.
+fn legacy_list(tally, with_keyring) =
+    let f = file_in_dir(tally, wire.dir_config_legacy()) in
+    let fs = if f.ok then [f.st] else Nil in
+    if with_keyring then
+        Cons(keyring(wire.service_keyring_legacy(), tally), fs)
+    else
+        fs
+
+# Com caminho: arquivo, sem nota e sem migração. Sem caminho: o padrão do SO; se
+# a sonda falha, arquivo na config com a nota. {ok, err, st, nota, legado}
+fn resolve_store(tally, path) =
+    if path != "" then
+        {ok: true, err: "", st: file(path), note: "", legacy: Nil}
+    else
+        resolve_default(tally, default(tally))
+
+# d = {ok, err, st}: o armazenamento padrão do SO.
+# Cofre ilegível (o segredo pode estar lá, mas não dá para ler: acesso negado, corrompido, exposto a
+# outros, travado ou erro desconhecido): falha fechada, sem gerar identidade nova, que trocaria a
+# identidade da máquina sem ninguém perceber (decisão do dono, 16/11/2026; desvio da 01 §4.1). Só
+# "unavailable" (não há cofre utilizável neste contexto, ex.: sessão de serviço sem perfil) cai para
+# o arquivo, como manda a 01 §4.1. Contrato de erros do keychain do Lume desde 16/11/2026.
+fn only_unavailable(err) = err == "keychain: unavailable"
+
+fn msg_unreadable(err) = "OS credential store is unreadable (" + err + "); refusing to create a new identity. Fix the credential store or pass --key-file <path> to use a key file"
+
+fn resolve_default(tally, d) =
+    if not d.ok then
+        {ok: false, err: d.err, st: d.st, note: "", legacy: Nil}
+    else
+        let probe = load(d.st) in
+        if probe.ok then
+            {ok: true, err: "", st: d.st, note: "", legacy: legacy_list(tally, d.st.type_tag == "keyring")}
+        else if not only_unavailable(probe.err) then
+            {ok: false, err: msg_unreadable(probe.err), st: d.st, note: "", legacy: Nil}
+        else
+            let f = file_in_config(tally) in
+            if not f.ok then
+                {ok: false, err: f.err, st: f.st, note: "", legacy: Nil}
+            else
+                {ok: true, err: "", st: f.st, note: "OS credential store unavailable (" + probe.err + "); using " + f.st.path, legacy: legacy_list(tally, false)}
+
+# ---- load_or_create (01 §4.1) com a migração do legado
+
+priv fn result_value(r, st, origin) =
+    if r.ok then
+        {ok: true, err: "", id: r.id, st: st, origin: origin}
+    else
+        {ok: false, err: r.err, id: r.id, st: st, origin: ""}
+
+fn error_ide(st, e) = {ok: false, err: e, id: (identity.fail(e)).id, st: st, origin: ""}
+
+# Segredo corrompido: erro, sem sobrescrever.
+fn load_or_create(r) =
+    let c = load(r.st) in
+    if not c.ok then
+        error_ide(r.st, c.err)
+    else if c.has then
+        result_value(identity.of_key_material(c.data_bytes), r.st, "existente")
+    else
+        migrate_or_else_create(r.st, r.legacy)
+
+fn location(l) = if l.type_tag == "keyring" then "keychain " + l.service + "/" + l.path else l.path
+
+# Legado ilegível ou corrompido é erro: gerar uma identidade nova trocaria o DeviceId.
+fn migrate_or_else_create(st, ls) = match ls
+    Nil        => create(st)
+    Cons(l, t) => migrate_of(st, l, load(l), t)
+
+fn migrate_of(st, l, c, resto) =
+    if not c.ok then
+        error_ide(st, "legacy identity at " + location(l) + " is unreadable: " + c.err)
+    else if not c.has then
+        migrate_or_else_create(st, resto)
+    else
+        let d = identity.of_key_material(c.data_bytes) in
+        if d.ok then
+            save_identity(st, d, "migrada")
+        else
+            error_ide(st, "legacy identity at " + location(l) + " is invalid: " + d.err)
+
+priv fn create(st) = let g = identity.generate() in if not g.ok then error_ide(st, g.err) else save_identity(st, g, "nova")
+
+fn save_identity(st, g, origin) =
+    let s = save(st, identity.key_material(g.id)) in
+    if s.ok then
+        {ok: true, err: "", id: g.id, st: s.st, origin: origin}
+    else
+        error_ide(st, s.err)
+
+# O segredo (65 bytes) cabe no limite do keychain (2560 bytes, o do Credential Manager).
+fn fits_keychain(n)
+  requires n >= 0 and n <= 2560
+  ensures result <= 2560
+= n
+
+law key_material_fits(n: int) = if n == 65 then n <= 2560 else 1 == 1
+
+# ---- Testes: A7 e A8 (01 §8), 01 §7 e a migração
+
+priv fn root() = "/tmp/lumedesk-teste-" + str(os_getpid())
+
+fn test_arm_parent_e_name() = parent("/a/b/c.key") == "/a/b" and display_name("/a/b/c.key") == "c.key" and parent("c.key") == "" and parent("/c.key") == "/"
+
+# A7 (memória): load_or_create é estável.
+fn test_arm_a7_memory_stable() =
+    let r = {ok: true, err: "", st: memory(), note: "", legacy: Nil} in
+    let a = load_or_create(r) in
+    let b = load_or_create({r with st: a.st}) in
+    a.ok and a.origin == "nova" and b.ok and b.origin == "existente" and identity.id_of(a.id) == identity.id_of(b.id)
+
+# A7 (arquivo): estável; 65 bytes no disco; modo 0600 (384).
+fn test_arm_a7_file_stable() =
+    let c = root() + "/a7/sub/agent.key" in
+    let r = resolve_store("agent", c) in
+    let a = load_or_create(r) in
+    let b = load_or_create(r) in
+    r.ok and r.note == "" and a.ok and a.origin == "nova" and b.ok and b.origin == "existente" and a.id == b.id and count(fs_read_file(c)) == fits_keychain(65) and fs_mode(c) == 384 and fs_is_private(c) == 1
+
+# 01 §7: segredo corrompido falha e não é sobrescrito.
+fn test_arm_corrupted_non_overwrites() =
+    let c = root() + "/corr/agent.key" in
+    let _ = create_dirs(root() + "/corr") in
+    let _ = fs_write_sync(c, "lixo") in
+    let a = load_or_create(resolve_store("agent", c)) in
+    not a.ok and a.err == "codificacao_invalida" and fs_read_file(c) == "lixo"
+
+# Com XDG_CONFIG_HOME apontando para uma pasta de teste (Linux usa arquivo).
+fn with_config(d) = let _ = os_setenv("XDG_CONFIG_HOME", d) in d
+
+fn on3(a, b, c) = join_path(join_path(a, b), c)
+
+# O padrão do SO sem keyring (o que padrao() escolhe no Linux), igual nas duas plataformas: os testes de arquivo
+# nunca tocam o cofre de verdade da máquina (no Windows o padrão é o Credential Manager).
+fn resolve_fil(tally) = resolve_default(tally, file_in_config(tally))
+
+# O padrão do SO: keyring no Windows e no macOS, arquivo na config nos outros.
+fn test_arm_os_default() = (default("agent")).st.type_tag == (if uses_keyring() then "keyring" else "arquivo")
+
+# A8: com caminho, o padrão não é consultado e não há nota nem migração.
+fn test_arm_a8_path_explicit() =
+    let cfg = with_config(root() + "/a8cfg") in
+    let r = resolve_store("agent", root() + "/a8/k.bin") in
+    r.ok and r.note == "" and r.st.path == root() + "/a8/k.bin" and r.legacy == Nil and not r.st.private
+
+# Sem caminho: <config>/lumedesk/<conta>.key, pasta 0700 (448), arquivo 0600, contas separadas.
+fn test_arm_default_on_config() =
+    let cfg = with_config(root() + "/padrao") in
+    let ra = resolve_fil("agent") in
+    let rc = resolve_fil("client") in
+    let a = load_or_create(ra) in
+    let c = load_or_create(rc) in
+    ra.ok and ra.note == "" and ra.st.path == on3(cfg, "lumedesk", "agent.key") and rc.st.path == on3(cfg, "lumedesk", "client.key") and seq_map(ra.legacy, fn(l) => l.path) == [on3(cfg, "omegadesk", "agent.key")] and a.ok and c.ok and identity.id_of(a.id) != identity.id_of(c.id) and fs_mode(join_path(cfg, "lumedesk")) == 448 and fs_mode(on3(cfg, "lumedesk", "agent.key")) == 384
+
+# A pasta lumedesk que já existia aberta é restringida a 0700.
+fn test_arm_dir_existing_restricted() =
+    let cfg = with_config(root() + "/aberta") in
+    let _ = create_dirs(join_path(cfg, "lumedesk")) in
+    let _ = fs_chmod(join_path(cfg, "lumedesk"), 493) in
+    let a = load_or_create(resolve_fil("agent")) in
+    a.ok and fs_mode(join_path(cfg, "lumedesk")) == 448
+
+# Migração: só o legado existe; o DeviceId se mantém e o legado fica intacto.
+fn test_arm_migrates_legacy() =
+    let cfg = with_config(root() + "/mig") in
+    let g = (identity.generate()).id in
+    let s = identity.key_material(g) in
+    let _ = create_dirs(join_path(cfg, "omegadesk")) in
+    let _ = fs_write_sync(on3(cfg, "omegadesk", "agent.key"), s) in
+    let r = resolve_fil("agent") in
+    let a = load_or_create(r) in
+    let b = load_or_create(r) in
+    a.ok and a.origin == "migrada" and identity.id_of(a.id) == identity.id_of(g) and fs_read_file(on3(cfg, "lumedesk", "agent.key")) == s and fs_read_file(on3(cfg, "omegadesk", "agent.key")) == s and b.origin == "existente" and fs_mode(on3(cfg, "lumedesk", "agent.key")) == 384
+
+# O local novo tem prioridade sobre o legado.
+fn test_arm_new_wins_legacy() =
+    let cfg = with_config(root() + "/prio") in
+    let n = (identity.generate()).id in
+    let v = (identity.generate()).id in
+    let _ = create_dirs(join_path(cfg, "omegadesk")) in
+    let _ = create_dirs(join_path(cfg, "lumedesk")) in
+    let _ = fs_write_sync(on3(cfg, "omegadesk", "agent.key"), identity.key_material(v)) in
+    let _ = fs_write_sync(on3(cfg, "lumedesk", "agent.key"), identity.key_material(n)) in
+    let a = load_or_create(resolve_fil("agent")) in
+    a.ok and a.origin == "existente" and a.id == n
+
+# Legado corrompido: erro, nada criado no local novo.
+fn test_arm_legacy_corrupted() =
+    let cfg = with_config(root() + "/legc") in
+    let _ = create_dirs(join_path(cfg, "omegadesk")) in
+    let _ = fs_write_sync(on3(cfg, "omegadesk", "agent.key"), "\x01curto") in
+    let a = load_or_create(resolve_fil("agent")) in
+    not a.ok and not fs_path_exists(on3(cfg, "lumedesk", "agent.key"))
+
+# Sem nenhuma variável de configuração: erro com a mensagem do Rust; vazia conta como ausente.
+fn test_arm_no_config() =
+    let h = os_getenv("HOME") in
+    let _ = os_setenv("XDG_CONFIG_HOME", "") in
+    let _ = os_unsetenv("APPDATA") in
+    let _ = os_unsetenv("HOME") in
+    let b = base_config() in
+    let _ = os_setenv("HOME", h) in
+    not b.ok and b.err == "no configuration directory found (XDG_CONFIG_HOME, APPDATA, or HOME)"
+
+# ---- Keyring (módulo keychain; LUME_KEYCHAIN_DIR força o modo arquivo no teste)
+
+fn with_keychain(d) = let _ = os_setenv("LUME_KEYCHAIN_DIR", d) in d
+
+fn kr_default(tally) = {ok: true, err: "", st: keyring(wire.service_keyring(), tally)}
+
+# Keyring como padrão: cria, relê a mesma identidade, sem nota; legado = keyring omegadesk + arquivo.
+fn test_arm_keyring_stable() =
+    let k = with_keychain(root() + "/kc1") in
+    let cfg = with_config(root() + "/kc1cfg") in
+    let r = resolve_default("agent", kr_default("agent")) in
+    let a = load_or_create(r) in
+    let b = load_or_create(r) in
+    r.ok and r.note == "" and a.origin == "nova" and b.origin == "existente" and a.id == b.id and (keychain_get("lumedesk", "agent")).value == identity.key_material(a.id) and seq_map(r.legacy, fn(l) => l.type_tag) == ["keyring", "arquivo"]
+
+# Migração do keyring legado "omegadesk" para o "lumedesk".
+fn test_arm_keyring_migrates_legacy() =
+    let k = with_keychain(root() + "/kc2") in
+    let cfg = with_config(root() + "/kc2cfg") in
+    let g = (identity.generate()).id in
+    let s = identity.key_material(g) in
+    let _ = keychain_set("omegadesk", "agent", s) in
+    let a = load_or_create(resolve_default("agent", kr_default("agent"))) in
+    a.ok and a.origin == "migrada" and a.id == g and (keychain_get("lumedesk", "agent")).value == s and (keychain_get("omegadesk", "agent")).value == s
+
+# Keyring ilegível (segredo aberto a outros: not_private): cai para arquivo na config, com a nota.
+# O nome do arquivo é o do modo arquivo do keychain: hex(serviço) + "." + hex(conta).
+# Cofre ilegível (aqui: segredo exposto a outros, 0644) recusa em vez de criar identidade nova.
+fn test_arm_keyring_unreadable_fail_closed() =
+    let k = with_keychain(root() + "/kc3") in
+    let cfg = with_config(root() + "/kc3cfg") in
+    let _ = keychain_set("lumedesk", "agent", "x") in
+    # A pasta é aberta antes: no Windows o arquivo herda a ACL da pasta-mãe, e um arquivo numa pasta privada continua
+    # privado mesmo com 0644 (no Linux abrir a pasta não muda o teste).
+    let _ = fs_chmod(k, 493) in
+    let _ = fs_chmod(k + "/" + oct_to_hex("lumedesk") + "." + oct_to_hex("agent"), 420) in
+    let r = resolve_default("agent", kr_default("agent")) in
+    not r.ok and str_find(r.err, "--key-file", 0) >= 0 and not fs_path_exists(cfg + "/lumedesk/agent.key")
+
+# Só "unavailable" cai para o arquivo; os demais erros do contrato falham fechado.
+fn test_arm_classification_of_errors() = only_unavailable("keychain: unavailable") and not only_unavailable("keychain: access_denied") and not only_unavailable("keychain: corrupt") and not only_unavailable("keychain: not_private") and not only_unavailable("keychain: locked") and not only_unavailable("keychain: algo_novo")
+
+# Legado do OmegaDesk Rust (alvo "agent.omegadesk", bytes crus) migra para o keyring "lumedesk", com o mesmo DeviceId;
+# só no modo arquivo (keychain_set_target nunca grava no cofre real) e o legado fica intacto.
+fn test_arm_keyring_migrates_rust() =
+    let k = with_keychain(root() + "/kc4") in
+    let cfg = with_config(root() + "/kc4cfg") in
+    let g = (identity.generate()).id in
+    let s = identity.key_material(g) in
+    let w = keychain_set_target("agent.omegadesk", s) in
+    let a = load_or_create(resolve_default("agent", kr_default("agent"))) in
+    let t = keychain_get_target("agent.omegadesk") in
+    w.ok == 1 and a.ok and a.origin == "migrada" and a.id == g and (keychain_get("lumedesk", "agent")).value == s and t.ok == 1 and t.raw == s
+
+# Cofre de verdade do Windows (Credential Manager), com um serviço só do teste, apagado no fim; o modo arquivo do
+# keychain (LUME_KEYCHAIN_DIR) é desligado e a config aponta para uma pasta temporária (o legado lido é só de teste).
+fn test_arm_vault_real_windows() =
+    if not windows() then
+        true
+    else
+        let _ = os_unsetenv("LUME_KEYCHAIN_DIR") in
+        let cfg = with_config(root() + "/cofre_real") in
+        let sv = "lumedesk-teste-" + str(os_getpid()) in
+        # Conta exclusiva do teste: o legado procurado é "<conta>.omegadesk", que nunca é a identidade real da máquina.
+        let tally = "agent-teste-" + str(os_getpid()) in
+        let r = resolve_default(tally, {ok: true, err: "", st: keyring(sv, tally)}) in
+        let a = load_or_create(r) in
+        let b = load_or_create(r) in
+        let g = keychain_get(sv, tally) in
+        let d = keychain_delete(sv, tally) in
+        let after = keychain_get(sv, tally) in
+        os_keychain_available() == 1 and r.ok and a.ok and a.origin == "nova" and b.origin == "existente" and a.id == b.id and g.ok == 1 and g.value == identity.key_material(a.id) and d.ok == 1 and after.ok == 0
+
+# Portable mode only with the marker file next to the executable; the test runner has none.
+fn test_storage_not_portable_by_default() = not storage_portable() and (base_config()).base != "data"
+
+# `lumedesk uninstall --purge` (10/12/2026): the agent's identity lives in the credential store of the account that
+# runs it (SYSTEM for the service), so removing the program folders kept the same ID. This forgets it: the keyring
+# entry of the tally and the legacy one. {ok, removed}: removed counts the entries that existed.
+fn storage_forget(tally) =
+    let a = keychain_delete(wire.service_keyring(), tally) in
+    let b = keychain_delete("omegadesk", tally) in
+    {ok: a.ok == 1 or b.ok == 1 or (a.err == "" and b.err == ""), removed: (if a.ok == 1 then 1 else 0) + (if b.ok == 1 then 1 else 0)}

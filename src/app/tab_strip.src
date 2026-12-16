@@ -1,0 +1,286 @@
+# tab_strip.src — tabs of remote sessions in the client's windows, and the grid of previews (items 16 and 56)
+#
+# One client process (--tabs) holds several sessions. Each window shows the sessions of its tabs: in "tabs" view the
+# active one fills the window and the others are hidden; in "grid" view every tab is a tile. A tab is dragged along
+# the strip to change its place, onto the strip of another window of the same process to move there, or out of every
+# window to get a window of its own. Nothing here does I/O: the client gives the positions and draws what comes back.
+#
+#   tst_new() -> m;  tst_window(m) -> {m, wid}           a new empty window
+#   tst_add(m, wid, sid) -> m                             a session as the last tab, made active
+#   tst_remove(m, sid) -> m;  tst_empty(m) -> [wid]        windows left without tabs (the client closes them)
+#   tst_activate(m, sid) -> m;  tst_move(m, sid, wid, index) -> m
+#   tst_window_of(m, sid) -> wid (0 = none);  tst_get(m, wid) -> {wid, tabs, active, view}
+#   tst_grid_toggle(m, wid) -> m;  tst_role(m, sid) -> "focused" | "tile" | "hidden"
+#   tst_height(s), tst_layout(n, w, s), tst_hit(n, w, s, x, y) -> {index, close, grid}, tst_insert_at(n, w, s, x)
+#   tst_press / tst_motion / tst_release: the drag; tst_drop(m, d, target) -> {m, act, sid}
+#   tst_tiles(n, w, h, top) -> [{x, y, w, h}];  tst_tile_at(tiles, x, y) -> index
+#   tst_budgets(m, total_bps) -> [{sid, bps, fps}]        the VideoBudget of each session (deskhub allocation)
+#   tst_draw(ui, names, active, hover, grid_on, w, s, render) -> {ui, pic}
+
+use seq
+use ui_render
+use ../session/deskhub
+use ../codec/session
+
+fn tst_max_tabs() = 16
+
+fn tst_max_windows() = 16
+
+law tst_limits() = tst_max_tabs() <= 16 and tst_max_windows() <= 16 and tst_max_tabs() > 0
+
+priv fn px(v, s) = (v * s + 50) / 100
+
+# ---- Model
+
+fn tst_new() = {wins: Nil, next_wid: 1}
+
+fn tst_window(m) = {m: {wins: seq_concat(m.wins, [{wid: m.next_wid, tabs: Nil, active: 0, view: "tabs"}]), next_wid: m.next_wid + 1}, wid: m.next_wid}
+
+priv fn none_win() = {wid: 0, tabs: Nil, active: 0, view: "tabs"}
+
+fn tst_get(m, wid) = seq_fold(m.wins, none_win(), fn(acc, w) => if w.wid == wid then w else acc)
+
+priv fn put_win(m, w) = {m with wins: seq_map(m.wins, fn(x) => if x.wid == w.wid then w else x)}
+
+priv fn has(xs, v) = seq_any(xs, fn(x) => x == v) == 1
+
+fn tst_window_of(m, sid) = seq_fold(m.wins, 0, fn(acc, w) => if has(w.tabs, sid) then w.wid else acc)
+
+fn tst_count(m) = seq_fold(m.wins, 0, fn(acc, w) => acc + count(w.tabs))
+
+fn tst_add(m, wid, sid) =
+    let w = tst_get(m, wid) in
+    if w.wid == 0 or tst_window_of(m, sid) != 0 or tst_count(m) >= tst_max_tabs() then m
+    else put_win(m, {w with tabs: seq_concat(w.tabs, [sid]), active: sid})
+
+priv fn index_of(xs, v) = seq_fold(seq_range(0, count(xs)), 0 - 1, fn(acc, i) => if acc < 0 and seq_nth(xs, i) == v then i else acc)
+
+# Without sid; when it was the active tab, the one that took its place (or the last) becomes active.
+priv fn without(w, sid) =
+    let i = index_of(w.tabs, sid) in
+    let rest = seq_filter(w.tabs, fn(x) => x != sid) in
+    let next = if rest == Nil then 0 else if i < count(rest) then seq_nth(rest, i) else seq_nth(rest, count(rest) - 1) in
+    {w with tabs: rest, active: if w.active == sid then next else w.active}
+
+fn tst_remove(m, sid) = {m with wins: seq_map(m.wins, fn(w) => if has(w.tabs, sid) then without(w, sid) else w)}
+
+fn tst_empty(m) = seq_map(seq_filter(m.wins, fn(w) => w.tabs == Nil), fn(w) => w.wid)
+
+fn tst_close_window(m, wid) = {m with wins: seq_filter(m.wins, fn(w) => w.wid != wid)}
+
+fn tst_activate(m, sid) = let wid = tst_window_of(m, sid) in if wid == 0 then m else put_win(m, {(tst_get(m, wid)) with active: sid})
+
+priv fn insert(xs, v, i) = seq_concat(seq_take(xs, i), Cons(v, seq_drop(xs, i)))
+
+# sid to window wid at place index (cut to the tabs there), made active; the window it left keeps its other tabs.
+fn tst_move(m, sid, wid, index) =
+    let from = tst_window_of(m, sid) in
+    let to = tst_get(m, wid) in
+    if from == 0 or to.wid == 0 then m
+    else
+        let m1 = tst_remove(m, sid) in
+        let t = tst_get(m1, wid) in
+        let i = if index < 0 then 0 else if index > count(t.tabs) then count(t.tabs) else index in
+        put_win(m1, {t with tabs: insert(t.tabs, sid, i), active: sid})
+
+fn tst_grid_toggle(m, wid) =
+    let w = tst_get(m, wid) in
+    if w.wid == 0 then
+        m
+    else
+        put_win(m, {w with view: if w.view == "grid" then "tabs" else "grid"})
+
+# What a session shows: the active tab of a window in tabs view is "focused", every tab of a grid is a "tile" (the
+# active one "focused"), the rest "hidden".
+fn tst_role(m, sid) =
+    let w = tst_get(m, tst_window_of(m, sid)) in
+    if w.wid == 0 then
+        "hidden"
+    else if w.view == "grid" then
+        (if w.active == sid then "focused" else "tile")
+    else if w.active == sid then
+        "focused"
+    else
+        "hidden"
+
+# ---- The strip
+
+fn tst_height(s) = px(30, s)
+
+priv fn grid_w(s) = px(36, s)
+
+fn tst_tab_w(n, w, s) =
+    let room = w - grid_w(s) - px(8, s) in
+    let each = if n <= 0 then px(220, s) else room / n in
+    if each > px(220, s) then
+        px(220, s)
+    else if each < px(48, s) then
+        px(48, s)
+    else
+        each
+
+fn tst_layout(n, w, s) = let tw = tst_tab_w(n, w, s) in seq_map(seq_range(0, n), fn(i) => {x: px(4, s) + i * tw, w: tw})
+
+# index -1 = no tab; close = on the tab's "x"; grid = on the grid button at the right end.
+fn tst_hit(n, w, s, x, y) =
+    let tw = tst_tab_w(n, w, s) in
+    let i = if x < px(4, s) then 0 - 1 else (x - px(4, s)) / tw in
+    let on_grid = x >= w - grid_w(s) and x < w in
+    if y < 0 or y >= tst_height(s) then
+        {index: 0 - 1, close: false, grid: false}
+    else if on_grid then
+        {index: 0 - 1, close: false, grid: true}
+    else if i < 0 or i >= n then
+        {index: 0 - 1, close: false, grid: false}
+    else
+        {index: i, close: x >= px(4, s) + (i + 1) * tw - px(24, s), grid: false}
+
+# The place a tab dropped at x takes: before the tab whose middle is to the right of x.
+fn tst_insert_at(n, w, s, x) =
+    let tw = tst_tab_w(n, w, s) in
+    let k = (x - px(4, s) + tw / 2) / tw in
+    if k < 0 then
+        0
+    else if k > n then
+        n
+    else
+        k
+
+# ---- Dragging a tab
+
+fn tst_drag_none() = {on: false, sid: 0, x0: 0, y0: 0, moved: false}
+
+fn tst_press(sid, x, y) = {on: true, sid: sid, x0: x, y0: y, moved: false}
+
+# A tab starts moving after 8 pixels (scaled), so a click stays a click.
+fn tst_motion(d, x, y, s) =
+    let dx = if x > d.x0 then x - d.x0 else d.x0 - x in
+    let dy = if y > d.y0 then y - d.y0 else d.y0 - y in
+    if not d.on then d else {d with moved: d.moved or dx + dy >= px(8, s)}
+
+# target: {kind: "strip", wid, index} (over the strip of a window of this process, index from tst_insert_at) or
+# {kind: "out"} (outside every window of this process). act: "activate" (a click), "move", "detach" (the client opens
+# a window for the tab and calls tst_move to it) or "none".
+fn tst_drop(m, d, target) =
+    if not d.on or tst_window_of(m, d.sid) == 0 then {m: m, act: "none", sid: 0}
+    else if not d.moved then {m: tst_activate(m, d.sid), act: "activate", sid: d.sid}
+    else if target.kind == "strip" and (tst_get(m, target.wid)).wid != 0 then {m: tst_move(m, d.sid, target.wid, target.index), act: "move", sid: d.sid}
+    else if target.kind == "out" and count((tst_get(m, tst_window_of(m, d.sid))).tabs) > 1 and count(m.wins) < tst_max_windows() then {m: m, act: "detach", sid: d.sid}
+    else {m: m, act: "none", sid: d.sid}
+
+# ---- The grid of previews (item 56)
+
+priv fn side(n) = seq_fold(seq_range(1, 5), 4, fn(acc, k) => if acc == 4 and k * k >= n then k else acc)
+
+fn tst_tiles(n, w, h, top) =
+    if n <= 0 or w <= 0 or h <= top then Nil
+    else
+        let c = side(n) in
+        let r = (n + c - 1) / c in
+        let gap = 4 in
+        let tw = (w - gap * (c + 1)) / c in
+        let th = (h - top - gap * (r + 1)) / r in
+        seq_map(seq_range(0, n), fn(i) => {x: gap + (i % c) * (tw + gap), y: top + gap + (i / c) * (th + gap), w: tw, h: th})
+
+fn tst_tile_at(tiles, x, y) = seq_fold(seq_range(0, count(tiles)), 0 - 1, fn(acc, i) => let t = seq_nth(tiles, i) in if acc < 0 and x >= t.x and x < t.x + t.w and y >= t.y and y < t.y + t.h then i else acc)
+
+# What the previews of all windows share (deskhub: 20 Mbit/s).
+fn tst_total_bps() = deskhub.budget_default()
+
+# The VideoBudget of every session: a focused tab in tabs view has no ceiling; a hidden one gets fps 0; the tiles of
+# a grid share total_bps by the DeskHub rule (04 §4.11: the focused one weighs 4, a preview at most 500 kbit/s).
+fn tst_budgets(m, total_bps) =
+    seq_fold(m.wins, Nil, fn(acc, w) => seq_concat(acc, win_budgets(w, total_bps)))
+
+priv fn win_budgets(w, total) =
+    if w.view != "grid" then seq_map(w.tabs, fn(sid) => if sid == w.active then {sid: sid, bps: 0, fps: session.ses_budget_free()} else {sid: sid, bps: 0, fps: 0})
+    else
+        let ts = seq_map(w.tabs, fn(sid) => {visible: true, focused: sid == w.active, ceiling: if sid == w.active then deskhub.budget_max() else deskhub.ceiling_thumbnail()}) in
+        let a = deskhub.dkh_allocate(total, ts) in
+        seq_map(seq_range(0, count(w.tabs)), fn(i) => {sid: seq_nth(w.tabs, i), bps: (seq_nth(a, i)).bps, fps: (seq_nth(a, i)).fps})
+
+# ---- Drawing the strip
+
+priv fn bg() = 2105636
+
+priv fn tab_bg() = 3158064
+
+priv fn tab_on() = 1733608
+
+priv fn tab_hot() = 3948611
+
+priv fn fg() = 15264493
+
+priv fn text_in(a, render, text, pt, color, back, x, y, w, h, center) =
+    let r = uir_text_pic(a.ui, render, uir_font(), text, pt, color, back) in
+    let tx = if center and r.pic.w < w then x + (w - r.pic.w) / 2 else x in
+    {ui: r.ui, c: uir_blit(a.c, r.pic, tx, y + (h - r.pic.h) / 2, w)}
+
+# hover: the index under the mouse (-1 none, -2 the grid button).
+fn tst_draw(ui, names, active, hover, grid_on, w, s, render) =
+    let h = tst_height(s) in
+    let n = count(names) in
+    let c0 = uir_canvas(if w < 1 then 1 else w, h, bg()) in
+    let a = seq_fold(seq_range(0, n), {ui: ui, c: c0}, fn(acc, i) => one_tab(acc, seq_nth(tst_layout(n, w, s), i), seq_nth(names, i), i == active, i == hover, s, render)) in
+    let gb = if grid_on then tab_on() else if hover == 0 - 2 then tab_hot() else bg() in
+    let g = {a with c: uir_fill(a.c, w - grid_w(s), px(3, s), grid_w(s) - px(4, s), h - px(6, s), gb)} in
+    let t = text_in(g, render, "#", 11, fg(), gb, w - grid_w(s), 0, grid_w(s) - px(4, s), h, true) in
+    {ui: t.ui, pic: t.c}
+
+priv fn one_tab(a, r, name, on, over, s, render) =
+    let h = px(30, s) in
+    let back = if on then tab_on() else if over then tab_hot() else tab_bg() in
+    let c = uir_fill(a.c, r.x, px(3, s), r.w - px(2, s), h - px(3, s), back) in
+    let t = text_in({a with c: c}, render, name, 9, fg(), back, r.x + px(8, s), px(3, s), r.w - px(34, s), h - px(3, s), false) in
+    text_in(t, render, "x", 9, fg(), back, r.x + r.w - px(26, s), px(3, s), px(20, s), h - px(3, s), true)
+
+# ---- Tests
+
+priv fn three() =
+    let a = tst_window(tst_new()) in
+    let b = tst_window(a.m) in
+    {m: tst_add(tst_add(tst_add(b.m, a.wid, 10), a.wid, 11), a.wid, 12), w1: a.wid, w2: b.wid}
+
+fn test_tst_model() =
+    let t = three() in
+    let m = t.m in
+    let r = tst_remove(m, 12) in
+    let r2 = tst_remove(tst_activate(m, 10), 10) in
+    (tst_get(m, t.w1)).tabs == [10, 11, 12] and (tst_get(m, t.w1)).active == 12 and tst_role(m, 12) == "focused" and tst_role(m, 10) == "hidden"
+        and (tst_get(r, t.w1)).active == 11 and (tst_get(r2, t.w1)).active == 11 and tst_empty(m) == [t.w2] and tst_window_of(m, 11) == t.w1 and tst_window_of(m, 99) == 0
+        and tst_add(m, t.w1, 11) == m and tst_add(m, 99, 13) == m
+
+fn test_tst_move_and_detach() =
+    let t = three() in
+    let mv = tst_move(t.m, 10, t.w2, 0) in
+    let re = tst_move(t.m, 12, t.w1, 0) in
+    (tst_get(mv, t.w1)).tabs == [11, 12] and (tst_get(mv, t.w2)).tabs == [10] and (tst_get(mv, t.w2)).active == 10 and (tst_get(re, t.w1)).tabs == [12, 10, 11] and tst_empty(mv) == Nil
+
+fn test_tst_drop() =
+    let t = three() in
+    let click = tst_drop(t.m, tst_press(10, 50, 10), {kind: "out"}) in
+    let d = tst_motion(tst_press(10, 50, 10), 70, 12, 100) in
+    let out = tst_drop(t.m, d, {kind: "out"}) in
+    let onto = tst_drop(t.m, d, {kind: "strip", wid: t.w2, index: 0}) in
+    let alone = tst_drop(tst_move(t.m, 11, t.w2, 0), tst_motion(tst_press(11, 0, 0), 30, 0, 100), {kind: "out"}) in
+    click.act == "activate" and (tst_get(click.m, t.w1)).active == 10 and not (tst_motion(tst_press(1, 0, 0), 3, 3, 100)).moved and d.moved
+        and out.act == "detach" and onto.act == "move" and tst_window_of(onto.m, 10) == t.w2 and alone.act == "none"
+
+fn test_tst_strip() =
+    let s = 100 in
+    let l = tst_layout(3, 800, s) in
+    let h1 = tst_hit(3, 800, s, 10, 10) in
+    let close = tst_hit(3, 800, s, 4 + 220 - 10, 10) in
+    let g = tst_hit(3, 800, s, 790, 10) in
+    count(l) == 3 and (seq_nth(l, 1)).x == 224 and h1.index == 0 and not h1.close and close.index == 0 and close.close and g.grid and (tst_hit(3, 800, s, 700, 10)).index == 0 - 1
+        and (tst_hit(3, 800, s, 10, 40)).index == 0 - 1 and tst_insert_at(3, 800, s, 0) == 0 and tst_insert_at(3, 800, s, 300) == 1 and tst_insert_at(3, 800, s, 799) == 3 and tst_tab_w(40, 800, s) == 48
+
+fn test_tst_grid_and_budgets() =
+    let t = three() in
+    let g = tst_grid_toggle(t.m, t.w1) in
+    let tiles = tst_tiles(3, 800, 630, 30) in
+    let bt = tst_budgets(t.m, 5000000) in
+    let bg0 = tst_budgets(g, 5000000) in
+    let f = fn(xs, sid) => seq_fold(xs, {sid: 0, bps: 0 - 1, fps: 0 - 1}, fn(acc, b) => if b.sid == sid then b else acc) in
+    count(tiles) == 3 and (seq_nth(tiles, 1)).x > (seq_nth(tiles, 0)).x and (seq_nth(tiles, 2)).y > (seq_nth(tiles, 0)).y and tst_tile_at(tiles, (seq_nth(tiles, 2)).x + 1, (seq_nth(tiles, 2)).y + 1) == 2 and tst_tile_at(tiles, 0, 0) == 0 - 1
+        and (f(bt, 12)).fps == session.ses_budget_free() and (f(bt, 10)).fps == 0 and tst_role(g, 10) == "tile" and (f(bg0, 10)).bps == 500000 and (f(bg0, 10)).fps == 15 and (f(bg0, 12)).fps == 60 and (f(bg0, 12)).bps == 4000000

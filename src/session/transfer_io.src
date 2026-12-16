@@ -1,0 +1,433 @@
+# transfer_io.src — file transfer over the session's QUIC connection
+#
+#   xfer_new(dir, paths) -> x              dir = where received files go ("" refuses incoming files); paths = to send
+#   xfer_queue(x, path) -> x               one more file to send (drag and drop)
+#   xfer_stream(x, c, id) -> {x, c}        bytes or FIN on a bidirectional stream other than control: a new stream
+#                                          from the peer is an incoming file, our own is the outgoing one
+#   xfer_pump(x, c, now_us) -> {x, c}      hashes, opens and feeds the outgoing file
+#   xfer_log(x) -> {xs, x}                 lines for the log: received, sent, refused, failed
+#
+# c is the session's QUIC connection (connection.src). Each side sends one file at a time, as the Rust send queue;
+# up to max_incoming() files may arrive in parallel, and a stream beyond that, or any stream while receiving is off,
+# is closed and drained. Nothing holds a whole file in memory: the sender hashes up to hash_per_turn() bytes per
+# turn and reads each 64 KiB chunk from disk; the receiver appends every chunk with fsync and hashes as it goes.
+# A failed transfer never ends the session, and its .odpart stays for resume unless the integrity check failed.
+# Frames on a transfer stream are limited to one chunk plus its header, so a peer cannot make us buffer 16 MiB.
+
+use seq
+use ../codec/protobuf
+use ../codec/session
+use ../codec/framing
+use ../crypto/crypto
+use ../quic/connection
+use files
+use disk
+
+fn max_incoming() = 8
+
+fn max_frame_transfer() = 66560
+
+fn hash_per_turn() = 4194304
+
+# Bytes written to the outgoing stream that may still wait to leave before the next chunk is read from disk.
+fn max_pending_tx() = 262144
+
+law frame_holds_chunk(x: int) = files.size_chunk() + 1024 == max_frame_transfer()
+
+priv fn no_tx() = {has: false, phase: "", path: "", name: "", total: 0, off: 0, st: crypto.sha256_new(), id: 0 - 1, t: files.tx_new(files.r_empty()), fr: fra_new_lim(max_frame_transfer()), basis: "", salt: "", copied: 0}
+
+fn xfer_new(dir, paths) = {dir: dir, queue: paths, tx: no_tx(), rx: Nil, locks: disk.locks(), last_id: 0, log: Nil}
+
+fn xfer_queue(x, path) = {x with queue: seq_concat(x.queue, [path])}
+
+fn xfer_log(x) = {xs: x.log, x: {x with log: Nil}}
+
+priv fn say(x, t) = {x with log: seq_concat(x.log, [t])}
+
+priv fn frame(c, id, n, body, fin) = (connection.connection_write(c, id, (fra_encode(ses_e_envelope(n, body))).frame, fin)).c
+
+priv fn ack(c, id, a, fin) = frame(c, id, ses_file_transfer_ack(), ses_e_file_ack(a), fin)
+
+priv fn finish(c, id) = (connection.connection_write(c, id, "", true)).c
+
+# ---- Receiving
+
+priv fn rx_new(id) = {id: id, fr: fra_new_lim(max_frame_transfer()), phase: "offer", neg: files.neg_error(""), rx: files.rx_empty(), dest: "", partial: "", path: "", sha: crypto.sha256_new(), basis: "", salt: "", basis_off: 0, basis_end: 0, hashes: "", basis_ack: {transfer_id: 0, next_offset: 0, completed: false, verified: false}}
+
+priv fn find_rx(x, id) = seq_fold(x.rx, {found: false, r: rx_new(id)}, fn(acc, r) => if r.id == id then {found: true, r: r} else acc)
+
+priv fn put_rx(x, r) = {x with rx: seq_map(x.rx, fn(y) => if y.id == r.id then r else y)}
+
+priv fn unlock(x, r) = if r.partial == "" then x else {x with locks: disk.disk_unpress(x.locks, r.partial)}
+
+priv fn sep() = if os_platform() == "windows" then "\\" else "/"
+
+priv fn join(dir, rel) =
+    if dir == "" then
+        rel
+    else if files.separator(ord(at(dir, count(dir) - 1))) then
+        dir + rel
+    else
+        dir + sep() + rel
+
+# Creates the folders of a relative path inside dir ("a/b/c.txt" -> dir/a, dir/a/b); the path is already safe.
+priv fn parents(dir, rel) =
+    let segs = files.segmentos(rel) in
+    seq_fold(seq_range(0, count(segs) - 1), dir, fn(acc, i) => let d = join(acc, seq_nth(segs, i)) in let z = if fs_path_exists(d) == 1 then 1 else fs_mkdir(d) in d)
+
+# A refused or failed incoming file: our side of the stream ends and what still comes is drained.
+priv fn rx_fail(x, c, r, msg) = {x: say(unlock(x, r), msg), c: finish(c, r.id), r: {r with phase: "drain"}}
+
+priv fn rx_ready(x, c, r, neg) =
+    let p = disk.prepare_partial(r.partial, neg.has) in
+    let h = disk.hash_feed(r.partial, neg.has, 0, crypto.sha256_new()) in
+    if not p.ok or not h.ok then
+        rx_fail(x, c, r, "failed to receive " + r.path + ": cannot prepare " + r.partial)
+    else
+        let b = basis_of(r, neg) in
+        if b.ok then
+            {x: x, c: c, r: {r with phase: "basis", neg: neg, rx: neg.rx, sha: h.st, basis: r.dest, salt: b.salt, basis_off: 0, basis_end: b.end, hashes: "", basis_ack: neg.ack}}
+        else
+            {x: x, c: ack(c, r.id, neg.ack, false), r: {r with phase: "data", neg: neg, rx: neg.rx, sha: h.st}}
+
+# Item 39: a new file (nothing partial) with an older file under the same name: its blocks are hashed first, a few
+# MiB per turn (rx_basis_turn), and the first ack carries their hashes, so the sender skips the blocks that did not
+# change. The new file still gets a new name: the old one is never overwritten.
+priv fn basis_of(r, neg) =
+    let size = if fs_path_exists(r.dest) == 1 then disk.disk_size(r.dest) else 0 in
+    let cap = ses_file_basis_max_blocks() * files.size_chunk() in
+    let s = if neg.has == 0 and neg.offer.total_bytes > 0 and size > 0 and size <= files.max_transfer() then crypto.random(16) else {ok: false, data_bytes: ""} in
+    {ok: s.ok and count(s.data_bytes) == 16, salt: s.data_bytes, end: if size < cap then size else cap}
+
+priv fn rx_basis_turn(acc, r) =
+    if r.phase != "basis" then
+        {x: acc.x, c: acc.c, rs: seq_concat(acc.rs, [r])}
+    else
+        let stop = if r.basis_end - r.basis_off > hash_per_turn() then r.basis_off + hash_per_turn() else r.basis_end in
+        let hs = seq_fold(seq_range(0, (stop - r.basis_off + files.size_chunk() - 1) / files.size_chunk()), {h: r.hashes, ok: true}, fn(a2, i) => let off = r.basis_off + i * files.size_chunk() in let n = if stop - off > files.size_chunk() then files.size_chunk() else stop - off in let d = disk.read_chunk(r.basis, off, n) in if not a2.ok or count(d) != n then {h: a2.h, ok: false} else {h: a2.h + files.files_block_hash(r.salt, d), ok: true}) in
+        if not hs.ok then
+            {x: acc.x, c: ack(acc.c, r.id, r.basis_ack, false), rs: seq_concat(acc.rs, [{r with phase: "data", basis: "", hashes: ""}])}
+        else if stop < r.basis_end then
+            {x: acc.x, c: acc.c, rs: seq_concat(acc.rs, [{r with basis_off: stop, hashes: hs.h}])}
+        else
+            {x: acc.x, c: frame(acc.c, r.id, ses_file_transfer_ack(), ses_e_file_ack(r.basis_ack) + ses_e_file_basis(hs.h, r.salt), false), rs: seq_concat(acc.rs, [{r with phase: "data", basis_off: stop, hashes: hs.h}])}
+
+priv fn rx_offer(x, c, r, o) =
+    let v = files.validate_offer(o) in
+    if not v.ok then
+        rx_fail(x, c, r, "refused incoming file: " + v.err)
+    else
+        let dest = join(x.dir, o.relative_path) in
+        let part = files.name_partial(dest, o.file_sha256) in
+        let lk = disk.freeze(x.locks, part) in
+        if not lk.ok then
+            rx_fail(x, c, r, "refused " + o.relative_path + ": the same file is already being received")
+        else
+            let mk = parents(x.dir, o.relative_path) in
+            let r1 = {r with dest: dest, partial: part, path: o.relative_path} in
+            let neg = files.rx_negotiate(o, disk.disk_size(part)) in
+            let x1 = {x with locks: lk.t} in
+            if not neg.ok then
+                rx_fail(x1, c, r1, "refused " + o.relative_path + ": " + neg.err)
+            else if neg.phase == "pedir_reoferta" then
+                {x: x1, c: ack(c, r.id, neg.ack, false), r: {r1 with phase: "reoffer", neg: neg}}
+            else
+                rx_ready(x1, c, r1, neg)
+
+priv fn rx_reoffer(x, c, r, o) =
+    let neg = files.rx_reoffer(r.neg, o) in
+    if not neg.ok then rx_fail(x, c, r, "failed to receive " + r.path + ": " + neg.err) else rx_ready(x, c, r, neg)
+
+priv fn rx_verify(x, c, r, a, st) =
+    let f = files.files_finish(a.rx, crypto.sha256_end(st)) in
+    if not f.ok then
+        let e = if f.erase_partial then fs_remove(r.partial) else 0 in
+        {x: say(unlock(x, r), "failed to receive " + r.path + ": " + f.err), c: ack(c, r.id, f.ack, true), r: {r with phase: "drain"}}
+    else
+        let pl = disk.put(r.partial, r.dest) in
+        if not pl.ok then
+            rx_fail(x, c, r, "failed to receive " + r.path + ": no free name for " + r.dest)
+        else
+            {x: say(unlock(x, r), "received " + r.path + " (" + str(r.rx.total) + " bytes) -> " + pl.final), c: ack(c, r.id, f.ack, true), r: {r with phase: "done"}}
+
+priv fn rx_chunk(x, c, r, p0, copy) =
+    let d = if copy > 0 and count(p0.data) == 0 and r.basis != "" and files.files_copy_range_ok(count(r.hashes) / 16, p0.offset, copy) then disk.read_chunk(r.basis, p0.offset, copy) else "" in
+    if copy > 0 and count(d) != copy then
+        rx_fail(x, c, r, "failed to receive " + r.path + ": the sender asked for a block this side does not have")
+    else
+        rx_chunk_data(x, c, r, if copy > 0 then {p0 with data: d} else p0)
+
+priv fn rx_chunk_data(x, c, r, p) =
+    let a = files.files_accept(r.rx, p) in
+    if not a.ok then
+        let e = if a.erase_partial then fs_remove(r.partial) else 0 in
+        let c1 = if a.has_ack then ack(c, r.id, a.ack, false) else c in
+        rx_fail(x, c1, r, "failed to receive " + r.path + ": " + a.err)
+    else if not disk.disk_append(r.partial, a.save) then
+        rx_fail(x, c, r, "failed to receive " + r.path + ": write to " + r.partial + " failed")
+    else
+        let st = crypto.sha256_add(r.sha, a.save) in
+        if a.verify then rx_verify(x, c, {r with rx: a.rx}, a, st) else {x: x, c: if a.has_ack then ack(c, r.id, a.ack, false) else c, r: {r with rx: a.rx, sha: st}}
+
+priv fn rx_frame(acc, f) =
+    let r = acc.r in
+    if r.phase == "drain" or r.phase == "done" then
+        acc
+    else if r.phase == "offer" and f.n == ses_file_transfer_offer() then
+        rx_offer(acc.x, acc.c, r, ses_d_file_offer(pb_open(f.msg_body)))
+    else if r.phase == "reoffer" and f.n == ses_file_transfer_offer() then
+        rx_reoffer(acc.x, acc.c, r, ses_d_file_offer(pb_open(f.msg_body)))
+    else if r.phase == "data" and f.n == ses_file_transfer_chunk() then
+        (let m = pb_open(f.msg_body) in rx_chunk(acc.x, acc.c, r, ses_d_file_chunk(m), ses_d_file_copy(m)))
+    else
+        rx_fail(acc.x, acc.c, r, "failed to receive " + (if r.path == "" then "a file" else r.path) + ": unexpected message")
+
+priv fn rx_data(x, c, r0, data_bytes, fin) =
+    let fa = fra_all(fra_extend(r0.fr, data_bytes)) in
+    let r = {r0 with fr: fa.d} in
+    let s = if fa.err != "" and r.phase != "drain" and r.phase != "done" then rx_fail(x, c, r, "failed to receive " + (if r.path == "" then "a file" else r.path) + ": bad frame") else seq_fold(fa.frames, {x: x, c: c, r: r}, fn(acc, f) => rx_frame(acc, f)) in
+    if not fin then
+        {x: put_rx(s.x, s.r), c: s.c}
+    else
+        let end = s.r.phase == "done" or s.r.phase == "drain" in
+        let x1 = if end then s.x else say(unlock(s.x, s.r), "transfer of " + (if s.r.path == "" then "a file" else s.r.path) + " interrupted; the partial file stays for resume") in
+        let c1 = if end then s.c else finish(s.c, s.r.id) in
+        {x: {x1 with rx: seq_filter(x1.rx, fn(y) => y.id != s.r.id)}, c: c1}
+
+# A new stream from the peer. Receiving off, or too many at once: closed and drained.
+priv fn rx_open(x, c, id) =
+    let live = seq_len(seq_filter(x.rx, fn(r) => r.phase != "drain" and r.phase != "done")) in
+    let r = rx_new(id) in
+    if x.dir == "" or live >= max_incoming() then
+        {x: {(say(x, if x.dir == "" then "refused incoming file: receiving is off" else "refused incoming file: too many at once")) with rx: seq_concat(x.rx, [{r with phase: "drain"}])}, c: finish(c, id)}
+    else
+        {x: {x with rx: seq_concat(x.rx, [r])}, c: c}
+
+# ---- Sending
+
+priv fn base_name(p) = let k = files.last_sep(p, count(p) - 1) in slice(p, k + 1, count(p))
+
+priv fn tx_end(x, c, msg) = {x: {(say(x, msg)) with tx: no_tx()}, c: if x.tx.id >= 0 then finish(c, x.tx.id) else c}
+
+priv fn tx_begin(x) =
+    let p = seq_nth(x.queue, 0) in
+    let x1 = {x with queue: seq_drop(x.queue, 1)} in
+    let name = base_name(p) in
+    let n = disk.disk_size(p) in
+    if fs_path_exists(p) == 0 then
+        say(x1, "cannot send " + p + ": file not found")
+    else if not (files.safe_path(name)).ok then
+        say(x1, "cannot send " + p + ": unusable file name")
+    else if n > files.max_transfer() then
+        say(x1, "cannot send " + p + ": larger than 1 GiB")
+    else
+        {x1 with tx: {(no_tx()) with has: true, phase: "hash", path: p, name: name, total: n}}
+
+priv fn tx_hash(x, c, now_us) =
+    let tx = x.tx in
+    let k = if tx.total - tx.off > hash_per_turn() then hash_per_turn() else tx.total - tx.off in
+    let h = disk.hash_feed(tx.path, tx.off + k, tx.off, tx.st) in
+    if not h.ok then
+        tx_end(x, c, "cannot send " + tx.path + ": read failed")
+    else if tx.off + k < tx.total then
+        {x: {x with tx: {tx with off: tx.off + k, st: h.st}}, c: c}
+    else
+        let id = files.next_id(x.last_id, now_us) in
+        let s = files.files_sender(id, tx.name, tx.total, crypto.sha256_end(h.st), 0) in
+        let o = connection.open(c, true) in
+        if not s.ok then
+            tx_end(x, c, "cannot send " + tx.path + ": " + s.err)
+        else if not o.ok then
+            {x: x, c: o.c}
+        else
+            let c1 = frame(o.c, o.id, ses_file_transfer_offer(), ses_e_file_offer(files.offer(s.r)), false) in
+            {x: {x with last_id: id, tx: {tx with phase: "offer", off: tx.total, id: o.id, t: files.tx_new(s.r)}}, c: c1}
+
+priv fn tx_feed(x, c) =
+    let tx = x.tx in
+    if not files.tx_can_send(tx.t) or connection.pending(c, tx.id) > max_pending_tx() then
+        {x: x, c: c}
+    else
+        let p = files.tx_next(tx.t) in
+        if not p.has then
+            {x: {x with tx: {tx with t: p.t}}, c: c}
+        else
+            let d = disk.read_chunk(tx.path, p.offset, p.nbytes) in
+            if count(d) != p.nbytes then
+                tx_end(x, c, "cannot send " + tx.path + ": the file changed while it was being sent")
+            else
+                let same = files.files_copy_ok(tx.basis, tx.salt, p.offset, d) in
+                let body = if same then ses_e_file_chunk(files.chunk(p.t.r, p, "")) + ses_e_file_copy(count(d)) else ses_e_file_chunk(files.chunk(p.t.r, p, d)) in
+                tx_feed({x with tx: {tx with t: p.t, copied: tx.copied + (if same then count(d) else 0)}}, frame(c, tx.id, ses_file_transfer_chunk(), body, false))
+
+priv fn tx_ack(acc, f) =
+    let tx = acc.x.tx in
+    if not tx.has or tx.id < 0 then
+        acc
+    else if f.n != ses_file_transfer_ack() then
+        tx_end(acc.x, acc.c, "failed to send " + tx.name + ": unexpected message")
+    else
+        let m = pb_open(f.msg_body) in
+        let a = files.tx_ack(tx.t, ses_d_file_ack(m)) in
+        let b = if tx.t.phase == "oferta_enviada" and a.ok and a.t.phase == "enviando" then ses_d_file_basis(m) else {hashes: tx.basis, salt: tx.salt} in
+        if not a.ok then
+            tx_end(acc.x, acc.c, "failed to send " + tx.name + ": " + a.err)
+        else if a.t.phase == "concluido" then
+            let res = files.tx_result_value(a.t) in
+            tx_end({acc.x with tx: {tx with t: a.t}}, acc.c, if res.ok then "sent " + tx.name + " (" + str(tx.total) + " bytes" + (if a.t.resumed_of > 0 then ", resumed at " + str(a.t.resumed_of) else "") + (if tx.copied > 0 then ", " + str(tx.copied) + " already on the other side" else "") + ")" else "failed to send " + tx.name + ": " + res.err)
+        else
+            let c1 = if a.reoffer then frame(acc.c, tx.id, ses_file_transfer_offer(), ses_e_file_offer(files.offer(a.t.r)), false) else acc.c in
+            {x: {acc.x with tx: {tx with t: a.t, phase: "sending", basis: b.hashes, salt: b.salt}}, c: c1}
+
+priv fn tx_data(x, c, data_bytes, fin) =
+    let fa = fra_all(fra_extend(x.tx.fr, data_bytes)) in
+    let x0 = {x with tx: {x.tx with fr: fa.d}} in
+    let s = if fa.err != "" then tx_end(x0, c, "failed to send " + x.tx.name + ": bad frame") else seq_fold(fa.frames, {x: x0, c: c}, fn(acc, f) => tx_ack(acc, f)) in
+    if fin and s.x.tx.has and s.x.tx.id == x.tx.id then tx_end(s.x, s.c, "failed to send " + x.tx.name + ": the receiver closed the stream") else s
+
+# ---- Turns
+
+fn xfer_stream(x, c, id) =
+    let l = connection.parse(c, id) in
+    if x.tx.has and x.tx.id == id then
+        tx_data(x, l.c, l.data_bytes, l.fin)
+    else
+        let w = find_rx(x, id) in
+        if w.found then
+            rx_data(x, l.c, w.r, l.data_bytes, l.fin)
+        else if connection.local(c, id) then
+            {x: x, c: l.c}
+        else
+            let o = rx_open(x, l.c, id) in
+            let w2 = find_rx(o.x, id) in
+            rx_data(o.x, o.c, w2.r, l.data_bytes, l.fin)
+
+fn xfer_pump(x0, c0, now_us) =
+    let b = seq_fold(x0.rx, {x: x0, c: c0, rs: Nil}, fn(acc, r) => rx_basis_turn(acc, r)) in
+    let x = {b.x with rx: b.rs} in
+    let c = b.c in
+    let x1 = if not x.tx.has and x.queue != Nil then tx_begin(x) else x in
+    if not x1.tx.has then
+        {x: x1, c: c}
+    else if x1.tx.phase == "hash" then
+        tx_hash(x1, c, now_us)
+    else
+        tx_feed(x1, c)
+
+# Some work waits on this side (hashing, or chunks the window allows): busy. The rest waits on the network.
+fn xfer_busy(x) = (x.tx.has and (x.tx.phase == "hash" or files.tx_can_send(x.tx.t))) or (not x.tx.has and x.queue != Nil) or seq_any(x.rx, fn(r) => r.phase == "basis") == 1
+
+# When the loop should come back for the transfer, or -1: now while hashing, 1 ms later while feeding chunks (the
+# connection drains its send buffer in between), -1 when everything waits on the network.
+fn xfer_next_ms(x, now) = if not xfer_busy(x) then 0 - 1 else if x.tx.has and x.tx.phase != "hash" and seq_any(x.rx, fn(r) => r.phase == "basis") == 0 then now + 1 else now
+
+# ---- Tests: two QUIC connections in memory (connection.connected_list), the client sends and the agent receives
+
+priv fn tdir(tag) =
+    let d = ".tmp/t_xfer_" + tag + "_" + str(os_getpid()) in
+    let z = fs_mkdir_private(".tmp") in
+    let w = fs_mkdir_private(d) in
+    d
+
+priv fn bytes_of(n, k) = buf_to_str(seq_loop(0, n, buf_new(n), fn(i, b) => buf_set(b, i, bit_and(i * 13 + k, 255))), 0, n)
+
+priv fn deliver(y, dgs, now) = seq_fold(dgs, y, fn(acc, d) => connection.connection_recv(acc, d, now))
+
+# Every stream with an event goes to the transfer layer; then both sides pump and the packets cross.
+priv fn side(x, c, now) =
+    let e = connection.event_list(c) in
+    let ids = seq_fold(e.xs, Nil, fn(acc, ev) => if (ev.type_tag == "stream" or ev.type_tag == "legivel") and bit_and(ev.id, 2) == 0 and seq_any(acc, fn(i) => i == ev.id) == 0 then seq_concat(acc, [ev.id]) else acc) in
+    let s = seq_fold(ids, {x: x, c: e.c}, fn(acc, id) => xfer_stream(acc.x, acc.c, id)) in
+    xfer_pump(s.x, s.c, now * 1000)
+
+priv fn cross(p, n, now) =
+    if n == 0 then
+        p
+    else
+        let a = side(p.xa, p.a, now) in
+        let b = side(p.xb, p.b, now) in
+        let ta = connection.transmit(a.c, now) in
+        let b1 = deliver(b.c, ta.datagrams, now) in
+        let tb = connection.transmit(b1, now) in
+        let a1 = deliver(ta.c, tb.datagrams, now) in
+        cross({a: connection.timeout(a1, now), b: connection.timeout(tb.c, now), xa: a.x, xb: b.x}, n - 1, now + 5)
+
+priv fn logs(x) = (xfer_log(x)).xs
+
+priv fn has_line(xs, prefix) = seq_any(xs, fn(t) => slice(t, 0, count(prefix)) == prefix) == 1
+
+fn test_xfer_send_and_receive() =
+    let d = tdir("a") in
+    let src = d + "/report.bin" in
+    let data = bytes_of(200000, 3) in
+    let w = fs_write_sync(src, data) in
+    let inbox = d + "/inbox" in
+    let m = fs_mkdir(inbox) in
+    let p0 = connection.connected_list() in
+    let r = cross({a: p0.c, b: p0.s, xa: xfer_new("", [src]), xb: xfer_new(inbox, Nil)}, 120, 100) in
+    let got = fs_read_file(inbox + "/report.bin") in
+    got == data and has_line(logs(r.xa), "sent report.bin (200000 bytes)") and has_line(logs(r.xb), "received report.bin (200000 bytes)") and not xfer_busy(r.xa) and fs_path_exists(files.name_partial(inbox + "/report.bin", crypto.crypto_sha256(data))) == 0
+
+# Item 39: the inbox already has an older report.bin; only the changed 64 KiB block travels, the new version gets a
+# new name and the old file is untouched.
+fn test_xfer_delta() =
+    let d = tdir("delta") in
+    let src = d + "/report.bin" in
+    let old = bytes_of(300000, 5) in
+    let fresh = slice(old, 0, 70000) + "CHANGED" + slice(old, 70007, 300000) in
+    let w = fs_write_sync(src, fresh) in
+    let inbox = d + "/inbox" in
+    let m = fs_mkdir(inbox) in
+    let w2 = fs_write_sync(inbox + "/report.bin", old) in
+    let p0 = connection.connected_list() in
+    let r = cross({a: p0.c, b: p0.s, xa: xfer_new("", [src]), xb: xfer_new(inbox, Nil)}, 160, 100) in
+    fs_read_file(inbox + "/report (1).bin") == fresh and fs_read_file(inbox + "/report.bin") == old and has_line(logs(r.xa), "sent report.bin (300000 bytes, 234464 already on the other side)")
+
+# A partial from an interrupted transfer is resumed; a second copy of the same name never overwrites the first.
+fn test_xfer_resume_and_unique_name() =
+    let d = tdir("b") in
+    let src = d + "/notes.md" in
+    let data = bytes_of(150000, 9) in
+    let w = fs_write_sync(src, data) in
+    let inbox = d + "/inbox" in
+    let m = fs_mkdir(inbox) in
+    let old = fs_write_sync(inbox + "/notes.md", "older") in
+    let part = files.name_partial(inbox + "/notes.md", crypto.crypto_sha256(data)) in
+    let pw = fs_write_sync(part, slice(data, 0, 70000)) in
+    let p0 = connection.connected_list() in
+    let r = cross({a: p0.c, b: p0.s, xa: xfer_new("", [src]), xb: xfer_new(inbox, Nil)}, 120, 100) in
+    fs_read_file(inbox + "/notes (1).md") == data and fs_read_file(inbox + "/notes.md") == "older" and has_line(logs(r.xa), "sent notes.md (150000 bytes, resumed at 70000)")
+
+# A partial with wrong bytes fails the integrity check: the partial is erased and nothing reaches the destination.
+fn test_xfer_integrity_failure() =
+    let d = tdir("c") in
+    let src = d + "/img.raw" in
+    let data = bytes_of(90000, 5) in
+    let w = fs_write_sync(src, data) in
+    let inbox = d + "/inbox" in
+    let m = fs_mkdir(inbox) in
+    let part = files.name_partial(inbox + "/img.raw", crypto.crypto_sha256(data)) in
+    let pw = fs_write_sync(part, bytes_of(40000, 77)) in
+    let p0 = connection.connected_list() in
+    let r = cross({a: p0.c, b: p0.s, xa: xfer_new("", [src]), xb: xfer_new(inbox, Nil)}, 120, 100) in
+    fs_path_exists(inbox + "/img.raw") == 0 and fs_path_exists(part) == 0 and has_line(logs(r.xa), "failed to send img.raw: integridade") and has_line(logs(r.xb), "failed to receive img.raw: integridade")
+
+# Receiving off: the stream is closed, the sender reports it and the session goes on.
+fn test_xfer_receiving_off() =
+    let d = tdir("d") in
+    let src = d + "/x.txt" in
+    let w = fs_write_sync(src, "hello") in
+    let p0 = connection.connected_list() in
+    let r = cross({a: p0.c, b: p0.s, xa: xfer_new("", [src]), xb: xfer_new("", Nil)}, 40, 100) in
+    has_line(logs(r.xb), "refused incoming file: receiving is off") and has_line(logs(r.xa), "failed to send x.txt") and not r.a.closing and not r.b.closing
+
+fn test_xfer_missing_file() = has_line(logs(tx_begin(xfer_new("", ["/no/such/file.bin"]))), "cannot send /no/such/file.bin: file not found")
+
+# Creates the receive folder and the missing folders above it (the Rust agent creates receive_dir at session start).
+fn xfer_ensure_dir(dir) =
+    let z = seq_fold(seq_range(1, count(dir)), 0, fn(acc, i) => if files.separator(ord(at(dir, i))) and at(dir, i - 1) != ":" and fs_path_exists(slice(dir, 0, i)) == 0 then fs_mkdir(slice(dir, 0, i)) else acc) in
+    dir == "" or fs_path_exists(dir) == 1 or fs_mkdir(dir) == 1
+
+fn test_xfer_ensure_dir() =
+    let d = tdir("e") + "/one/two/three" in
+    xfer_ensure_dir(d) and fs_path_exists(d) == 1 and xfer_ensure_dir(d) and xfer_ensure_dir("")

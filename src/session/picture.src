@@ -1,0 +1,48 @@
+# picture.src — the last picture of each monitor, shared by every session of an agent
+#
+#   pic_none() ; pic_put(ps, f, monitor) -> ps ; pic_for(ps, monitor) -> last ; pic_take(last, f, monitor) -> last
+#   pic_due(last, shown, keyframe, monitor) -> bool
+#
+# The capture gives each picture once, and only when the screen changes: a second session, or a new one on a quiet
+# screen, gets the numbered copy kept here (it used to stay black; 09/12/2026).
+
+use seq
+
+fn pic_none() = {n: 0, monitor: 0 - 1, has: false, bgra: "", w: 0, h: 0, stride_px: 0}
+
+fn pic_take(last, f, monitor) =
+    if f.has then
+        {n: upcoming(last.n), monitor: monitor, has: true, bgra: f.bgra, w: f.w, h: f.h, stride_px: f.stride_px}
+    else
+        last
+
+# ps = one last picture per monitor that somebody looked at.
+fn pic_for(ps, monitor) = seq_fold(ps, pic_none(), fn(acc, p) => if p.monitor == monitor then p else acc)
+
+fn pic_put(ps, f, monitor) =
+    if f.has then
+        Cons(pic_take(pic_for(ps, monitor), f, monitor), seq_filter(ps, fn(p) => p.monitor != monitor))
+    else
+        ps
+
+# A session needs the picture when it has not shown it yet or owes a keyframe, and only of its own monitor.
+fn pic_due(last, shown, keyframe, monitor) = last.has and last.monitor == monitor and (last.n > shown or keyframe)
+
+fn test_pic() =
+    let f = {has: true, bgra: "x", w: 2, h: 2, stride_px: 2} in
+    let a = pic_take(pic_none(), f, 0) in
+    let b = pic_take(a, {f with has: false}, 0) in
+    a.n == 1 and b.n == 1 and b.has and pic_due(b, 0, false, 0) and not pic_due(b, 1, false, 0) and pic_due(b, 1, true, 0) and not pic_due(b, 0, true, 1) and not pic_due(pic_none(), 0, true, 0)
+
+# Two sessions on different monitors each keep their own picture.
+fn test_pic_per_monitor() =
+    let f = {has: true, bgra: "x", w: 2, h: 2, stride_px: 2} in
+    let a = pic_put(pic_put(pic_put(Nil, f, 0), {f with bgra: "y"}, 1), f, 0) in
+    count(a) == 2 and (pic_for(a, 0)).n == 2 and (pic_for(a, 1)).n == 1 and (pic_for(a, 1)).bgra == "y" and not (pic_for(a, 2)).has and pic_put(a, {f with has: false}, 1) == a
+
+priv fn upcoming(n: int) -> int
+  requires n >= 0 and n < 4611686018427387904
+  ensures result > n
+= n + 1
+
+law picture_number_grows(n: int) = if n >= 0 and n < 4611686018427387904 then upcoming(n) > n else 1 == 1

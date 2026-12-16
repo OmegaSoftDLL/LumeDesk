@@ -1,0 +1,257 @@
+# screen.src — screen capture source for the agent and the QuickSupport host, on top of `use winsys`
+#: Desktop Duplication through Direct3D 11, GDI when it is not available
+# (the fallback chain is inside winsys). On Linux winsys answers "absent": no displays and no frames.
+#
+#   source() -> {st, displays, frame}     the record quicksupport/host.src takes
+#       displays: the monitor catalog (session/monitors.src format)
+#       frame(st, monitor, now_ms) -> {st, has, bgra (bytes), w, h, stride_px}
+# A capture is opened on the selected monitor and reopened when the monitor changes or the desktop is lost
+# (UAC prompt, lock screen, desktop switch: status "lost").
+
+use seq
+use winsys
+use ../codec/session
+
+fn poll_ms() = 0
+
+fn catalog_entry(d) = {index: d.index, name: d.name, width: d.width, height: d.height, origin_x: d.x, origin_y: d.y, scale_percent: d.scale, primary: d.primary == 1}
+
+fn displays() = seq_map(win_displays(), fn(d) => catalog_entry(d))
+
+# The state: one entry per monitor in use ({index, cap, seen: it already gave a picture, again: when to try the still
+# picture again, pic: its last picture, fresh: nobody took that picture yet}), the desktop this thread is attached to
+# (the lock screen and the UAC prompt run on "Winlogon"), the monitors, and the picture of all of them together.
+fn closed() = {caps: Nil, desk: 0, desk_name: "", desk_at: 0, layout: Nil, all: buf_new(0), all_at: 0 - all_keep_ms(), all_new: false}
+
+# "All monitors" is one more entry of the catalog, so a viewer picks it like any other and the pointer lands right.
+fn screen_all() = 1000
+
+priv fn all_keep_ms() = 5000
+
+# The rectangle around every monitor ({x, y, w, h}), w and h even, as the video needs.
+fn screen_bounds(ds) =
+    let x0 = seq_fold(ds, 1000000, fn(acc, d) => if d.origin_x < acc then d.origin_x else acc) in
+    let y0 = seq_fold(ds, 1000000, fn(acc, d) => if d.origin_y < acc then d.origin_y else acc) in
+    let x1 = seq_fold(ds, x0, fn(acc, d) => if d.origin_x + d.width > acc then d.origin_x + d.width else acc) in
+    let y1 = seq_fold(ds, y0, fn(acc, d) => if d.origin_y + d.height > acc then d.origin_y + d.height else acc) in
+    {x: x0, y: y0, w: (x1 - x0 + 1) / 2 * 2, h: (y1 - y0 + 1) / 2 * 2}
+
+fn screen_catalog(ds) =
+    if count(ds) < 2 then
+        ds
+    else
+        let b = screen_bounds(ds) in
+        seq_concat(ds, [{index: screen_all(), name: "All monitors", width: b.w, height: b.h, origin_x: b.x, origin_y: b.y, scale_percent: 100, primary: false}])
+
+priv fn entry_none() = {index: 0 - 1, cap: 0, seen: false, again: 0, pic: "", w: 0, h: 0, stride: 0, fresh: false}
+
+priv fn entry_of(st, i) = seq_fold(st.caps, entry_none(), fn(acc, e) => if e.index == i then e else acc)
+
+priv fn drop_entry(st, i) =
+    let e = entry_of(st, i) in
+    let z = if e.index >= 0 then win_capture_close(e.cap) else 1 in
+    {st with caps: seq_filter(st.caps, fn(x) => x.index != i)}
+
+priv fn put_entry(st, e) = {st with caps: Cons(e, seq_filter(st.caps, fn(x) => x.index != e.index))}
+
+priv fn open_entry(st, i) =
+    if (entry_of(st, i)).index == i then
+        st
+    else
+        let c = win_capture_open(i) in
+        if c.ok == 1 then put_entry(st, {(entry_none()) with index: i, cap: c}) else st
+
+priv fn close_all(st) = seq_fold(st.caps, st, fn(acc, e) => drop_entry(acc, e.index))
+
+# Every 500 ms the capture follows the desktop that receives input, so a locked computer shows its lock screen instead
+# of nothing. Only the service's agent (SYSTEM) may open it; for anyone else nothing changes.
+priv fn attach(st, now) =
+    if os_platform() != "windows" or now < st.desk_at then
+        st
+    else
+        let h = win_input_desktop_open() in
+        let n = win_desktop_name(h) in
+        let s1 = {st with desk_at: now + 500} in
+        if h == 0 then
+            s1
+        else if n == s1.desk_name or (s1.desk_name == "" and n == "Default") then
+            (let z = win_desktop_close(h) in {s1 with desk_name: n})
+        else
+            # The captures go first: they belong to the desktop this thread is about to leave.
+            let s2 = close_all(s1) in
+            if win_set_thread_desktop(h) != 1 then
+                (let z = win_desktop_close(h) in s2)
+            else
+                let y = if s2.desk != 0 then win_desktop_close(s2.desk) else 1 in
+                {s2 with desk: h, desk_name: n}
+
+# The same before typing: a key sent to the wrong desktop is lost (the lock screen, 10/12/2026).
+fn screen_follow(st, now) = attach(st, now)
+
+priv fn none(st) = {st: st, has: false, bgra: "", w: 0, h: 0, stride_px: 0}
+
+# Copies one monitor's picture to its place in the picture of all of them.
+fn screen_paste(all, b, d, pic, w, h, stride) =
+    let dx = d.origin_x - b.x in
+    let dy = d.origin_y - b.y in
+    let cw = if dx + w > b.w then b.w - dx else w in
+    let ch = if dy + h > b.h then b.h - dy else h in
+    if dx < 0 or dy < 0 or cw <= 0 or ch <= 0 or buf_len(all) != 4 * b.w * b.h then
+        0
+    else
+        seq_fold(seq_range(0, ch), 0, fn(acc, y) => let z = buf_copy(all, 4 * ((dy + y) * b.w + dx), pic, y * stride, 4 * cw) in acc + 1)
+
+priv fn display_of(st, i) = seq_fold(st.layout, {found: false, d: {origin_x: 0, origin_y: 0}}, fn(acc, d) => if d.index == i then {found: true, d: d} else acc)
+
+# A new picture of monitor e.index; it also goes into the picture of all of them while somebody looks at that one.
+priv fn keep(st, e, f) =
+    let pic = buf_to_str(f.data, 0, f.stride * f.height) in
+    let s1 = put_entry(st, {e with seen: true, pic: pic, w: f.width, h: f.height, stride: f.stride, fresh: true}) in
+    let d = display_of(st, e.index) in
+    if buf_len(s1.all) == 0 or not d.found then
+        s1
+    else
+        let z = screen_paste(s1.all, screen_bounds(s1.layout), d.d, pic, f.width, f.height, f.stride) in
+        {s1 with all_new: true}
+
+# Windows reports only what changes on the screen: on a computer nobody is using, the first picture never came and the
+# viewer stayed black (09/12/2026). Until the capture gives its first picture, one is copied through GDI.
+fn screen_needs_still(e, now) = e.index >= 0 and not e.seen and now >= e.again
+
+priv fn still(st, e, now) =
+    if not screen_needs_still(e, now) then
+        st
+    else
+        let g = win_capture_gdi(e.cap.x, e.cap.y, e.cap.width, e.cap.height) in
+        if g.ok == 1 and g.stride >= 4 * g.width then keep(st, e, g) else put_entry(st, {e with again: now + 500})
+
+# Takes what monitor i has to give now.
+priv fn grab(st0, i, now) =
+    let st = open_entry(st0, i) in
+    let e = entry_of(st, i) in
+    if e.index != i then
+        st
+    else
+        let f = win_capture_frame(e.cap, poll_ms()) in
+        if f.status == "frame" and f.ok == 1 and f.stride >= 4 * f.width then
+            keep(st, e, f)
+        else if f.status == "lost" or f.status == "error" then
+            open_entry(drop_entry(st, i), i)
+        else
+            still(st, e, now)
+
+priv fn frame_one(st0, i, now) =
+    let st = grab(st0, i, now) in
+    let e = entry_of(st, i) in
+    if e.index != i or not e.fresh then
+        none(st)
+    else
+        {st: put_entry(st, {e with fresh: false}), has: true, bgra: e.pic, w: e.w, h: e.h, stride_px: e.stride / 4}
+
+priv fn all_start(st) =
+    let b = screen_bounds(st.layout) in
+    let all = buf_new(4 * b.w * b.h) in
+    let z = seq_fold(st.caps, 0, fn(acc, e) => let d = display_of(st, e.index) in if e.seen and d.found then acc + screen_paste(all, b, d.d, e.pic, e.w, e.h, e.stride) else acc) in
+    {st with all: all, all_new: true}
+
+priv fn frame_all(st0, now) =
+    let b = screen_bounds(st0.layout) in
+    let s1 = if buf_len(st0.all) == 0 then all_start(st0) else st0 in
+    let st = seq_fold(st0.layout, {s1 with all_at: now}, fn(acc, d) => grab(acc, d.index, now)) in
+    if not st.all_new or seq_any(st.caps, fn(e) => e.seen) != 1 then
+        none(st)
+    else
+        {st: {st with all_new: false}, has: true, bgra: buf_to_str(st.all, 0, 4 * b.w * b.h), w: b.w, h: b.h, stride_px: b.w}
+
+# ---- Item 36: one program. Every visible, titled window of at least 64 x 64 pixels is one more catalog entry; its
+# picture is cut out of the monitor it lies on (or copied through GDI when it spans two monitors).
+fn screen_window_max() = 40
+
+law window_max_bounded() = screen_window_max() <= 64
+
+# Cuts a UTF-8 text at n bytes or fewer without splitting a character.
+fn screen_utf8_cut(t, n) = if count(t) <= n then t else cut_back(t, n)
+
+priv fn cut_back(t, n) = if n <= 0 then "" else if ord(at(t, n)) >= 128 and ord(at(t, n)) < 192 then cut_back(t, n - 1) else slice(t, 0, n)
+
+priv fn window_entry(w) =
+    let r = win_window_rect(w.hwnd) in
+    {index: ses_window_base() + w.hwnd, name: "Window: " + screen_utf8_cut(w.title, 60), width: if r.ok == 1 then r.w else 0, height: if r.ok == 1 then r.h else 0, origin_x: r.x, origin_y: r.y, scale_percent: 100, primary: false}
+
+fn screen_windows() =
+    let ws = seq_filter(win_window_list(), fn(w) => w.visible == 1 and w.minimized == 0 and w.title != "" and w.hwnd > 0 and w.hwnd < 2147483647 - ses_window_base()) in
+    seq_take(seq_filter(seq_map(ws, fn(w) => window_entry(w)), fn(e) => e.width >= 64 and e.height >= 64), screen_window_max())
+
+priv fn inside(r, d) = r.x >= d.origin_x and r.y >= d.origin_y and r.x + r.w <= d.origin_x + d.width and r.y + r.h <= d.origin_y + d.height
+
+priv fn monitor_around(layout, r) = seq_fold(layout, {found: false, d: {index: 0, origin_x: 0, origin_y: 0, width: 0, height: 0}}, fn(acc, d) => if not acc.found and inside(r, d) then {found: true, d: d} else acc)
+
+fn screen_crop(pic, stride, dx, dy, w, h) =
+    let out = buf_new(4 * w * h) in
+    let z = seq_fold(seq_range(0, h), 0, fn(acc, y) => let c = buf_copy(out, 4 * w * y, pic, (dy + y) * stride + 4 * dx, 4 * w) in acc + 1) in
+    buf_to_str(out, 0, 4 * w * h)
+
+priv fn frame_window(st, hwnd, now) =
+    let r0 = win_window_rect(hwnd) in
+    let r = {x: r0.x, y: r0.y, w: r0.w / 2 * 2, h: r0.h / 2 * 2} in
+    let m = monitor_around(st.layout, r) in
+    if r0.ok != 1 or r.w < 16 or r.h < 16 then
+        none(st)
+    else if not m.found then
+        (let g = win_capture_gdi(r.x, r.y, r.w, r.h) in if g.ok == 1 and g.stride >= 4 * r.w then {st: st, has: true, bgra: screen_crop(buf_to_str(g.data, 0, g.stride * g.height), g.stride, 0, 0, r.w, r.h), w: r.w, h: r.h, stride_px: r.w} else none(st))
+    else
+        let s1 = grab(st, m.d.index, now) in
+        let e = entry_of(s1, m.d.index) in
+        if e.index != m.d.index or not e.fresh or e.pic == "" or r.x - m.d.origin_x + r.w > e.w or r.y - m.d.origin_y + r.h > e.h then
+            none(s1)
+        else
+            {st: put_entry(s1, {e with fresh: false}), has: true, bgra: screen_crop(e.pic, e.stride, r.x - m.d.origin_x, r.y - m.d.origin_y, r.w, r.h), w: r.w, h: r.h, stride_px: r.w}
+
+priv fn frame(st0, monitor, now) =
+    let sa = attach(st0, now) in
+    if ses_is_window(monitor) then frame_window(sa, monitor - ses_window_base(), now) else frame_monitor(sa, monitor, now)
+
+priv fn frame_monitor(sa, monitor, now) =
+    let st = if buf_len(sa.all) > 0 and now - sa.all_at > all_keep_ms() then {sa with all: buf_new(0), all_new: false} else sa in
+    if monitor == screen_all() and count(st.layout) >= 2 then
+        frame_all(st, now)
+    else
+        frame_one(st, monitor, now)
+
+fn source() =
+    let ds = displays() in
+    {st: {(closed()) with layout: ds}, displays: screen_catalog(ds), frame: frame, windows: screen_windows}
+
+law poll_never_blocks(x: int) = poll_ms() == 0
+
+# ---- Tests (Linux: winsys is absent, so the source is empty and never fails)
+
+fn test_screen_absent_is_empty() =
+    let s = source() in
+    let f = (s.frame)(s.st, 0, 0) in
+    os_platform() == "windows" or (s.displays == Nil and not f.has and f.st.caps == Nil)
+
+fn test_screen_catalog_entry() =
+    let e = catalog_entry({index: 1, name: "\\\\.\\DISPLAY2", x: 1920, y: 0, width: 2560, height: 1440, dpi: 144, scale: 150, rotation: 0, primary: 0, refresh: 60, monitor: 7}) in
+    e.index == 1 and e.name == "\\\\.\\DISPLAY2" and e.origin_x == 1920 and e.scale_percent == 150 and not e.primary
+
+# The still picture is taken only while the open capture has given none yet, and at most every 500 ms when it fails.
+fn test_screen_needs_still() =
+    let o = {(entry_none()) with index: 0} in
+    screen_needs_still(o, 0) and not screen_needs_still(entry_none(), 0) and not screen_needs_still({o with seen: true}, 0) and not screen_needs_still({o with again: 500}, 499) and screen_needs_still({o with again: 500}, 500)
+
+# Two monitors or more give one more entry, the rectangle around all; each picture lands in its place.
+fn test_screen_all() =
+    let d = fn(i, x, y, w, h) => {index: i, name: "m", width: w, height: h, origin_x: x, origin_y: y, scale_percent: 100, primary: i == 0} in
+    let ds = [d(0, 0, 0, 2, 2), d(1, 0 - 2, 1, 2, 1)] in
+    let c = screen_catalog(ds) in
+    let a = seq_nth(c, 2) in
+    let b = screen_bounds(ds) in
+    let all = buf_new(4 * b.w * b.h) in
+    let n = screen_paste(all, b, seq_nth(ds, 0), "aaaabbbbccccdddd", 2, 2, 8) + screen_paste(all, b, seq_nth(ds, 1), "eeeeffff", 2, 1, 8) in
+    let bad = screen_paste(all, b, d(2, 0 - 9, 0, 1, 1), "gggg", 1, 1, 4) in
+    count(screen_catalog([d(0, 0, 0, 2, 2)])) == 1 and a.index == screen_all() and a.width == 4 and a.height == 2 and a.origin_x == 0 - 2 and n == 3 and bad == 0 and buf_to_str(all, 8, 8) == "aaaabbbb" and buf_to_str(all, 16, 16) == "eeeeffffccccdddd"
+
+fn test_screen_window_helpers() =
+    let pic = "ABCDabcdEFGHefgh" + "IJKLijklMNOPmnop" in
+    screen_crop(pic, 16, 1, 0, 2, 2) == "abcdEFGHijklMNOP" and screen_utf8_cut("ab" + chr(195) + chr(167) + "d", 3) == "ab" and screen_utf8_cut("abc", 5) == "abc" and ses_is_window(ses_window_base() + 5) and not ses_is_window(screen_all())

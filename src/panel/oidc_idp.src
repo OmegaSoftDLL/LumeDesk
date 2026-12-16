@@ -1,0 +1,144 @@
+# oidc_idp.src — the panel as an OpenID Connect provider for other programs of the network (item 98), without I/O
+#
+# Other programs (a wiki, Grafana, a VPN portal) let the operators of this panel in with their panel login, as
+# Tailscale's tsidp. Authorization code flow only, PKCE S256 mandatory, id_token signed with ES256 (P-256, the key
+# in <clients file>.key, made once). Clients come from the file given to --panel-oidc-clients, one per line:
+# "client_id|SHA-256 of the client secret in hex|redirect_uri" (the secret itself is never stored).
+#
+#   idp_clients_parse(text) -> [{id, secret_sha, redirect}]
+#   idp_new(key, issuer, clients) -> st                  key = 32-byte P-256 private key; issuer = https://<panel>
+#   idp_discovery(st) / idp_jwks(st) -> JSON text
+#   idp_authorize(st, q, user, now_ms, rnd) -> {ok, err, st, location}     q = query fields (phttp field access)
+#   idp_token(st, f, basic, now_ms, rnd) -> {status, body, st}            f = form fields; basic = {id, secret} or ""
+#   idp_userinfo(st, bearer, now_ms) -> {status, body}
+#
+# Checked: the client and its exact redirect_uri, response_type=code, scope with openid, code_challenge_method=S256;
+# a code is 32 random bytes, used once, for 60 s, only by the client it was made for, with the same redirect_uri
+# and a code_verifier that hashes to the challenge; the client secret is compared as SHA-256 in constant time; the
+# access token (32 random bytes) answers /oauth/userinfo for 300 s. At most idp_max_codes() codes and tokens live.
+
+use seq
+use map
+use text
+use ../codec/octets
+use ../codec/json
+use ../crypto/crypto
+use oidc
+
+fn idp_code_ms() = 60000
+
+fn idp_token_ms() = 300000
+
+fn idp_max_codes() = 1024
+
+fn idp_max_clients() = 64
+
+law idp_short_codes() = idp_code_ms() <= 60000 and idp_token_ms() <= 300000 and idp_max_codes() > 0
+
+priv fn bar_split(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+priv fn split_lines_idp(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+fn idp_clients_parse(t) =
+    seq_take(seq_fold(split_lines_idp(t), Nil, fn(acc, l) => let f = bar_split(l) in let h = if count(f) == 3 then oct_of_hex(seq_nth(f, 1)) else {ok: false, v: ""} in if count(l) == 0 or at(l, 0) == "#" or count(f) != 3 or seq_nth(f, 0) == "" or not h.ok or count(h.v) != 32 or slice(seq_nth(f, 2), 0, 8) != "https://" or seq_any(acc, fn(c) => c.id == seq_nth(f, 0)) == 1 then acc else seq_concat(acc, [{id: seq_nth(f, 0), secret_sha: h.v, redirect: seq_nth(f, 2)}])), idp_max_clients())
+
+fn idp_new(key, issuer, clients) =
+    let p = crypto.p256_public(key) in
+    {key: key, pub: p, kid: slice(oidc.b64url_encode(crypto.crypto_sha256(p)), 0, 16), issuer: issuer, clients: clients, codes: map_new(), tokens: map_new()}
+
+fn idp_off() = {key: "", pub: "", kid: "", issuer: "", clients: Nil, codes: map_new(), tokens: map_new()}
+
+fn idp_on(st) = st.key != "" and st.clients != Nil
+
+priv fn q(t) = jsn_quotes(t)
+
+fn idp_discovery(st) = "\{\"issuer\": " + q(st.issuer) + ", \"authorization_endpoint\": " + q(st.issuer + "/oauth/authorize") + ", \"token_endpoint\": " + q(st.issuer + "/oauth/token") + ", \"userinfo_endpoint\": " + q(st.issuer + "/oauth/userinfo") + ", \"jwks_uri\": " + q(st.issuer + "/oauth/jwks") + ", \"response_types_supported\": [\"code\"], \"grant_types_supported\": [\"authorization_code\"], \"subject_types_supported\": [\"public\"], \"id_token_signing_alg_values_supported\": [\"ES256\"], \"scopes_supported\": [\"openid\", \"email\", \"profile\"], \"token_endpoint_auth_methods_supported\": [\"client_secret_basic\", \"client_secret_post\"], \"code_challenge_methods_supported\": [\"S256\"], \"claims_supported\": [\"sub\", \"email\", \"email_verified\", \"name\"]}"
+
+fn idp_jwks(st) = "\{\"keys\": [\{\"kty\": \"EC\", \"crv\": \"P-256\", \"use\": \"sig\", \"alg\": \"ES256\", \"kid\": " + q(st.kid) + ", \"x\": " + q(oidc.b64url_encode(slice(st.pub, 1, 33))) + ", \"y\": " + q(oidc.b64url_encode(slice(st.pub, 33, 65))) + "}]}"
+
+priv fn client_of(st, id) = seq_fold(st.clients, {found: false, c: {id: "", secret_sha: "", redirect: ""}}, fn(acc, c) => if not acc.found and c.id == id then {found: true, c: c} else acc)
+
+priv fn has_word(t, w) = seq_any(seq_filter(bar_split_sp(t), fn(x) => x != ""), fn(x) => x == w) == 1
+
+priv fn bar_split_sp(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == " " then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+priv fn sweep(m, now) = map_fold(m, map_new(), fn(acc, k, v) => if now > v.exp then acc else map_put(acc, k, v))
+
+# The person logged in to the panel approves by being logged in: the code goes back to the client's own address.
+fn idp_authorize(st0, ask, user, now, rnd) =
+    let fail = fn(e) => {ok: false, err: e, st: st0, location: ""} in
+    let c = client_of(st0, ask("client_id")) in
+    if not c.found then fail("unknown client_id")
+    else if ask("redirect_uri") != c.c.redirect then fail("redirect_uri is not the one registered for this client")
+    else if ask("response_type") != "code" then fail("only response_type=code")
+    else if not has_word(ask("scope"), "openid") then fail("scope must include openid")
+    else if ask("code_challenge_method") != "S256" or count(ask("code_challenge")) != 43 then fail("PKCE with S256 is required")
+    else if count(rnd) < 32 or count(ask("state")) > 512 or count(ask("nonce")) > 512 then fail("bad request")
+    else
+        let st = {st0 with codes: sweep(st0.codes, now)} in
+        if map_size(st.codes) >= idp_max_codes() then fail("too many logins in progress")
+        else
+            let code = oidc.b64url_encode(slice(rnd, 0, 32)) in
+            let e = {client: c.c.id, user: user, nonce: ask("nonce"), challenge: ask("code_challenge"), redirect: c.c.redirect, exp: now + idp_code_ms()} in
+            let sep = if str_find(c.c.redirect, "?", 0) >= 0 then "&" else "?" in
+            {ok: true, err: "", st: {st with codes: map_put(st.codes, code, e)}, location: c.c.redirect + sep + "code=" + oidc.url_escape(code) + (if ask("state") == "" then "" else "&state=" + oidc.url_escape(ask("state")))}
+
+priv fn jerr(status, e, st) = {status: status, body: "\{\"error\": " + q(e) + "}", st: st}
+
+priv fn email_of(user) = let u = if count(user) > 5 and slice(user, 0, 5) == "oidc:" then slice(user, 5, count(user)) else user in if str_find(u, "@", 0) > 0 then u else ""
+
+fn idp_id_token(st, e, now) =
+    let header = oidc.b64url_encode("\{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":" + q(st.kid) + "}") in
+    let mail = email_of(e.user) in
+    let claims = "\{\"iss\":" + q(st.issuer) + ",\"sub\":" + q(e.user) + ",\"aud\":" + q(e.client) + ",\"iat\":" + str(now / 1000) + ",\"exp\":" + str(now / 1000 + 300) + (if e.nonce == "" then "" else ",\"nonce\":" + q(e.nonce)) + ",\"name\":" + q(e.user) + (if mail == "" then "" else ",\"email\":" + q(mail) + ",\"email_verified\":true") + "}" in
+    let input = header + "." + oidc.b64url_encode(claims) in
+    input + "." + oidc.b64url_encode(idp_raw_of_der(crypto.p256_sign(st.key, input)))
+
+# ECDSA signature: DER SEQUENCE { INTEGER r, INTEGER s } -> r || s, 32 bytes each (JWS §3.4).
+fn idp_raw_of_der(d) =
+    let lr = oct_on(d, 3) in
+    let r = slice(d, 4, 4 + lr) in
+    let ls = oct_on(d, 5 + lr) in
+    let s = slice(d, 6 + lr, 6 + lr + ls) in
+    let fit = fn(x) => (let y = if count(x) > 32 then slice(x, count(x) - 32, count(x)) else x in oct_repeat(0, 32 - count(y)) + y) in
+    fit(r) + fit(s)
+
+fn idp_token(st0, f, basic, now, rnd) =
+    let st = {st0 with codes: sweep(st0.codes, now), tokens: sweep(st0.tokens, now)} in
+    let id = if basic.id != "" then basic.id else f("client_id") in
+    let secret = if basic.id != "" then basic.secret else f("client_secret") in
+    let c = client_of(st, id) in
+    let e = map_get_or(st.codes, f("code"), {client: "", user: "", nonce: "", challenge: "", redirect: "", exp: 0}) in
+    let st1 = {st with codes: map_remove(st.codes, f("code"))} in
+    if f("grant_type") != "authorization_code" then jerr(400, "unsupported_grant_type", st)
+    else if not c.found or not oct_equal_ct(crypto.crypto_sha256(secret), c.c.secret_sha) then jerr(401, "invalid_client", st)
+    else if e.client == "" or e.client != c.c.id or f("redirect_uri") != e.redirect or now > e.exp then jerr(400, "invalid_grant", st1)
+    else if not oct_equal_ct(oidc.pkce_challenge(f("code_verifier")), e.challenge) then jerr(400, "invalid_grant", st1)
+    else if count(rnd) < 32 or map_size(st1.tokens) >= idp_max_codes() then jerr(503, "temporarily_unavailable", st1)
+    else
+        let at_tok = oidc.b64url_encode(slice(rnd, 0, 32)) in
+        let body = "\{\"access_token\": " + q(at_tok) + ", \"token_type\": \"Bearer\", \"expires_in\": 300, \"id_token\": " + q(idp_id_token(st1, e, now)) + "}" in
+        {status: 200, body: body, st: {st1 with tokens: map_put(st1.tokens, at_tok, {user: e.user, exp: now + idp_token_ms()})}}
+
+fn idp_userinfo(st, bearer, now) =
+    let t = map_get_or(st.tokens, bearer, {user: "", exp: 0}) in
+    if bearer == "" or t.user == "" or now > t.exp then {status: 401, body: "\{\"error\": \"invalid_token\"}"}
+    else (let mail = email_of(t.user) in {status: 200, body: "\{\"sub\": " + q(t.user) + ", \"name\": " + q(t.user) + (if mail == "" then "" else ", \"email\": " + q(mail) + ", \"email_verified\": true") + "}"})
+
+fn test_idp_flow() =
+    let key = crypto.crypto_sha256("idp test key") in
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" in
+    let cl = idp_clients_parse("wiki|" + oct_to_hex(crypto.crypto_sha256("s3cret")) + "|https://wiki.example/cb\nbad|zz|https://x\n") in
+    let st = idp_new(key, "https://panel.example", cl) in
+    let qv = fn(k) => if k == "client_id" then "wiki" else if k == "redirect_uri" then "https://wiki.example/cb" else if k == "response_type" then "code" else if k == "scope" then "openid email" else if k == "code_challenge_method" then "S256" else if k == "code_challenge" then oidc.pkce_challenge(verifier) else if k == "state" then "xyz" else if k == "nonce" then "n1" else "" in
+    let a = idp_authorize(st, qv, "oidc:ana@example.com", 1000, oct_repeat(4, 32)) in
+    let code = oidc.b64url_encode(oct_repeat(4, 32)) in
+    let fv = fn(k) => if k == "grant_type" then "authorization_code" else if k == "code" then code else if k == "redirect_uri" then "https://wiki.example/cb" else if k == "code_verifier" then verifier else "" in
+    let t = idp_token(a.st, fv, {id: "wiki", secret: "s3cret"}, 2000, oct_repeat(6, 32)) in
+    let again = idp_token(t.st, fv, {id: "wiki", secret: "s3cret"}, 2100, oct_repeat(7, 32)) in
+    let wrong = idp_token(a.st, fv, {id: "wiki", secret: "nope"}, 2000, oct_repeat(6, 32)) in
+    let u = idp_userinfo(t.st, oidc.b64url_encode(oct_repeat(6, 32)), 3000) in
+    let id_tok = jsn_into_text((jsn_field((jsn_read(t.body)).v, "id_token")).v) in
+    let cfg = {issuer: "https://panel.example", authorization_endpoint: "", token_endpoint: "", client_id: "wiki", client_secret: "", redirect_uri: ""} in
+    let v = oidc.jwt_verify(id_tok.v, idp_jwks(st), cfg, "n1", 2) in
+    count(cl) == 1 and a.ok and a.location == "https://wiki.example/cb?code=" + code + "&state=xyz" and t.status == 200 and again.status == 400 and wrong.status == 401 and u.status == 200 and v.ok and v.claims.email == "ana@example.com" and not (idp_authorize(st, fn(k) => if k == "code_challenge_method" then "plain" else qv(k), "x", 0, oct_repeat(1, 32))).ok and not (idp_authorize(st, fn(k) => if k == "redirect_uri" then "https://evil.example/cb" else qv(k), "x", 0, oct_repeat(1, 32))).ok

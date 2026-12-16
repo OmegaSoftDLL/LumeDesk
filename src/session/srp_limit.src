@@ -1,0 +1,99 @@
+# srp_limit.src — admission limit for SRP password exchanges on the agent, without I/O
+#
+#   srp_limit_new() -> l
+#   srp_limit_admit(l, source, now_ms) -> {ok, l, why}   one SrpStart from source (the peer's IP text); ok = false
+#                                                        means refuse at once, before any modular exponentiation
+#
+# Each SRP exchange costs the agent three 3072-bit modular exponentiations before the peer has proved anything
+#, on a single loop: an unauthenticated peer must never be
+# able to keep it busy (rule 6). Two token buckets decide: one per source (burst source_burst(), one token back every
+# source_refill_ms()) and one for the whole agent (burst global_burst(), one back every global_refill_ms()). At most
+# max_sources() sources are tracked; when the table is full the stalest entry is dropped, so a flood of addresses
+# cannot grow memory, and a dropped source starts again with an empty bucket only after its tokens would have
+# refilled anyway (the global bucket still holds).
+
+use seq
+use map
+
+fn source_burst() = 3
+
+fn source_refill_ms() = 20000
+
+fn global_burst() = 6
+
+fn global_refill_ms() = 2000
+
+fn max_sources() = 1024
+
+law source_bucket_bounded(t: int) = if t >= 0 and t <= 3 then t <= source_burst() else 1 == 1
+
+law table_bounded(n: int) = if n >= 0 and n < 1024 then n + 1 <= max_sources() else 1 == 1
+
+# Tokens after gaining some (whole tokens; the caller divides the elapsed time by the interval).
+fn srp_refill(tokens: int, burst: int, gained: int) -> int
+  requires tokens >= 0 and tokens <= burst and gained >= 0
+  ensures result >= tokens and result <= burst
+= if gained >= burst - tokens then burst else tokens + gained
+
+priv fn bucket_after(b, burst, every, now) =
+    let t = if now < b.last then b.tokens else srp_refill(b.tokens, burst, (now - b.last) / every) in
+    let moved = if now < b.last or t == burst then now else b.last + (t - b.tokens) * every in
+    {tokens: t, last: moved}
+
+fn srp_limit_new() = {global: {tokens: global_burst(), last: 0 - 1}, sources: map_new()}
+
+priv fn stalest(m) = map_fold(m, {has: false, k: "", t: 0}, fn(acc, k, b) => if not acc.has or b.last < acc.t then {has: true, k: k, t: b.last} else acc)
+
+priv fn with_room(m, source) =
+    if map_has(m, source) == 1 or map_size(m) < max_sources() then
+        m
+    else
+        let s = stalest(m) in
+        if s.has then
+            map_remove(m, s.k)
+        else
+            m
+
+fn srp_limit_admit(l, source, now) =
+    let g0 = if l.global.last < 0 then {tokens: global_burst(), last: now} else bucket_after(l.global, global_burst(), global_refill_ms(), now) in
+    let m = with_room(l.sources, source) in
+    let s0 = map_get_or(m, source, {tokens: source_burst(), last: now}) in
+    let s = bucket_after(s0, source_burst(), source_refill_ms(), now) in
+    if s.tokens <= 0 then
+        {ok: false, l: {global: g0, sources: map_put(m, source, s)}, why: "too many password attempts from this address; try again later"}
+    else if g0.tokens <= 0 then
+        {ok: false, l: {global: g0, sources: map_put(m, source, s)}, why: "too many password attempts; try again later"}
+    else
+        {ok: true, l: {global: {g0 with tokens: g0.tokens - 1}, sources: map_put(m, source, {s with tokens: s.tokens - 1})}, why: ""}
+
+# ---- Tests
+
+priv fn admits(l, source, now, k) =
+    if k <= 0 then
+        {l: l, n: 0}
+    else
+        let a = srp_limit_admit(l, source, now) in
+        let r = admits(a.l, source, now, k - 1) in
+        {l: r.l, n: r.n + (if a.ok then 1 else 0)}
+
+# One source gets its burst, then waits a refill interval for one more; another source is not affected.
+fn test_srpl_per_source() =
+    let a = admits(srp_limit_new(), "10.0.0.5", 1000, 5) in
+    let b = srp_limit_admit(a.l, "10.0.0.5", 1000 + source_refill_ms() - 1) in
+    let c = srp_limit_admit(b.l, "10.0.0.5", 1000 + source_refill_ms()) in
+    let d = srp_limit_admit(c.l, "10.0.0.6", 1000) in
+    a.n == source_burst() and not b.ok and b.why == "too many password attempts from this address; try again later" and c.ok and d.ok
+
+# Many sources together are held by the global bucket, which refills one token per global_refill_ms().
+fn test_srpl_global() =
+    let r = seq_fold(seq_range(0, 10), {l: srp_limit_new(), n: 0}, fn(acc, i) => let a = srp_limit_admit(acc.l, "10.0.1." + str(i), 5000) in {l: a.l, n: acc.n + (if a.ok then 1 else 0)}) in
+    let x = srp_limit_admit(r.l, "10.0.2.1", 5000) in
+    let y = srp_limit_admit(x.l, "10.0.2.1", 5000 + global_refill_ms()) in
+    r.n == global_burst() and not x.ok and x.why == "too many password attempts; try again later" and y.ok
+
+# The source table never grows past max_sources(); the stalest entry goes first.
+fn test_srpl_table_bounded() =
+    let l = seq_fold(seq_range(0, max_sources() + 5), srp_limit_new(), fn(acc, i) => (srp_limit_admit(acc, "s" + str(i), i * global_refill_ms())).l) in
+    map_size(l.sources) == max_sources() and map_has(l.sources, "s0") == 0 and map_has(l.sources, "s" + str(max_sources() + 4)) == 1
+
+fn test_srpl_refill() = srp_refill(0, 3, 2) == 2 and srp_refill(1, 3, 5) == 3 and srp_refill(2, 3, 0) == 2

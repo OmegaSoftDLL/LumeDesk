@@ -1,0 +1,467 @@
+# arquivos.src — transferência de arquivos, sem I/O
+#
+# Um stream bidirecional por arquivo, aberto por quem envia. Este módulo tem as máquinas de estado; a
+# camada de I/O lê e grava o disco e manda os envelopes.
+#
+#   caminho_seguro(p) -> {ok, err}
+#   Emissor:  remetente(id, caminho, total, sha, retomar) -> {ok, err, r}; oferta(r); proximo(r) -> {tem,
+#             offset, tam, eof, r} (a camada de I/O lê [offset, offset+tam) do arquivo); pedaco(r, p, dados)
+#             Protocolo: tx_novo(r); tx_ack(t, ack) -> {ok, err, t, reofertar}; tx_proximo(t); tx_resultado(t)
+#   Receptor: rx_negociar(oferta, tam_parcial) -> {ok, err, fase, ack, truncar_para, rx}
+#             rx_reoferta(neg, nova) -> o mesmo; aceitar(rx, pedaco) -> {ok, err, rx, ack, tem_ack, gravar,
+#             verificar, apagar_parcial}; concluir(rx, digest) -> {ok, err, rx, ack, apagar_parcial}
+#   Nomes:    nome_parcial(destino, sha), nome_unico(destino, n), proximo_id(ultimo, agora_us)
+#
+# Erros: "caminho_inseguro", "grande_demais", "integridade", "tamanho_excedido", "offset_inesperado",
+# "pedaco_grande_demais", "transferencia_fechada", "protocolo".
+#
+# Diferenças do Rust:
+#   - 9.2-2 e 9.2-3: nada guarda o arquivo na memória. O receptor só conta os bytes e recusa a oferta
+#     acima de 1 GiB (no Rust o limite era só do emissor); o SHA-256 é calculado em streaming pela camada
+#     de I/O e entregue a concluir(). O emissor descreve os pedaços e a camada de I/O os lê do disco.
+#   - 9.2-5: a falha de integridade vai no fio como FileTransferAck{completed: true, verified: false}, que
+#     o emissor Rust já entende como FileIntegrityFailed.
+#   - Pedaço acima de 64 KiB é recusado (o emissor Rust nunca manda mais que isso).
+#   - caminho_seguro também recusa caracteres de controle, nomes de dispositivo do Windows (CON, NUL,
+#     COM1...), segmento terminado em ponto ou espaço (o Windows os apaga e dois nomes viram um),
+#     segmento acima de 255 bytes e caminho acima de 4096 bytes.
+
+use seq
+use ../codec/octets
+use ../codec/strings
+use ../codec/protobuf
+use ../crypto/crypto
+
+fn size_chunk() = 65536
+
+fn window_sending() = 16
+
+fn max_transfer() = 1073741824
+
+fn suffix_partial() = ".odpart"
+
+fn max_suffix_unique() = 1000
+
+fn max_path() = 4096
+
+fn max_segmento() = 255
+
+# ---- Contratos
+
+# Fim do próximo pedaço: nunca passa do total nem de 64 KiB além do offset.
+fn end_chunk(offset, total)
+  requires offset >= 0 and offset <= total and total <= 1073741824
+  ensures result >= offset and result <= total and result - offset <= 65536
+= if total - offset > 65536 then offset + 65536 else total
+
+# Um pedaço só cabe se não passa do total anunciado (checado antes de gravar qualquer byte).
+priv fn fits(received, n, total)
+  requires received >= 0 and received <= total and n >= 0 and n <= 65536 and total <= 1073741824
+  ensures result == (received + n <= total)
+= received + n <= total
+
+fn bytes_per_second(bytes, ms)
+  requires bytes >= 0 and bytes <= 1099511627776 and ms >= 0
+  ensures result >= 0
+= if ms == 0 then 0 else bytes * 1000 / ms
+
+law chunk_within_of_total(o: int, t: int) =
+  if o >= 0 and o <= t and t <= 1073741824 then end_chunk(o, t) <= t else 1 == 1
+
+# ---- Caminho relativo
+
+fn separator(c) = c == 47 or c == 92
+
+fn segmentos_go(p, i, ini, n, acc) =
+    if i >= n then
+        seq_rev(Cons(slice(p, ini, n), acc))
+    else if separator(ord(at(p, i))) then
+        segmentos_go(p, i + 1, i + 1, n, Cons(slice(p, ini, i), acc))
+    else
+        segmentos_go(p, i + 1, ini, n, acc)
+
+fn segmentos(p) = segmentos_go(p, 0, 0, count(p), Nil)
+
+fn byte_forbidden(c) = c < 32 or c == 127 or c == 58
+
+fn bytes_ok(p, i, n) = if i >= n then true else if byte_forbidden(ord(at(p, i))) then false else bytes_ok(p, i + 1, n)
+
+fn before_dot(s, i, n) = if i >= n or ord(at(s, i)) == 46 then slice(s, 0, i) else before_dot(s, i + 1, n)
+
+fn device_windows(seg) =
+    let b = strings.uppercase(strings.trim(before_dot(seg, 0, count(seg)))) in
+    b == "CON" or b == "PRN" or b == "AUX" or b == "NUL" or (count(b) == 4 and (slice(b, 0, 3) == "COM" or slice(b, 0, 3) == "LPT") and ord(at(b, 3)) >= 49 and ord(at(b, 3)) <= 57)
+
+priv fn segmento_ok(seg) =
+    let n = count(seg) in
+    n > 0 and n <= max_segmento() and seg != "." and seg != ".." and ord(at(seg, n - 1)) != 46 and ord(at(seg, n - 1)) != 32 and not device_windows(seg)
+
+fn safe_path(p) =
+    let n = count(p) in
+    if n == 0 or n > max_path() or separator(ord(at(p, 0))) or not bytes_ok(p, 0, n) or not pb_utf8_ok(p) then
+        {ok: false, err: "caminho_inseguro"}
+    else if seq_all(segmentos(p), fn(s) => segmento_ok(s)) == 1 then
+        {ok: true, err: ""}
+    else
+        {ok: false, err: "caminho_inseguro"}
+
+# ---- Emissor
+
+priv fn smaller(a, b) = if a < b then a else b
+
+fn r_empty() = {id: 0, path: "", total: 0, sha: "", start: 0, offset: 0, eof_sent: false}
+
+fn files_sender(id, path, total, sha, resume) =
+    if not (safe_path(path)).ok then
+        {ok: false, err: "caminho_inseguro", r: r_empty()}
+    else if total < 0 or total > max_transfer() then
+        {ok: false, err: "grande_demais", r: r_empty()}
+    else if count(sha) != 32 then
+        {ok: false, err: "integridade", r: r_empty()}
+    else
+        let o = if resume < 0 then 0 else smaller(resume, total) in
+        {ok: true, err: "", r: {id: id, path: path, total: total, sha: sha, start: o, offset: o, eof_sent: false}}
+
+fn offer(r) = {transfer_id: r.id, relative_path: r.path, total_bytes: r.total, file_sha256: r.sha, resume_offset: r.start}
+
+# Exatamente um pedaço tem eof; arquivo vazio ou retomada no fim dão um pedaço vazio com eof.
+priv fn upcoming(r) =
+    if r.eof_sent then
+        {has: false, offset: r.offset, nbytes: 0, eof: false, r: r}
+    else
+        let f = end_chunk(r.offset, r.total) in
+        {has: true, offset: r.offset, nbytes: f - r.offset, eof: f >= r.total, r: {r with offset: f, eof_sent: f >= r.total}}
+
+fn chunk(r, p, data_bytes) = {transfer_id: r.id, offset: p.offset, data: data_bytes, eof: p.eof}
+
+# Protocolo do emissor (file_io.rs send_file): oferta -> ack; se o receptor tem parcial, reoferta a
+# partir dele -> ack igual; depois pedaços com até 16 sem ack; termina no ack com completed.
+fn tx_new(r) = {r: r, phase: "oferta_enviada", on_in_flight: 0, resumed_of: r.start, checked: false}
+
+fn tx_error(t) = {ok: false, err: "protocolo", t: t, reoffer: false}
+
+fn tx_ack(t, ack) =
+    if ack.transfer_id != t.r.id then
+        tx_error(t)
+    else if t.phase == "oferta_enviada" then
+        if ack.next_offset != 0 and ack.next_offset <= t.r.total then
+            let n = files_sender(t.r.id, t.r.path, t.r.total, t.r.sha, ack.next_offset) in
+            {ok: true, err: "", t: {t with r: n.r, phase: "reoferta_enviada", resumed_of: n.r.start}, reoffer: true}
+        else
+            {ok: true, err: "", t: {t with phase: "enviando"}, reoffer: false}
+    else if t.phase == "reoferta_enviada" then
+        if ack.next_offset != t.r.start then tx_error(t) else {ok: true, err: "", t: {t with phase: "enviando"}, reoffer: false}
+    else if t.phase == "enviando" then
+        let e = if t.on_in_flight > 0 then t.on_in_flight - 1 else 0 in
+        if ack.completed then
+            {ok: true, err: "", t: {t with on_in_flight: e, phase: "concluido", checked: ack.verified}, reoffer: false}
+        else
+            {ok: true, err: "", t: {t with on_in_flight: e}, reoffer: false}
+    else
+        {ok: true, err: "", t: t, reoffer: false}
+
+fn tx_can_send(t) = t.phase == "enviando" and t.on_in_flight < window_sending() and not t.r.eof_sent
+
+fn tx_next(t) =
+    if not tx_can_send(t) then
+        {has: false, offset: 0, nbytes: 0, eof: false, t: t}
+    else
+        let p = upcoming(t.r) in
+        {has: p.has, offset: p.offset, nbytes: p.nbytes, eof: p.eof, t: {t with r: p.r, on_in_flight: t.on_in_flight + 1}}
+
+# Ao fechar o stream: só é sucesso com o ack final verificado.
+fn tx_result_value(t) =
+    if t.phase == "concluido" and t.checked then
+        {ok: true, err: ""}
+    else if t.phase == "concluido" then
+        {ok: false, err: "integridade"}
+    else
+        {ok: false, err: "fluxo_fechado"}
+
+# ---- Receptor
+
+priv fn ack(id, next, complete, checked) = {transfer_id: id, next_offset: next, completed: complete, verified: checked}
+
+fn rx_empty() = {id: 0, path: "", total: 0, sha: "", received: 0, phase: "falhou"}
+
+fn validate_offer(o) =
+    if not (safe_path(o.relative_path)).ok then
+        {ok: false, err: "caminho_inseguro"}
+    else if count(o.file_sha256) != 32 then
+        {ok: false, err: "integridade"}
+    else if o.total_bytes < 0 or o.total_bytes > max_transfer() then
+        {ok: false, err: "grande_demais"}
+    else if o.resume_offset < 0 or o.resume_offset > o.total_bytes then
+        {ok: false, err: "tamanho_excedido"}
+    else
+        {ok: true, err: ""}
+
+priv fn receiver(o, already_has) = {id: o.transfer_id, path: o.relative_path, total: o.total_bytes, sha: o.file_sha256, received: smaller(already_has, o.resume_offset), phase: "andamento"}
+
+fn neg_error(e) = {ok: false, err: e, phase: "erro", ack: ack(0, 0, false, false), truncate_to: 0 - 1, offer: {transfer_id: 0, relative_path: "", total_bytes: 0, file_sha256: "", resume_offset: 0}, has: 0, rx: rx_empty()}
+
+priv fn ready(o, has, truncate) = {ok: true, err: "", phase: "pronto", ack: ack(o.transfer_id, has, false, false), truncate_to: truncate, offer: o, has: has, rx: receiver(o, has)}
+
+# Primeira oferta. tam_parcial = tamanho do .odpart deste arquivo (0 se não existe).
+fn rx_negotiate(o, size_partial) =
+    let v = validate_offer(o) in
+    if not v.ok then
+        neg_error(v.err)
+    else
+        let has = smaller(if size_partial < 0 then 0 else size_partial, o.total_bytes) in
+        if has > o.resume_offset then
+            {ok: true, err: "", phase: "pedir_reoferta", ack: ack(o.transfer_id, has, false, false), truncate_to: 0 - 1, offer: o, has: has, rx: rx_empty()}
+        else if o.resume_offset > has then
+            neg_error("protocolo")
+        else
+            ready(o, has, 0 - 1)
+
+fn same_file(a, b) = a.transfer_id == b.transfer_id and a.relative_path == b.relative_path and a.total_bytes == b.total_bytes and oct_equal_ct(a.file_sha256, b.file_sha256)
+
+# Segunda oferta (retomada): tem de descrever o mesmo arquivo; se pede menos que o parcial, ele é cortado.
+fn rx_reoffer(neg, fresh) =
+    if neg.phase != "pedir_reoferta" then
+        neg_error("protocolo")
+    else if not same_file(neg.offer, fresh) or not (validate_offer(fresh)).ok then
+        neg_error("protocolo")
+    else if fresh.resume_offset > neg.has then
+        neg_error("protocolo")
+    else if fresh.resume_offset < neg.has then
+        ready(fresh, fresh.resume_offset, fresh.resume_offset)
+    else
+        ready(fresh, neg.has, 0 - 1)
+
+fn r_acceptance(ok, err, rx, a, has_ack, save, verify, erase) = {ok: ok, err: err, rx: rx, ack: a, has_ack: has_ack, save: save, verify: verify, erase_partial: erase}
+
+fn files_accept(rx, p) =
+    let nothing = ack(rx.id, rx.received, false, false) in
+    if rx.phase != "andamento" then
+        r_acceptance(false, "transferencia_fechada", rx, nothing, false, "", false, false)
+    else if p.transfer_id != rx.id or p.offset != rx.received then
+        r_acceptance(false, "offset_inesperado", rx, nothing, false, "", false, false)
+    else if count(p.data) > size_chunk() then
+        r_acceptance(false, "pedaco_grande_demais", rx, nothing, false, "", false, false)
+    else if not fits(rx.received, count(p.data), rx.total) then
+        r_acceptance(false, "tamanho_excedido", rx, nothing, false, "", false, false)
+    else
+        let end = rx.received + count(p.data) in
+        if p.eof and end != rx.total then
+            r_acceptance(false, "integridade", {rx with phase: "falhou"}, ack(rx.id, rx.received, true, false), true, "", false, true)
+        else if p.eof then
+            r_acceptance(true, "", {rx with received: end, phase: "verificando"}, nothing, false, p.data, true, false)
+        else
+            r_acceptance(true, "", {rx with received: end}, ack(rx.id, end, false, false), true, p.data, false, false)
+
+# Depois do eof: a camada de I/O fecha o parcial (flush + fsync) e entrega o SHA-256 do arquivo inteiro.
+fn files_finish(rx, digest) =
+    if rx.phase != "verificando" then
+        {ok: false, err: "transferencia_fechada", rx: rx, ack: ack(rx.id, rx.received, false, false), erase_partial: false}
+    else if count(digest) == 32 and oct_equal_ct(digest, rx.sha) then
+        {ok: true, err: "", rx: {rx with phase: "verificado"}, ack: ack(rx.id, rx.total, true, true), erase_partial: false}
+    else
+        {ok: false, err: "integridade", rx: {rx with phase: "falhou"}, ack: ack(rx.id, rx.received, true, false), erase_partial: true}
+
+# ---- Item 39: blocks the receiver already has (see ses_e_file_basis). A block is one 64 KiB chunk of the file,
+# aligned at a multiple of size_chunk(), hashed as the first 16 bytes of SHA-256(salt || block).
+fn files_block_hash(salt, d) = oct_slice_part(crypto.crypto_sha256(salt + d), 0, 16)
+
+# The sender may replace this chunk by a copy: aligned, not empty, inside the receiver's list and the same hash.
+fn files_copy_ok(hashes, salt, offset, d) =
+    let i = offset / size_chunk() in
+    count(hashes) > 0 and count(d) > 0 and offset % size_chunk() == 0 and (i + 1) * 16 <= count(hashes) and oct_equal_ct(oct_slice_part(hashes, i * 16, i * 16 + 16), files_block_hash(salt, d))
+
+# The receiver accepts a copy only inside the part of its own file it described.
+fn files_copy_range_ok(blocks, offset, n) = n > 0 and n <= size_chunk() and offset >= 0 and offset % size_chunk() == 0 and offset / size_chunk() < blocks
+
+fn test_fil_delta_blocks() =
+    let salt = oct_repeat(3, 16) in
+    let a = data_bytes(65536) in
+    let hs = files_block_hash(salt, a) + files_block_hash(salt, data_bytes(10)) in
+    files_copy_ok(hs, salt, 0, a) and not files_copy_ok(hs, salt, 65536, a) and not files_copy_ok(hs, salt, 131072, a) and not files_copy_ok(hs, oct_repeat(4, 16), 0, a) and not files_copy_ok(hs, salt, 5, a) and files_copy_range_ok(2, 65536, 10) and not files_copy_range_ok(2, 131072, 10) and not files_copy_range_ok(2, 0, 65537) and not files_copy_range_ok(2, 0, 0)
+
+# ---- Nomes no disco
+
+fn last_sep(s, i) = if i < 0 then 0 - 1 else if separator(ord(at(s, i))) then i else last_sep(s, i - 1)
+
+priv fn last_dot(s, i) = if i < 0 then 0 - 1 else if ord(at(s, i)) == 46 then i else last_dot(s, i - 1)
+
+# <destino>.<8 hex dos 4 primeiros bytes do SHA>.odpart: outra versão do arquivo nunca reaproveita o parcial.
+fn name_partial(destination, sha) = destination + "." + oct_to_hex(oct_slice_part(sha, 0, 4)) + suffix_partial()
+
+# n = 0: o próprio destino; n >= 1: "<radical> (n)<.extensão>", com a última extensão (regra do Path do
+# Rust: "a.tar.gz" -> "a.tar (1).gz"; "notes" -> "notes (1)"; ".bashrc" -> ".bashrc (1)").
+fn name_unique(destination, n) =
+    if n <= 0 then
+        destination
+    else
+        let s = last_sep(destination, count(destination) - 1) in
+        let dir = slice(destination, 0, s + 1) in
+        let display_name = slice(destination, s + 1, count(destination)) in
+        let p = last_dot(display_name, count(display_name) - 1) in
+        let suf = " (" + str(n) + ")" in
+        if p <= 0 then
+            dir + display_name + suf
+        else
+            dir + slice(display_name, 0, p) + suf + slice(display_name, p, count(display_name))
+
+# Where received files go when --receive-dir is not given (04 §4.5.4, default_receive_dir): %USERPROFILE% or $HOME +
+# Downloads/LumeDesk, else ./lumedesk-received. env(name) -> text ("" when absent).
+fn default_receive_dir(env) =
+    let p = env("USERPROFILE") in
+    let base = if p != "" then p else env("HOME") in
+    if base == "" then
+        "lumedesk-received"
+    else
+        base + "/Downloads/LumeDesk"
+
+fn next_id(latest, now_us)
+  requires latest >= 0 and latest < 4611686018427387904 and now_us >= 0
+  ensures result > latest and result >= now_us
+= if now_us > latest then now_us else latest + 1
+
+# ---- Testes
+
+fn sha_of(d) = crypto.crypto_sha256(d)
+
+fn data_bytes(n) = oct_unite(seq_map(seq_range(0, n), fn(i) => chr(i * 7 % 256)))
+
+# Emissor -> receptor sem I/O: devolve os bytes gravados e o resultado final.
+fn send_everything_go(r, rx, saved) =
+    let p = upcoming(r) in
+    if not p.has then
+        {rx: rx, saved: saved, ok: rx.phase == "verificado"}
+    else
+        let a = files_accept(rx, chunk(p.r, p, slice(data_global(), p.offset, p.offset + p.nbytes))) in
+        if not a.ok then
+            {rx: a.rx, saved: saved, ok: false}
+        else if a.verify then
+            let c = files_finish(a.rx, sha_of(saved + a.save)) in
+            {rx: c.rx, saved: saved + a.save, ok: c.ok and c.ack.completed and c.ack.verified}
+        else
+            send_everything_go(p.r, a.rx, saved + a.save)
+
+fn data_global() = data_bytes(2 * 65536 + 123)
+
+# 3: caminhos perigosos recusados; retomada em 64 KiB de 2·64 KiB + 123 termina verificada e idêntica.
+fn test_fil_resumption_e_traversal() =
+    let d = data_global() in
+    let r = (files_sender(7, "docs/report.pdf", count(d), sha_of(d), 65536)).r in
+    let neg = rx_negotiate(offer(r), 65536) in
+    let end = send_everything_go(r, neg.rx, slice(d, 0, 65536)) in
+    not (safe_path("../etc/passwd")).ok and not (safe_path("C:\\Windows\\System32")).ok and (safe_path("docs/report.pdf")).ok and neg.ok and neg.phase == "pronto" and end.ok and end.saved == d
+
+# 4: arquivo vazio e retomada no fim dão exatamente um pedaço vazio com eof; depois nada.
+fn test_fil_one_eof() =
+    let v = (files_sender(1, "vazio", 0, sha_of(""), 0)).r in
+    let a = upcoming(v) in
+    let b = upcoming(a.r) in
+    let c = (files_sender(2, "x", 10, sha_of(data_bytes(10)), 10)).r in
+    let d = upcoming(c) in
+    let e = upcoming(d.r) in
+    a.has and a.eof and a.nbytes == 0 and a.offset == 0 and not b.has and d.has and d.eof and d.nbytes == 0 and d.offset == 10 and not e.has
+
+# 5: pedaço que passa do total é recusado sem gravar; oferta com resume_offset 17 > 16 é recusada.
+fn test_fil_beyond_of_total() =
+    let o = {transfer_id: 3, relative_path: "f", total_bytes: 16, file_sha256: sha_of(data_bytes(16)), resume_offset: 0} in
+    let n = rx_negotiate(o, 0) in
+    let a = files_accept(n.rx, {transfer_id: 3, offset: 0, data: data_bytes(80), eof: false}) in
+    let r = rx_negotiate({o with resume_offset: 17}, 0) in
+    a.err == "tamanho_excedido" and a.save == "" and a.rx.received == 0 and not r.ok and r.err == "tamanho_excedido"
+
+# 6: depois de falha de integridade, novo pedaço -> transferencia_fechada; a falha vai no fio (§9.2-5).
+fn test_fil_fail_of_integrity() =
+    let d = data_bytes(100) in
+    let o = {transfer_id: 4, relative_path: "f", total_bytes: 100, file_sha256: sha_of(d), resume_offset: 0} in
+    let rx = (rx_negotiate(o, 0)).rx in
+    let a = files_accept(rx, {transfer_id: 4, offset: 0, data: d, eof: true}) in
+    let c = files_finish(a.rx, sha_of(data_bytes(99) + "!")) in
+    let after = files_accept(c.rx, {transfer_id: 4, offset: 100, data: "", eof: true}) in
+    a.ok and a.verify and not c.ok and c.err == "integridade" and c.erase_partial and c.ack.completed and not c.ack.verified and after.err == "transferencia_fechada"
+
+# eof antes do total: falha na hora, com o ack de falha.
+fn test_fil_eof_short() =
+    let o = {transfer_id: 5, relative_path: "f", total_bytes: 10, file_sha256: sha_of(data_bytes(10)), resume_offset: 0} in
+    let a = files_accept((rx_negotiate(o, 0)).rx, {transfer_id: 5, offset: 0, data: data_bytes(4), eof: true}) in
+    not a.ok and a.err == "integridade" and a.has_ack and a.ack.completed and not a.ack.verified and a.erase_partial
+
+# Offset fora de ordem, id trocado e pedaço acima de 64 KiB são recusados sem mudar o estado.
+fn test_fil_chunk_invalid() =
+    let o = {transfer_id: 6, relative_path: "f", total_bytes: 200000, file_sha256: sha_of("x"), resume_offset: 0} in
+    let rx = (rx_negotiate(o, 0)).rx in
+    let a = files_accept(rx, {transfer_id: 6, offset: 5, data: "ab", eof: false}) in
+    let b = files_accept(rx, {transfer_id: 9, offset: 0, data: "ab", eof: false}) in
+    let c = files_accept(rx, {transfer_id: 6, offset: 0, data: oct_repeat(1, 65537), eof: false}) in
+    a.err == "offset_inesperado" and b.err == "offset_inesperado" and c.err == "pedaco_grande_demais" and c.rx.received == 0
+
+# §9.2-2: o receptor recusa oferta acima de 1 GiB (no Rust só o emissor limitava).
+fn test_fil_receiver_limits_size() =
+    let o = {transfer_id: 1, relative_path: "f", total_bytes: max_transfer() + 1, file_sha256: sha_of("x"), resume_offset: 0} in
+    let n = rx_negotiate(o, 0) in
+    let e = files_sender(1, "f", max_transfer() + 1, sha_of("x"), 0) in
+    not n.ok and n.err == "grande_demais" and not e.ok and e.err == "grande_demais"
+
+# 13 (sem I/O): receptor com parcial pede reoferta; emissor reoferece de lá; o ack confirma.
+fn test_fil_negotiation_of_resumption() =
+    let d = data_bytes(65536 + 1000) in
+    let t0 = tx_new((files_sender(8, "r.bin", count(d), sha_of(d), 0)).r) in
+    let n1 = rx_negotiate(offer(t0.r), 65536) in
+    let t1 = tx_ack(t0, n1.ack) in
+    let n2 = rx_reoffer(n1, offer(t1.t.r)) in
+    let t2 = tx_ack(t1.t, n2.ack) in
+    n1.phase == "pedir_reoferta" and n1.ack.next_offset == 65536 and t1.reoffer and t1.t.resumed_of == 65536 and n2.phase == "pronto" and n2.truncate_to < 0 and t2.ok and t2.t.phase == "enviando" and n2.rx.received == 65536
+
+# Reoferta de outro arquivo é erro de protocolo; reoferta pedindo menos corta o parcial.
+fn test_fil_reoffer_different_e_cut() =
+    let o = {transfer_id: 1, relative_path: "a", total_bytes: 1000, file_sha256: sha_of("1"), resume_offset: 0} in
+    let n = rx_negotiate(o, 500) in
+    let another = rx_reoffer(n, {o with file_sha256: sha_of("2"), resume_offset: 500}) in
+    let least = rx_reoffer(n, {o with resume_offset: 200}) in
+    let more = rx_reoffer(n, {o with resume_offset: 600}) in
+    not another.ok and another.err == "protocolo" and least.ok and least.truncate_to == 200 and least.rx.received == 200 and not more.ok
+
+# Parcial maior que o arquivo é limitado ao total; parcial completo retoma no fim com um eof vazio.
+fn test_fil_partial_complete() =
+    let d = data_bytes(300) in
+    let o = {transfer_id: 2, relative_path: "p", total_bytes: 300, file_sha256: sha_of(d), resume_offset: 0} in
+    let n = rx_negotiate(o, 999) in
+    let n2 = rx_reoffer(n, {o with resume_offset: 300}) in
+    let a = files_accept(n2.rx, {transfer_id: 2, offset: 300, data: "", eof: true}) in
+    let c = files_finish(a.rx, sha_of(d)) in
+    n.ack.next_offset == 300 and a.verify and c.ok and c.ack.verified
+
+# Janela: no máximo 16 pedaços sem ack; um ack libera um; o ack final encerra.
+fn test_fil_window_of_sending() =
+    let d = data_bytes(20 * 65536) in
+    let t0 = (tx_ack(tx_new((files_sender(1, "j", count(d), sha_of(d), 0)).r), ack(1, 0, false, false))).t in
+    let t16 = seq_fold(seq_range(0, 16), t0, fn(t, i) => (tx_next(t)).t) in
+    let blocked = tx_next(t16) in
+    let t17 = (tx_ack(t16, ack(1, 65536, false, false))).t in
+    let free = tx_next(t17) in
+    let end = (tx_ack(free.t, ack(1, count(d), true, true))).t in
+    t16.on_in_flight == 16 and not blocked.has and free.has and free.offset == 16 * 65536 and (tx_result_value(end)).ok
+
+fn test_fil_result_value_of_sender() =
+    let t = tx_new((files_sender(1, "j", 5, sha_of("12345"), 0)).r) in
+    let failed = (tx_ack({t with phase: "enviando"}, ack(1, 5, true, false))).t in
+    let other = tx_ack(t, ack(2, 0, false, false)) in
+    (tx_result_value(failed)).err == "integridade" and (tx_result_value(t)).err == "fluxo_fechado" and not other.ok
+
+# Validação de caminho (§4.5.1 e endurecimento do Windows).
+fn test_fil_paths() =
+    let bad = ["", "/abs", "\\abs", "a//b", "a/", "./a", "..\\x", "a/../b", "C:x", "a\x00b", "CON", "nul.txt", "com1", "pasta/LPT9.log", "fim.", "fim ", "a\nb", oct_repeat(97, 256)] in
+    let goods = ["docs/report.pdf", "a\\b.txt", "notes", ".bashrc", "con2.txt", "comx", "relatório.pdf"] in
+    seq_all(bad, fn(p) => not (safe_path(p)).ok) == 1 and seq_all(goods, fn(p) => (safe_path(p)).ok) == 1
+
+# 19: nome do parcial e vazão.
+fn test_fil_partial_e_throughput() = name_partial("downloads/report.pdf", "\xab\xcd\xef\x01\x99" + oct_repeat(0, 27)) == "downloads/report.pdf.abcdef01.odpart" and bytes_per_second(2000000, 2000) == 1000000 and bytes_per_second(5, 0) == 0
+
+# 15: destino único "<radical> (n).ext".
+fn test_fil_name_unique() = name_unique("dst/notes.md", 0) == "dst/notes.md" and name_unique("dst/notes.md", 2) == "dst/notes (2).md" and name_unique("a.tar.gz", 1) == "a.tar (1).gz" and name_unique("notes", 1) == "notes (1)" and name_unique("x\\.bashrc", 3) == "x\\.bashrc (3)"
+
+# 18: transfer_id estritamente crescente mesmo com o relógio parado ou voltando.
+fn test_fil_id_increasing() =
+    let a = next_id(0, 1000) in
+    let b = next_id(a, 1000) in
+    let c = next_id(b, 500) in
+    let d = next_id(c, 5000) in
+    a == 1000 and b == 1001 and c == 1002 and d == 5000

@@ -1,0 +1,755 @@
+# cli_admin.src — CLI `lumedesk-server admin`
+#
+#   montar(args) -> {ok, err, n, corpo}            args: o que vem depois de "admin" e das opções globais
+#   globais(args) -> {ok, err, addr, token, resto} --addr (env LUMEDESK_ADMIN_ADDR, padrão 127.0.0.1:8081),
+#       --token (env LUMEDESK_ADMIN_TOKEN) ou --token-file (arquivo com o token; aparado)
+#   renderizar(n, corpo, agora) -> texto da resposta, como o Rust (admin_api.rs render_*, main.rs render_response)
+#   executar(args, agora) -> {codigo, saida}       codigo 0 = sucesso; erro: "error: ..." e código 1
+#   tabela(cabecalho, linhas) ; idade(agora, entao) ; bytes_txt(n)
+#
+# Diferença do Rust (anotada na spec): --token-file, para o token não aparecer na linha de comando nem no histórico.
+
+use seq
+use map
+use fs
+use ../codec/octets
+use ../codec/strings
+use ../codec/protobuf
+use ../codec/control
+use admin_client
+
+fn addr_default() = "127.0.0.1:8081"
+
+# ---- Formatação (admin_api.rs:628-719)
+
+# Caracteres (não bytes): conta os bytes que não são de continuação UTF-8.
+priv fn width(s) = seq_fold(seq_range(0, count(s)), 0, fn(n, i) => let c = ord(at(s, i)) in if c >= 128 and c < 192 then n else n + 1)
+
+fn spaces(n) = if n <= 0 then "" else " " + spaces(n - 1)
+
+fn no_space_end(s) = if count(s) > 0 and at(s, count(s) - 1) == " " then no_space_end(slice(s, 0, count(s) - 1)) else s
+
+fn cell(cs, i) = if i < count(cs) then seq_nth(cs, i) else ""
+
+fn line_table(cs, ws) =
+    let n = count(ws) in
+    no_space_end(seq_fold(seq_range(0, n), "", fn(acc, i) => let c = cell(cs, i) in if i + 1 == n then acc + c else acc + c + spaces(seq_nth(ws, i) - width(c) + 2))) + "\n"
+
+priv fn table_data(head, lines) =
+    let ws = seq_map(seq_range(0, count(head)), fn(i) => seq_fold(lines, width(seq_nth(head, i)), fn(m, l) => let w = width(cell(l, i)) in if w > m then w else m)) in
+    seq_fold(lines, line_table(head, ws), fn(acc, l) => acc + line_table(l, ws))
+
+fn age(now, then_val) =
+    if then_val == 0 then
+        "-"
+    else
+        let s = if now > then_val then now - then_val else 0 in
+        if s < 60 then
+            str(s) + "s"
+        else if s < 3600 then
+            str(s / 60) + "m"
+        else if s < 86400 then
+            str(s / 3600) + "h " + str(s % 3600 / 60) + "m"
+        else
+            str(s / 86400) + "d " + str(s % 86400 / 3600) + "h"
+
+fn units() = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+
+fn bytes_go(v, resto, u) =
+    if v >= 1024 and u + 1 < 6 then
+        bytes_go(v / 1024, v % 1024, u + 1)
+    else
+        {v: v, resto: resto, u: u}
+
+# u64 acima de 2^63 chega negativo: mostra como o máximo representável.
+fn bytes_txt(n0) =
+    let n = if n0 < 0 then 4611686018427387903 else n0 in
+    let r = bytes_go(n, 0, 0) in
+    if r.u == 0 then
+        str(r.v) + " B"
+    else
+        str(r.v) + "." + str(r.resto * 10 / 1024) + " " + seq_nth(units(), r.u)
+
+# Linhas como str::lines do Rust: separa em \n, tira \r final, sem a linha vazia do fim.
+priv fn lines(s) =
+    let parts = lines_go(s, 0, 0, Nil) in
+    seq_map(parts, fn(l) => if count(l) > 0 and at(l, count(l) - 1) == "\r" then slice(l, 0, count(l) - 1) else l)
+
+priv fn lines_go(s, ini, i, acc) =
+    if i >= count(s) then
+        (if ini < count(s) then seq_concat(acc, [slice(s, ini, count(s))]) else acc)
+    else if at(s, i) == "\n" then
+        lines_go(s, i + 1, i + 1, seq_concat(acc, [slice(s, ini, i)]))
+    else
+        lines_go(s, ini, i + 1, acc)
+
+fn join_all(xs, sep) =
+    if xs == Nil then
+        ""
+    else
+        seq_fold(seq_drop(xs, 1), seq_nth(xs, 0), fn(acc, x) => acc + sep + x)
+
+# ---- Nomes dos enums (admin_api.rs:721-773)
+
+fn name_status(s) = if s == 1 then "online" else if s == 2 then "offline" else if s == 3 then "overdue" else "?"
+
+fn name_shell(s) =
+    if s == 1 then
+        "powershell"
+    else if s == 2 then
+        "pwsh"
+    else if s == 3 then
+        "sh"
+    else if s == 4 then
+        "cmd"
+    else
+        "?"
+
+fn name_interval(i) =
+    if i == 1 then
+        "hourly"
+    else if i == 2 then
+        "daily"
+    else if i == 3 then
+        "weekly"
+    else if i == 4 then
+        "monthly"
+    else
+        "?"
+
+fn name_kind(k) =
+    if k == 1 then
+        "cpu"
+    else if k == 2 then
+        "memory"
+    else if k == 3 then
+        "disk"
+    else if k == 4 then
+        "process"
+    else if k == 5 then
+        "service"
+    else if k == 6 then
+        "script"
+    else if k == 7 then
+        "offline"
+    else
+        "?"
+
+fn name_sev(s) = if s == 1 then "info" else if s == 2 then "warning" else if s == 3 then "critical" else "?"
+
+# ---- Renderizações
+
+fn r_devices(l, now) =
+    if l.devices == Nil then
+        "no devices enrolled\n"
+    else
+        (table_data(["HOSTNAME", "TENANT", "SITE", "STATUS", "LAST SEEN", "CPU", "MEM", "DISK", "ALERTS", "USER", "OS", "DEVICE ID"], seq_map(l.devices, fn(d) => [if d.alias == "" then d.hostname else d.hostname + " (" + d.alias + ")", d.tenant, d.site_id, name_status(d.status), age(now, d.last_seen_unix_secs), str(d.cpu_pct) + "%", str(d.memory_pct) + "%", str(d.storage_pct) + "%", str(d.open_alerts), d.current_user, d.os_description, d.device_id])) + cli_sites_summary(l.devices))
+
+# Item 118 (where the machines are): with two or more sites, a summary per site after the table: how many machines,
+# how many online and how many with open alerts. The site of a machine is set with "device update --site".
+fn cli_sites_summary(ds) =
+    let sites = seq_fold(ds, Nil, fn(acc, d) => let s = if d.site_id == "" then "(no site)" else d.site_id in if seq_any(acc, fn(x) => x == s) == 1 then acc else seq_concat(acc, [s])) in
+    if count(sites) < 2 then ""
+    else "\nSITES\n" + seq_fold(sites, "", fn(acc, s) => let xs = seq_filter(ds, fn(d) => (if d.site_id == "" then "(no site)" else d.site_id) == s) in acc + s + ": " + str(count(xs)) + " machines, " + str(count(seq_filter(xs, fn(d) => d.status == 1))) + " online, " + str(count(seq_filter(xs, fn(d) => d.open_alerts > 0))) + " with alerts\n")
+
+fn test_cli_sites_summary() =
+    let d = fn(site, st, al) => {site_id: site, status: st, open_alerts: al} in
+    cli_sites_summary([d("hq", 1, 0)]) == "" and cli_sites_summary([d("hq", 1, 0), d("loja", 2, 1), d("hq", 2, 0), d("", 1, 0)]) == "\nSITES\nhq: 2 machines, 1 online, 0 with alerts\nloja: 1 machines, 0 online, 1 with alerts\n(no site): 1 machines, 1 online, 0 with alerts\n"
+
+fn pct_disco(u, t) =
+    if t <= 0 or u < 0 then
+        0
+    else if u <= 92233720368547758 then
+        u * 100 / t
+    else
+        u / 1048576 * 100 / (t / 1048576 + 1)
+
+fn r_inventory(i, now) =
+    let base = "os         " + i.os_description + " " + i.os_version + " (build " + i.os_build + ") " + i.architecture + "\n" + "cpu        " + i.cpu_model + " x" + str(i.processor_count) + " at " + str(i.cpu_utilization_pct) + "%\n" + "memory     " + bytes_txt(i.used_memory_bytes) + " / " + bytes_txt(i.total_memory_bytes) + "\n" + "user       " + i.current_user + "\n" + "uptime     " + age(i.uptime_secs, 1) + "\n" in
+    let ds = seq_fold(i.drives, "", fn(acc, d) => acc + "drive      " + d.name + " " + d.filesystem + " " + bytes_txt(d.used_bytes) + " / " + bytes_txt(d.total_bytes) + " (" + str(pct_disco(d.used_bytes, d.total_bytes)) + "%)\n") in
+    let ns = seq_fold(i.nics, "", fn(acc, n) => acc + "nic        " + n.name + " " + n.mac_address + " " + join_all(n.addresses, " ") + "\n") in
+    let w = i.windows_update in
+    let wu = if not i.has_windows_update then "" else "updates    reboot required: " + (if w.reboot_required then "true" else "false") + (if w.reboot_reasons == Nil then "" else " (" + join_all(w.reboot_reasons, ", ") + ")") + "; pending: " + (if w.scanned then str(w.pending_security_updates) + " security, " + str(w.pending_optional_updates) + " optional" else "not scanned") + (if w.last_scan_unix_secs == 0 then "" else "; last detection " + age(now, w.last_scan_unix_secs) + " ago") + "\n" in
+    base + ds + ns + wu + "processes  " + str(count(i.running_processes)) + " running; services " + str(count(i.running_services)) + " running\n"
+
+fn r_device(d, now) =
+    let s = d.summary in
+    let head = if not d.has_summary then "" else "device     " + s.device_id + "\n" + "hostname   " + s.hostname + "\n" + (if s.alias == "" then "" else "alias      " + s.alias + "\n") + "tenant     " + s.tenant + "\n" + "site       " + s.site_id + "\n" + "status     " + name_status(s.status) + " (last seen " + age(now, s.last_seen_unix_secs) + " ago)\n" + "agent      " + s.agent_version + "\n" in
+    let inv = if d.has_inventory then r_inventory(d.inventory, now) + (if d.inventory.security == "" then "" else "security   " + cli_security_text(d.inventory.security) + "\n") else "" in
+    let queue = if d.queued_scripts == Nil then "" else "queued     " + join_all(d.queued_scripts, ", ") + "\n" in
+    let als = if d.alerts == Nil then "" else "\n" + r_alerts({alerts: d.alerts}, now) in
+    let res = if d.recent_results == Nil then "" else "\n" + r_results({results: d.recent_results}, now) in
+    head + inv + queue + als + res
+
+fn r_alerts(l, now) =
+    if l.alerts == Nil then
+        "no alerts\n"
+    else
+        table_data(["STATE", "SEVERITY", "HOSTNAME", "CHECK", "DETAIL", "OPENED", "RESOLVED", "ACTIONS"], seq_map(l.alerts, fn(a) => [a.cur_state, a.severity, a.hostname, if a.check_name == "" then a.check_id else a.check_name + " (" + a.check_id + ")", a.detail, age(now, a.opened_at_unix_secs) + " ago", if a.resolved_at_unix_secs == 0 then "-" else age(now, a.resolved_at_unix_secs) + " ago", join_all(a.actions, "; ")]))
+
+fn r_scripts(l) =
+    if l.scripts == Nil then
+        "no saved scripts\n"
+    else
+        table_data(["ID", "NAME", "SHELL", "LINES"], seq_map(l.scripts, fn(s) => [s.script_id, s.name, name_shell(s.shell), str(count(lines(s.content)))]))
+
+fn r_schedules(l, now) =
+    if l.schedules == Nil then
+        "no schedules\n"
+    else
+        table_data(["ID", "NAME", "TENANT", "SCRIPT", "INTERVAL", "NEXT RUN", "LAST RUN", "QUEUE OFFLINE", "TARGETS"], seq_map(l.schedules, fn(s) => [s.schedule_id, s.name, s.tenant, s.script_id, name_interval(s.interval), if s.next_run_unix_secs > now then "in " + age(s.next_run_unix_secs, if now > 1 then now else 1) else "due", if s.last_run_unix_secs == 0 then "-" else age(now, s.last_run_unix_secs) + " ago", if s.run_on_next_connect then "true" else "false", join_all(seq_concat(seq_map(s.site_ids, fn(x) => "site:" + x), s.device_ids), " ")]))
+
+fn state_result_value(r) =
+    if r.failed_to_start then
+        "failed to start: " + r.error
+    else if r.timed_out then
+        "timed out after " + str(r.duration_ms) + " ms"
+    else
+        "exit " + str(r.exit_code) + " in " + str(r.duration_ms) + " ms"
+
+fn r_results(l, now) =
+    if l.results == Nil then
+        "no script results\n"
+    else
+        seq_fold(l.results, "", fn(acc, x) => if not x.has_result then acc else let r = x.result in acc + "run " + str(r.run_id) + " " + r.script_id + " on " + x.hostname + " (" + x.device_id + ") " + age(now, x.received_at_unix_secs) + " ago: " + state_result_value(r) + "\n" + seq_fold(lines(r.stdout), "", fn(a, ln) => a + "  | " + ln + "\n") + seq_fold(lines(r.stderr), "", fn(a, ln) => a + "  ! " + ln + "\n"))
+
+fn condition(c) =
+    let k = c.kind in
+    if k == 1 or k == 2 then
+        "> " + str(c.max_percent) + "%"
+    else if k == 3 then
+        c.target + " > " + str(c.max_percent) + "%"
+    else if k == 4 or k == 5 then
+        c.target + " not running"
+    else if k == 6 then
+        c.target + " exit != " + str(c.expected_exit_code)
+    else if k == 7 then
+        "offline > " + str(c.max_offline_secs) + "s"
+    else
+        ""
+
+fn scope_of(c) =
+    if c.device_id != "" then
+        "device " + c.device_id
+    else if c.site_id != "" then
+        c.tenant + "/" + c.site_id
+    else
+        c.tenant
+
+fn r_checks(l) =
+    if l.checks == Nil then
+        "no checks\n"
+    else
+        table_data(["ID", "NAME", "KIND", "CONDITION", "SEVERITY", "FAILURES", "SCOPE"], seq_map(l.checks, fn(c) => [c.check_id, c.name, name_kind(c.kind), condition(c), name_sev(c.severity), str(c.failures_before_alert), scope_of(c)]))
+
+fn or_else_nothing(xs) = if xs == Nil then "nothing" else join_all(xs, ", ")
+
+# 15 §6: one line per node: name, advertised routes, approved routes.
+fn r_routes(xs) =
+    if xs == Nil then
+        "no advertised or approved routes\n"
+    else
+        seq_fold(xs, "", fn(acc, e) => acc + e.fqdn + "  advertised: " + (if e.advertised == Nil then "-" else seq_fold(e.advertised, "", fn(a, t) => if a == "" then t else a + "," + t)) + "  approved: " + (if e.approved == Nil then "-" else seq_fold(e.approved, "", fn(a, t) => if a == "" then t else a + "," + t)) + "\n")
+
+# 16 §7: one access request per line: id, who, which device, approvals, state, expiry.
+priv fn r_request(e, now) = "#" + str(e.id) + " " + e.requester + " -> " + e.device + " (" + e.reason + ") approvals " + str(count(e.approvers)) + "/" + str(e.levels) + (if e.approvers == Nil then "" else " by " + seq_fold(e.approvers, "", fn(acc, a) => if acc == "" then a else acc + ", " + a)) + (if e.denied then " DENIED" else if count(e.approvers) >= e.levels then " APPROVED" else " pending") + ", expires in " + str(if e.expires_unix > now then (e.expires_unix - now) / 60 else 0) + " min" + chr(10)
+
+fn render(n, msg_body, now) =
+    let m = pb_open(msg_body) in
+    if n == ctl_resp_devices() then
+        r_devices(ctl_d_device_list(m), now)
+    else if n == ctl_resp_device() then
+        r_device(ctl_d_device_detail(m), now)
+    else if n == ctl_resp_alerts() then
+        r_alerts(ctl_d_alert_list(m), now)
+    else if n == ctl_resp_scripts() then
+        r_scripts(ctl_d_script_list(m))
+    else if n == ctl_resp_script() then
+        let s = ctl_d_script(m) in
+        "saved script " + s.script_id + " (" + s.name + ", " + str(count(lines(s.content))) + " lines)\n"
+    else if n == ctl_resp_run() then
+        let r = ctl_d_run_resp(m) in
+        if r.queued then
+            "device " + r.device_id + " is offline; the script runs on its next connection\n"
+        else
+            "run " + str(r.run_id) + " dispatched to " + r.device_id + "; see `admin results --device " + r.device_id + "`\n"
+    else if n == ctl_resp_schedule() then
+        let s = ctl_d_schedule(m) in
+        "schedule " + s.schedule_id + " added; next run at unix " + str(s.next_run_unix_secs) + "\n"
+    else if n == ctl_resp_schedules() then
+        r_schedules(ctl_d_schedule_list(m), now)
+    else if n == ctl_resp_script_results() then
+        r_results(ctl_d_result_list(m), now)
+    else if n == ctl_resp_check() then
+        "check " + (ctl_d_check(m)).check_id + " added\n"
+    else if n == ctl_resp_checks() then
+        r_checks(ctl_d_check_list(m))
+    else if n == ctl_resp_deployment_link() then
+        let l = ctl_d_link(m) in
+        "deployment link " + l.link_id + " for tenant " + l.tenant + " site " + l.site_id + " (expires at unix " + str(l.expires_at_unix_secs) + ", max uses " + (if l.max_uses == 0 then "unlimited" else str(l.max_uses)) + ")\n" + "lumedesk-agent --server <host:port> --server-key <key> --deployment-token " + l.token + "\n"
+    else if n == ctl_resp_preauth_key() then
+        ctl_d_text1(m) + "\n"
+    else if n == ctl_resp_done() then
+        ctl_d_text1(m) + "\n"
+    else if n == ctl_resp_alert_template() then
+        let t = ctl_d_template(m) in
+        "alert template " + t.template_id + " set for tenant " + t.tenant + " (on failure: " + or_else_nothing(t.on_failure_actions) + "; on resolution: " + or_else_nothing(t.on_resolution_actions) + ")\n"
+    else if n == ctl_resp_routes() then
+        r_routes(ctl_d_routes(m))
+    else if n == ctl_resp_route() then
+        let r = ctl_d_route_change(m) in
+        "route " + r.cidr + " of " + r.device + " updated\n"
+    else if n == ctl_resp_update() then
+        let u = ctl_d_publish_update(m) in
+        "release " + u.version + " for " + u.platform + " published (" + str(u.size) + " bytes, " + u.path + "); agents with --release-key update themselves\n"
+    else if n == ctl_resp_request() then
+        r_request(ctl_d_request_entry(m), now)
+    else if n == ctl_resp_sessions() then
+        (let xs = ctl_d_session_list(m) in if xs == Nil then "no sessions\n" else seq_fold(xs, "", fn(acc, s) => acc + r_session(s)))
+    else if n == ctl_resp_requests() then
+        (let xs = ctl_d_request_list(m) in if xs == Nil then "no access requests\n" else seq_fold(xs, "", fn(acc, e) => acc + r_request(e, now)))
+    else if n == ctl_resp_error() then
+        "error: " + ctl_d_text1(m) + "\n"
+    else
+        "unexpected admin reply\n"
+
+# ---- Argumentos
+
+fn flag_bits() = ["--all", "--no-queue", "--ephemeral", "--reusable", "--live", "--recordings"]
+
+fn is_flag(o) = seq_any(flag_bits(), fn(b) => b == o) == 1
+
+fn pos_equal(t, i) = if i >= count(t) then 0 - 1 else if at(t, i) == "=" then i else pos_equal(t, i + 1)
+
+fn args_empty() = {ok: true, err: "", pos: Nil, opts: Nil}
+
+# opts: lista de {k, v} na ordem; "--x=v" e "--x v"; bandeiras sem valor.
+priv fn read_args(xs, acc) = match xs
+    Nil        => acc
+    Cons(a, t) => if not acc.ok then
+            acc
+        else if count(a) > 2 and slice(a, 0, 2) == "--" then
+            read_option(a, t, acc)
+        else
+            read_args(t, {acc with pos: seq_concat(acc.pos, [a])})
+
+priv fn read_option(a, t, acc) =
+    let q = pos_equal(a, 0) in
+    if q > 0 then
+        read_args(t, {acc with opts: seq_concat(acc.opts, [{k: slice(a, 0, q), v: slice(a, q + 1, count(a))}])})
+    else if is_flag(a) then
+        read_args(t, {acc with opts: seq_concat(acc.opts, [{k: a, v: "true"}])})
+    else
+        read_value(a, t, acc)
+
+priv fn read_value(a, t, acc) = match t
+    Nil         => {acc with ok: false, err: "a value is required for '" + a + "'"}
+    Cons(v, t2) => read_args(t2, {acc with opts: seq_concat(acc.opts, [{k: a, v: v}])})
+
+priv fn has(p, k) = seq_any(p.opts, fn(o) => o.k == k) == 1
+
+fn val(p, k, default) = seq_fold(p.opts, default, fn(acc, o) => if o.k == k then o.v else acc)
+
+fn vals(p, k) = seq_map(seq_filter(p.opts, fn(o) => o.k == k), fn(o) => o.v)
+
+fn known_list(p, ks) = seq_fold(p.opts, "", fn(acc, o) => if acc != "" or seq_any(ks, fn(k) => k == o.k) == 1 then acc else o.k)
+
+priv fn digits(s) = count(s) > 0 and count(s) <= 19 and seq_all(seq_range(0, count(s)), fn(i) => let c = ord(at(s, i)) in c >= 48 and c <= 57) == 1
+
+# Inteiro sem sinal até max; com '-' opcional quando negativo é permitido.
+fn number(s, max, neg) =
+    let n = count(s) > 1 and neg and at(s, 0) == "-" in
+    let d = if n then slice(s, 1, count(s)) else s in
+    if not digits(d) or count(d) > 18 or toint(d) > max then {ok: false, v: 0} else {ok: true, v: if n then 0 - toint(d) else toint(d)}
+
+fn shell_cli(display_name) =
+    let n = strings.lowercase(strings.trim(display_name)) in
+    if n == "powershell" or n == "winps" or n == "ps" then {ok: true, v: 1, err: ""} else if n == "pwsh" or n == "pscore" then {ok: true, v: 2, err: ""} else if n == "sh" or n == "bash" or n == "shell" then {ok: true, v: 3, err: ""} else if n == "cmd" or n == "bat" then {ok: true, v: 4, err: ""} else {ok: false, v: 0, err: "unknown shell `" + display_name + "` (powershell, pwsh, sh, cmd)"}
+
+fn interval_cli(display_name) =
+    let n = strings.lowercase(display_name) in
+    let v = if n == "hourly" then 1 else if n == "daily" then 2 else if n == "weekly" then 3 else if n == "monthly" then 4 else 0 in
+    if v == 0 then {ok: false, v: 0, err: "unknown interval `" + n + "` (hourly, daily, weekly, monthly)"} else {ok: true, v: v, err: ""}
+
+fn kind_cli(display_name) =
+    let n = strings.lowercase(display_name) in
+    let v = if n == "cpu" then 1 else if n == "memory" or n == "mem" then 2 else if n == "disk" then 3 else if n == "process" then 4 else if n == "service" then 5 else if n == "script" then 6 else if n == "offline" then 7 else 0 in
+    if v == 0 then {ok: false, v: 0, err: "unknown check kind `" + n + "` (cpu, memory, disk, process, service, script, offline)"} else {ok: true, v: v, err: ""}
+
+fn severity_cli(display_name) =
+    let n = strings.lowercase(display_name) in
+    let v = if n == "info" then 1 else if n == "warning" or n == "warn" then 2 else if n == "critical" or n == "crit" then 3 else 0 in
+    if v == 0 then {ok: false, v: 0, err: "unknown severity `" + n + "` (info, warning, critical)"} else {ok: true, v: v, err: ""}
+
+priv fn request(n, msg_body) = {ok: true, err: "", n: n, msg_body: msg_body}
+
+priv fn rejects(e) = {ok: false, err: e, n: 0, msg_body: ""}
+
+# --content e --file são exclusivos; sem nenhum: "give --content or --file".
+fn body_script(p) =
+    if has(p, "--content") and has(p, "--file") then
+        {ok: false, err: "--content and --file cannot be used together", v: ""}
+    else if has(p, "--content") then
+        {ok: true, err: "", v: val(p, "--content", "")}
+    else if has(p, "--file") then
+        let f = val(p, "--file", "") in
+        if fs_path_exists(f) == 0 then
+            {ok: false, err: "reading " + f + ": not found", v: ""}
+        else
+            {ok: true, err: "", v: fs_read_file(f)}
+    else
+        {ok: false, err: "give --content or --file", v: ""}
+
+fn require(p, ks) = seq_fold(ks, "", fn(acc, k) => if acc != "" or has(p, k) then acc else "the following required arguments were not provided: " + k)
+
+priv fn do_check(p, ks, req) =
+    let x = known_list(p, ks) in
+    if x != "" then
+        "unexpected argument '" + x + "'"
+    else
+        require(p, req)
+
+fn m_devices(p) =
+    let e = do_check(p, ["--tenant"], Nil) in
+    if e != "" then
+        rejects(e)
+    else
+        request(ctl_req_list_devices(), ctl_e_text1(val(p, "--tenant", "")))
+
+fn m_device(p) =
+    let sub = cell(p.pos, 1) in
+    let dev = cell(p.pos, 2) in
+    if sub == "message" and dev != "" and count(p.pos) == 4 then
+        (let e = do_check(p, Nil, Nil) in if e != "" then rejects(e) else request(ctl_req_user_message(), ctl_e_user_message_req(dev, cell(p.pos, 3))))
+    else if sub == "blocked" and count(p.pos) == 2 then
+        (let e = do_check(p, Nil, Nil) in if e != "" then rejects(e) else request(ctl_req_list_blocked(), ""))
+    else if dev == "" or count(p.pos) != 3 then
+        rejects("usage: admin device (show|set|remove|block|unblock) <device> | admin device blocked | admin device message <device> <text>")
+    else if sub == "remove" then
+        (let e = do_check(p, Nil, Nil) in if e != "" then rejects(e) else request(ctl_req_remove_device(), ctl_e_text1(dev)))
+    else if sub == "block" or sub == "unblock" then
+        (let e = do_check(p, Nil, Nil) in if e != "" then rejects(e) else request(if sub == "block" then ctl_req_block_device() else ctl_req_unblock_device(), ctl_e_text1(dev)))
+    else if sub == "show" then
+        (let e = do_check(p, Nil, Nil) in if e != "" then rejects(e) else request(ctl_req_show_device(), ctl_e_text1(dev)))
+    else if sub == "set" then
+        (let e = do_check(p, ["--site", "--alias"], Nil) in if e != "" then rejects(e) else request(ctl_req_update_device(), ctl_e_update_device({device: dev, site_id: val(p, "--site", ""), alias: val(p, "--alias", "")})))
+    else
+        rejects("unrecognized subcommand '" + sub + "'")
+
+fn m_alerts(p) =
+    let e = do_check(p, ["--all"], Nil) in
+    if e != "" then
+        rejects(e)
+    else
+        request(ctl_req_list_alerts(), ctl_e_list_alerts({include_resolved: has(p, "--all")}))
+
+fn m_scripts(p) =
+    let sub = cell(p.pos, 1) in
+    if sub == "list" then
+        (let e = do_check(p, Nil, Nil) in if e != "" then rejects(e) else request(ctl_req_list_scripts(), ""))
+    else if sub == "add" then
+        let e = do_check(p, ["--id", "--name", "--shell", "--content", "--file"], ["--name", "--shell"]) in
+        let sh = shell_cli(val(p, "--shell", "")) in
+        let b = body_script(p) in
+        if e != "" then rejects(e) else if not sh.ok then rejects(sh.err) else if not b.ok then rejects(b.err) else request(ctl_req_save_script(), ctl_e_script({script_id: val(p, "--id", ""), name: val(p, "--name", ""), shell: sh.v, content: b.v}))
+    else
+        rejects("usage: admin scripts (list|add)")
+
+fn m_run(p) =
+    let dev = cell(p.pos, 1) in
+    let e = do_check(p, ["--script", "--shell", "--content", "--file", "--timeout"], Nil) in
+    let t = if has(p, "--timeout") then number(val(p, "--timeout", ""), 4294967295, false) else {ok: true, v: 0} in
+    if dev == "" or count(p.pos) != 2 then
+        rejects("usage: admin run <device> (--script ID | --shell S (--content C | --file F)) [--timeout N]")
+    else if e != "" then
+        rejects(e)
+    else if not t.ok then
+        rejects("invalid value '" + val(p, "--timeout", "") + "' for '--timeout'")
+    else if has(p, "--script") then
+        (if has(p, "--shell") or has(p, "--content") or has(p, "--file") then rejects("the argument '--script' cannot be used with '--shell', '--content' or '--file'") else request(ctl_req_run_script(), ctl_e_run_script({device: dev, script_id: val(p, "--script", ""), shell: 0, content: "", timeout_secs: t.v})))
+    else if not has(p, "--shell") then
+        rejects(if has(p, "--content") or has(p, "--file") then "an ad-hoc run needs --shell" else "an ad-hoc run needs --shell")
+    else
+        let sh = shell_cli(val(p, "--shell", "")) in
+        let b = body_script(p) in
+        if not sh.ok then rejects(sh.err) else if not b.ok then rejects(b.err) else request(ctl_req_run_script(), ctl_e_run_script({device: dev, script_id: "", shell: sh.v, content: b.v, timeout_secs: t.v}))
+
+fn m_schedules(p) =
+    let sub = cell(p.pos, 1) in
+    if sub == "list" then
+        (let e = do_check(p, Nil, Nil) in if e != "" then rejects(e) else request(ctl_req_list_schedules(), ""))
+    else if sub == "add" then
+        let e = do_check(p, ["--id", "--name", "--tenant", "--script", "--interval", "--start-at", "--device", "--site", "--no-queue"], ["--name", "--tenant", "--script", "--interval"]) in
+        let iv = interval_cli(val(p, "--interval", "")) in
+        let ini = if has(p, "--start-at") then number(val(p, "--start-at", ""), 4611686018427387903, false) else {ok: true, v: 0} in
+        if e != "" then rejects(e) else if not iv.ok then rejects(iv.err) else if not ini.ok then rejects("invalid value '" + val(p, "--start-at", "") + "' for '--start-at'") else request(ctl_req_add_schedule(), ctl_e_add_schedule({schedule_id: val(p, "--id", ""), name: val(p, "--name", ""), tenant: val(p, "--tenant", ""), script_id: val(p, "--script", ""), interval: iv.v, start_at_unix_secs: ini.v, run_on_next_connect: not has(p, "--no-queue"), device_ids: vals(p, "--device"), site_ids: vals(p, "--site")}))
+    else
+        rejects("usage: admin schedules (list|add)")
+
+fn m_results(p) =
+    let e = do_check(p, ["--device", "--limit"], Nil) in
+    let l = if has(p, "--limit") then number(val(p, "--limit", ""), 4294967295, false) else {ok: true, v: 20} in
+    if e != "" then rejects(e) else if not l.ok then rejects("invalid value '" + val(p, "--limit", "") + "' for '--limit'") else request(ctl_req_list_script_results(), ctl_e_list_results({device: val(p, "--device", ""), limit: l.v}))
+
+fn optional_num(p, k, max, neg, default) =
+    if has(p, k) then
+        let r = number(val(p, k, ""), max, neg) in
+        {ok: r.ok, v: r.v, err: if r.ok then "" else "invalid value '" + val(p, k, "") + "' for '" + k + "'"}
+    else
+        {ok: true, v: default, err: ""}
+
+fn m_checks(p) =
+    let sub = cell(p.pos, 1) in
+    if sub == "list" then
+        (let e = do_check(p, Nil, Nil) in if e != "" then rejects(e) else request(ctl_req_list_checks(), ""))
+    else if sub == "add" then
+        let e = do_check(p, ["--id", "--name", "--kind", "--tenant", "--site", "--device", "--max-percent", "--target", "--exit-code", "--max-offline-secs", "--severity", "--failures"], ["--id", "--kind", "--tenant"]) in
+        let k = kind_cli(val(p, "--kind", "")) in
+        let sv = severity_cli(val(p, "--severity", "warning")) in
+        let ns = [optional_num(p, "--max-percent", 4294967295, false, 0), optional_num(p, "--exit-code", 2147483647, true, 0), optional_num(p, "--max-offline-secs", 4611686018427387903, false, 0), optional_num(p, "--failures", 4294967295, false, 1)] in
+        let bad = seq_fold(ns, "", fn(acc, n) => if acc != "" or n.ok then acc else n.err) in
+        if e != "" then rejects(e) else if not k.ok then rejects(k.err) else if not sv.ok then rejects(sv.err) else if bad != "" then rejects(bad) else request(ctl_req_add_check(), ctl_e_add_check({has_check: true, check: {check_id: val(p, "--id", ""), name: val(p, "--name", ""), kind: k.v, max_percent: (seq_nth(ns, 0)).v, target: val(p, "--target", ""), expected_exit_code: (seq_nth(ns, 1)).v, max_offline_secs: (seq_nth(ns, 2)).v, severity: sv.v, failures_before_alert: (seq_nth(ns, 3)).v, tenant: val(p, "--tenant", ""), site_id: val(p, "--site", ""), device_id: val(p, "--device", "")}}))
+    else
+        rejects("usage: admin checks (list|add)")
+
+fn m_templates(p) =
+    let e = do_check(p, ["--id", "--name", "--tenant", "--on-failure-script", "--on-resolution-script"], ["--id", "--tenant"]) in
+    if cell(p.pos, 1) != "add" then rejects("usage: admin templates add") else if e != "" then rejects(e) else request(ctl_req_add_alert_template(), ctl_e_add_template({template_id: val(p, "--id", ""), name: val(p, "--name", ""), tenant: val(p, "--tenant", ""), on_failure_script_id: val(p, "--on-failure-script", ""), on_resolution_script_id: val(p, "--on-resolution-script", "")}))
+
+fn m_links(p) =
+    let e = do_check(p, ["--tenant", "--site", "--expires-in", "--max-uses", "--tag", "--ephemeral"], ["--tenant", "--site"]) in
+    let ex = optional_num(p, "--expires-in", 4611686018427387903, false, 604800) in
+    let mu = optional_num(p, "--max-uses", 4294967295, false, 0) in
+    if cell(p.pos, 1) != "create" then rejects("usage: admin links create") else if e != "" then rejects(e) else if not ex.ok then rejects(ex.err) else if not mu.ok then rejects(mu.err) else request(ctl_req_create_deployment_link(), ctl_e_create_link({tenant: val(p, "--tenant", ""), site_id: val(p, "--site", ""), expires_in_secs: ex.v, max_uses: mu.v, tags: vals(p, "--tag"), ephemeral: has(p, "--ephemeral")}))
+
+# Request 86: admin device remove <device> ; admin preauth revoke <prefix> (the 16 hex after ldk_, or the whole token,
+# of which only the prefix is sent: the secret never leaves this computer).
+fn cli_key_prefix(t) =
+    if count(t) >= 21 and (slice(t, 0, 4) == "ldk_" or slice(t, 0, 4) == "odk_") then
+        slice(t, 4, 20)
+    else
+        t
+
+priv fn hex16(t) = count(t) == 16 and seq_all(seq_range(0, 16), fn(i) => let c = ord(at(t, i)) in (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)) == 1
+
+fn m_preauth(p) =
+    let e = do_check(p, ["--tenant", "--reusable", "--ephemeral", "--tag", "--expires-in"], ["--tenant"]) in
+    let ex = optional_num(p, "--expires-in", 4611686018427387903, false, 0) in
+    if cell(p.pos, 1) == "list" then (if count(p.pos) != 2 then rejects("usage: admin preauth list") else request(ctl_req_list_keys(), ""))
+    else if cell(p.pos, 1) == "revoke" then (let k = cli_key_prefix(cell(p.pos, 2)) in if count(p.pos) != 3 or not hex16(k) then rejects("usage: admin preauth revoke <16-hex prefix | ldk_ token>") else request(ctl_req_revoke_key(), ctl_e_text1(k))) else if cell(p.pos, 1) != "create" then rejects("usage: admin preauth list | create | revoke <prefix>") else if e != "" then rejects(e) else if not ex.ok then rejects(ex.err) else request(ctl_req_create_preauth_key(), ctl_e_create_preauth({tenant: val(p, "--tenant", ""), reusable: has(p, "--reusable"), ephemeral: has(p, "--ephemeral"), tags: vals(p, "--tag"), expires_in_secs: ex.v}))
+
+# 16 §9: admin update publish --platform P --version V --size N --sha256 HEX --signature HEX --path ABSOLUTE
+# 16 §7: admin requests list | create --requester R --device D --reason TEXT [--levels 1|2] [--ttl-minutes N] [--start-in-minutes N] |
+#        approve <id> --who NAME | deny <id> --who NAME
+fn m_requests(p) =
+    let sub = cell(p.pos, 1) in
+    if sub == "list" then
+        request(ctl_req_list_requests(), "")
+    else if sub == "create" then
+        let e = do_check(p, ["--requester", "--device", "--reason", "--levels", "--ttl-minutes", "--start-in-minutes"], ["--requester", "--device", "--reason"]) in
+        let lv = val(p, "--levels", "1") in
+        let tt = val(p, "--ttl-minutes", "60") in
+        let st = val(p, "--start-in-minutes", "0") in
+        if e != "" then rejects(e) else if lv != "1" and lv != "2" then rejects("--levels must be 1 or 2") else if not digits(tt) or count(tt) > 4 or toint(tt) < 1 or toint(tt) > 1440 then rejects("--ttl-minutes must be between 1 and 1440") else if not digits(st) or count(st) > 5 or toint(st) > 43200 then rejects("--start-in-minutes must be between 0 and 43200 (30 days)") else request(ctl_req_request_create(), ctl_e_request_create_at({requester: val(p, "--requester", ""), device: val(p, "--device", ""), reason: val(p, "--reason", ""), levels: toint(lv), ttl_secs: toint(tt) * 60}, toint(st) * 60))
+    else if (sub == "approve" or sub == "deny") and digits(cell(p.pos, 2)) and count(cell(p.pos, 2)) <= 18 then
+        let e = do_check(p, ["--who"], ["--who"]) in
+        if e != "" then rejects(e) else request(if sub == "approve" then ctl_req_request_approve() else ctl_req_request_deny(), ctl_e_request_decision({id: toint(cell(p.pos, 2)), who: val(p, "--who", "")}))
+    else
+        rejects("usage: admin requests list | create --requester R --device D --reason TEXT [--levels 1|2] [--ttl-minutes N] [--start-in-minutes N] | approve <id> --who NAME | deny <id> --who NAME")
+
+fn m_update(p) =
+    let e = do_check(p, ["--platform", "--version", "--size", "--sha256", "--signature", "--path"], ["--platform", "--version", "--size", "--sha256", "--signature", "--path"]) in
+    let sha = oct_of_hex(val(p, "--sha256", "")) in
+    let sig = oct_of_hex(val(p, "--signature", "")) in
+    let size = if digits(val(p, "--size", "")) and count(val(p, "--size", "")) <= 18 then toint(val(p, "--size", "")) else 0 in
+    if cell(p.pos, 1) != "publish" then rejects("usage: admin update publish --platform P --version V --size N --sha256 HEX --signature HEX --path PATH")
+    else if e != "" then rejects(e)
+    else if not sha.ok or count(sha.v) != 32 then rejects("--sha256 must be 64 hex digits")
+    else if not sig.ok or count(sig.v) != 64 then rejects("--signature must be 128 hex digits")
+    else request(ctl_req_publish_update(), ctl_e_publish_update({product: "lumedesk-agent", platform: val(p, "--platform", ""), version: val(p, "--version", ""), size: size, sha256: sha.v, signature: sig.v, path: val(p, "--path", "")}))
+
+# 16 §5 (proposal of 22/11/2026): the session log of the agents with sessions/1.
+fn m_sessions(p) =
+    let e = do_check(p, ["--live", "--recordings", "--device", "--operator", "--limit"], Nil) in
+    let lim = val(p, "--limit", "0") in
+    if e != "" then rejects(e) else if not digits(lim) or count(lim) > 4 then rejects("--limit must be a number up to 1000") else request(ctl_req_list_sessions(), ctl_e_list_sessions({device: val(p, "--device", ""), operator: val(p, "--operator", ""), live_only: has(p, "--live"), limit: toint(lim), recordings: has(p, "--recordings")}))
+
+fn m_end_session(p) =
+    let e = do_check(p, ["--reason"], Nil) in
+    if e != "" then rejects(e) else if cell(p.pos, 1) == "" or cell(p.pos, 2) == "" then rejects("usage: admin end-session <device> <session id> [--reason text]") else request(ctl_req_terminate_session(), ctl_e_terminate_session({device: cell(p.pos, 1), session_id: cell(p.pos, 2), reason: val(p, "--reason", "")}))
+
+priv fn kind_text(k) =
+    if k == 1 then
+        "started"
+    else if k == 2 then
+        "ended"
+    else if k == 3 then
+        "guest joined"
+    else if k == 4 then
+        "guest left"
+    else if k == 5 then
+        "recording"
+    else
+        "?"
+
+fn r_session(s) = s.device + "  " + s.session_id + "  " + (if s.live and s.kind == 1 then "live" else kind_text(s.kind)) + (if s.operator != "" then "  by " + s.operator else "") + (if s.transport != "" then " via " + s.transport else "") + (if s.guests > 0 then "  guests: " + str(s.guests) else "") + (if s.reason != "" then "  (" + s.reason + ")" else "") + (if s.recording_name != "" then "  " + s.recording_name + " " + str(s.recording_size) + " B" + (if s.recording_sha256 != "" then " sha256 " + oct_to_hex(s.recording_sha256) else "") else "") + "\n"
+
+fn m_routes(p) =
+    let sub = cell(p.pos, 1) in
+    if sub == "list" then
+        request(ctl_req_list_routes(), "")
+    else if (sub == "approve" or sub == "revoke") and cell(p.pos, 2) != "" and cell(p.pos, 3) != "" then
+        request(if sub == "approve" then ctl_req_approve_route() else ctl_req_revoke_route(), ctl_e_route_change({device: cell(p.pos, 2), cidr: cell(p.pos, 3)}))
+    else
+        rejects("usage: admin routes list | approve <node> <cidr> | revoke <node> <cidr>")
+
+fn assemble(args) =
+    let p = read_args(args, args_empty()) in
+    let c = cell(p.pos, 0) in
+    if not p.ok then rejects(p.err)
+    else if c == "devices" then m_devices(p)
+    else if c == "device" then m_device(p)
+    else if c == "alerts" then m_alerts(p)
+    else if c == "scripts" then m_scripts(p)
+    else if c == "run" then m_run(p)
+    else if c == "schedules" then m_schedules(p)
+    else if c == "results" then m_results(p)
+    else if c == "checks" then m_checks(p)
+    else if c == "templates" then m_templates(p)
+    else if c == "links" then m_links(p)
+    else if c == "preauth" then m_preauth(p)
+    else if c == "routes" then m_routes(p)
+    else if c == "update" then m_update(p)
+    else if c == "requests" then m_requests(p)
+    else if c == "sessions" then m_sessions(p)
+    else if c == "end-session" then m_end_session(p)
+    else rejects(if c == "" then "usage: lumedesk-server admin [--addr H:P] (--token T | --token-file F) <command>" else "unrecognized subcommand '" + c + "'")
+
+# Opções globais antes do comando: --addr, --token, --token-file.
+# The global options (--addr, --token, --token-file) may come before or after the subcommand ("admin devices
+# --token-file X" and "admin --token-file X devices" are the same); everything else keeps its order in resto.
+fn globals_go(xs, g) = match xs
+    Nil        => {g with resto: seq_rev(g.resto)}
+    Cons(a, t) => if a == "--addr" or a == "--token" or a == "--token-file" then
+            global_value(a, t, g)
+        else
+            globals_go(t, {g with resto: Cons(a, g.resto)})
+
+fn global_value(a, t, g) = match t
+    Nil         => {g with ok: false, err: "a value is required for '" + a + "'"}
+    Cons(v, t2) => globals_go(t2, if a == "--addr" then {g with addr: v} else if a == "--token" then {g with token: v} else {g with file: v})
+
+fn globals(args) =
+    let g0 = globals_go(args, {ok: true, err: "", addr: "", token: "", file: "", resto: Nil}) in
+    let tok_fil = if g0.file == "" then {ok: true, v: ""} else if fs_path_exists(g0.file) == 0 then {ok: false, v: ""} else {ok: true, v: strings.trim(fs_read_file(g0.file))} in
+    let token = if g0.token != "" then g0.token else if g0.file != "" then tok_fil.v else os_getenv("LUMEDESK_ADMIN_TOKEN") in
+    let addr = if g0.addr != "" then g0.addr else if os_getenv("LUMEDESK_ADMIN_ADDR") != "" then os_getenv("LUMEDESK_ADMIN_ADDR") else addr_default() in
+    if not g0.ok then {g0 with addr: addr, token: ""}
+    else if not tok_fil.ok then {g0 with ok: false, err: "reading " + g0.file + ": not found", addr: addr, token: ""}
+    else if token == "" then {g0 with ok: false, err: "the following required arguments were not provided: --token", addr: addr, token: ""}
+    else {g0 with addr: addr, token: token}
+
+fn cli_admin_execute(args, now) =
+    let g = globals(args) in
+    let m = if g.ok then assemble(g.resto) else rejects(g.err) in
+    if not m.ok then
+        {code_n: 1, output: "error: " + m.err + "\n"}
+    else
+        let r = admin_client.call(g.addr, g.token, m.n, m.msg_body, admin_client.deadline_default_ms()) in
+        if not r.ok then {code_n: 1, output: "error: " + r.err + "\n"} else {code_n: 0, output: render(r.n, r.msg_body, now)}
+
+# ---- Testes (critérios 30 e 32)
+
+fn test_cli_formatting() =
+    table_data(["A", "BB"], [["xxx", ""], ["y", "z"]]) == "A    BB\nxxx\ny    z\n" and age(100, 0) == "-" and age(100, 55) == "45s" and age(1000, 100) == "15m" and age(10000, 100) == "2h 45m" and age(300000, 100) == "3d 11h" and age(5, 10) == "0s" and bytes_txt(512) == "512 B" and bytes_txt(1536) == "1.5 KiB" and bytes_txt(8 * 1073741824) == "8.0 GiB" and bytes_txt(0 - 1) == "4095.9 PiB" and table_data(["Ç", "B"], [["a", "b"]]) == "Ç  B\na  b\n" and lines("a\r\nb\n\nc\n") == ["a", "b", "", "c"] and lines("") == Nil
+
+# 32: AddCheck disk/C:/critical; RunScript ad hoc; --script com --content é erro; valores desconhecidos.
+fn test_cli_assemble() =
+    let ck = assemble(["checks", "add", "--id", "disk-c", "--kind", "disk", "--target", "C:", "--max-percent", "85", "--tenant", "acme", "--severity", "critical"]) in
+    let c = ctl_d_add_check(pb_open(ck.msg_body)) in
+    let run = assemble(["run", "office-pc", "--shell", "powershell", "--content", "Get-Date"]) in
+    let r = ctl_d_run_script(pb_open(run.msg_body)) in
+    ck.ok and ck.n == ctl_req_add_check() and c.check.kind == 3 and c.check.target == "C:" and c.check.severity == 3 and c.check.failures_before_alert == 1 and run.ok and r.shell == 1 and r.content == "Get-Date" and not (assemble(["run", "pc", "--script", "x", "--content", "y"])).ok and (assemble(["run", "pc", "--shell", "zsh", "--content", "y"])).err == "unknown shell `zsh` (powershell, pwsh, sh, cmd)" and (assemble(["schedules", "add", "--name", "n", "--tenant", "t", "--script", "s", "--interval", "fortnightly"])).err == "unknown interval `fortnightly` (hourly, daily, weekly, monthly)" and (assemble(["checks", "add", "--id", "i", "--kind", "ping", "--tenant", "t"])).err == "unknown check kind `ping` (cpu, memory, disk, process, service, script, offline)" and (assemble(["checks", "add", "--id", "i", "--kind", "cpu", "--tenant", "t", "--severity", "meh"])).err == "unknown severity `meh` (info, warning, critical)"
+
+# Validação local: corpo exclusivo, ad hoc sem shell, números, opções desconhecidas, repetíveis e bandeiras.
+fn test_cli_validation() =
+    let agt = assemble(["schedules", "add", "--name", "n", "--tenant", "t", "--script", "s", "--interval", "Daily", "--device", "a", "--device", "b", "--site", "hq", "--no-queue"]) in
+    let a = ctl_d_add_schedule(pb_open(agt.msg_body)) in
+    let lk = ctl_d_create_link(pb_open((assemble(["links", "create", "--tenant", "t", "--site", "s", "--tag=tag:a", "--tag", "tag:b"])).msg_body)) in
+    (assemble(["run", "pc", "--content", "x"])).err == "an ad-hoc run needs --shell" and (assemble(["run", "pc", "--shell", "sh"])).err == "give --content or --file" and (assemble(["scripts", "add", "--name", "n", "--shell", "sh", "--content", "a", "--file", "f"])).err == "--content and --file cannot be used together" and (assemble(["results", "--limit", "-1"])).err == "invalid value '-1' for '--limit'" and (assemble(["devices", "--bogus", "1"])).err == "unexpected argument '--bogus'" and (assemble(["devices", "--tenant"])).err == "a value is required for '--tenant'" and a.device_ids == ["a", "b"] and a.site_ids == ["hq"] and not a.run_on_next_connect and a.interval == 2 and lk.expires_in_secs == 604800 and lk.tags == ["tag:a", "tag:b"] and (assemble(["checks", "add", "--id", "i", "--kind", "script", "--tenant", "t", "--exit-code", "-3"])).ok and (assemble(["scripts", "add", "--shell", "sh", "--content", "x"])).err == "the following required arguments were not provided: --name"
+
+# Renderizações: offline, link com --deployment-token e unlimited, template, erro.
+fn test_cli_render() =
+    let off = render(ctl_resp_run(), ctl_e_run_resp({device_id: "dev", run_id: 0, queued: true}), 0) in
+    let lk = render(ctl_resp_deployment_link(), ctl_e_link({link_id: "l", token: "ldl_l_ff", tenant: "acme", site_id: "sp", expires_at_unix_secs: 9, max_uses: 0}), 0) in
+    let tp = render(ctl_resp_alert_template(), ctl_e_template({template_id: "t", name: "t", tenant: "acme", on_failure_actions: ["run-script x"], on_resolution_actions: Nil}), 0) in
+    off == "device dev is offline; the script runs on its next connection\n" and lk == "deployment link l for tenant acme site sp (expires at unix 9, max uses unlimited)\nlumedesk-agent --server <host:port> --server-key <key> --deployment-token ldl_l_ff\n" and tp == "alert template t set for tenant acme (on failure: run-script x; on resolution: nothing)\n" and render(ctl_resp_error(), ctl_e_text1("boom"), 0) == "error: boom\n" and render(ctl_resp_scripts(), ctl_e_script_list({scripts: Nil}), 0) == "no saved scripts\n"
+
+# 29: tabela de dispositivos com hostname (alias), online e 95%.
+fn test_cli_devices() =
+    let d = {device_id: "abcd", tenant: "acme", site_id: "hq", hostname: "web01", alias: "caixa", platform: "Linux", os_description: "Ubuntu", status: 1, last_seen_unix_secs: 90, cpu_pct: 10, memory_pct: 50, storage_pct: 95, open_alerts: 1, agent_version: "1", current_user: "ana"} in
+    let t = render(ctl_resp_devices(), ctl_e_device_list({devices: [d]}), 100) in
+    t == "HOSTNAME       TENANT  SITE  STATUS  LAST SEEN  CPU  MEM  DISK  ALERTS  USER  OS      DEVICE ID\nweb01 (caixa)  acme    hq    online  10s        10%  50%  95%   1       ana   Ubuntu  abcd\n" and render(ctl_resp_devices(), ctl_e_device_list({devices: Nil}), 0) == "no devices enrolled\n"
+
+fn test_cli_no_token() = (cli_admin_execute(["devices"], 0)).output == "error: the following required arguments were not provided: --token\n" or os_getenv("LUMEDESK_ADMIN_TOKEN") != ""
+
+# 15 §6: `admin routes` builds the three requests and renders the list and the change.
+fn test_cli_routes() =
+    let l = assemble(["routes", "list"]) in
+    let a = assemble(["routes", "approve", "router", "192.168.1.0/24"]) in
+    let bad = assemble(["routes", "approve", "router"]) in
+    l.ok and l.n == ctl_req_list_routes() and a.ok and a.n == ctl_req_approve_route() and (ctl_d_route_change(pb_open(a.msg_body))).device == "router" and not bad.ok and render(ctl_resp_routes(), ctl_e_routes([{fqdn: "router.lume", advertised: ["192.168.1.0/24"], approved: Nil}]), 0) == "router.lume  advertised: 192.168.1.0/24  approved: -\n" and render(ctl_resp_routes(), ctl_e_routes(Nil), 0) == "no advertised or approved routes\n"
+
+# 16 §9: update publish builds the request; malformed hashes are refused before anything is sent.
+fn test_cli_update_publish() =
+    let base = ["update", "publish", "--platform", "linux-x86_64", "--version", "1.2.3", "--size", "10", "--path", "/srv/agent"] in
+    let ok = assemble(seq_concat(base, ["--sha256", oct_to_hex(oct_repeat(1, 32)), "--signature", oct_to_hex(oct_repeat(2, 64))])) in
+    let bad = assemble(seq_concat(base, ["--sha256", "abcd", "--signature", oct_to_hex(oct_repeat(2, 64))])) in
+    let u = ctl_d_publish_update(pb_open(ok.msg_body)) in
+    ok.ok and ok.n == ctl_req_publish_update() and u.size == 10 and u.path == "/srv/agent" and u.sha256 == oct_repeat(1, 32) and not bad.ok and bad.err == "--sha256 must be 64 hex digits"
+
+# 16 §7: requests create / approve build their messages; a bad level or a missing --who is refused locally.
+fn test_cli_requests() =
+    let c = assemble(["requests", "create", "--requester", "carol@example.com", "--device", "router", "--reason", "printer", "--levels", "2", "--ttl-minutes", "30"]) in
+    let a = assemble(["requests", "approve", "7", "--who", "ops@example.com"]) in
+    let bad = assemble(["requests", "create", "--requester", "c", "--device", "d", "--reason", "r", "--levels", "3"]) in
+    let nowho = assemble(["requests", "deny", "7"]) in
+    let q = ctl_d_request_create(pb_open(c.msg_body)) in
+    c.ok and c.n == ctl_req_request_create() and q.levels == 2 and q.ttl_secs == 1800 and a.ok and (ctl_d_request_decision(pb_open(a.msg_body))).id == 7 and not bad.ok and bad.err == "--levels must be 1 or 2" and not nowho.ok
+
+# 16 §5: sessions and end-session build their requests; the list renders one line per session.
+fn test_cli_sessions() =
+    let l = assemble(["sessions", "--live", "--device", "pc1"]) in
+    let r = assemble(["sessions", "--recordings"]) in
+    let t = assemble(["end-session", "pc1", "a1", "--reason", "policy"]) in
+    let q = ctl_d_list_sessions(pb_open(l.msg_body)) in
+    let one = {device: "pc1.lume", session_id: "a1", operator: "bob", transport: "mesh", at_unix: 9, live: true, kind: 1, reason: "", guests: 1, recording_name: "", recording_size: 0, recording_sha256: ""} in
+    l.ok and l.n == ctl_req_list_sessions() and q.live_only and q.device == "pc1" and (ctl_d_list_sessions(pb_open(r.msg_body))).recordings and t.ok and (ctl_d_terminate_session(pb_open(t.msg_body))).reason == "policy" and not (assemble(["end-session", "pc1"])).ok and render(ctl_resp_sessions(), ctl_e_session_list([one]), 0) == "pc1.lume  a1  live  by bob via mesh  guests: 1\n" and render(ctl_resp_sessions(), ctl_e_session_list(Nil), 0) == "no sessions\n"
+
+# Request 86: removing a machine and revoking an invitation (only the prefix of a pasted token is sent).
+fn test_cli_block() = (assemble(["device", "block", "pc"])).n == ctl_req_block_device() and (assemble(["device", "unblock", "pc"])).n == ctl_req_unblock_device() and (assemble(["device", "blocked"])).n == ctl_req_list_blocked() and not (assemble(["device", "block"])).ok
+
+fn test_cli_remove_and_revoke() =
+    let rm = assemble(["device", "remove", "pc"]) in
+    let rv = assemble(["preauth", "revoke", "ldk_0123456789abcdef_" + oct_repeat(97, 48)]) in
+    let bad = assemble(["preauth", "revoke", "xyz"]) in
+    rm.ok and rm.n == ctl_req_remove_device() and ctl_d_text1(pb_open(rm.msg_body)) == "pc" and rv.ok and rv.n == ctl_req_revoke_key() and ctl_d_text1(pb_open(rv.msg_body)) == "0123456789abcdef" and not bad.ok
+
+# Request 104: "firewall=on,on,off;defender=on;antivirus=WinDefend;bitlocker=on" in words for the device page.
+fn cli_security_text(t) = seq_fold(cli_cut(t, ";"), "", fn(acc, p) => (if acc == "" then "" else acc + ", ") + p)
+
+priv fn cli_cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, w: ""}, fn(acc, i) => if at(t, i) == sep then {xs: seq_concat(acc.xs, [acc.w]), w: ""} else {acc with w: acc.w + at(t, i)}) in
+    seq_filter(seq_concat(r.xs, [r.w]), fn(x) => x != "")
+
+fn test_cli_security_text() = cli_security_text("firewall=on,on,off;defender=on") == "firewall=on,on,off, defender=on" and cli_security_text("") == ""
+
+fn test_cli_user_message() =
+    let a = assemble(["device", "message", "pc", "Restarting at noon"]) in
+    a.ok and a.n == ctl_req_user_message() and (ctl_d_user_message_req(pb_open(a.msg_body))).text == "Restarting at noon" and (ctl_d_user_message_req(pb_open(a.msg_body))).device == "pc"
+
+# The infra ran "admin devices --token-file X" (options after the subcommand) on 10/12/2026: it must work too.
+fn test_cli_globals_anywhere() =
+    let a = globals(["devices", "--token", "t0123456789", "--addr", "127.0.0.1:9"]) in
+    let b = globals(["--token", "t0123456789", "preauth", "create", "--tenant", "default"]) in
+    a.ok and a.resto == ["devices"] and a.token == "t0123456789" and a.addr == "127.0.0.1:9" and b.ok and b.resto == ["preauth", "create", "--tenant", "default"]

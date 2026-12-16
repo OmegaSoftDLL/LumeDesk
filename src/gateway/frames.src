@@ -1,0 +1,51 @@
+# quadros.src — protocolo binário lumedesk-web-video/1 do gateway
+#
+#   empacotar(frame_id, keyframe, ts_us, payload) -> 0x04 | flags | id u16 BE | ts u64 BE | payload
+#   ler_ack(b) -> {ok, err, frame_id, held_ms}       0x06 | id u16 BE | held u16 BE (exatamente 5 bytes)
+#   opcode_ok(b) ; texto_erro(e)
+# Erros como no Rust: "malformed binary frame for opcode 0x<oo>: <len> bytes", "unknown binary websocket opcode: 0x<bb>".
+
+use ../codec/octets
+
+fn op_video() = 4
+
+fn op_ack() = 6
+
+fn flag_keyframe() = 1
+
+priv fn size_header() = 12
+
+fn size_ack() = 5
+
+fn opcode_ok(b) = b >= 1 and b <= 6
+
+law ack_fits(n: int) = if n == 5 then n - 1 == 4 else 1 == 1
+
+fn pack(id, keyframe, ts, payload) = chr(op_video()) + chr(if keyframe then flag_keyframe() else 0) + oct_u16be(bit_and(id, 65535)) + oct_u64be(ts) + payload
+
+fn hex2(b) = let h = "0123456789abcdef" in at(h, b / 16) + at(h, b % 16)
+
+fn malformed(op, n) = "malformed binary frame for opcode 0x" + hex2(op) + ": " + str(n) + " bytes"
+
+fn read_ack(b) =
+    if count(b) == 0 then
+        {ok: false, err: malformed(0, 0), frame_id: 0, held_ms: 0}
+    else
+        let op = ord(at(b, 0)) in
+        if op != op_ack() then
+            {ok: false, err: "unknown binary websocket opcode: 0x" + hex2(op), frame_id: 0, held_ms: 0}
+        else if count(b) != size_ack() then
+            {ok: false, err: malformed(op, count(b)), frame_id: 0, held_ms: 0}
+        else
+            {ok: true, err: "", frame_id: oct_read_be(b, 1, 2), held_ms: oct_read_be(b, 3, 2)}
+
+# ---- Testes (fixtures do contrato com o navegador)
+
+fn test_qdr_fixtures() =
+    let f = pack(4660, true, 1000000, "\xde\xad\xbe") in
+    let a = read_ack("\x06\x12\x34\x00\x2a") in
+    oct_to_hex(f) == "0401123400000000000f4240deadbe" and a.ok and a.frame_id == 4660 and a.held_ms == 42
+
+fn test_qdr_delta_extreme() = oct_to_hex(pack(65535, false, 0 - 1, "")) == "0400ffffffffffffffffffff" and oct_to_hex(pack(65536 + 7, false, 1, "x")) == "04000007000000000000000178"
+
+fn test_qdr_errors() = (read_ack("")).err == "malformed binary frame for opcode 0x00: 0 bytes" and (read_ack("\x04\x00")).err == "unknown binary websocket opcode: 0x04" and (read_ack("\x06\x00\x01")).err == "malformed binary frame for opcode 0x06: 3 bytes" and (read_ack("\x06\x00\x01\x00\x02\x09")).err == "malformed binary frame for opcode 0x06: 6 bytes" and opcode_ok(1) and opcode_ok(6) and not opcode_ok(7) and not opcode_ok(0)

@@ -1,0 +1,779 @@
+# admin.src — API admin do coordenador, sem I/O
+#
+#   token_confere(esperado, recebido) -> bool     tempo constante; token do servidor vazio nunca confere
+#   tratar(st, msg, agora_s, aleatorio) -> {responder, resposta, mudou, st}
+#       st: {token, rmm (servico), links, chave_links, c (coordenador)}
+#       msg: AdminRequest sem a moldura; aleatorio: 38 bytes do CSPRNG (6 do link_id + 32 da pré-chave)
+#       responder = false: AdminRequest malformado, a conexão fecha sem resposta (§7)
+#       resposta: AdminResponse codificado (sem a moldura); mudou: o estado foi alterado
+#   ip_loopback(ip) -> bool                        §9 item 9: só se escuta e só se aceita loopback
+#
+# Diferenças do Rust:
+#   - token vazio no servidor não aceita ninguém (no Rust, --admin-token "" aceita cliente com token vazio).
+#   - start_at acima de 253402300799 (31/12/9999) é recusado; expires_in enormes saturam sem estourar.
+#   - o template de alerta é guardado por tenant: dois tenants com o mesmo template_id não se sobrescrevem
+#     (um tenant nunca dispara scripts do template de outro).
+
+use seq
+use map
+use ../codec/octets
+use ../codec/address
+use ../codec/strings
+use ../codec/protobuf
+use ../codec/control
+use ../identity/identity
+use ../coordinator/coordinator
+use ../coordinator/keys
+use service
+use alerting
+use links
+use update
+use ../coordinator/session_log
+use ../crypto/crypto
+
+fn lim() = 4611686018427387903
+
+fn max_start() = 253402300799
+
+fn random_bytes() = 38
+
+fn token_checks(expected, received) = count(expected) > 0 and oct_equal_ct(expected, received)
+
+# Texto do IP (net_last_peer_ip ou --admin-listen): 127.0.0.0/8, ::1 ou ::ffff:127.x.y.z.
+fn ip_loopback(t) =
+    let r = address.read_ip(t) in
+    let ip = address.unmap(r.ip) in
+    r.ok and (ip.v == 4 and oct_on(ip.b, 0) == 127 or ip.v == 6 and ip.b == oct_repeat(0, 15) + "\x01")
+
+# agora + em, saturando; em < 0 é um u64 acima de 2^63 vindo da rede.
+fn sum_up_sat(now, on)
+  requires now >= 0 and now <= 4611686018427387903
+  ensures result >= now
+= if on < 0 or on > 4611686018427387903 - now then 4611686018427387903 else now + on
+
+law sum_saturated(a: int, e: int) = if a >= 0 and a <= 4611686018427387903 then sum_up_sat(a, e) <= 4611686018427387903 else 1 == 1
+
+# ---- Conversões de enums do proto
+
+priv fn shell_of(x) = if x >= 1 and x <= 4 then x else 0
+
+priv fn interval_of(x) =
+    if x == 1 then
+        "hourly"
+    else if x == 2 then
+        "daily"
+    else if x == 3 then
+        "weekly"
+    else if x == 4 then
+        "monthly"
+    else
+        ""
+
+fn interval_enum(i) =
+    if i == "hourly" then
+        1
+    else if i == "daily" then
+        2
+    else if i == "weekly" then
+        3
+    else if i == "monthly" then
+        4
+    else
+        0
+
+fn severity_of(x) = if x == 1 then "info" else if x == 3 then "critical" else "warning"
+
+fn severity_enum(s) = if s == "info" then 1 else if s == "critical" then 3 else 2
+
+fn kind_enum(k) =
+    if k == "cpu" then
+        1
+    else if k == "memory" then
+        2
+    else if k == "disk" then
+        3
+    else if k == "process" then
+        4
+    else if k == "service" then
+        5
+    else if k == "script" then
+        6
+    else if k == "offline" then
+        7
+    else
+        0
+
+fn status_enum(t) = if t == "online" then 1 else if t == "overdue" then 3 else 2
+
+# ---- Ordenação estável por chave de texto
+
+fn insert_per(x, xs, k) = match xs
+    Nil        => [x]
+    Cons(h, t) => if alerting.text_smaller(k(x), k(h)) then Cons(x, xs) else Cons(h, insert_per(x, t, k))
+
+fn sort_per(xs, k) = seq_fold(xs, Nil, fn(acc, x) => insert_per(x, acc, k))
+
+# ---- Visões (DeviceSummary, AlertInfo, DeviceDetail, ...)
+
+priv fn larger(a, b) = if a > b then a else b
+
+fn open_count(s, did) = map_fold(s.evl.alerting, 0, fn(n, k, a) => if a.dev == did and a.state == "open" then n + 1 else n)
+
+priv fn digest(s, did, now) =
+    let i = service.inv(s, did) in
+    {device_id: did, tenant: i.tenant, site_id: i.site, hostname: i.display_name, alias: i.alias, platform: i.rel.platform, os_description: i.rel.os_description, status: status_enum(service.status(s, did, now)), last_seen_unix_secs: larger(i.rel.collected_at_unix_secs, i.last_online), cpu_pct: if i.rel.cpu_utilization_pct > 100 then 100 else i.rel.cpu_utilization_pct, memory_pct: service.pct(i.rel.used_memory_bytes, i.rel.total_memory_bytes), storage_pct: service.pct_storage(i.rel), open_alerts: open_count(s, did), agent_version: i.rel.agent_version, current_user: i.rel.current_user}
+
+fn alert_info(s, a) =
+    let det = map_get_or(s.details, a.alert_id, {detail_item: "", action_list: Nil, display_name: ""}) in
+    {alert_id: a.alert_id, device_id: a.dev, hostname: (service.inv(s, a.dev)).display_name, check_id: a.check_id, check_name: if det.display_name == "" then a.check_id else det.display_name, severity: a.sev, cur_state: a.state, consecutive_failures: a.failures, opened_at_unix_secs: a.open_ms / 1000, resolved_at_unix_secs: if a.resolved_ms < 0 then 0 else a.resolved_ms / 1000, detail: det.detail_item, actions: det.action_list}
+
+fn alerts_of(s, filter) = sort_per(map_fold(s.evl.alerting, Nil, fn(acc, k, a) => if filter(a) then Cons(alert_info(s, a), acc) else acc), fn(x) => x.alert_id)
+
+fn result_value_info(r) = {device_id: r.did, hostname: r.hostname, has_result: true, result: r.res, received_at_unix_secs: r.received}
+
+# Mais novos primeiro (s.resultados já está nessa ordem); limite 0 = todos.
+fn results_of(s, did, max_allowed) =
+    let xs = seq_filter(s.result_list, fn(r) => did == "" or r.did == did) in
+    seq_map(if max_allowed > 0 then seq_take(xs, max_allowed) else xs, fn(r) => result_value_info(r))
+
+priv fn detail_item(s, did, now) =
+    let i = service.inv(s, did) in
+    {has_summary: true, summary: digest(s, did, now), has_inventory: true, inventory: {i.rel with reason: 0}, alerts: alerts_of(s, fn(a) => a.dev == did), recent_results: results_of(s, did, 20), queued_scripts: map_get_or(s.queue, did, Nil)}
+
+fn script_info(sc) = {script_id: sc.id, name: sc.display_name, shell: sc.shell, content: sc.contents}
+
+fn schedule_info(agt) = {schedule_id: agt.id, name: agt.display_name, tenant: agt.tenant, script_id: agt.script, interval: interval_enum(agt.period), next_run_unix_secs: agt.upcoming, last_run_unix_secs: if agt.latest < 0 then 0 else agt.latest, run_on_next_connect: agt.on_conn, device_ids: agt.devs, site_ids: agt.sites}
+
+priv fn with_limit(k) = k == "cpu" or k == "memory" or k == "disk"
+
+fn check_info(c, tenant, site, did) = {check_id: c.id, name: c.display_name, kind: kind_enum(c.type_tag.k), max_percent: if with_limit(c.type_tag.k) then c.type_tag.max else 0, target: c.type_tag.goal, expected_exit_code: c.type_tag.code_n, max_offline_secs: if c.type_tag.k == "offline" then c.type_tag.max else 0, severity: severity_enum(c.sev), failures_before_alert: c.failures, tenant: tenant, site_id: site, device_id: did}
+
+# ---- check_from_proto (§6.2.1)
+
+fn ia(m) = "invalid argument: " + m
+
+fn error_check(m) = {ok: false, err: ia(m), chk: alerting.check("", "", alerting.t_cpu(0), "", 1), tenant: "", site: "", did: ""}
+
+priv fn kind_of(c) =
+    let goal = strings.trim(c.target) in
+    let k = c.kind in
+    if k == 1 or k == 2 then
+        (if c.max_percent > 100 then {ok: false, err: "max_percent must be 0..=100", t: alerting.t_cpu(0)} else {ok: true, err: "", t: if k == 1 then alerting.t_cpu(c.max_percent) else alerting.t_memory(c.max_percent)})
+    else if k == 3 then
+        (if goal == "" then {ok: false, err: "check target is required", t: alerting.t_cpu(0)} else if c.max_percent > 100 then {ok: false, err: "max_percent must be 0..=100", t: alerting.t_cpu(0)} else {ok: true, err: "", t: alerting.t_disco(goal, c.max_percent)})
+    else if k == 4 or k == 5 or k == 6 then
+        (if goal == "" then {ok: false, err: "check target is required", t: alerting.t_cpu(0)} else {ok: true, err: "", t: if k == 4 then alerting.t_process(goal) else if k == 5 then alerting.t_service(goal) else alerting.t_script(goal, c.expected_exit_code)})
+    else if k == 7 then
+        (if c.max_offline_secs <= 0 then {ok: false, err: "max_offline_secs must be positive", t: alerting.t_cpu(0)} else {ok: true, err: "", t: alerting.t_offline(c.max_offline_secs)})
+    else
+        {ok: false, err: "check kind is required", t: alerting.t_cpu(0)}
+
+fn check_of_proto(c) =
+    let id = strings.trim(c.check_id) in
+    let tenant = strings.trim(c.tenant) in
+    if id == "" then
+        error_check("check id is required")
+    else if tenant == "" then
+        error_check("check tenant is required")
+    else
+        let t = kind_of(c) in
+        if not t.ok then
+            error_check(t.err)
+        else if c.device_id != "" and not (identity.read_id(c.device_id)).ok then
+            error_check("device_id is not a device id")
+        else
+            {ok: true, err: "", chk: alerting.check(id, c.name, t.t, severity_of(c.severity), c.failures_before_alert), tenant: tenant, site: if c.device_id != "" then "" else strings.trim(c.site_id), did: c.device_id}
+
+# ---- Operações (§6.2). Cada uma devolve {ok, err, n, corpo, st, mudou}.
+
+fn done(st, n, msg_body, changed) = {ok: true, err: "", n: n, msg_body: msg_body, st: st, changed: changed}
+
+priv fn failed(st, e) = {ok: false, err: e, n: 0, msg_body: "", st: st, changed: false}
+
+fn with_rmm(st, s) = {st with rmm: s}
+
+fn op_list_all_devices(st, m, now) =
+    let q = ctl_d_text1(m) in
+    let s = st.rmm in
+    let ds = seq_filter(map_keys(s.invs), fn(d) => q == "" or (service.inv(s, d)).tenant == q) in
+    let xs = sort_per(seq_map(ds, fn(d) => digest(s, d, now)), fn(x) => x.tenant + "\0" + strings.lowercase(x.hostname) + "\0" + x.device_id) in
+    done(st, ctl_resp_devices(), ctl_e_device_list({devices: xs}), false)
+
+fn op_show(st, m, now) =
+    let r = service.resolve_ref(st.rmm, ctl_d_text1(m)) in
+    if not r.ok then failed(st, r.err) else done(st, ctl_resp_device(), ctl_e_device_detail(detail_item(st.rmm, r.did, now)), false)
+
+priv fn field(current, v) = if v == "" then current else if v == "-" then "" else v
+
+fn op_update(st, m, now) =
+    let u = ctl_d_update_device(m) in
+    let s = st.rmm in
+    let r = service.resolve_ref(s, u.device) in
+    if not r.ok then
+        failed(st, r.err)
+    else
+        let i = service.inv(s, r.did) in
+        let s2 = service.dirty({s with invs: map_put(s.invs, r.did, {i with site: field(i.site, u.site_id), alias: field(i.alias, u.alias)})}) in
+        done(with_rmm(st, s2), ctl_resp_device(), ctl_e_device_detail(detail_item(s2, r.did, now)), true)
+
+fn op_alerts(st, m) =
+    let all = (ctl_d_list_alerts(m)).include_resolved in
+    done(st, ctl_resp_alerts(), ctl_e_alert_list({alerts: alerts_of(st.rmm, fn(a) => all or a.state == "open")}), false)
+
+fn op_scripts(st) =
+    let s = st.rmm in
+    done(st, ctl_resp_scripts(), ctl_e_script_list({scripts: seq_map(alerting.sort(map_keys(s.scripts)), fn(id) => script_info(map_get_or(s.scripts, id, service.script_empty())))}), false)
+
+fn op_save_script(st, m) =
+    let q = ctl_d_script(m) in
+    let r = service.save_script(st.rmm, q.script_id, q.name, shell_of(q.shell), q.content) in
+    if not r.ok then failed(st, r.err) else done(with_rmm(st, r.s), ctl_resp_script(), ctl_e_script(script_info(r.script)), true)
+
+fn op_run(st, m) =
+    let q = ctl_d_run_script(m) in
+    let r = service.launch(st.rmm, q.device, q.script_id, shell_of(q.shell), q.content, q.timeout_secs) in
+    if not r.ok then failed(st, r.err) else done(with_rmm(st, r.s), ctl_resp_run(), ctl_e_run_resp({device_id: r.did, run_id: r.run_id, queued: r.enqueued}), true)
+
+fn resolve_all(s, refs) = seq_fold(refs, {ok: true, err: "", dids: Nil}, fn(acc, ref) => if not acc.ok then acc else let r = service.resolve_ref(s, ref) in if r.ok then {acc with dids: seq_concat(acc.dids, [r.did])} else {ok: false, err: r.err, dids: Nil})
+
+fn op_do_schedule(st, m, now) =
+    let a = ctl_d_add_schedule(m) in
+    let period = interval_of(a.interval) in
+    if period == "" then
+        failed(st, ia("schedule interval is required"))
+    else if strings.trim(a.tenant) == "" then
+        failed(st, ia("schedule tenant is required"))
+    else if strings.trim(a.name) == "" then
+        failed(st, ia("schedule name is required"))
+    else if a.device_ids == Nil and a.site_ids == Nil then
+        failed(st, ia("schedule needs at least one device or site"))
+    else if a.start_at_unix_secs < 0 or a.start_at_unix_secs > max_start() then
+        failed(st, ia("schedule start_at is out of range"))
+    else
+        let r = resolve_all(st.rmm, a.device_ids) in
+        if not r.ok then
+            failed(st, r.err)
+        else
+            let agt = {id: strings.trim(a.schedule_id), display_name: strings.trim(a.name), tenant: strings.trim(a.tenant), script: strings.trim(a.script_id), period: period, start: a.start_at_unix_secs, upcoming: 0, latest: 0 - 1, on_conn: a.run_on_next_connect, devs: r.dids, sites: a.site_ids} in
+            let g = service.do_schedule(st.rmm, agt, now) in
+            if not g.ok then failed(st, g.err) else done(with_rmm(st, g.s), ctl_resp_schedule(), ctl_e_schedule(schedule_info(g.agt)), true)
+
+fn op_schedules(st) = done(st, ctl_resp_schedules(), ctl_e_schedule_list({schedules: seq_map(st.rmm.schedule_list, fn(agt) => schedule_info(agt))}), false)
+
+fn op_results(st, m) =
+    let l = ctl_d_list_results(m) in
+    let ref = strings.trim(l.device) in
+    let r = if ref == "" then {ok: true, err: "", did: ""} else service.resolve_ref(st.rmm, ref) in
+    if not r.ok then failed(st, r.err) else done(st, ctl_resp_script_results(), ctl_e_result_list({results: results_of(st.rmm, r.did, l.limit)}), false)
+
+fn op_check(st, m) =
+    let a = ctl_d_add_check(m) in
+    let s = st.rmm in
+    let ref = strings.trim(a.check.device_id) in
+    let r = if ref == "" then {ok: true, err: "", did: ""} else service.resolve_ref(s, ref) in
+    if not a.has_check then
+        failed(st, ia("check is required"))
+    else if not r.ok then
+        failed(st, r.err)
+    else
+        let c = check_of_proto({a.check with device_id: r.did}) in
+        if not c.ok then
+            failed(st, c.err)
+        else
+            let cs = if c.did != "" then alerting.per_device(s.layers, c.did, c.chk) else if c.site != "" then alerting.per_site(s.layers, c.tenant, c.site, c.chk) else alerting.per_tenant(s.layers, c.tenant, c.chk) in
+            let tenant_seen = if c.did != "" then (service.inv(s, c.did)).tenant else c.tenant in
+            done(with_rmm(st, service.dirty({s with layers: cs})), ctl_resp_check(), ctl_e_check(check_info(c.chk, tenant_seen, c.site, c.did)), true)
+
+priv fn pos_nul(t, i) = if i >= count(t) then count(t) else if at(t, i) == "\0" then i else pos_nul(t, i + 1)
+
+fn checks_of_layer(m, label) = map_fold(m, Nil, fn(acc, key, l) => seq_concat(acc, map_fold(l.checks, Nil, fn(xs, id, c) => seq_concat(xs, [label(key, c)]))))
+
+fn op_checks(st) =
+    let s = st.rmm in
+    let cs = s.layers in
+    let ts = checks_of_layer(cs.tenants, fn(t, c) => check_info(c, t, "", "")) in
+    let ss = checks_of_layer(cs.sites, fn(k, c) => let p = pos_nul(k, 0) in check_info(c, slice(k, 0, p), slice(k, if p < count(k) then p + 1 else p, count(k)), "")) in
+    let ds = checks_of_layer(cs.devs, fn(d, c) => check_info(c, (service.inv(s, d)).tenant, "", d)) in
+    done(st, ctl_resp_checks(), ctl_e_check_list({checks: sort_per(seq_concat(seq_concat(ts, ss), ds), fn(x) => x.check_id)}), false)
+
+fn op_link(st, m, now, random) =
+    let q = ctl_d_create_link(m) in
+    let t = strings.trim(q.tenant) in
+    let si = strings.trim(q.site_id) in
+    if t == "" or si == "" then
+        failed(st, ia("deployment link needs a tenant and a site"))
+    else
+        let exp = sum_up_sat(now, if q.expires_in_secs == 0 then links.expiration_default_s() else q.expires_in_secs) in
+        let k = coordinator.create_key(st.c, t, "", true, q.ephemeral, q.tags, exp, oct_slice_part(random, 6, 38)) in
+        if not k.ok then
+            failed(st, ia(k.err))
+        else
+            let l = links.links_create(st.links, st.key_links, t, si, (keys.split(k.token)).prefix, exp, q.max_uses, oct_slice_part(random, 0, 6)) in
+            if not l.ok then failed(st, l.err) else done({st with c: k.c, links: l.ls, rmm: service.dirty(st.rmm)}, ctl_resp_deployment_link(), ctl_e_link({link_id: l.link.link_id, token: l.token, tenant: t, site_id: si, expires_at_unix_secs: exp, max_uses: q.max_uses}), true)
+
+fn op_preauth(st, m, now, random) =
+    let q = ctl_d_create_preauth(m) in
+    let t = strings.trim(q.tenant) in
+    if t == "" then
+        failed(st, ia("tenant is required"))
+    else
+        let k = coordinator.create_key(st.c, t, "", q.reusable, q.ephemeral, q.tags, if q.expires_in_secs == 0 then 0 - 1 else sum_up_sat(now, q.expires_in_secs), oct_slice_part(random, 6, 38)) in
+        if not k.ok then failed(st, ia(k.err)) else done({st with c: k.c}, ctl_resp_preauth_key(), ctl_e_text1(k.token), true)
+
+# 16 §7: access requests. now is in seconds here (admin clock); the coordinator keeps milliseconds. The device shows as
+# its FQDN; who approves is named in the request (the admin token is shared, so the audit keeps the name given).
+priv fn request_entry(c, r) = {id: r.id, requester: r.requester, device: if map_has(c.nodes, r.target) == 1 then (coordinator.node_by_did(c, r.target)).fqdn else r.target, reason: r.reason + (if r.on then "" else " (starts at unix " + str(r.starts / 1000) + ")"), levels: r.levels, approvers: r.approvers, denied: r.denied, expires_unix: r.expires / 1000}
+
+priv fn request_of(c, id) = map_get_or(c.requests, str(id), {id: 0, requester: "", target: "", reason: "", levels: 1, approvers: Nil, denied: false, expires: 0, created: 0, starts: 0, on: true})
+
+fn op_request(st, n, m, now) =
+    if n == ctl_req_list_requests() then
+        done(st, ctl_resp_requests(), ctl_e_request_list(seq_map(coordinator.requests_list(st.c), fn(r) => request_entry(st.c, r))), false)
+    else if n == ctl_req_request_create() then
+        let q = ctl_d_request_create(m) in
+        let r = coordinator.requests_create_at(st.c, strings.trim(q.requester), strings.trim(q.device), strings.trim(q.reason), q.levels, q.ttl_secs * 1000, q.start_secs * 1000, now * 1000) in
+        if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_request(), ctl_e_request_entry(request_entry(r.c, request_of(r.c, r.id))), true)
+    else
+        let d = ctl_d_request_decision(m) in
+        let r = if n == ctl_req_request_approve() then coordinator.requests_approve(st.c, d.id, strings.trim(d.who), now * 1000) else coordinator.requests_deny(st.c, d.id, strings.trim(d.who), now * 1000) in
+        if strings.trim(d.who) == "" then failed(st, ia("who is required")) else if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_request(), ctl_e_request_entry(request_entry(r.c, request_of(r.c, d.id))), true)
+
+# 16 §9: publish an agent release. Only the shape is checked here (the coordinator does not hold the release key:
+# a stolen coordinator cannot sign code); the server reads the file and checks its size and SHA-256 before offering it.
+fn op_publish_update(st, m) =
+    let p = ctl_d_publish_update(m) in
+    let e = if p.product != "lumedesk-agent" then "product must be lumedesk-agent" else if strings.trim(p.platform) == "" then "platform is required" else if not update.version_valid(p.version) then "version must be dotted digits" else if p.size <= 0 or p.size > update.max_publish() then "size must be between 1 and " + str(update.max_publish()) + " bytes" else if count(p.sha256) != 32 then "sha256 must be 32 bytes" else if count(p.signature) != 64 then "signature must be 64 bytes" else if count(p.path) == 0 or (slice(p.path, 0, 1) != "/" and not (count(p.path) > 2 and slice(p.path, 1, 2) == ":")) then "path must be absolute" else "" in
+    if e != "" then failed(st, ia(e)) else done({st with c: coordinator.release_set(st.c, {product: p.product, platform: p.platform, version: p.version, size: p.size, sha256: p.sha256, signature: p.signature}, p.path)}, ctl_resp_update(), ctl_e_publish_update(p), true)
+
+# 15 §4.5: approve or revoke a route of a node (by fqdn, hostname or DeviceId); the peers learn it in their netmap.
+fn op_route(st, n, m) =
+    let q = ctl_d_route_change(m) in
+    let r = if n == ctl_req_approve_route() then coordinator.routes_approve(st.c, strings.trim(q.device), strings.trim(q.cidr)) else coordinator.routes_revoke(st.c, strings.trim(q.device), strings.trim(q.cidr)) in
+    if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_route(), ctl_e_route_change(q), true)
+
+fn action_script(s, id0) =
+    let id = strings.trim(id0) in
+    if id == "" then {ok: true, err: "", action_list: Nil, txt: Nil} else if map_has(s.scripts, id) == 0 then {ok: false, err: "unknown script: " + id, action_list: Nil, txt: Nil} else {ok: true, err: "", action_list: [{k: "run", v: id}], txt: ["run-script " + id]}
+
+fn op_template(st, m) =
+    let q = ctl_d_add_template(m) in
+    let s = st.rmm in
+    let t = strings.trim(q.tenant) in
+    let id = strings.trim(q.template_id) in
+    let f = action_script(s, q.on_failure_script_id) in
+    let r = action_script(s, q.on_resolution_script_id) in
+    if t == "" or id == "" then
+        failed(st, ia("alert template needs a tenant and an id"))
+    else if not f.ok then
+        failed(st, f.err)
+    else if not r.ok then
+        failed(st, r.err)
+    else
+        let display_name = if strings.trim(q.name) == "" then id else q.name in
+        let key = t + "\0" + id in
+        let s2 = service.dirty({s with templates: map_put(s.templates, key, {id: id, display_name: display_name, fail: f.action_list, resolution: r.action_list}), layers: alerting.template_tenant(s.layers, t, key)}) in
+        done(with_rmm(st, s2), ctl_resp_alert_template(), ctl_e_template({template_id: id, name: display_name, tenant: t, on_failure_actions: f.txt, on_resolution_actions: r.txt}), true)
+
+# 16 §5 (proposal of 22/11/2026): the session log of the agents with sessions/1 (st.slog), and ending a live session.
+# A terminate only queues {did, id, reason} in st.ends: the server sends the SessionTerminate over the agent's channel.
+priv fn fqdn_of(c, did) = if map_has(c.nodes, did) == 1 then (coordinator.node_by_did(c, did)).fqdn else did
+
+priv fn live_entry(c, l) = {device: fqdn_of(c, l.device), session_id: l.id, operator: l.operator, transport: l.transport, at_unix: l.started, live: true, kind: slog_started(), reason: "", guests: l.guests, recording_name: "", recording_size: 0, recording_sha256: ""}
+
+priv fn past_entry(st, h) = {device: fqdn_of(st.c, h.device), session_id: h.e.id, operator: h.e.operator, transport: h.e.transport, at_unix: h.e.at, live: slog_is_live(st.slog, h.device, h.e.id), kind: h.e.kind, reason: h.e.reason, guests: 0, recording_name: h.e.recording_name, recording_size: h.e.recording_size, recording_sha256: h.e.recording_sha256}
+
+fn op_sessions(st, n, m) =
+    if n == ctl_req_list_sessions() then
+        let q = ctl_d_list_sessions(m) in
+        let w = coordinator.coordinator_resolve(st.c, strings.trim(q.device)) in
+        let did = if strings.trim(q.device) == "" then "" else if w.found then w.did else "-" in
+        let xs = if q.recordings then seq_map(seq_filter(slog_recordings(st.slog, q.limit), fn(h) => did == "" or h.device == did), fn(h) => past_entry(st, h)) else if q.live_only then seq_map(slog_list(st.slog, did, strings.trim(q.operator), true, q.limit), fn(l) => live_entry(st.c, l)) else seq_map(slog_list(st.slog, did, strings.trim(q.operator), false, q.limit), fn(h) => past_entry(st, h)) in
+        done(st, ctl_resp_sessions(), ctl_e_session_list(xs), false)
+    else
+        let q = ctl_d_terminate_session(m) in
+        let w = coordinator.coordinator_resolve(st.c, strings.trim(q.device)) in
+        if not w.found or not slog_is_live(st.slog, w.did, q.session_id) then
+            failed(st, "no such live session")
+        else
+            done({st with ends: seq_concat(st.ends, [{did: w.did, id: q.session_id, reason: oct_take(strings.trim(q.reason), slog_max_reason()), kind: "terminate"}])}, ctl_resp_sessions(), ctl_e_session_list(seq_map(seq_filter(slog_live(st.slog), fn(l) => l.device == w.did and l.id == q.session_id), fn(l) => live_entry(st.c, l))), false)
+
+priv fn execute(st, n, m, now, random) =
+    if n == ctl_req_list_devices() then
+        op_list_all_devices(st, m, now)
+    else if n == ctl_req_show_device() then
+        op_show(st, m, now)
+    else if n == ctl_req_update_device() then
+        op_update(st, m, now)
+    else if n == ctl_req_list_alerts() then
+        op_alerts(st, m)
+    else if n == ctl_req_list_scripts() then
+        op_scripts(st)
+    else if n == ctl_req_save_script() then
+        op_save_script(st, m)
+    else if n == ctl_req_run_script() then
+        op_run(st, m)
+    else if n == ctl_req_add_schedule() then
+        op_do_schedule(st, m, now)
+    else if n == ctl_req_list_schedules() then
+        op_schedules(st)
+    else if n == ctl_req_list_script_results() then
+        op_results(st, m)
+    else if n == ctl_req_add_check() then
+        op_check(st, m)
+    else if n == ctl_req_list_checks() then
+        op_checks(st)
+    else if n == ctl_req_create_deployment_link() then
+        op_link(st, m, now, random)
+    else if n == ctl_req_create_preauth_key() then
+        op_preauth(st, m, now, random)
+    else if n == ctl_req_add_alert_template() then
+        op_template(st, m)
+    else if n == ctl_req_list_routes() then
+        done(st, ctl_resp_routes(), ctl_e_routes(coordinator.routes_list(st.c)), false)
+    else if n == ctl_req_approve_route() or n == ctl_req_revoke_route() then
+        op_route(st, n, m)
+    else if n == ctl_req_publish_update() then
+        op_publish_update(st, m)
+    else if n >= ctl_req_request_create() and n <= ctl_req_list_requests() then
+        op_request(st, n, m, now)
+    else if n == ctl_req_list_sessions() or n == ctl_req_terminate_session() then
+        op_sessions(st, n, m)
+    else if n == ctl_req_remove_device() then
+        (let r = coordinator.coordinator_remove_node(st.c, strings.trim(ctl_d_text1(m)), now * 1000) in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_done(), ctl_e_text1("removed " + r.fqdn), true))
+    else if n == ctl_req_user_message() then
+        (let q = ctl_d_user_message_req(m) in let w = coordinator.coordinator_resolve(st.c, strings.trim(q.device)) in let t = strings.trim(q.text) in if not w.found then failed(st, ia("unknown device: " + q.device)) else if t == "" or count(t) > ctl_message_max() then failed(st, ia("the message must have 1 to " + str(ctl_message_max()) + " bytes")) else done({st with ends: seq_concat(st.ends, [{did: w.did, id: "", reason: t, kind: "message"}])}, ctl_resp_done(), ctl_e_text1("message queued for " + q.device), false))
+    else if n == ctl_req_revoke_key() then
+        (let k = strings.lowercase(strings.trim(ctl_d_text1(m))) in let r = coordinator.coordinator_revoke_key(st.c, k) in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_done(), ctl_e_text1("revoked " + k), true))
+    else if n == ctl_req_block_device() then
+        (let r = coordinator.coordinator_block(st.c, strings.trim(ctl_d_text1(m)), now * 1000) in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_done(), ctl_e_text1("blocked " + r.did), true))
+    else if n == ctl_req_unblock_device() then
+        (let r = coordinator.coordinator_unblock(st.c, strings.trim(ctl_d_text1(m))) in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_done(), ctl_e_text1("unblocked " + r.did), true))
+    else if n == ctl_req_list_blocked() then
+        done(st, ctl_resp_done(), ctl_e_text1(coordinator.coordinator_blocked_text(st.c)), false)
+    else if n == ctl_req_list_keys() then
+        done(st, ctl_resp_done(), ctl_e_text1(adm_keys_text(st.c, now)), false)
+    else
+        failed(st, "empty request")
+
+fn names_ops() = ["list_devices", "show_device", "update_device", "list_alerts", "list_scripts", "save_script", "run_script", "add_schedule", "list_schedules", "list_script_results", "add_check", "list_checks", "create_deployment_link", "create_preauth_key", "add_alert_template"]
+
+# Nome da operação para a auditoria (nunca o conteúdo do pedido, que pode trazer scripts e segredos).
+fn name_op(n) =
+    if n >= 10 and n <= 24 then
+        seq_nth(names_ops(), n - 10)
+    else if n == 200 then
+        "list_routes"
+    else if n == 201 then
+        "approve_route"
+    else if n == 202 then
+        "revoke_route"
+    else if n == 203 then
+        "publish_update"
+    else if n == 204 then
+        "request_create"
+    else if n == 205 then
+        "request_approve"
+    else if n == 206 then
+        "request_deny"
+    else if n == 207 then
+        "list_requests"
+    else if n == 208 then
+        "list_sessions"
+    else if n == 209 then
+        "terminate_session"
+    else if n == 212 then
+        "user_message"
+    else if n == 210 then
+        "remove_device"
+    else if n == 211 then
+        "revoke_key"
+    else if n == 213 then
+        "list_keys"
+    else if n == 214 then
+        "block_device"
+    else if n == 215 then
+        "unblock_device"
+    else if n == 216 then
+        "list_blocked"
+    else
+        "none"
+
+# admin preauth list: one line per invitation key, sorted by prefix; the secret and its hash never leave the coordinator.
+fn adm_keys_text(c, now) =
+    let ks = sort_per(map_fold(c.keys, Nil, fn(acc, p, k) => Cons(k, acc)), fn(k) => k.prefix) in
+    if ks == Nil then "no invitation keys" else seq_fold(ks, "", fn(acc, k) => acc + (if acc == "" then "" else chr(10)) + adm_key_line(k, now))
+
+fn adm_key_line(k, now) =
+    let kind = (if k.is_reusable then "reusable" else "single-use") + (if k.ephem then ",ephemeral" else "") in
+    let state = if k.revoked then "revoked" else if k.expires >= 0 and now >= k.expires then "expired" else if not k.is_reusable and k.in_use then "used" else "valid" in
+    "ldk_" + k.prefix + "  tenant=" + k.tenant + "  " + kind + "  tags=" + (if k.tags == Nil then "-" else seq_fold(k.tags, "", fn(a, t) => a + (if a == "" then "" else ",") + t)) + "  expires=" + (if k.expires < 0 then "never" else str(k.expires)) + "  " + state
+
+# Item 141 (API clients with scopes): besides the full admin token, --admin-read-token gives a second token that may
+# only call the operations that read (lists and show); anything that changes state answers "invalid admin token".
+# Both are compared in constant time.
+fn admin_read_only_op(n) = let o = name_op(n) in count(o) > 5 and (slice(o, 0, 5) == "list_" or o == "show_device")
+
+fn admin_ro_ok(st, received) = st.ro_token != "" and token_checks(st.ro_token, received)
+
+# Item 141, full: API clients with scopes and an expiry (--api-clients-file). Each line "name|sha256 of the token in
+# hex|scopes|expires unix (0 = never)"; the token itself is shown once by `lumedesk-server api-client add` and never
+# stored. Scopes: read (lists and show), scripts (scripts, schedules, checks, alert templates), devices (device fields,
+# routes, updates, blocking, removal, messages), access (invitations, deployment links, access requests, sessions),
+# all. The hash is compared in constant time against every client, and an expired client is refused like a wrong one.
+fn admin_scope_of(op) =
+    if op == "scim" then "scim"
+    else if (count(op) > 5 and slice(op, 0, 5) == "list_") or op == "show_device" then "read"
+    else if op == "save_script" or op == "run_script" or op == "add_schedule" or op == "add_check" or op == "add_alert_template" then "scripts"
+    else if op == "create_deployment_link" or op == "create_preauth_key" or op == "revoke_key" or op == "request_create" or op == "request_approve" or op == "request_deny" or op == "terminate_session" then "access"
+    else "devices"
+
+fn admin_client_line(t) =
+    let r = seq_fold(seq_range(0, count(t)), {cur: "", xs: Nil}, fn(acc, i) => if at(t, i) == "|" then {cur: "", xs: Cons(acc.cur, acc.xs)} else {acc with cur: acc.cur + at(t, i)}) in
+    let f = seq_rev(Cons(r.cur, r.xs)) in
+    let h = if count(f) == 4 then oct_hex(seq_nth(f, 1)) else "" in
+    if count(f) != 4 or seq_nth(f, 0) == "" or count(seq_nth(f, 1)) != 64 or count(h) != 32 or seq_nth(f, 2) == "" then
+        {ok: false, name: "", hash: "", scopes: Nil, expires: 0}
+    else
+        let sc = seq_fold(seq_range(0, count(seq_nth(f, 2))), {cur: "", xs: Nil}, fn(acc, i) => if at(seq_nth(f, 2), i) == "," then {cur: "", xs: Cons(acc.cur, acc.xs)} else {acc with cur: acc.cur + at(seq_nth(f, 2), i)}) in
+        let scopes = seq_filter(Cons(sc.cur, sc.xs), fn(s) => s == "read" or s == "scripts" or s == "devices" or s == "access" or s == "scim" or s == "all") in
+        {ok: scopes != Nil, name: seq_nth(f, 0), hash: h, scopes: scopes, expires: toint(seq_nth(f, 3))}
+
+fn admin_clients_parse(text) =
+    let r = seq_fold(seq_range(0, count(text)), {cur: "", xs: Nil}, fn(acc, i) => if at(text, i) == chr(10) then {cur: "", xs: Cons(acc.cur, acc.xs)} else if at(text, i) == chr(13) then acc else {acc with cur: acc.cur + at(text, i)}) in
+    seq_take(seq_filter(seq_map(seq_rev(Cons(r.cur, r.xs)), fn(l) => admin_client_line(l)), fn(c) => c.ok), 256)
+
+# The client the token belongs to and whether it may call op now ({ok, name}).
+fn admin_client_ok(clients, received, op, now) =
+    let h = crypto.crypto_sha256(received) in
+    seq_fold(clients, {ok: false, name: ""}, fn(acc, c) => if acc.ok then acc else if oct_equal_ct(c.hash, h) and (c.expires == 0 or now < c.expires) and seq_any(c.scopes, fn(s) => s == "all" or s == admin_scope_of(op)) == 1 then {ok: true, name: c.name} else acc)
+
+fn test_admin_read_token() =
+    let ro = "b1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90" in
+    let st = {st0() with ro_token: ro} in
+    let l = treat(st, ctl_e_admin_req({token: ro, n: ctl_req_list_scripts(), msg_body: ""}), 1000, rnd()) in
+    let w = treat(st, ctl_e_admin_req({token: ro, n: ctl_req_run_script(), msg_body: ""}), 1000, rnd()) in
+    not l.denied and w.denied and (treat(st0(), ctl_e_admin_req({token: "", n: ctl_req_list_scripts(), msg_body: ""}), 1000, rnd())).denied
+
+fn test_admin_read_only_op() = admin_read_only_op(10) and admin_read_only_op(200) and admin_read_only_op(208) and not admin_read_only_op(16) and not admin_read_only_op(209) and not admin_read_only_op(203)
+
+fn test_admin_clients() =
+    let tok = "t0k3n-for-the-reports-robot" in
+    let line = "reports|" + oct_to_hex(crypto.crypto_sha256(tok)) + "|read,scripts|2000" in
+    let cs = admin_clients_parse("junk\n" + line + "\nbad|00|read|0\n") in
+    count(cs) == 1 and (admin_client_ok(cs, tok, "list_devices", 1000)).ok and (admin_client_ok(cs, tok, "run_script", 1000)).name == "reports" and not (admin_client_ok(cs, tok, "remove_device", 1000)).ok and not (admin_client_ok(cs, tok, "list_devices", 2000)).ok and not (admin_client_ok(cs, "other", "list_devices", 1000)).ok and admin_scope_of("terminate_session") == "access"
+
+fn reply_error(st, e, denied, op) = {respond: true, reply: ctl_e_admin_resp(ctl_resp_error(), ctl_e_text1(e)), changed: false, denied: denied, operation: if denied then "invalid admin token" else op + ": " + e, st: st}
+
+# Ordem do Rust: decodificar (falha: fecha sem resposta) -> token -> pedido vazio -> executar.
+fn treat(st, msg, now, random) =
+    let r = ctl_d_admin_req(msg) in
+    if not r.ok then
+        {respond: false, reply: "", changed: false, denied: false, operation: "malformed request", st: st}
+    else if not token_checks(st.token, r.token) and not (admin_ro_ok(st, r.token) and admin_read_only_op(r.n)) and not (admin_client_ok(st.clients, r.token, name_op(r.n), now)).ok then
+        reply_error(st, "invalid admin token", true, "")
+    else if r.n == 0 then
+        reply_error(st, "empty request", false, "none")
+    else if count(random) != random_bytes() then
+        reply_error(st, "server state unavailable", false, name_op(r.n))
+    else
+        let e = execute(st, r.n, pb_open(r.msg_body), now, random) in
+        if e.ok then {respond: true, reply: ctl_e_admin_resp(e.n, e.msg_body), changed: e.changed, denied: false, operation: name_op(r.n), st: e.st} else reply_error(st, e.err, false, name_op(r.n))
+
+# ---- Testes (critérios 26-29, 31)
+
+priv fn tk() = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+priv fn rnd() = oct_repeat(3, 6) + oct_repeat(4, 32)
+
+priv fn rel(host, root) = {(ctl_d_inventory(service.pb_open_empty())) with hostname: host, platform: "Linux", agent_version: "1.0", cpu_utilization_pct: 10, total_memory_bytes: 100, used_memory_bytes: 50, drives: [{name: "/", filesystem: "ext4", total_bytes: 100, used_bytes: root}], running_processes: ["sshd"]}
+
+fn did1() = coordinator.did(1)
+
+fn did2() = coordinator.did(2)
+
+fn st0() =
+    let s0 = service.did_connect(service.did_connect(service.service_new(), did1(), "acme", "web01", "", 1, 100), did2(), "beta", "db01", "rj", 1, 100) in
+    let s1 = (service.report(s0, did1(), "acme", rel("web01", 95), 100)).s in
+    let sc = (service.save_script(s1, "disk-cleanup", "Disk cleanup", 3, "rm -rf /tmp/x\necho ok")).s in
+    {clients: Nil, ro_token: "", token: tk(), rmm: sc, links: links.links_new(), key_links: links.key_of(oct_repeat(9, 32)), c: coordinator.base(), slog: slog_new(), ends: Nil}
+
+priv fn ask(st, n, msg_body) = treat(st, ctl_e_admin_req({token: tk(), n: n, msg_body: msg_body}), 1000, rnd())
+
+priv fn resp(t) = ctl_d_admin_resp(t.reply)
+
+priv fn error_of(t) = let r = resp(t) in if r.n == ctl_resp_error() then ctl_d_text1(pb_open(r.msg_body)) else ""
+
+priv fn resp_body(t) = pb_open((resp(t)).msg_body)
+
+# 31: token errado, vazio e de outro tamanho recusados; token do servidor vazio não aceita ninguém.
+fn test_adm_token() =
+    let wrong = treat(st0(), ctl_e_admin_req({token: slice(tk(), 0, 63) + (if at(tk(), 63) == "0" then "1" else "0"), n: ctl_req_list_scripts(), msg_body: ""}), 1000, rnd()) in
+    let short = treat(st0(), ctl_e_admin_req({token: "a1", n: ctl_req_list_scripts(), msg_body: ""}), 1000, rnd()) in
+    let empty = treat({st0() with token: ""}, ctl_e_admin_req({token: "", n: ctl_req_list_scripts(), msg_body: ""}), 1000, rnd()) in
+    count(tk()) == 64 and error_of(wrong) == "invalid admin token" and wrong.denied and not wrong.changed and error_of(short) == "invalid admin token" and error_of(empty) == "invalid admin token" and token_checks(tk(), tk()) and not token_checks("", "") and name_op(22) == "create_deployment_link" and name_op(99) == "none" and (ask(st0(), ctl_req_list_scripts(), "")).operation == "list_scripts"
+
+# §7: pedido malformado fecha sem resposta; pedido sem operação -> "empty request".
+fn test_adm_malformed_e_empty() =
+    let garbage = treat(st0(), "\xff\xff\xff", 1000, rnd()) in
+    let empty = treat(st0(), ctl_e_admin_req({token: tk(), n: 0, msg_body: ""}), 1000, rnd()) in
+    not garbage.respond and garbage.reply == "" and error_of(empty) == "empty request"
+
+# 26: SaveScript sem shell; run pelo hostname em maiúsculas -> run 1 não enfileirado; agenda resolve o hostname e
+# next_run = agora; agenda sem alvos é recusada.
+fn test_adm_scripts_e_schedule() =
+    let no = ask(st0(), ctl_req_save_script(), ctl_e_script({script_id: "", name: "x", shell: 0, content: "echo"})) in
+    let run = ask(st0(), ctl_req_run_script(), ctl_e_run_script({device: "WEB01", script_id: "disk-cleanup", shell: 0, content: "", timeout_secs: 0})) in
+    let rr = ctl_d_run_resp(resp_body(run)) in
+    let agt = ask(st0(), ctl_req_add_schedule(), ctl_e_add_schedule({schedule_id: "", name: "Nightly", tenant: "acme", script_id: " disk-cleanup ", interval: 2, start_at_unix_secs: 0, run_on_next_connect: true, device_ids: ["web01"], site_ids: Nil})) in
+    let gi = ctl_d_schedule(resp_body(agt)) in
+    let no_target = ask(st0(), ctl_req_add_schedule(), ctl_e_add_schedule({schedule_id: "", name: "n", tenant: "acme", script_id: "disk-cleanup", interval: 2, start_at_unix_secs: 0, run_on_next_connect: true, device_ids: Nil, site_ids: Nil})) in
+    error_of(no) == "invalid argument: script shell is required" and rr.run_id == 1 and not rr.queued and rr.device_id == did1() and run.changed and gi.next_run_unix_secs == 1000 and gi.device_ids == [did1()] and gi.schedule_id == "sched-nightly" and error_of(no_target) == "invalid argument: schedule needs at least one device or site"
+
+# start_at fora do intervalo (inclusive u64 acima de 2^63, que chega negativo) e intervalo ausente.
+fn test_adm_schedule_limits() =
+    let p = fn(ini, iv) => error_of(ask(st0(), ctl_req_add_schedule(), ctl_e_add_schedule({schedule_id: "", name: "n", tenant: "acme", script_id: "disk-cleanup", interval: iv, start_at_unix_secs: ini, run_on_next_connect: false, device_ids: ["web01"], site_ids: Nil}))) in
+    p(0 - 1, 1) == "invalid argument: schedule start_at is out of range" and p(253402300800, 1) == "invalid argument: schedule start_at is out of range" and p(253402300799, 1) == "" and p(5, 0) == "invalid argument: schedule interval is required" and p(5, 9) == "invalid argument: schedule interval is required"
+
+# 27: check de serviço com device_id = hostname vira o id; template com script inexistente falha; ações descritas.
+fn test_adm_check_e_template() =
+    let ck = ask(st0(), ctl_req_add_check(), ctl_e_add_check({has_check: true, check: {check_id: "spool", name: "", kind: 5, max_percent: 0, target: "Spooler", expected_exit_code: 0, max_offline_secs: 0, severity: 0, failures_before_alert: 0, tenant: "acme", site_id: "", device_id: "web01"}})) in
+    let ci = ctl_d_check(resp_body(ck)) in
+    let bad_value = ask(st0(), ctl_req_add_alert_template(), ctl_e_add_template({template_id: "t", name: "", tenant: "acme", on_failure_script_id: "fantasma", on_resolution_script_id: ""})) in
+    let good = ask(st0(), ctl_req_add_alert_template(), ctl_e_add_template({template_id: "t", name: "", tenant: "acme", on_failure_script_id: "disk-cleanup", on_resolution_script_id: ""})) in
+    let ti = ctl_d_template(resp_body(good)) in
+    ci.device_id == did1() and ci.name == "spool" and ci.severity == 2 and ci.failures_before_alert == 1 and error_of(bad_value) == "unknown script: fantasma" and ti.on_failure_actions == ["run-script disk-cleanup"] and ti.on_resolution_actions == Nil and ti.name == "t"
+
+# 16: rejeições do check_from_proto, na ordem da spec.
+fn test_adm_check_validation() =
+    let base = {check_id: "c", name: "", kind: 1, max_percent: 50, target: "", expected_exit_code: 0, max_offline_secs: 0, severity: 3, failures_before_alert: 2, tenant: "acme", site_id: "", device_id: ""} in
+    let e = fn(c) => (check_of_proto(c)).err in
+    e({base with max_percent: 101}) == "invalid argument: max_percent must be 0..=100" and e({base with kind: 3}) == "invalid argument: check target is required" and e({base with tenant: " "}) == "invalid argument: check tenant is required" and e({base with check_id: ""}) == "invalid argument: check id is required" and e({base with kind: 0}) == "invalid argument: check kind is required" and e({base with device_id: "nope"}) == "invalid argument: device_id is not a device id" and e({base with kind: 7}) == "invalid argument: max_offline_secs must be positive" and e({base with kind: 7, max_offline_secs: 0 - 1}) == "invalid argument: max_offline_secs must be positive" and (check_of_proto({base with site_id: " hq "})).site == "hq" and (check_of_proto(base)).ok
+
+# Templates de tenants diferentes com o mesmo id não se sobrescrevem.
+fn test_adm_template_per_tenant() =
+    let a = ask(st0(), ctl_req_add_alert_template(), ctl_e_add_template({template_id: "t", name: "", tenant: "acme", on_failure_script_id: "disk-cleanup", on_resolution_script_id: ""})) in
+    let b = ask(a.st, ctl_req_add_alert_template(), ctl_e_add_template({template_id: "t", name: "", tenant: "beta", on_failure_script_id: "", on_resolution_script_id: ""})) in
+    let ea = alerting.effective(b.st.rmm.layers, "acme", "", did1()) in
+    let ta = service.template_of(b.st.rmm, ea.template) in
+    ta.has and ta.fail == [{k: "run", v: "disk-cleanup"}]
+
+# 28: link ldl_ com expires_at = agora + 3600 e a pré-chave reutilizável do tenant com as tags; pré-chave ldk_.
+fn test_adm_link_e_preauth() =
+    let l = ask(st0(), ctl_req_create_deployment_link(), ctl_e_create_link({tenant: " acme ", site_id: "hq", expires_in_secs: 3600, max_uses: 2, tags: ["tag:loja"], ephemeral: false})) in
+    let li = ctl_d_link(resp_body(l)) in
+    let pref = (seq_nth(map_keys(l.st.links.links), 0)) in
+    let lk = map_get_or(l.st.links.links, pref, links.link_empty()) in
+    let k = map_get_or(l.st.c.keys, lk.prefix, keys.key_empty()) in
+    let p = ask(st0(), ctl_req_create_preauth_key(), ctl_e_create_preauth({tenant: "acme", reusable: false, ephemeral: true, tags: Nil, expires_in_secs: 0})) in
+    let tok = ctl_d_text1(resp_body(p)) in
+    let pk = map_get_or(p.st.c.keys, (keys.split(tok)).prefix, keys.key_empty()) in
+    slice(li.token, 0, 4) == "ldl_" and li.expires_at_unix_secs == 4600 and li.tenant == "acme" and li.max_uses == 2 and k.is_reusable and k.tags == ["tag:loja"] and k.expires == 4600 and slice(tok, 0, 4) == "ldk_" and pk.ephem and pk.expires == 0 - 1 and error_of(ask(st0(), ctl_req_create_deployment_link(), ctl_e_create_link({tenant: "acme", site_id: " ", expires_in_secs: 0, max_uses: 0, tags: Nil, ephemeral: false}))) == "invalid argument: deployment link needs a tenant and a site"
+
+# Expiração enorme (u64 acima de 2^63) satura; tag inválida vira invalid argument e não cria chave nem link.
+fn test_adm_link_limits() =
+    let l = ask(st0(), ctl_req_create_deployment_link(), ctl_e_create_link({tenant: "acme", site_id: "hq", expires_in_secs: 0 - 1, max_uses: 0, tags: Nil, ephemeral: false})) in
+    let bad = ask(st0(), ctl_req_create_deployment_link(), ctl_e_create_link({tenant: "acme", site_id: "hq", expires_in_secs: 0, max_uses: 0, tags: ["sem-prefixo"], ephemeral: false})) in
+    (ctl_d_link(resp_body(l))).expires_at_unix_secs == lim() and error_of(bad) == "invalid argument: invalid ACL tag" and map_size(bad.st.links.links) == 0 and map_size(bad.st.c.keys) == map_size((st0()).c.keys) and sum_up_sat(10, 5) == 15
+
+# 29: lista com hostname, online e 95%; filtro por tenant; UpdateDevice define e limpa o alias mantendo o site;
+# ShowDevice de alguém que não existe.
+fn test_adm_devices() =
+    let all = ctl_d_device_list(resp_body(ask(st0(), ctl_req_list_devices(), ctl_e_text1("")))) in
+    let beta = ctl_d_device_list(resp_body(ask(st0(), ctl_req_list_devices(), ctl_e_text1("beta")))) in
+    let w = seq_nth(all.devices, 0) in
+    let a = ask(st0(), ctl_req_update_device(), ctl_e_update_device({device: "web01", site_id: "hq", alias: "caixa"})) in
+    let b = ask(a.st, ctl_req_update_device(), ctl_e_update_device({device: "caixa", site_id: "", alias: "-"})) in
+    let bd = ctl_d_device_detail(resp_body(b)) in
+    count(all.devices) == 2 and w.hostname == "web01" and w.status == 1 and w.storage_pct == 95 and w.tenant == "acme" and count(beta.devices) == 1 and (seq_nth(beta.devices, 0)).hostname == "db01" and bd.summary.alias == "" and bd.summary.site_id == "hq" and error_of(ask(st0(), ctl_req_show_device(), ctl_e_text1("nobody"))) == "unknown device: nobody"
+
+# Listas: scripts por id, checks ordenados por id entre camadas, resultados com limite, alertas abertos.
+fn test_adm_lists() =
+    let a = ask(st0(), ctl_req_add_check(), ctl_e_add_check({has_check: true, check: {check_id: "z-disk", name: "", kind: 3, max_percent: 85, target: "/", expected_exit_code: 0, max_offline_secs: 0, severity: 3, failures_before_alert: 1, tenant: "acme", site_id: "hq", device_id: ""}})) in
+    let b = ask(a.st, ctl_req_add_check(), ctl_e_add_check({has_check: true, check: {check_id: "a-cpu", name: "", kind: 1, max_percent: 90, target: "", expected_exit_code: 0, max_offline_secs: 0, severity: 1, failures_before_alert: 1, tenant: "acme", site_id: "", device_id: ""}})) in
+    let cl = ctl_d_check_list(resp_body(ask(b.st, ctl_req_list_checks(), ""))) in
+    let sl = ctl_d_script_list(resp_body(ask(st0(), ctl_req_list_scripts(), ""))) in
+    let rs = ctl_d_result_list(resp_body(ask(st0(), ctl_req_list_script_results(), ctl_e_list_results({device: "", limit: 0})))) in
+    let al = ctl_d_alert_list(resp_body(ask(st0(), ctl_req_list_alerts(), ctl_e_list_alerts({include_resolved: false})))) in
+    seq_map(cl.checks, fn(c) => c.check_id) == ["a-cpu", "z-disk"] and (seq_nth(cl.checks, 1)).site_id == "hq" and (seq_nth(cl.checks, 1)).tenant == "acme" and (seq_nth(cl.checks, 1)).max_percent == 85 and seq_map(sl.scripts, fn(s) => s.script_id) == ["disk-cleanup"] and rs.results == Nil and al.alerts == Nil
+
+fn test_adm_loopback() = ip_loopback("127.0.0.1") and ip_loopback("127.1.2.3") and ip_loopback("::1") and ip_loopback("::ffff:127.0.0.1") and not ip_loopback("192.168.1.2") and not ip_loopback("::") and not ip_loopback("0.0.0.0") and not ip_loopback("") and not ip_loopback("localhost") and not ip_loopback("::ffff:10.0.0.1")
+
+# 15 §4.5, §6: list, approve (canonical CIDR, by hostname) and revoke a node's route; an unknown node is refused.
+fn test_adm_routes() =
+    let e = coordinator.enroll(coordinator.base(), coordinator.enroll_req(coordinator.tok(1), "router"), coordinator.pub(10), 0) in
+    let s0 = {(st0()) with c: coordinator.set_vpn(e.c, coordinator.did(10), ["vpn/1"], ["192.168.1.0/24"])} in
+    let ap = ask(s0, ctl_req_approve_route(), ctl_e_route_change({device: "router", cidr: " 192.168.1.0/24 "})) in
+    let ls = ask(ap.st, ctl_req_list_routes(), "") in
+    let no = ask(ap.st, ctl_req_approve_route(), ctl_e_route_change({device: "ghost", cidr: "10.0.0.0/8"})) in
+    let rv = ask(ap.st, ctl_req_revoke_route(), ctl_e_route_change({device: "router.lume", cidr: "192.168.1.0/24"})) in
+    (resp(ap)).n == ctl_resp_route() and ap.changed and ctl_d_routes(pb_open((resp(ls)).msg_body)) == [{fqdn: "router.lume", advertised: ["192.168.1.0/24"], approved: ["192.168.1.0/24"]}] and (resp(no)).n == ctl_resp_error() and ctl_d_text1(pb_open((resp(no)).msg_body)) == "invalid argument: unknown node ghost" and (coordinator.routes_list(rv.st.c)) == [{fqdn: "router.lume", advertised: ["192.168.1.0/24"], approved: Nil}] and ap.operation == "approve_route"
+
+# 16 §9: a well-formed release is kept in the coordinator state; a wrong product or a relative path is refused.
+fn test_adm_publish_update() =
+    let good = {product: "lumedesk-agent", platform: "linux-x86_64", version: "1.2.3", size: 10, sha256: oct_repeat(1, 32), signature: oct_repeat(2, 64), path: "/srv/agent"} in
+    let a = ask(st0(), ctl_req_publish_update(), ctl_e_publish_update(good)) in
+    let b = ask(st0(), ctl_req_publish_update(), ctl_e_publish_update({good with product: "other"})) in
+    let c = ask(st0(), ctl_req_publish_update(), ctl_e_publish_update({good with path: "srv/agent"})) in
+    (resp(a)).n == ctl_resp_update() and a.st.c.release.has and a.st.c.release.offer.version == "1.2.3" and a.changed and error_of(b) == "invalid argument: product must be lumedesk-agent" and error_of(c) == "invalid argument: path must be absolute" and name_op(203) == "publish_update"
+
+# 16 §7: create a request for a known device, approve it once (one level), list it; an unknown device or a missing
+# approver name is refused.
+fn test_adm_requests() =
+    let e = coordinator.enroll(coordinator.base(), coordinator.enroll_req(coordinator.tok(1), "router"), coordinator.pub(20), 0) in
+    let st = {(st0()) with c: e.c} in
+    let a = ask(st, ctl_req_request_create(), ctl_e_request_create({requester: "carol@example.com", device: "router", reason: "fix the printer", levels: 1, ttl_secs: 3600})) in
+    let b = ask(a.st, ctl_req_request_approve(), ctl_e_request_decision({id: 1, who: "ops@example.com"})) in
+    let l = ctl_d_request_list(resp_body(ask(b.st, ctl_req_list_requests(), ""))) in
+    let ghost = ask(st, ctl_req_request_create(), ctl_e_request_create({requester: "carol@example.com", device: "nowhere", reason: "x", levels: 1, ttl_secs: 60})) in
+    let nobody = ask(a.st, ctl_req_request_approve(), ctl_e_request_decision({id: 1, who: " "})) in
+    (ctl_d_request_entry(resp_body(a))).device == "router.lume" and (ctl_d_request_entry(resp_body(b))).approvers == ["ops@example.com"] and count(l) == 1 and error_of(ghost) == "invalid argument: unknown node nowhere" and error_of(nobody) == "invalid argument: who is required" and name_op(205) == "request_approve"
+
+# 16 §5 (proposal of 22/11/2026): list a node's live sessions by hostname; a terminate of a live session is queued for
+# the server, an unknown session is refused and queues nothing.
+fn test_adm_sessions() =
+    let c = (coordinator.enroll(coordinator.base(), coordinator.enroll_req(coordinator.tok(1), "pc"), coordinator.pub(10), 0)).c in
+    let d = coordinator.did(10) in
+    let lg = (slog_ingest(slog_new(), d, {(slog_event_empty()) with id: "s1", kind: slog_started(), operator: "bob", transport: "mesh", at: 50}, 1000)).st in
+    let st = {st0() with c: c, slog: lg} in
+    let xs = ctl_d_session_list(resp_body(ask(st, ctl_req_list_sessions(), ctl_e_list_sessions({device: "pc", operator: "", live_only: true, limit: 0, recordings: false})))) in
+    let none = ctl_d_session_list(resp_body(ask(st, ctl_req_list_sessions(), ctl_e_list_sessions({device: "ghost", operator: "", live_only: true, limit: 0, recordings: false})))) in
+    let t = ask(st, ctl_req_terminate_session(), ctl_e_terminate_session({device: "pc.lume", session_id: "s1", reason: "policy"})) in
+    let bad = ask(st, ctl_req_terminate_session(), ctl_e_terminate_session({device: "pc", session_id: "nope", reason: ""})) in
+    count(xs) == 1 and (seq_nth(xs, 0)).device == "pc.lume" and (seq_nth(xs, 0)).live and (seq_nth(xs, 0)).operator == "bob" and none == Nil and t.respond and t.st.ends == [{did: d, id: "s1", reason: "policy", kind: "terminate"}] and bad.st.ends == Nil
+
+# ---- Request 122: before and after for the admin audit. What an operation added, removed or changed, by name: the
+# keys of every collection the admin API writes (pre-auth keys by prefix only, never the secret), the release offer and
+# the policy. Empty when nothing changed. At most adm_change_max() bytes, so one audit line stays small.
+fn adm_change_max() = 1024
+
+priv fn key_diff(label, a, b) =
+    let add = seq_filter(b, fn(k) => seq_any(a, fn(x) => x == k) == 0) in
+    let del = seq_filter(a, fn(k) => seq_any(b, fn(x) => x == k) == 0) in
+    seq_concat(seq_map(add, fn(k) => "+" + label + ":" + k), seq_map(del, fn(k) => "-" + label + ":" + k))
+
+priv fn short_key(k) = if count(k) > 12 then slice(k, 0, 12) + "…" else k
+
+fn adm_change(before, after) =
+    let c0 = before.c in
+    let c1 = after.c in
+    let parts = seq_concat(seq_concat(seq_concat(seq_concat(key_diff("key", seq_map(map_keys(c0.keys), short_key), seq_map(map_keys(c1.keys), short_key)), seq_concat(key_diff("device", map_keys(c0.nodes), map_keys(c1.nodes)), key_diff("blocked", map_keys(c0.blocked), map_keys(c1.blocked)))), key_diff("request", seq_map(map_keys(c0.requests), fn(k) => str(k)), seq_map(map_keys(c1.requests), fn(k) => str(k)))), seq_concat(key_diff("script", map_keys(before.rmm.scripts), map_keys(after.rmm.scripts)), key_diff("template", map_keys(before.rmm.templates), map_keys(after.rmm.templates)))), seq_concat(seq_concat(if count(before.rmm.schedule_list) != count(after.rmm.schedule_list) then ["schedules " + str(count(before.rmm.schedule_list)) + " -> " + str(count(after.rmm.schedule_list))] else Nil, if c0.release.has != c1.release.has or (c1.release.has and c0.release.offer.version != c1.release.offer.version) then ["release " + (if c0.release.has then c0.release.offer.version else "none") + " -> " + (if c1.release.has then c1.release.offer.version else "none")] else Nil), if c0.has_policy != c1.has_policy or c0.policy != c1.policy then ["policy changed"] else Nil)) in
+    let t = seq_fold(parts, "", fn(acc, p) => if acc == "" then p else acc + "; " + p) in
+    if count(t) > adm_change_max() then slice(t, 0, adm_change_max()) + "…" else t
+
+fn test_adm_change() =
+    let a = st0() in
+    let b = {a with rmm: {a.rmm with scripts: map_put(a.rmm.scripts, "backup", 1)}} in
+    adm_change(a, b) == "+script:backup" and adm_change(b, a) == "-script:backup" and adm_change(a, a) == ""
+
+# admin preauth list (infra review, 10/12/2026): every key by prefix with its state; the secret never appears.
+fn test_adm_list_keys() =
+    let a = ask(st0(), ctl_req_create_preauth_key(), ctl_e_create_preauth({tenant: "acme", reusable: true, ephemeral: false, tags: ["tag:default"], expires_in_secs: 600})) in
+    let tok = ctl_d_text1(resp_body(a)) in
+    let pre = (keys.split(tok)).prefix in
+    let l = ask(a.st, ctl_req_list_keys(), "") in
+    let txt = ctl_d_text1(resp_body(l)) in
+    let r = ask(l.st, ctl_req_revoke_key(), ctl_e_text1(pre)) in
+    let l2 = ctl_d_text1(resp_body(ask(r.st, ctl_req_list_keys(), ""))) in
+    adm_has(txt, "ldk_" + pre + "  tenant=acme  reusable  tags=tag:default  expires=1600  valid") and not adm_has(txt, slice(tok, count(tok) - 24, count(tok))) and adm_has(l2, "ldk_" + pre) and adm_has(l2, "revoked") and not l.changed and name_op(213) == "list_keys"
+
+priv fn adm_has(t, x) = seq_any(seq_range(0, count(t) - count(x) + 1), fn(i) => slice(t, i, i + count(x)) == x) == 1

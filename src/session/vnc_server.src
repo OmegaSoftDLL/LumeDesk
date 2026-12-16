@@ -1,0 +1,152 @@
+# vnc_server.src — the agent's VNC server on its mesh address, over rfb.src
+#
+#   vnc_open(ip, port, name, source_st, w, h) -> {ok, err, v}   listens on the mesh IPv4 (the TUN address), never on 0.0.0.0
+#   vnc_turn(v, source, now_ms) -> {v, inputs, log} one turn: accept, read, answer update requests with frames
+#       source = {st, frame: fn(st, monitor, now) -> {st, has, bgra, w, h, stride_px}} (media/screen.src shape)
+#       inputs = injector actions ("entrada", the same records the LumeDesk session gives media/injector.src)
+#   vnc_close(v) -> 0
+#   keysym_hid(keysym) -> hid (0 = no key)
+#
+# At most max_conns() clients; full-screen Raw updates at most frame_interval_ms() apart, skipped while the client's
+# output queue is above max_out() or when the picture did not change since the last one sent to that client.
+
+use seq
+use map
+use netctl
+use ../codec/octets
+use ../crypto/crypto
+use ../gateway/keyboard
+use ../media/injector
+use ../mcp/mcp_keys
+use rfb
+
+priv fn max_conns() = 4
+
+fn frame_interval_ms() = 100
+
+priv fn max_out() = 33554432
+
+law conns_four(x: int) = max_conns() == 4
+
+# ---- Keys and pointer
+
+priv fn special() = [[65505, "ShiftLeft"], [65506, "ShiftRight"], [65507, "ControlLeft"], [65508, "ControlRight"], [65513, "AltLeft"], [65514, "AltRight"], [65515, "MetaLeft"], [65516, "MetaRight"], [65535, "Delete"], [65379, "Insert"], [65293, "Enter"], [65307, "Escape"], [65288, "Backspace"], [65289, "Tab"], [65360, "Home"], [65367, "End"], [65365, "PageUp"], [65366, "PageDown"], [65361, "ArrowLeft"], [65362, "ArrowUp"], [65363, "ArrowRight"], [65364, "ArrowDown"], [65509, "CapsLock"], [65383, "ContextMenu"], [65377, "PrintScreen"], [65299, "Pause"]]
+
+priv fn code_of(ks) =
+    let s = seq_fold(special(), "", fn(acc, l) => if acc == "" and seq_nth(l, 0) == ks then seq_nth(l, 1) else acc) in
+    if s != "" then s else if ks >= 65470 and ks <= 65481 then "F" + str(ks - 65469) else ""
+
+fn keysym_hid(ks) =
+    let c = code_of(ks) in
+    if c != "" then
+        (keyboard.physical(c)).hid
+    else if ks >= 32 and ks <= 126 then
+        let t = mcp_keys.text_strokes(chr(ks)) in
+        if t.ok then (keyboard.by_xt(0, (seq_nth(t.strokes, 0)).xt)).hid else 0
+    else
+        0
+
+# RFB mask: bit 0 left, bit 1 middle, bit 2 right, bits 3/4 wheel up/down; the session's: 1 left, 2 right, 4 middle.
+priv fn buttons_of(mask) = bit_or(bit_or(if bit_and(mask, 1) != 0 then 1 else 0, if bit_and(mask, 4) != 0 then 2 else 0), if bit_and(mask, 2) != 0 then 4 else 0)
+
+priv fn norm(v, size) = if size <= 1 then 0 else (if v >= size then size - 1 else v) * 65535 / (size - 1)
+
+priv fn to_inputs(a, w, h) =
+    if a.kind == "key" then
+        (let hid = keysym_hid(a.keysym) in if hid == 0 then Nil else [injector.key_action(hid, a.down, 0)])
+    else if a.kind == "pointer" then
+        [injector.pointer_action(0, norm(a.x, w), norm(a.y, h), buttons_of(a.mask), 0, if bit_and(a.mask, 8) != 0 then 120 else if bit_and(a.mask, 16) != 0 then 0 - 120 else 0)]
+    else
+        Nil
+
+# ---- Server
+
+priv fn conn_new(fd) = {fd: fd, st: (rfb.rfb_new("", 1, 1)).st, pend: "", out: false, want: false, last: 0, sent_hash: ""}
+
+fn vnc_open(ip, port, name, source_st, w, h) =
+    let lfd = net_tcp_listen_addr(ip, port) in
+    if lfd < 0 then
+        {ok: false, err: "cannot listen on " + ip + ":" + str(port), v: {lfd: 0 - 1, ep: 0 - 1, conns: map_new(), name: name, src_st: source_st, w: w, h: h}}
+    else
+        let nb = net_set_nonblocking(lfd, 1) in
+        let ep = epoll_create_fd() in
+        let a = epoll_add(ep, lfd, lfd, epoll_in()) in
+        {ok: true, err: "", v: {lfd: lfd, ep: ep, conns: map_new(), name: name, src_st: source_st, w: w, h: h}}
+
+priv fn close_conn(v, x) =
+    let a = epoll_del(v.ep, x.fd) in
+    let b = net_close(x.fd) in
+    {v with conns: map_remove(v.conns, x.fd)}
+
+priv fn send_raw(v, x, bytes) =
+    let all = x.pend + bytes in
+    if all == "" then
+        {v with conns: map_put(v.conns, x.fd, x)}
+    else
+        let k = net_send_some(x.fd, all) in
+        if k < 0 then
+            close_conn(v, x)
+        else
+            let rest = oct_drop(all, k) in
+            let wants = rest != "" in
+            let m = if wants != x.out then epoll_mod(v.ep, x.fd, x.fd, if wants then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+            {v with conns: map_put(v.conns, x.fd, {x with pend: rest, out: wants})}
+
+priv fn accept(v) =
+    let fd = net_tcp_accept(v.lfd) in
+    if fd < 0 then
+        {v: v, log: Nil}
+    else if map_size(v.conns) >= max_conns() then
+        (let z = net_close(fd) in {v: v, log: ["VNC client refused: too many at once"]})
+    else
+        let nb = net_set_nonblocking(fd, 1) in
+        let a = epoll_add(v.ep, fd, fd, epoll_in()) in
+        let n = rfb.rfb_new(v.name, v.w, v.h) in
+        {v: send_raw(v, {(conn_new(fd)) with st: n.st}, n.send), log: ["VNC client connected from " + net_last_peer_ip()]}
+
+priv fn read_conn(v, x, size) =
+    let r = net_recv_some(x.fd, 65536) in
+    if r.n == 0 - 2 then
+        {v: v, inputs: Nil, log: Nil}
+    else if r.n <= 0 then
+        {v: close_conn(v, x), inputs: Nil, log: ["VNC client disconnected"]}
+    else
+        let f = rfb.rfb_feed(rfb.rfb_resize(x.st, size.w, size.h), r.data) in
+        let ins = seq_fold(f.actions, Nil, fn(acc, a) => seq_concat(acc, to_inputs(a, size.w, size.h))) in
+        let x1 = {x with st: f.st, want: x.want or seq_any(f.actions, fn(a) => a.kind == "update") == 1} in
+        if f.close then
+            {v: close_conn(send_raw(v, x1, f.send), x1), inputs: Nil, log: ["VNC client closed: " + f.why]}
+        else
+            {v: send_raw(v, x1, f.send), inputs: ins, log: Nil}
+
+# A frame for every client that asked and is not behind; the same picture is not sent twice.
+priv fn vnc_server_frames(v, source, now) =
+    let due = map_fold(v.conns, Nil, fn(acc, fd, x) => if x.want and x.st.phase == "normal" and now - x.last >= frame_interval_ms() and count(x.pend) < max_out() then seq_concat(acc, [x]) else acc) in
+    if due == Nil then
+        {v: v, src_st: v.src_st}
+    else
+        let f = (source.frame)(v.src_st, 0, now) in
+        if not f.has then
+            {v: v, src_st: f.st}
+        else
+            let hsh = crypto.crypto_sha256(f.bgra) in
+            let v1 = seq_fold(due, v, fn(acc, x) => if x.sent_hash == hsh then {acc with conns: map_put(acc.conns, x.fd, {x with last: now})} else let st = rfb.rfb_resize(x.st, f.w, f.h) in send_raw(acc, {x with st: st, want: false, last: now, sent_hash: hsh}, rfb.rfb_update_raw(st, f.bgra, f.stride_px))) in
+            {v: {v1 with w: f.w, h: f.h}, src_st: f.st}
+
+fn vnc_turn(v0, source, now) =
+    let v = v0 in
+    let w = epoll_wait_ev(v.ep, 0) in
+    let r = if w.tag < 0 then {v: v, inputs: Nil, log: Nil}
+        else if w.tag == v.lfd then (let a = accept(v) in {v: a.v, inputs: Nil, log: a.log})
+        else if map_has(v.conns, w.tag) == 0 then {v: v, inputs: Nil, log: Nil}
+        else let x = map_get_or(v.conns, w.tag, conn_new(0 - 1)) in if bit_and(w.events, epoll_in()) != 0 then read_conn(v, x, {w: v.w, h: v.h}) else if bit_and(w.events, epoll_out()) != 0 then {v: send_raw(v, x, ""), inputs: Nil, log: Nil} else {v: close_conn(v, x), inputs: Nil, log: ["VNC client disconnected"]} in
+    let f = vnc_server_frames(r.v, source, now) in
+    {v: {f.v with src_st: f.src_st}, inputs: r.inputs, log: r.log}
+
+fn vnc_close(v) = map_fold(v.conns, 0, fn(acc, fd, x) => acc + net_close(fd)) + net_close(v.lfd) + net_close(v.ep)
+
+fn test_vnc_keys() = keysym_hid(65293) == 40 and keysym_hid(97) == 4 and keysym_hid(65) == 4 and keysym_hid(33) == 30 and keysym_hid(65470) == 58 and keysym_hid(65505) == 225 and keysym_hid(12345678) == 0
+
+fn test_vnc_pointer() =
+    let p = to_inputs({kind: "pointer", incremental: false, x: 1919, y: 0, w: 0, h: 0, down: false, keysym: 0, mask: 4 + 8, text: ""}, 1920, 1080) in
+    count(p) == 1 and (seq_nth(p, 0)).n == 21 and buttons_of(1) == 1 and buttons_of(2) == 4 and buttons_of(4) == 2

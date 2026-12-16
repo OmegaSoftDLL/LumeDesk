@@ -1,0 +1,665 @@
+# netsetup.src — "Create a network on this computer": `lumedesk network create`, run elevated
+# from the LumeDesk window. This computer then runs the mesh coordinator and a relay inside its service, and joins its
+# own network; the window shows the invite code (ldi_...) for the other computers.
+#
+#   net_create_main(args) -> exit code       args: [--password <p>] [--host <ip>] [--domain <name>] [--panel] [--cert <pem> --key <pem>] [--admin-user <name>]
+#   net_info_load() -> {joined, coordinator, invite, host}   what the window shows (network.txt in installer.ins_user_dir())
+#   net_relay_spec(host, relay_pub_hex) ; net_coordinator_opts(dir, host, relay_pub) ; net_relay_opts(dir)
+#   net_value(text, key) -> the value after "key=" in a log line ("" when absent)
+#
+# Steps (each one can be repeated: an existing secret, key or token is reused):
+#   1. %ProgramData%\LumeDesk for SYSTEM and Administrators only (fs_mkdir_service); the relay ticket secret and the
+#      admin API token as 64 hex digits (fs_write_service);
+#   2. the relay and coordinator identities with `--check-only` (their logs give relay_public_key= and server_key=),
+#      then their key files are given the same SYSTEM + Administrators access, since the service reads them as SYSTEM;
+#   3. relay-options.txt and coordinator-options.txt (agent_child.child_role_save): the service runs both in session 0;
+#   4. the service restarts; a reusable enrollment key comes from the admin API (loopback only, the token file);
+#   5. the invite = server address + server key + key (invite.invite_encode); this node's own options become
+#      --join <invite> --password <p> --name <computer>, and the service restarts once more.
+# Ports: coordinator 8080 (TCP), admin API 127.0.0.1:8081, relay 8443 (TCP, STUN on UDP 8443); a TCP firewall rule is
+# added for the program next to the UDP one of the installer.
+
+use seq
+use process
+use winsys
+use sysinfo
+use tun
+use ../crypto/crypto
+use ../codec/octets
+use ../codec/invite
+use ../quicksupport/password
+use ../service/agent_child
+use ../service/scm
+use ../service/commands
+use ../service/conout
+use installer
+use ../service/selfexe
+use ../panel/panel_auth
+use ../coordinator/backup
+use ../codec/dialer
+
+fn net_coordinator_port() = 8080
+
+fn net_admin_addr() = "127.0.0.1:8081"
+
+fn net_relay_port() = 8443
+
+priv fn dir() = agent_child.child_dir()
+
+priv fn at_dir(name) = dir() + "\\" + name
+
+# Like Tailscale (DERP on HTTPS 443, STUN on UDP 3478): the nodes reach the relay on TCP 443 inside TLS 1.3, the port no
+# network blocks (the client turns TLS on for :443, relay_connection_uses_tls), and STUN on UDP 3478. The plain
+# listener on net_relay_port() stays for nodes set up before (8443).
+fn net_relay_tls_port() = 443
+
+fn net_stun_port() = 3478
+
+fn net_relay_spec(host, pub) = host + ":" + str(net_relay_tls_port()) + "=" + pub + ";stun=" + host + ":" + str(net_stun_port())
+
+# The relay ticket secret goes as --ticket-secret-hex inside the role options (readable by SYSTEM and Administrators
+# only; the service's command line is not readable by other users): --ticket-secret-file insists on an owner-only file
+# (fs_is_private), and the file made for the service (SYSTEM + Administrators) does not pass it.
+fn net_relay_opts(d, secret) = ["--listen", "0.0.0.0:" + str(net_relay_port()), "--tls-listen", "0.0.0.0:" + str(net_relay_tls_port()), "--control-upstream", "127.0.0.1:" + str(net_coordinator_port()), "--stun-listen", "0.0.0.0:" + str(net_stun_port()), "--ticket-secret-hex", secret, "--key-file", d + "\\relay.key", "--replay-file", d + "\\relay-replay.txt", "--control-file", d + "\\relay-control.txt"]
+
+fn net_coordinator_opts(d, host, relay_pub, secret) = ["--listen", "0.0.0.0:" + str(net_coordinator_port()), "--ticket-secret-hex", secret, "--relay", net_relay_spec(host, relay_pub), "--key-file", d + "\\server.key", "--coordinator-state", d + "\\coordinator-state.json", "--admin-listen", net_admin_addr(), "--admin-token-file", d + "\\admin.token", "--state-file", d + "\\rmm-state.json", "--backup-dir", d + "\\backups", "--backup-from", d]
+
+# The value after "key=" up to the next space or the end of the line.
+fn net_value(text, key) =
+    let k = key + "=" in
+    let i = seq_fold(seq_range(0, count(text) - count(k) + 1), 0 - 1, fn(acc, j) => if acc < 0 and slice(text, j, j + count(k)) == k then j else acc) in
+    if i < 0 then "" else (let s = i + count(k) in let e = seq_fold(seq_range(s, count(text)), count(text), fn(acc, j) => if acc == count(text) and (at(text, j) == " " or at(text, j) == "\n" or at(text, j) == "\r") then j else acc) in slice(text, s, e))
+
+priv fn hex_secret() = let r = crypto.random(32) in if r.ok then oct_to_hex(r.data_bytes) else ""
+
+priv fn ensure_secret(name) =
+    if fs_path_exists(at_dir(name)) == 1 then
+        true
+    else
+        let s = hex_secret() in
+        s != "" and fs_write_service(at_dir(name), s + chr(10)) == 1
+
+# Runs this program with args and answers what it wrote (stdout and stderr in one temporary file).
+priv fn run_self(args) =
+    let out = at_dir("setup-output.txt") in
+    let st = os_run_capture(selfexe.sxe_path(), args, out, out) in
+    let t = fs_read_file(out) in
+    let z = fs_remove(out) in
+    {status: st, text: t}
+
+# A key file the role created owner-only for this administrator gets SYSTEM + Administrators access.
+priv fn for_service(name) =
+    let p = at_dir(name) in
+    if fs_path_exists(p) == 0 then
+        false
+    else
+        fs_write_service(p, fs_read_file(p)) == 1
+
+# ---- This computer's address on its local network (the window's "Your ID" before joining a mesh, and the address the
+# network created here advertises). The first IPv4 of the interface list is often wrong: Tailscale (100.64.0.0/10),
+# VirtualBox/VMware host-only adapters (named "Ethernet 5", "VMnet8"), Hyper-V/WSL switches (172.x) all come first.
+# So: (1) the interface of the IPv4 default route with the lowest metric, skipping addresses of carrier-grade NAT
+# (100.64.0.0/10: Tailscale; 198.19.0.0/16: this product's own mesh) and link-local; (2) without a usable default route, a
+# private address of an interface whose name is not a known virtual one; (3) any usable address; (4) "".
+
+priv fn octets4(ip) =
+    let parts = seq_fold(seq_range(0, count(ip)), {xs: Nil, cur: ""}, fn(acc, i) => if at(ip, i) == "." then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(ip, i)}) in
+    seq_map(seq_concat(parts.xs, [parts.cur]), fn(t) => if t != "" and count(t) <= 3 and seq_all(seq_range(0, count(t)), fn(k) => ord(at(t, k)) >= 48 and ord(at(t, k)) <= 57) == 1 then toint(t) else 0 - 1)
+
+fn net_ip_usable(ip) =
+    let o = octets4(ip) in
+    count(o) == 4 and seq_all(o, fn(x) => x >= 0 and x <= 255) == 1 and seq_nth(o, 0) != 127 and seq_nth(o, 0) != 0 and not (seq_nth(o, 0) == 169 and seq_nth(o, 1) == 254) and not (seq_nth(o, 0) == 100 and seq_nth(o, 1) >= 64 and seq_nth(o, 1) <= 127) and not (seq_nth(o, 0) == 198 and seq_nth(o, 1) == 19)
+
+fn net_ip_private(ip) =
+    let o = octets4(ip) in
+    count(o) == 4 and (seq_nth(o, 0) == 10 or seq_nth(o, 0) == 192 and seq_nth(o, 1) == 168 or seq_nth(o, 0) == 172 and seq_nth(o, 1) >= 16 and seq_nth(o, 1) <= 31)
+
+priv fn lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+priv fn has_word(s, w) = count(s) >= count(w) and seq_any(seq_range(0, count(s) - count(w) + 1), fn(i) => slice(s, i, i + count(w)) == w) == 1
+
+fn net_iface_virtual(name) =
+    let n = lower(name) in
+    seq_any(["tailscale", "wintun", "lumedesk", "zerotier", "wireguard", "vethernet", "hyper-v", "virtualbox", "vmware", "vmnet", "docker", "wsl", "loopback", "teredo", "bluetooth", "openvpn", "tap-"], fn(w) => has_word(n, w)) == 1
+
+priv fn iface_up(i) = i.up == 1 or i.up == true
+
+priv fn ipv4s_of(i) = seq_map(seq_filter(i.addresses, fn(a) => a.family == 4 and net_ip_usable(a.ip)), fn(a) => a.ip)
+
+priv fn by_metric(rows) =
+    seq_fold(rows, Nil, fn(acc, r) => seq_concat(seq_filter(acc, fn(x) => x.metric <= r.metric), seq_concat([r], seq_filter(acc, fn(x) => x.metric > r.metric))))
+
+fn net_lan_pick(ifaces, routes) =
+    let up = seq_filter(ifaces, fn(i) => iface_up(i)) in
+    let defaults = by_metric(seq_filter(routes, fn(r) => r.prefix == 0)) in
+    let via = seq_fold(defaults, "", fn(acc, r) => if acc != "" then acc else seq_fold(seq_filter(up, fn(i) => i.index == r.ifindex), "", fn(a2, i) => if a2 == "" and ipv4s_of(i) != Nil then seq_nth(ipv4s_of(i), 0) else a2)) in
+    let real = seq_fold(seq_filter(up, fn(i) => not net_iface_virtual(i.name)), Nil, fn(acc, i) => seq_concat(acc, ipv4s_of(i))) in
+    let priv_real = seq_filter(real, fn(ip) => net_ip_private(ip)) in
+    let any = seq_fold(up, Nil, fn(acc, i) => seq_concat(acc, ipv4s_of(i))) in
+    if via != "" then via else if priv_real != Nil then seq_nth(priv_real, 0) else if real != Nil then seq_nth(real, 0) else if any != Nil then seq_nth(any, 0) else ""
+
+fn net_lan_ipv4() = net_lan_pick(net_interfaces(), route_list())
+
+priv fn first_ipv4() = net_lan_ipv4()
+
+# The interfaces and routes of the owner's PC on 29/11/2026: Tailscale first, a VirtualBox host-only "Ethernet 5",
+# VMware, Hyper-V/WSL; the default route goes through the Wi-Fi (index 4).
+priv fn pc_ifaces() = [{name: "Tailscale", up: 1, index: 80, addresses: [{ip: "fd7a:115c:a1e0::339:5515", prefix: 48, family: 6}, {ip: "100.67.85.21", prefix: 32, family: 4}]}, {name: "Ethernet 5", up: 1, index: 12, addresses: [{ip: "192.168.56.1", prefix: 24, family: 4}]}, {name: "VMware Network Adapter VMnet8", up: 1, index: 15, addresses: [{ip: "192.168.5.1", prefix: 24, family: 4}]}, {name: "Wi-Fi", up: 1, index: 4, addresses: [{ip: "2804:14c:e5:863d::1", prefix: 64, family: 6}, {ip: "192.168.0.89", prefix: 24, family: 4}]}, {name: "Ethernet", up: 0, index: 7, addresses: [{ip: "169.254.225.26", prefix: 16, family: 4}]}, {name: "vEthernet (WSL (Hyper-V firewall))", up: 1, index: 40, addresses: [{ip: "172.21.160.1", prefix: 20, family: 4}]}]
+
+fn test_net_lan_pick() =
+    let routes = [{dest: "0.0.0.0", mask: "0.0.0.0", prefix: 0, gateway: "192.168.0.1", ifindex: 4, metric: 45}, {dest: "10.0.10.0", mask: "255.255.255.0", prefix: 24, gateway: "100.100.100.100", ifindex: 80, metric: 5}] in
+    let exit_node = [{dest: "0.0.0.0", mask: "0.0.0.0", prefix: 0, gateway: "100.100.100.100", ifindex: 80, metric: 5}, {dest: "0.0.0.0", mask: "0.0.0.0", prefix: 0, gateway: "192.168.0.1", ifindex: 4, metric: 45}] in
+    let no_route = seq_filter(pc_ifaces(), fn(i) => i.name != "Ethernet 5") in
+    net_lan_pick(pc_ifaces(), routes) == "192.168.0.89" and net_lan_pick(pc_ifaces(), exit_node) == "192.168.0.89" and net_lan_pick(no_route, Nil) == "192.168.0.89" and net_lan_pick([{name: "Tailscale", up: 1, index: 1, addresses: [{ip: "100.67.85.21", prefix: 32, family: 4}]}], Nil) == "" and net_ip_usable("100.63.0.1") and not net_ip_usable("100.64.0.1") and not net_ip_usable("100.127.255.1") and net_ip_private("172.16.0.1") and not net_ip_private("172.32.0.1") and net_iface_virtual("vEthernet (Default Switch)") and not net_iface_virtual("Wi-Fi")
+
+priv fn opt(args, name) = seq_fold(seq_range(0, count(args)), "", fn(acc, i) => if seq_nth(args, i) == name and i + 1 < count(args) then seq_nth(args, i + 1) else acc)
+
+priv fn restart() = let a = scm.stop() in let b = scm.scm_begin() in b.ok
+
+# Asks the coordinator's admin API for a reusable enrollment key, trying for up to n seconds while it starts.
+# The answer is {key, last}: last = what the admin command wrote the last time (for setup.log, keys hidden).
+fn net_enroll_args(token_file) = ["admin", "--addr", net_admin_addr(), "--token-file", token_file, "preauth", "create", "--tenant", "default", "--tag", "tag:default", "--reusable"]
+
+priv fn enroll_key(n) =
+    let r = run_self(net_enroll_args(at_dir("admin.token"))) in
+    let t = seq_fold(seq_range(0, count(r.text) - 3), "", fn(acc, j) => if acc == "" and (slice(r.text, j, j + 4) == "ldk_" or slice(r.text, j, j + 4) == "ldl_") then net_value("k=" + slice(r.text, j, count(r.text)), "k") else acc) in
+    if t != "" or n <= 0 then {key: t, last: "exit " + str(r.status) + ": " + r.text} else (let z = os_sleep_ms(1000) in enroll_key(n - 1))
+
+# Secrets never reach a log: every ldk_/ldl_/ldi_ token (pre-auth key, deployment token, invite) up to the next space
+# or line end becomes "<prefix>...(hidden)".
+fn net_redact(t) =
+    let n = count(t) in
+    let r = seq_fold(seq_range(0, n), {out: "", hide: false}, fn(acc, i) => let c = at(t, i) in if acc.hide then (if c == " " or c == "\n" or c == "\r" or c == "\t" then {out: acc.out + c, hide: false} else acc) else if i + 4 <= n and (slice(t, i, i + 4) == "ldk_" or slice(t, i, i + 4) == "ldl_" or slice(t, i, i + 4) == "ldi_") then {out: acc.out + slice(t, i, i + 4) + "...(hidden)", hide: true} else {out: acc.out + c, hide: false}) in
+    r.out
+
+fn test_net_redact() = net_redact("key=ldk_abc_def x") == "key=ldk_...(hidden) x" and net_redact("invite:\nldi_QQQ\n") == "invite:\nldi_...(hidden)\n" and net_redact("nothing") == "nothing" and net_redact("ldl_z") == "ldl_...(hidden)"
+
+# Each step of `network create` / `vpn` / `settings` also goes to %ProgramData%\LumeDesk\setup.log (SYSTEM and
+# Administrators only, the folder's DACL), keys hidden: the window starts these elevated without a console.
+priv fn say(t) =
+    let z = if fs_path_exists(dir()) == 1 then fs_append_sync(at_dir("setup.log"), str(os_unix_time()) + " " + net_redact(t) + chr(10)) else 0 in
+    con_out(t + chr(10))
+
+fn net_info_path() = installer.ins_user_path("network.txt")
+
+fn net_info_save(coordinator, invite, host) = installer.ins_user_write("network.txt", "coordinator=" + (if coordinator then "1" else "0") + "\nhost=" + host + "\ninvite=" + invite + "\n")
+
+fn net_info_load() =
+    if fs_path_exists(net_info_path()) == 0 then
+        {joined: false, coordinator: false, invite: "", host: ""}
+    else
+        let t = fs_read_file(net_info_path()) in
+        {joined: true, coordinator: net_value(t, "coordinator") == "1", invite: net_value(t, "invite"), host: net_value(t, "host")}
+
+# Why the last `network create` failed, for the window (it runs elevated, without a terminal): network-error.txt in the
+# window's folder; empty after a success. Keys are hidden as in setup.log.
+fn net_error_path() = installer.ins_user_path("network-error.txt")
+
+priv fn create_failed(t) =
+    let z = say("error: " + t) in
+    let w = installer.ins_user_write("network-error.txt", net_redact(t)) in
+    1
+
+# Read once by the window: "" when there is nothing to show.
+fn net_error_take() =
+    if fs_path_exists(net_error_path()) == 0 then
+        ""
+    else
+        let t = fs_read_file(net_error_path()) in
+        let z = fs_remove(net_error_path()) in
+        t
+
+# A coordinator no computer has enrolled in yet starts over with fresh keys (nothing depends on the old ones): the
+# first versions wrote them to coordinator.log, so a creation that failed half-way would leave valid keys in a log.
+fn net_state_unused(text) = has_word(text, "\"nos\":[]")
+
+priv fn fresh_keys() =
+    let p = at_dir("coordinator-state.json") in
+    if fs_path_exists(p) == 0 then
+        0
+    else if not net_state_unused(fs_read_file(p)) then
+        0
+    else
+        let s = scm.stop() in
+        let l = fs_remove(at_dir("coordinator.log")) in
+        fs_remove(p)
+
+fn test_net_state_unused() = net_state_unused("{\"versao\":1,\"chaves\":[{}],\"nos\":[],\"x\":1}") and not net_state_unused("{\"versao\":1,\"nos\":[{\"did\":\"a\"}]}") and not net_state_unused("")
+
+fn net_create_main(args) =
+    let host = if opt(args, "--domain") != "" then lower(opt(args, "--domain")) else if opt(args, "--host") != "" then opt(args, "--host") else first_ipv4() in
+    let srv = net_server_check(args) in
+    let pw0 = if opt(args, "--password") != "" then opt(args, "--password") else installer.ins_load_access() in
+    let pw = if pw0 != "" then pw0 else (let r = crypto.random(64) in let s = password.password_fresh(16, r.data_bytes) in s.g.password) in
+    if os_platform() != "windows" or win_is_elevated() != 1 then
+        (let e = say("error: `lumedesk network create` needs Windows and administrator rights") in 2)
+    else if not srv.ok then
+        create_failed(srv.err)
+    else if host == "" then
+        create_failed("no network address found on this computer")
+    else if fs_mkdir_service(dir()) != 1 or not ensure_secret("ticket.secret") or not ensure_secret("admin.token") or not ensure_secret("release.key") then
+        create_failed("cannot prepare " + dir())
+    else
+        let secret = net_value("s=" + fs_read_file(at_dir("ticket.secret")), "s") in
+        let rk = run_self(["relay", "--check-only", "--ticket-secret-hex", secret, "--key-file", at_dir("relay.key")]) in
+        let relay_pub = net_value(rk.text, "relay_public_key") in
+        let ck = run_self(["coordinator", "--check-only", "--ticket-secret-hex", secret, "--key-file", at_dir("server.key"), "--relay", net_relay_spec(host, if relay_pub != "" then relay_pub else oct_to_hex(oct_repeat(0, 32)))]) in
+        let server_key = net_value(ck.text, "server_key") in
+        if count(relay_pub) != 64 or count(server_key) != 128 then
+            create_failed("could not read the relay and coordinator keys:" + chr(10) + rk.text + ck.text)
+        else
+            let a = for_service("relay.key") and for_service("server.key") in
+            let fk = fresh_keys() in
+            let s1 = agent_child.child_role_save("relay", net_relay_opts(dir(), secret)) in
+            let s2 = agent_child.child_role_save("coordinator", seq_concat(net_coordinator_opts(dir(), host, relay_pub, secret), net_panel_opts(args, dir(), host))) in
+            let adm = first_admin(args) in
+            let fw = win_firewall_remove("LumeDesk TCP") + win_firewall_add("LumeDesk TCP", (installer.ins_paths(installer.ins_env_here())).exe, "TCP", "domain,private,public") + win_firewall_remove("LumeDesk UDP") + win_firewall_add("LumeDesk UDP", (installer.ins_paths(installer.ins_env_here())).exe, "UDP", "domain,private,public") in
+            let up = restart() in
+            let st = say("network create: host " + host + ", relay and coordinator saved (" + (if s1.ok and s2.ok then "ok" else s1.err + " " + s2.err) + "), service restarted: " + (if up then "yes" else "no") + "; asking the admin API for an enrollment key") in
+            let ek = enroll_key(30) in
+            let key = ek.key in
+            if key == "" then
+                create_failed("the coordinator did not answer (see " + at_dir("coordinator.log") + "); last answer of the admin API: " + ek.last)
+            else
+                let inv = invite.invite_encode(host + ":" + str(net_relay_tls_port()), (oct_of_hex(server_key)).v, key) in
+                let rk2 = net_release_args(net_value("s=" + fs_read_file(at_dir("release.key")), "s")) in
+                let n = agent_child.child_options_save(seq_concat(net_settings_options(["--join", inv, "--password", pw, "--name", str(os_uname_field(1)), "--tun"], net_settings_load(), at_dir("recordings")), rk2)) in
+                let up2 = restart() in
+                let i = net_info_save(true, inv, host) and installer.ins_save_access(pw) in
+                let ee = fs_remove(net_error_path()) in
+                let o = say("network created; invite for the other computers:" + chr(10) + inv) in
+                let o2 = if net_panel_on(args) then say("panel: https://" + host + ":" + str(net_panel_port()) + "/" + (if adm.name == "" then "" else chr(10) + "first administrator: " + adm.name + "  password (shown only now): " + adm.password)) else 0 in
+                0
+
+# Request 143: the network made here signs its own agent releases: release.key (32-byte seed, service-only file) is
+# created with the network and the node gets --release-key with its public key, so self-update is on from the start
+# (releases are signed with: lumedesk coordinator release sign --key-file <dir>\release.key ...). A bad seed adds nothing.
+fn net_release_args(seed_hex) =
+    let s = oct_of_hex(seed_hex) in
+    if not s.ok or count(s.v) != 32 then Nil else ["--release-key", oct_to_hex((crypto.ed25519_public(s.v)).key)]
+
+fn test_net_release_args() = net_release_args("zz") == Nil and count(seq_nth(net_release_args(oct_to_hex(oct_repeat(7, 32))), 1)) == 64
+
+# `lumedesk network vpn on|off` (elevated, from the window's VPN switch): the node's options gain or lose --tun and the
+# service restarts; the VPN needs a network (the node joined one) and wintun.dll next to the program.
+fn net_vpn_options(opts, on) =
+    let base = seq_filter(opts, fn(o) => o != "--tun") in
+    if on then
+        seq_concat(base, ["--tun"])
+    else
+        base
+
+fn net_vpn_main(args) =
+    let on = args != Nil and seq_nth(args, 0) == "on" in
+    let o = agent_child.child_options_load() in
+    if os_platform() != "windows" or win_is_elevated() != 1 then
+        (let e = say("error: `lumedesk network vpn` needs Windows and administrator rights") in 2)
+    else if args == Nil or (seq_nth(args, 0) != "on" and seq_nth(args, 0) != "off") then
+        (let e = say("usage: lumedesk network vpn on|off") in 2)
+    else if not o.ok then
+        (let e = say("error: " + o.err) in 1)
+    else if on and seq_any(o.opts, fn(x) => x == "--join" or x == "--server") == 0 then
+        (let e = say("error: join or create a network first (the VPN runs on the mesh)") in 1)
+    else
+        let s = agent_child.child_options_save(net_vpn_options(o.opts, on)) in
+        let up = restart() in
+        let m = say(if s.ok and up then "VPN " + (if on then "on" else "off") else "error: " + s.err) in
+        if s.ok then 0 else 1
+
+fn test_net_vpn_options() = net_vpn_options(["--join", "ldi_x"], true) == ["--join", "ldi_x", "--tun"] and net_vpn_options(["--join", "ldi_x", "--tun"], true) == ["--join", "ldi_x", "--tun"] and net_vpn_options(["--tun", "--join", "ldi_x"], false) == ["--join", "ldi_x"]
+
+# ---- The window's settings page: `lumedesk network settings key=on|off ... consent=none|notify|ask`, run elevated.
+# Each setting becomes an agent option in agent-options.txt (the managed ones are replaced, the rest kept):
+# clipboard=off -> --no-clipboard, files=off -> --no-files, record=on -> --recordings-dir <data>\recordings,
+# consent -> --consent (none drops it: the coordinator alone decides), paused=on -> --paused (the agent refuses every
+# session; the mesh and the VPN keep running). The window reads them back from %LOCALAPPDATA%\LumeDesk\settings.txt,
+# since the options file is for SYSTEM and Administrators only. autostart changes the service start type
+# (svc_set_start) and the icon at logon (installer.ins_autostart).
+
+fn net_settings_default() = {autostart: true, clipboard: true, files: true, record: false, consent: "none", paused: false, terminal: false, shields: false, lock: false}
+
+priv fn onoff(b) = if b then "on" else "off"
+
+priv fn flag(text, key, dflt) =
+    let v = net_value(text, key) in
+    if v == "on" then
+        true
+    else if v == "off" then
+        false
+    else
+        dflt
+
+priv fn mode(v) = if v == "notify" or v == "ask" or v == "ask_allow" then v else "none"
+
+# The settings from "key=value" words or lines; unknown keys are ignored, missing ones keep the default.
+fn net_settings_parse(text) =
+    let d = net_settings_default() in
+    {autostart: flag(text, "autostart", d.autostart), clipboard: flag(text, "clipboard", d.clipboard), files: flag(text, "files", d.files), record: flag(text, "record", d.record), consent: mode(net_value(text, "consent")), paused: flag(text, "paused", d.paused), terminal: flag(text, "terminal", d.terminal), shields: flag(text, "shields", d.shields), lock: flag(text, "lock", d.lock)}
+
+fn net_settings_words(s) = ["autostart=" + onoff(s.autostart), "clipboard=" + onoff(s.clipboard), "files=" + onoff(s.files), "record=" + onoff(s.record), "consent=" + s.consent, "paused=" + onoff(s.paused), "terminal=" + onoff(s.terminal), "shields=" + onoff(s.shields), "lock=" + onoff(s.lock)]
+
+priv fn managed_switch(o) = o == "--no-clipboard" or o == "--no-files" or o == "--paused" or o == "--allow-terminal" or o == "--shields-up" or o == "--lock-on-end"
+
+priv fn managed_pair(o) = o == "--recordings-dir" or o == "--consent"
+
+priv fn drop_managed(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => if managed_switch(h) then
+            drop_managed(t)
+        else if managed_pair(h) then
+            drop_managed(seq_drop(t, 1))
+        else
+            Cons(h, drop_managed(t))
+
+fn net_settings_options(opts, s, recordings) =
+    let a = drop_managed(opts) in
+    seq_concat(seq_concat(seq_concat(a, seq_concat(seq_concat(if s.clipboard then Nil else ["--no-clipboard"], if s.files then Nil else ["--no-files"]), seq_concat(seq_concat(if s.record then ["--recordings-dir", recordings] else Nil, if s.consent == "none" then Nil else ["--consent", s.consent]), seq_concat(if s.paused then ["--paused"] else Nil, if s.terminal then ["--allow-terminal"] else Nil)))), if s.shields then ["--shields-up"] else Nil), if s.lock then ["--lock-on-end"] else Nil)
+
+fn net_recordings_dir() = at_dir("recordings")
+
+# The node's options at a (re)installation: the access password and name, the network it is in (with its virtual
+# adapter) and the saved settings, so a reinstall never drops the computer out of its network.
+fn net_node_args(pw, name, info, s) =
+    let base = seq_concat(["--password", pw, "--name", name], if info.invite != "" then ["--join", info.invite, "--tun"] else Nil) in
+    # Request 143: the computer that holds the network keeps its --release-key when the options are rebuilt.
+    let rk = if info.coordinator and info.invite != "" and fs_path_exists(at_dir("release.key")) == 1 then net_release_args(net_value("s=" + fs_read_file(at_dir("release.key")), "s")) else Nil in
+    seq_concat(net_settings_options(base, s, net_recordings_dir()), rk)
+
+fn test_net_node_args() =
+    let fresh = net_node_args("pw", "pc", {joined: false, coordinator: false, invite: "", host: ""}, net_settings_default()) in
+    let back = net_node_args("pw", "pc", {joined: true, coordinator: false, invite: "ldi_x", host: ""}, {(net_settings_default()) with consent: "ask"}) in
+    fresh == ["--password", "pw", "--name", "pc"] and seq_nth(back, 4) == "--join" and seq_nth(back, 5) == "ldi_x" and seq_any(back, fn(o) => o == "--tun") == 1 and seq_any(back, fn(o) => o == "ask") == 1
+
+fn net_settings_path() = installer.ins_user_path("settings.txt")
+
+fn net_settings_load() = net_managed_apply(if fs_path_exists(net_settings_path()) == 0 then net_settings_default() else net_settings_parse(fs_read_file(net_settings_path())), net_managed_text())
+
+# Item 95 (policies by GPO): managed-settings.txt in %ProgramData%\LumeDesk (written by an administrator, or by a
+# Group Policy "Files" preference) uses the same key=value lines; every key it names wins over the person's choice,
+# both in the window and in what the elevated settings step writes. At most 64 KiB is read.
+fn net_managed_path() = dir() + "\\managed-settings.txt"
+
+fn net_managed_text() =
+    if fs_path_exists(net_managed_path()) == 1 and fs_size(net_managed_path()) <= 65536 then
+        fs_read_file(net_managed_path())
+    else
+        ""
+
+fn net_managed_apply(s, text) =
+    if text == "" then
+        s
+    else
+        {autostart: flag(text, "autostart", s.autostart), clipboard: flag(text, "clipboard", s.clipboard), files: flag(text, "files", s.files), record: flag(text, "record", s.record), consent: if net_value(text, "consent") != "" then mode(net_value(text, "consent")) else s.consent, paused: flag(text, "paused", s.paused), terminal: flag(text, "terminal", s.terminal), shields: flag(text, "shields", s.shields), lock: flag(text, "lock", s.lock)}
+
+fn net_managed_keys(text) = seq_filter(["autostart", "clipboard", "files", "record", "consent", "paused", "terminal", "shields", "lock"], fn(k) => net_value(text, k) != "")
+
+# Item 18 (own brand): brand.txt next to managed-settings.txt, line name=..., renames the window, the side bar and
+# the tray tip (at most 32 printable characters; otherwise LumeDesk). The product underneath stays the same.
+fn net_brand_path() = dir() + "\\brand.txt"
+
+fn net_brand_of(text) =
+    let t = chr(10) + text in
+    let s = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and i + 6 <= count(t) and slice(t, i, i + 6) == chr(10) + "name=" then i + 6 else acc) in
+    let e = if s < 0 then 0 - 1 else seq_fold(seq_range(s, count(t)), count(t), fn(acc, i) => if acc == count(t) and (at(t, i) == chr(10) or at(t, i) == chr(13)) then i else acc) in
+    let n = if s < 0 then "" else slice(t, s, e) in
+    if n == "" or count(n) > 32 or seq_any(seq_range(0, count(n)), fn(i) => ord(at(n, i)) < 32 or ord(at(n, i)) == 127) == 1 then "LumeDesk" else n
+
+# Item 18 (logo and colour): lines color=#RRGGBB (the accent of buttons and links) and logo=<PNG path> (at most 512 x
+# 512 pixels, 256 KiB, in the administrator's folder) in the same brand.txt. net_brand_apply puts them where the
+# drawing reads them (LUMEDESK_ACCENT and LUMEDESK_LOGO of this process), once at start.
+priv fn brand_value(text, key) =
+    let t = chr(10) + text in
+    let k = chr(10) + key + "=" in
+    let s = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and i + count(k) <= count(t) and slice(t, i, i + count(k)) == k then i + count(k) else acc) in
+    let e = if s < 0 then 0 - 1 else seq_fold(seq_range(s, count(t)), count(t), fn(acc, i) => if acc == count(t) and (at(t, i) == chr(10) or at(t, i) == chr(13)) then i else acc) in
+    if s < 0 then "" else slice(t, s, e)
+
+priv fn hex_digit(c) = let o = ord(c) in if o >= 48 and o <= 57 then o - 48 else if o >= 97 and o <= 102 then o - 87 else if o >= 65 and o <= 70 then o - 55 else 0 - 1
+
+fn net_brand_color_of(text) =
+    let v = brand_value(text, "color") in
+    if count(v) != 7 or at(v, 0) != "#" or seq_any(seq_range(1, 7), fn(i) => hex_digit(at(v, i)) < 0) == 1 then 0 - 1
+    else seq_fold(seq_range(1, 7), 0, fn(acc, i) => acc * 16 + hex_digit(at(v, i)))
+
+fn net_brand_logo_of(text) =
+    let v = brand_value(text, "logo") in
+    if count(v) < 5 or count(v) > 260 or slice(v, count(v) - 4, count(v)) != ".png" or seq_any(seq_range(0, count(v)), fn(i) => ord(at(v, i)) < 32) == 1 then "" else v
+
+fn net_brand_apply() =
+    if fs_path_exists(net_brand_path()) != 1 or fs_size(net_brand_path()) > 4096 then
+        0
+    else
+        let t = fs_read_file(net_brand_path()) in
+        let c = net_brand_color_of(t) in
+        let l = net_brand_logo_of(t) in
+        let a = if c >= 0 then os_setenv("LUMEDESK_ACCENT", str(c)) else 0 in
+        let b = if l != "" then os_setenv("LUMEDESK_LOGO", l) else 0 in
+        1
+
+fn test_net_brand_style() = net_brand_color_of("name=X\ncolor=#FF8800\n") == 16746496 and net_brand_color_of("color=FF8800") == 0 - 1 and net_brand_color_of("color=#GG0000") == 0 - 1 and net_brand_logo_of("logo=C:\\ProgramData\\LumeDesk\\logo.png\r\n") == "C:\\ProgramData\\LumeDesk\\logo.png" and net_brand_logo_of("logo=logo.exe") == ""
+
+fn net_brand_name() =
+    if fs_path_exists(net_brand_path()) == 1 and fs_size(net_brand_path()) <= 4096 then
+        net_brand_of(fs_read_file(net_brand_path()))
+    else
+        "LumeDesk"
+
+fn test_net_brand() = net_brand_of("name=Acme Suporte\n") == "Acme Suporte" and net_brand_of("") == "LumeDesk" and net_brand_of("name=" + "x\x01") == "LumeDesk"
+
+fn test_net_managed() =
+    let s = {(net_settings_default()) with terminal: true, record: false} in
+    let m = net_managed_apply(s, "terminal=off\nrecord=on\n") in
+    not m.terminal and m.record and m.clipboard and net_managed_apply(s, "") == s and net_managed_keys("terminal=off\nconsent=ask") == ["consent", "terminal"]
+
+fn net_settings_main(args) =
+    let s = net_managed_apply(net_settings_parse(seq_fold(args, "", fn(acc, w) => acc + w + chr(10))), net_managed_text()) in
+    let o = agent_child.child_options_load() in
+    if os_platform() != "windows" or win_is_elevated() != 1 then
+        (let e = say("error: `lumedesk network settings` needs Windows and administrator rights") in 2)
+    else if not o.ok then
+        (let e = say("error: " + o.err) in 1)
+    else
+        let w = agent_child.child_options_save(net_settings_options(o.opts, s, at_dir("recordings"))) in
+        let k = installer.ins_user_write("settings.txt", seq_fold(net_settings_words(s), "", fn(acc, x) => acc + x + chr(10))) in
+        let t = svc_set_start(commands.display_name(), if s.autostart then 1 else 0) in
+        let rk = installer.ins_autostart((installer.ins_paths(installer.ins_env_here())).exe, s.autostart) in
+        let up = w.ok and restart() in
+        let z = say(if up then "settings saved" else "error: " + (if w.ok then "the service did not restart" else w.err)) in
+        if up then 0 else 1
+
+fn test_net_settings() =
+    let s = net_settings_parse("clipboard=off\nfiles=off\nrecord=on\nconsent=ask\npaused=on\nterminal=on\n") in
+    let o = net_settings_options(["--join", "ldi_x", "--consent", "notify", "--no-clipboard", "--tun"], s, "D") in
+    let back = net_settings_options(o, net_settings_default(), "D") in
+    s.clipboard == false and s.files == false and s.record and s.consent == "ask" and s.paused and s.autostart and o == ["--join", "ldi_x", "--tun", "--no-clipboard", "--no-files", "--recordings-dir", "D", "--consent", "ask", "--paused", "--allow-terminal"] and back == ["--join", "ldi_x", "--tun"] and net_settings_parse(seq_fold(net_settings_words(s), "", fn(acc, x) => acc + x + chr(10))) == s and (net_settings_parse("consent=everyone")).consent == "none"
+
+fn test_net_value() = net_value("2026 INFO lumedesk_relay: relay identity loaded; relay_public_key=abcd1234 x", "relay_public_key") == "abcd1234" and net_value("server_key=ff\r\n", "server_key") == "ff" and net_value("nothing", "k") == ""
+
+fn test_net_options() =
+    let c = net_coordinator_opts("D", "192.168.0.10", "aa", "ss") in
+    net_relay_spec("192.168.0.10", "aa") == "192.168.0.10:443=aa;stun=192.168.0.10:3478" and seq_any(c, fn(x) => x == "192.168.0.10:443=aa;stun=192.168.0.10:3478") == 1 and seq_any(c, fn(x) => x == "127.0.0.1:8081") == 1 and seq_nth(net_relay_opts("D", "ss"), 1) == "0.0.0.0:8443" and seq_nth(net_relay_opts("D", "ss"), 3) == "0.0.0.0:443" and seq_nth(net_relay_opts("D", "ss"), 5) == "127.0.0.1:8080" and seq_nth(net_relay_opts("D", "ss"), 7) == "0.0.0.0:3478" and seq_nth(net_relay_opts("D", "ss"), 9) == "ss" and seq_any(c, fn(x) => x == "--ticket-secret-hex") == 1
+
+# ---- Request 135: the server setup wizard. `lumedesk network create` also takes
+#   --domain <name>        the public name of this server (invites and relays use it instead of the LAN address)
+#   --panel                the operator's web panel on port 8444, TLS 1.3 only (a self-signed certificate unless...)
+#   --cert <pem> --key <pem>  ...the certificate and key of the domain are given (Let's Encrypt or the company's)
+#   --admin-user <name>    the first panel administrator, with a strong password made here and shown once
+# and `lumedesk network setup` asks the same questions one by one on the console.
+fn net_panel_port() = 8444
+
+priv fn has_flag(args, name) = seq_any(args, fn(a) => a == name) == 1
+
+fn net_panel_on(args) = has_flag(args, "--panel") or opt(args, "--admin-user") != ""
+
+# A DNS name: 1..253 bytes, labels of 1..63 letters, digits and hyphens (not at the ends), at least two labels.
+fn net_domain_ok(d) =
+    let labels = seq_fold(seq_range(0, count(d)), {xs: Nil, w: ""}, fn(acc, i) => if at(d, i) == "." then {xs: seq_concat(acc.xs, [acc.w]), w: ""} else {acc with w: acc.w + at(d, i)}) in
+    let ls = seq_concat(labels.xs, [labels.w]) in
+    count(d) >= 1 and count(d) <= 253 and count(ls) >= 2 and seq_all(ls, fn(l) => count(l) >= 1 and count(l) <= 63 and at(l, 0) != "-" and at(l, count(l) - 1) != "-" and seq_all(seq_range(0, count(l)), fn(i) => let c = ord(lower(at(l, i))) in (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45) == 1) == 1
+
+fn net_server_check(args) =
+    let d = opt(args, "--domain") in
+    let cert = opt(args, "--cert") in
+    let key = opt(args, "--key") in
+    let u = opt(args, "--admin-user") in
+    if d != "" and not net_domain_ok(d) then {ok: false, err: "invalid domain name: " + d}
+    else if (cert == "") != (key == "") then {ok: false, err: "--cert and --key go together"}
+    else if cert != "" and (fs_path_exists(cert) == 0 or fs_path_exists(key) == 0) then {ok: false, err: "certificate or key file not found"}
+    else if u != "" and (count(u) > 64 or seq_any(seq_range(0, count(u)), fn(i) => at(u, i) == ":" or ord(at(u, i)) <= 32) == 1) then {ok: false, err: "invalid administrator name: " + u}
+    else {ok: true, err: ""}
+
+fn net_panel_opts(args, d, host) =
+    if not net_panel_on(args) then
+        Nil
+    else
+        seq_concat(["--panel-listen", "0.0.0.0:" + str(net_panel_port()), "--panel-users", d + "\\panel-users.txt", "--panel-host", host], if opt(args, "--cert") != "" then ["--panel-cert", opt(args, "--cert"), "--panel-key", opt(args, "--key")] else Nil)
+
+# The first administrator: 20 random characters, Argon2id (the panel's own cost), written to the service-only users
+# file; an existing file is never overwritten (a re-run keeps the accounts already made).
+priv fn first_admin(args) =
+    let u = opt(args, "--admin-user") in
+    let p = at_dir("panel-users.txt") in
+    if u == "" or fs_path_exists(p) == 1 then
+        {name: "", password: ""}
+    else
+        let r = crypto.random(64) in
+        let s = crypto.random(16) in
+        let pw = if r.ok then (password.password_fresh(20, r.data_bytes)).g.password else "" in
+        let l = if pw != "" and s.ok then panel_auth.user_line_argon(u, pw, s.data_bytes, 19456, 2, "") else {ok: false, line: ""} in
+        if l.ok and fs_write_service(p, l.line + chr(10)) == 1 then {name: u, password: pw} else {name: "", password: ""}
+
+priv fn ask_line(acc) =
+    let r = os_fd_read_some(0, 1) in
+    if r.n == 0 - 2 then
+        let z = os_sleep_ms(20) in
+        ask_line(acc)
+    else if r.n <= 0 or r.data == chr(10) or count(acc) > 512 then
+        acc
+    else
+        ask_line(if r.data == chr(13) then acc else acc + r.data)
+
+priv fn ask(q) = let z = say(q) in strings_trim(ask_line(""))
+
+priv fn strings_trim(t) =
+    let a = seq_fold(seq_range(0, count(t)), count(t), fn(acc, i) => if acc == count(t) and ord(at(t, i)) > 32 then i else acc) in
+    let b = seq_fold(seq_range(0, count(t)), a, fn(acc, i) => if ord(at(t, i)) > 32 then i + 1 else acc) in
+    if a >= count(t) then "" else slice(t, a, b)
+
+# The answers become the same options `network create` takes, so both paths do exactly the same thing.
+fn net_setup_args(domain, panel, admin, cert, key) =
+    seq_concat(seq_concat(seq_concat(if domain != "" then ["--domain", domain] else Nil, if panel == "y" or panel == "yes" or panel == "s" or panel == "sim" then ["--panel"] else Nil), if admin != "" then ["--admin-user", admin] else Nil), if cert != "" then ["--cert", cert, "--key", key] else Nil)
+
+fn net_setup_main(args) =
+    let d = ask("Public name of this server (e.g. remote.example.com), or Enter to use the address of this computer:") in
+    let p = ask("Turn on the web panel for operators? (y/n)") in
+    let a = if p == "y" or p == "yes" or p == "s" or p == "sim" then ask("Name of the first panel administrator (Enter for none):") else "" in
+    let c = if p == "y" or p == "yes" or p == "s" or p == "sim" then ask("Certificate file (PEM) of the domain, or Enter for a self-signed one:") else "" in
+    let k = if c != "" then ask("Private key file (PEM) of that certificate:") else "" in
+    net_create_main(seq_concat(args, net_setup_args(d, p, a, c, k)))
+
+fn test_net_setup() =
+    net_domain_ok("remote.example.com") and not net_domain_ok("localhost") and not net_domain_ok("-a.com") and not net_domain_ok("a..com") and not net_domain_ok("a_b.com") and net_setup_args("x.com", "y", "root", "", "") == ["--domain", "x.com", "--panel", "--admin-user", "root"] and net_setup_args("", "n", "", "", "") == Nil and net_panel_opts(["--panel"], "D", "h") == ["--panel-listen", "0.0.0.0:8444", "--panel-users", "D\\panel-users.txt", "--panel-host", "h"] and net_panel_opts(Nil, "D", "h") == Nil and not (net_server_check(["--cert", "a"])).ok and (net_server_check(["--domain", "x.com", "--admin-user", "ops"])).ok
+
+# ---- Request 136: restore the server from its daily backup (backups\YYYY-MM-DD in the service folder). The service
+# stops, the files of that day go back, the service starts again. `lumedesk network restore [YYYY-MM-DD|latest]`;
+# the Network page offers "Restore the last backup".
+fn net_restore_main(args) =
+    let day = if args == Nil then "latest" else seq_nth(args, 0) in
+    if os_platform() != "windows" or win_is_elevated() != 1 then
+        (let e = say("error: `lumedesk network restore` needs Windows and administrator rights") in 2)
+    else
+        let s = scm.stop() in
+        let r = backup.bku_restore(at_dir("backups"), day, dir()) in
+        let up = restart() in
+        if r.ok then
+            (let z = say("restored the backup of " + r.err + " (" + str(r.restored) + " files); service restarted: " + (if up then "yes" else "no")) in 0)
+        else
+            (let z = say("error: " + r.err) in 1)
+
+# ---- Item 134: a copy of the server that only two people together can open (backup.bku_two_*).
+# `lumedesk network export-two <file>` writes the sealed copy and shows the two shares once; `lumedesk network
+# import-two <file>` asks for both shares on standard input (never on the command line, where other programs see it),
+# stops the service, writes the files back and starts it again.
+priv fn stdin_line(acc) =
+    let r = os_fd_read_some(0, 1) in
+    if r.n == 0 - 2 then (let z = os_sleep_ms(20) in stdin_line(acc))
+    else if r.n <= 0 or r.data == chr(10) or count(acc) > 200 then acc
+    else stdin_line(if r.data == chr(13) then acc else acc + r.data)
+
+fn net_export_two_main(args) =
+    let out = if count(args) == 1 then seq_nth(args, 0) else "" in
+    if out == "" then (let e = say("usage: lumedesk network export-two <file>") in 2)
+    else if os_platform() != "windows" or win_is_elevated() != 1 then (let e = say("error: `lumedesk network export-two` needs Windows and administrator rights") in 2)
+    else
+        let x = backup.bku_two_export(dir()) in
+        if not x.ok then (let e = say("error: " + x.err) in 1)
+        else if fs_write_sync(out, x.blob) != 1 then (let e = say("error: cannot write " + out) in 1)
+        else (let z = say("Copy written to " + out + "." + chr(10) + "Share 1 (give it to the first person only): " + x.a + chr(10) + "Share 2 (give it to the second person only): " + x.b + chr(10) + "Each share alone opens nothing. They are not kept anywhere: write them down now.") in 0)
+
+fn net_import_two_main(args) =
+    let file = if count(args) == 1 then seq_nth(args, 0) else "" in
+    if file == "" then (let e = say("usage: lumedesk network import-two <file>   (the two shares are asked on the keyboard)") in 2)
+    else if os_platform() != "windows" or win_is_elevated() != 1 then (let e = say("error: `lumedesk network import-two` needs Windows and administrator rights") in 2)
+    else if fs_path_exists(file) != 1 or fs_size(file) > backup.bku_two_max() then (let e = say("error: " + file + " not found or too large") in 1)
+    else
+        let p1 = os_fd_write(1, "Share 1: ") in
+        let a = stdin_line("") in
+        let p2 = os_fd_write(1, "Share 2: ") in
+        let b = stdin_line("") in
+        let blob = fs_read_file(file) in
+        let check = backup.bku_two_open(blob, a, b) in
+        if not check.ok then (let e = say("error: " + check.err) in 1)
+        else
+            let s = scm.stop() in
+            let r = backup.bku_two_restore(blob, a, b, dir()) in
+            let up = restart() in
+            (let z = say("restored " + str(r.restored) + " files from the two-person copy; service restarted: " + (if up then "yes" else "no")) in if r.ok then 0 else 1)
+
+# ---- Request 138: test a server before joining it. The invite is read, the server's name looked up and its port
+# connected to (at most net_test_ms()); the answer says what failed in words a person can act on. Nothing is sent and
+# the invite's key is not used, so testing never spends an invitation.
+fn net_test_ms() = 6000
+
+fn net_test_reason(err) =
+    if count(err) >= 4 and slice(err, 0, 4) == "dns:" then
+        "The server name was not found. Check the name in the invite and this computer's internet connection."
+    else if err == "tempo_esgotado" then
+        "The server did not answer in 6 seconds. It may be off, or a firewall blocks the port."
+    else if err == "endereco_invalido" then
+        "The server address in the invite is not valid."
+    else
+        "The server refused the connection. The service may be stopped, or the port is closed."
+
+priv fn test_wait(fd, events, ms) =
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 7, events) in
+    let w = epoll_wait_ev(ep, ms) in
+    let z = net_close(ep) in
+    w.tag == 7
+
+priv fn test_go(ab, until) =
+    let now = os_monotonic_ns() / 1000000 in
+    if ab.phase == "conectado" then
+        (let z = dialer.dialer_shut(ab) in {ok: true, err: ""})
+    else if ab.phase == "falhou" then
+        {ok: false, err: ab.err}
+    else if now >= until then
+        (let z = dialer.dialer_shut(ab) in {ok: false, err: "tempo_esgotado"})
+    else if ab.phase == "resolvendo" then
+        test_go(if test_wait(ab.rs.fd, epoll_in(), 100) then dialer.read_dns(ab, now) else dialer.dialer_tick(ab, now), until)
+    else
+        test_go(if test_wait(ab.fd, epoll_out(), 100) then dialer.finish(ab) else dialer.dialer_tick(ab, now), until)
+
+fn net_test_server(server) =
+    let now = os_monotonic_ns() / 1000000 in
+    test_go(dialer.dialer_open(server, net_test_ms(), now), now + net_test_ms() + 2000)
+
+fn net_test_invite(text) =
+    let d = invite.invite_decode(text) in
+    if not d.ok then
+        "This is not a valid invite: " + d.err
+    else
+        let r = net_test_server(d.server) in
+        if r.ok then "The server answers. You can join this network." + chr(10) + d.server else net_test_reason(r.err) + chr(10) + d.server
+
+fn test_net_test_reason() = net_test_reason("dns: nxdomain") == "The server name was not found. Check the name in the invite and this computer's internet connection." and net_test_reason("tempo_esgotado") == "The server did not answer in 6 seconds. It may be off, or a firewall blocks the port." and net_test_reason("conexao_falhou: 111") == "The server refused the connection. The service may be stopped, or the port is closed." and (net_test_server("127.0.0.1:1")).ok == false

@@ -1,0 +1,127 @@
+# rfb.src — VNC server side of RFB 3.8 (RFC 6143), without I/O
+#
+#   rfb_new(name, w, h) -> {st, send}          send = the ProtocolVersion line
+#   rfb_feed(st, bytes) -> {st, send, actions, close, why}
+#       actions: {kind: "update" (incremental, x, y, w, h) | "key" (down, keysym) | "pointer" (mask, x, y) |
+#                 "cut" (text)}
+#   rfb_update_raw(st, bgra, stride_px) -> bytes  one FramebufferUpdate with a Raw rectangle of the whole screen
+#   rfb_resize(st, w, h) -> st
+#
+# Security type None only: the server listens on the mesh address, where the tunnel already encrypts and
+# authenticates and the policy's packet filter decides who reaches it; "VNC Authentication" (DES, 8-character
+# password) is never offered. The pixel format is fixed at 32 bpp true colour, little-endian, red shift 16, green 8,
+# blue 0, which is the BGRA of the capture byte for byte; a client asking for another format is disconnected with the
+# reason. Every declared length is checked before anything is buffered: SetEncodings at most max_encodings() entries,
+# ClientCutText at most max_cut() bytes.
+
+use seq
+use ../codec/octets
+
+fn max_cut() = 1048576
+
+fn max_encodings() = 64
+
+law cut_limited(n: int) = if n > 1048576 then n > max_cut() else 1 == 1
+
+fn version_line() = "RFB 003.008\n"
+
+fn pixel_format() = "\x20\x18\x00\x01" + oct_u16be(255) + oct_u16be(255) + oct_u16be(255) + "\x10\x08\x00" + "\x00\x00\x00"
+
+fn rfb_new(name, w, h) = {st: {phase: "version", buf: "", name: name, w: w, h: h, encodings: Nil}, send: version_line()}
+
+fn rfb_resize(st, w, h) = {st with w: w, h: h}
+
+priv fn r(st, send, actions, close, why) = {st: st, send: send, actions: actions, close: close, why: why}
+
+priv fn u16(b, i) = oct_on(b, i) * 256 + oct_on(b, i + 1)
+
+priv fn u32(b, i) = u16(b, i) * 65536 + u16(b, i + 2)
+
+priv fn server_init(st) = oct_u16be(st.w) + oct_u16be(st.h) + pixel_format() + oct_u32be(count(st.name)) + st.name
+
+priv fn act(kind) = {kind: kind, incremental: false, x: 0, y: 0, w: 0, h: 0, down: false, keysym: 0, mask: 0, text: ""}
+
+# One client message from the start of buf: {need (bytes still missing, 0 when complete), size, bad, why, a, st}.
+priv fn message(st, b) =
+    let t = oct_on(b, 0) in
+    let n = count(b) in
+    let none = act("") in
+    if t == 0 then
+        (if n < 20 then {need: 20 - n, size: 0, bad: false, why: "", a: none, st: st} else let pf = slice(b, 4, 20) in if oct_on(pf, 0) != 32 or oct_on(pf, 3) != 1 then {need: 0, size: 20, bad: true, why: "only 32 bpp true-colour pixel formats are supported", a: none, st: st} else {need: 0, size: 20, bad: false, why: "", a: none, st: st})
+    else if t == 2 then
+        (if n < 4 then {need: 4 - n, size: 0, bad: false, why: "", a: none, st: st} else let k = u16(b, 2) in if k > max_encodings() then {need: 0, size: 0, bad: true, why: "too many encodings", a: none, st: st} else if n < 4 + 4 * k then {need: 4 + 4 * k - n, size: 0, bad: false, why: "", a: none, st: st} else {need: 0, size: 4 + 4 * k, bad: false, why: "", a: none, st: {st with encodings: seq_map(seq_range(0, k), fn(i) => u32(b, 4 + 4 * i))}})
+    else if t == 3 then
+        (if n < 10 then {need: 10 - n, size: 0, bad: false, why: "", a: none, st: st} else {need: 0, size: 10, bad: false, why: "", a: {(act("update")) with incremental: oct_on(b, 1) != 0, x: u16(b, 2), y: u16(b, 4), w: u16(b, 6), h: u16(b, 8)}, st: st})
+    else if t == 4 then
+        (if n < 8 then {need: 8 - n, size: 0, bad: false, why: "", a: none, st: st} else {need: 0, size: 8, bad: false, why: "", a: {(act("key")) with down: oct_on(b, 1) != 0, keysym: u32(b, 4)}, st: st})
+    else if t == 5 then
+        (if n < 6 then {need: 6 - n, size: 0, bad: false, why: "", a: none, st: st} else {need: 0, size: 6, bad: false, why: "", a: {(act("pointer")) with mask: oct_on(b, 1), x: u16(b, 2), y: u16(b, 4)}, st: st})
+    else if t == 6 then
+        (if n < 8 then {need: 8 - n, size: 0, bad: false, why: "", a: none, st: st} else let len = u32(b, 4) in if len > max_cut() then {need: 0, size: 0, bad: true, why: "clipboard text too large", a: none, st: st} else if n < 8 + len then {need: 8 + len - n, size: 0, bad: false, why: "", a: none, st: st} else {need: 0, size: 8 + len, bad: false, why: "", a: {(act("cut")) with text: slice(b, 8, 8 + len)}, st: st})
+    else
+        {need: 0, size: 0, bad: true, why: "unknown client message " + str(t), a: none, st: st}
+
+priv fn messages(acc) =
+    if acc.close or acc.st.buf == "" then
+        acc
+    else
+        let m = message(acc.st, acc.st.buf) in
+        if m.bad then {acc with close: true, why: m.why}
+        else if m.need > 0 then acc
+        else messages({acc with st: {m.st with buf: slice(m.st.buf, m.size, count(m.st.buf))}, actions: if m.a.kind == "" then acc.actions else seq_concat(acc.actions, [m.a])})
+
+priv fn rfb_handshake(acc) =
+    let st = acc.st in
+    let b = st.buf in
+    if st.phase == "version" then
+        (if count(b) < 12 then acc else let v = slice(b, 0, 12) in if v != "RFB 003.008\n" and v != "RFB 003.007\n" then {acc with close: true, why: "unsupported RFB version"} else rfb_handshake({acc with st: {st with phase: "security", buf: slice(b, 12, count(b))}, send: acc.send + "\x01\x01"}))
+    else if st.phase == "security" then
+        (if count(b) < 1 then acc else if oct_on(b, 0) != 1 then {acc with close: true, why: "only the None security type is offered"} else rfb_handshake({acc with st: {st with phase: "init", buf: slice(b, 1, count(b))}, send: acc.send + oct_u32be(0)}))
+    else if st.phase == "init" then
+        (if count(b) < 1 then acc else messages({acc with st: {st with phase: "normal", buf: slice(b, 1, count(b))}, send: acc.send + server_init(st)}))
+    else
+        messages(acc)
+
+fn rfb_feed(st, bytes) =
+    if count(st.buf) + count(bytes) > max_cut() + 16 then
+        r(st, "", Nil, true, "client sent too much at once")
+    else
+        rfb_handshake(r({st with buf: st.buf + bytes}, "", Nil, false, ""))
+
+fn rfb_update_raw(st, bgra, stride_px) =
+    let rows = seq_fold(seq_range(0, st.h), "", fn(acc, y) => acc + slice(bgra, 4 * y * stride_px, 4 * y * stride_px + 4 * st.w)) in
+    "\x00\x00" + oct_u16be(1) + oct_u16be(0) + oct_u16be(0) + oct_u16be(st.w) + oct_u16be(st.h) + oct_u32be(0) + rows
+
+# ---- Tests (RFC 6143 §7)
+
+fn test_rfb_handshake() =
+    let n = rfb_new("pc-01", 2, 1) in
+    let a = rfb_feed(n.st, "RFB 003.008\n") in
+    let b = rfb_feed(a.st, "\x01") in
+    let c = rfb_feed(b.st, "\x01") in
+    n.send == "RFB 003.008\n" and a.send == "\x01\x01" and b.send == "\x00\x00\x00\x00" and c.send == "\x00\x02\x00\x01" + pixel_format() + "\x00\x00\x00\x05pc-01" and c.st.phase == "normal"
+
+fn test_rfb_refusals() =
+    let n = rfb_new("x", 1, 1) in
+    let v = rfb_feed(n.st, "RFB 003.003\n") in
+    let s = rfb_feed((rfb_feed(n.st, "RFB 003.008\n")).st, "\x02") in
+    v.close and v.why == "unsupported RFB version" and s.close and s.why == "only the None security type is offered"
+
+priv fn ready() = (rfb_feed((rfb_feed((rfb_feed((rfb_new("x", 2, 2)).st, "RFB 003.008\n")).st, "\x01")).st, "\x01")).st
+
+fn test_rfb_messages() =
+    let m = rfb_feed(ready(), "\x03\x01\x00\x00\x00\x00\x00\x02\x00\x02" + "\x04\x01\x00\x00\x00\x00\xff\x0d" + "\x05\x01\x00\x0a\x00\x14" + "\x06\x00\x00\x00\x00\x00\x00\x02hi" + "\x02\x00\x00\x01\x00\x00\x00\x00") in
+    let k = seq_nth(m.actions, 1) in
+    let p = seq_nth(m.actions, 2) in
+    not m.close and count(m.actions) == 4 and (seq_nth(m.actions, 0)).incremental and (seq_nth(m.actions, 0)).w == 2 and k.down and k.keysym == 65293 and p.mask == 1 and p.x == 10 and p.y == 20 and (seq_nth(m.actions, 3)).text == "hi" and m.st.encodings == [0]
+
+fn test_rfb_limits_and_partial() =
+    let big = rfb_feed(ready(), "\x06\x00\x00\x00\x7f\xff\xff\xff") in
+    let half = rfb_feed(ready(), "\x05\x01\x00") in
+    let rest = rfb_feed(half.st, "\x0a\x00\x14") in
+    let pf = rfb_feed(ready(), "\x00\x00\x00\x00" + "\x08\x08\x00\x01" + oct_repeat(0, 12)) in
+    big.close and big.why == "clipboard text too large" and half.actions == Nil and count(rest.actions) == 1 and pf.close
+
+fn test_rfb_raw_update() =
+    let st = (rfb_new("x", 2, 1)).st in
+    rfb_update_raw(st, "\x01\x02\x03\x00\x04\x05\x06\x00\x09\x09\x09\x09", 3) == "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x02\x00\x01\x00\x00\x00\x00\x01\x02\x03\x00\x04\x05\x06\x00"

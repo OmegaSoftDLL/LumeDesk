@@ -1,0 +1,125 @@
+# agent_child.src — the agent that runs inside the service worker (the service itself
+# has no network path)
+#
+#   child_options_path() -> %ProgramData%\LumeDesk\agent-options.txt (one option per line)
+#   child_options_save(opts) -> {ok, err}         written for SYSTEM and Administrators only (fs_write_service, Lume
+#                                                 #35): owner-only made it readable only by the installing admin
+#   child_options_load() -> {ok, err, opts}       read by the worker (it runs as SYSTEM in the user's session)
+#   child_new(exe, opts, now_ms) -> c ; child_turn(c, now_ms) -> c ; child_stop(c) -> 0
+#
+# The worker keeps its pipe protocol with the service and, beside it, runs the normal agent (`exe <opts>`) as a
+# child in the same session, so capture and input reach the user's desktop and the network listener is the agent's
+# own. The child's output is read without blocking (a full pipe would stall it) and kept in a log of at most
+# max_log() bytes next to the options; when the child ends it is started again after a growing pause (1 s, 2 s, 4 s
+# ... up to max_backoff_ms()); stopping the worker kills the child's whole process tree.
+
+use seq
+use process
+use winsys
+
+fn max_log() = 1048576
+
+fn max_backoff_ms() = 60000
+
+law backoff_bounded(n: int) = if n >= 0 and n <= 60000 then n <= max_backoff_ms() else 1 == 1
+
+fn child_dir() = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDesk"
+
+fn child_options_path() = child_dir() + "\\agent-options.txt"
+
+priv fn log_path() = child_dir() + "\\agent.log"
+
+priv fn lines_of(t) = seq_filter(seq_fold(seq_range(0, count(t)), [""], fn(acc, i) => let ch = at(t, i) in if ch == chr(10) then seq_concat(acc, [""]) else if ch == chr(13) then acc else seq_concat(seq_drop_last(acc), [seq_last_or(acc) + ch])), fn(l) => l != "")
+
+priv fn seq_drop_last(xs) = seq_take(xs, count(xs) - 1)
+
+priv fn seq_last_or(xs) = if xs == Nil then "" else seq_nth(xs, count(xs) - 1)
+
+fn child_options_save(opts) =
+    let m = fs_mkdir_service(child_dir()) in
+    if fs_write_service(child_options_path(), seq_fold(opts, "", fn(acc, o) => acc + o + chr(10))) == 1 then {ok: true, err: ""} else {ok: false, err: "cannot write " + child_options_path()}
+
+fn child_options_load() =
+    if fs_path_exists(child_options_path()) == 0 then
+        {ok: false, err: "no agent options (install the service with `service install <agent options>`)", opts: Nil}
+    else
+        {ok: true, err: "", opts: lines_of(fs_read_file(child_options_path()))}
+
+# Roles the service runs itself, in session 0, when this computer runs a network ("Create a
+# network"): `exe coordinator <options>` and `exe relay <options>`, each with <role>-options.txt and <role>.log in the
+# data folder (SYSTEM and Administrators only). No options file = the role is off.
+fn child_roles() = ["coordinator", "relay"]
+
+fn child_role_options_path(role) = child_dir() + "\\" + role + "-options.txt"
+
+fn child_role_save(role, opts) =
+    let m = fs_mkdir_service(child_dir()) in
+    if fs_write_service(child_role_options_path(role), seq_fold(opts, "", fn(acc, o) => acc + o + chr(10))) == 1 then {ok: true, err: ""} else {ok: false, err: "cannot write " + child_role_options_path(role)}
+
+fn child_role_new(exe, role, now) =
+    if fs_path_exists(child_role_options_path(role)) == 0 then
+        {on: false, c: child_new(exe, Nil, now)}
+    else
+        {on: true, c: {(child_new(exe, Cons(role, lines_of(fs_read_file(child_role_options_path(role)))), now)) with log: child_dir() + "\\" + role + ".log", role: role}}
+
+fn child_next_backoff(b) = if b * 2 > max_backoff_ms() then max_backoff_ms() else b * 2
+
+fn child_new(exe, opts, now) = {exe: exe, opts: opts, pid: 0 - 1, out: 0 - 1, err: 0 - 1, next_start: now, backoff: 1000, logged: 0, log: log_path(), role: "agent"}
+
+# Each start, end and failed start goes to the log too (without them a child that died at once left no trace).
+priv fn note(c, text) =
+    if c.logged > max_log() then
+        c
+    else
+        (let w = fs_append_sync(c.log, "service: " + text + chr(10)) in {c with logged: c.logged + count(text) + 10})
+
+# An agent whose starter was killed kept running, and kept UDP port 7070, for days (09/12/2026): the child learns the
+# process number of its starter and ends by itself when that process is gone.
+priv fn parent_env() = "LUMEDESK_PARENT"
+
+fn child_orphan(text, alive) = text != "" and text != "0" and not alive
+
+fn child_is_orphan() =
+    let t = os_getenv(parent_env()) in
+    os_platform() == "windows" and t != "" and child_orphan(t, process_session_id(toint(t)) >= 0)
+
+fn test_child_orphan() = child_orphan("12", false) and not child_orphan("12", true) and not child_orphan("", false) and not child_orphan("0", false) and (os_platform() == "windows" or not child_is_orphan())
+
+priv fn start(c, now) =
+    let pe = os_setenv(parent_env(), str(os_getpid())) in
+    let s = os_spawn_pipes(c.exe, c.opts, true) in
+    if s.ok != 1 then note({c with next_start: now + c.backoff, backoff: child_next_backoff(c.backoff)}, "cannot start " + c.exe + "; next try in " + str(c.backoff) + " ms") else note({c with pid: s.pid, out: s.out_fd, err: s.err_fd}, c.role + " started (pid " + str(s.pid) + ")")
+
+# os_wait_nohang answers done as an int (0 / 1): `not w.done` read 0 as finished, so the worker closed the pipes of a
+# child it had just started, the child died on its first log line and was started again forever (29/11/2026).
+fn child_finished(w) = w.done == 1 or w.done == true
+
+priv fn drain(c, fd) =
+    if fd < 0 then
+        c
+    else
+        let r = os_fd_read_some(fd, 65536) in
+        if r.n <= 0 then c else if c.logged + r.n > max_log() then drain({c with logged: c.logged + r.n}, fd) else (let w = fs_append_sync(c.log, r.data) in drain({c with logged: c.logged + r.n}, fd))
+
+# One turn: read what the child wrote, notice when it ended, start it again when its pause is over.
+fn child_turn(c0, now) =
+    let c = drain(drain(c0, c0.out), c0.err) in
+    if c.pid < 0 then
+        (if now >= c.next_start then start(c, now) else c)
+    else
+        let w = os_wait_nohang(c.pid) in
+        if not child_finished(w) then
+            c
+        else
+            let c2 = drain(drain(c, c.out), c.err) in
+            let z = os_fd_close(c2.out) + os_fd_close(c2.err) in
+            note({c2 with pid: 0 - 1, out: 0 - 1, err: 0 - 1, next_start: now + c2.backoff, backoff: child_next_backoff(c2.backoff)}, c.role + " ended (status " + str(w.status) + "); next start in " + str(c2.backoff) + " ms")
+
+fn child_stop(c) = if c.pid < 0 then 0 else os_kill_tree(c.pid) + os_fd_close(c.out) + os_fd_close(c.err)
+
+fn test_child_lines() = lines_of("--listen\r\n0.0.0.0:7070\n\n--password\nx y\n") == ["--listen", "0.0.0.0:7070", "--password", "x y"] and lines_of("") == Nil
+
+# A running child (done 0) is not finished; done 1 or true is.
+fn test_child_finished() = not child_finished({done: 0, status: 0}) and child_finished({done: 1, status: 256}) and child_finished({done: true, status: 0}) and not child_finished({done: false, status: 0})
+
+fn test_child_backoff() = child_next_backoff(1000) == 2000 and child_next_backoff(40000) == 60000 and child_next_backoff(60000) == 60000 and child_stop(child_new("x", Nil, 0)) == 0

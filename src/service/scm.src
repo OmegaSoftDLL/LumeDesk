@@ -1,0 +1,360 @@
+# scm.src — serviço Windows com I/O, sobre o `use winsys`
+#
+#   instalar(exe) / desinstalar() / iniciar() / parar() -> {ok, err}         precisam de administrador
+#   rodar_servico(exe, agora_ms) -> {ok, err}      `service run`: despachante, supervisor e workers (bloqueia até parar)
+#   rodar_worker(w) -> {ok, err}                    `service worker --pipe ...`: worker na sessão do usuário
+# As decisões ficam em supervisor.src, worker.src e comandos.src (sem I/O, certificados); aqui só a execução.
+#
+# Melhorias sobre o Rust:
+#   - item 8: na parada o serviço reporta STOP_PENDING com 3 s de espera antes de STOPPED;
+#   - item 4: o worker que não conecta em 15 s é encerrado (TerminateProcess), não fica órfão;
+#   - item 3: o PID do cliente do pipe (GetNamedPipeClientProcessId) tem de ser o PID lançado;
+#   - item 2: o pipe nasce com a DACL só-SYSTEM do supervisor;
+#   - item 10: "vivo" é WaitForSingleObject(h, 0) (win_proc_alive), não o código 259;
+#   - item 7: só CREATE_NO_WINDOW (o winsys não junta DETACHED_PROCESS).
+# Sem captura até a etapa 10: o WorkerStatus sai com backend UNSPECIFIED e 0 quadros.
+
+use seq
+use netctl
+use winsys
+use ../codec/octets
+use ../codec/service
+use commands
+use supervisor
+use worker
+use agent_child
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+fn wait_state_ms() = 30000
+
+fn step_state_ms() = 250
+
+fn wait_stop_ms() = 3000
+
+fn desktop_initial() = "winsta0\\default"
+
+law step_smaller_than_wait(x: int) = step_state_ms() < wait_state_ms()
+
+# ---- Gerência (§4.2)
+
+priv fn has_text(t, x) = seq_any(seq_range(0, count(t) - count(x) + 1), fn(i) => slice(t, i, i + count(x)) == x) == 1
+
+fn error_scm(e, alt) =
+    if has_text(e, "OpenSCManagerW") then
+        "failed to open the Service Control Manager (run as Administrator)"
+    else
+        alt + ": " + e
+
+fn wait_state(goal, deadline) =
+    let e = svc_state(commands.display_name()) in
+    if e == goal then
+        {ok: true, err: ""}
+    else if now_ms() >= deadline then
+        {ok: false, err: "timed out waiting for the service to reach " + goal + " (still " + (if e == "" then "absent" else e) + ")"}
+    else
+        let z = os_sleep_ms(step_state_ms()) in
+        wait_state(goal, deadline)
+
+fn scm_install(exe) =
+    let r = svc_install(commands.display_name(), commands.name_display(), commands.description(), exe, "service run", 1) in
+    if r.ok == 1 then {ok: true, err: ""} else {ok: false, err: error_scm(r.err, "failed to create the service (is it already installed?)")}
+
+fn scm_begin() =
+    let r = svc_start(commands.display_name()) in
+    if r.ok != 1 then {ok: false, err: error_scm(r.err, "failed to start the service (is it installed?)")} else wait_state("running", now_ms() + wait_state_ms())
+
+fn stop() =
+    let r = svc_stop(commands.display_name()) in
+    if r.ok != 1 then {ok: false, err: error_scm(r.err, "failed to stop the service")} else wait_state("stopped", now_ms() + wait_state_ms())
+
+fn uninstall() =
+    let e = svc_state(commands.display_name()) in
+    let p = if e == "" then {ok: false, err: "failed to open the service (is it installed?)"} else if e == "stopped" then {ok: true, err: ""} else stop() in
+    let r = if p.ok then svc_remove(commands.display_name()) else {ok: 0, err: p.err} in
+    if not p.ok then p else if r.ok == 1 then {ok: true, err: ""} else {ok: false, err: error_scm(r.err, "failed to delete the service")}
+
+# ---- Worker em execução, visto do serviço
+
+fn wk_empty() = {phase: "nenhum", session: 0 - 1, pid: 0, h: 0, pipe: 0 - 1, deadline: 0, buf: svc_new()}
+
+priv fn send_out(pipe, n, msg_body) =
+    let f = svc_encode(svc_e_envelope(n, msg_body)) in
+    if f.ok then
+        pipe_write_some(pipe, f.frame)
+    else
+        0 - 1
+
+fn close_wk(wk) =
+    let a = if wk.pipe >= 0 then pipe_close(wk.pipe) else 0 in
+    let b = if wk.h != 0 then win_handle_close(wk.h) else 0 in
+    wk_empty()
+
+# Shutdown + até 2 s de espera; depois TerminateProcess(1).
+fn shutdown_wk(wk) =
+    let z = if wk.phase == "vivo" and wk.pipe >= 0 then send_out(wk.pipe, svc_shutdown(), svc_e_shutdown({})) else 0 in
+    let w = wait_out(wk.h, now_ms() + supervisor.wait_stopped_ms()) in
+    let t = if wk.h != 0 and win_proc_alive(wk.h) == 1 then win_proc_terminate(wk.h, 1) else 0 in
+    close_wk(wk)
+
+priv fn wait_out(h, deadline) =
+    if h == 0 or win_proc_alive(h) == 0 or now_ms() >= deadline then
+        0
+    else
+        let z = os_sleep_ms(100) in
+        wait_out(h, deadline)
+
+# §4.6: pipe primeiro (DACL só SYSTEM), depois o winlogon da sessão e o processo na sessão.
+priv fn launch(exe, s, st, ep) =
+    let st1 = supervisor.next_counter(st) in
+    let inst = supervisor.instance(os_getpid(), st1.counter) in
+    let p = pipe_server_create(svc_pipe_path(inst), supervisor.sddl_pipe()) in
+    let model = if p.ok == 1 then win_find_session_process("winlogon.exe", s) else 0 - 1 in
+    let w = if model > 0 then win_spawn_as_session(model, commands.line_command_worker(exe, inst, s), desktop_initial()) else {ok: 0, pid: 0, handle: 0, err: "winlogon.exe not found in session " + str(s)} in
+    if p.ok != 1 or w.ok != 1 then
+        (let c = if p.ok == 1 then pipe_close(p.h) else 0 in {st: supervisor.failed(st1, now_ms()), wk: wk_empty()})
+    else
+        let a = epoll_add(ep, p.h, p.h, epoll_in()) in
+        {st: st1, wk: {phase: "aceitando", session: s, pid: w.pid, h: w.handle, pipe: p.h, deadline: now_ms() + supervisor.conn_worker_ms(), buf: svc_new()}}
+
+# Aceite e handshake sem bloquear; prazo vencido encerra o worker (§9 item 4).
+fn tend_wk(st, wk) =
+    if wk.phase == "aceitando" then
+        let a = pipe_server_accept(wk.pipe, 0) in
+        if a.ok == 1 and a.client_pid != wk.pid then
+            {st: supervisor.failed(st, now_ms()), wk: shutdown_wk(wk)}
+        else if a.ok == 1 then
+            {st: st, wk: {wk with phase: "hello"}}
+        else if now_ms() >= wk.deadline then
+            {st: supervisor.failed(st, now_ms()), wk: shutdown_wk(wk)}
+        else
+            {st: st, wk: wk}
+    else if wk.phase == "hello" then
+        let r = pipe_read_some(wk.pipe, 16384) in
+        let d = if r.n > 0 then svc_extend(wk.buf, r.data) else wk.buf in
+        let f = svc_next(d) in
+        if f.type_tag == "frame" and f.n == svc_worker_hello() then
+            let h = svc_d_worker_hello(pb_open(f.msg_body)) in
+            let v = supervisor.evaluate_hello(h, wk.session, wk.pid, wk.pid) in
+            let z = send_out(wk.pipe, svc_service_welcome(), svc_e_welcome({protocol_version: 1, accepted: v.was_accepted})) in
+            if v.was_accepted then {st: supervisor.launched(st, wk.session, wk.pid, now_ms()), wk: {wk with phase: "vivo", buf: f.d}} else {st: supervisor.failed(st, now_ms()), wk: shutdown_wk(wk)}
+        else if f.type_tag == "erro" or r.n == 0 or r.n == 0 - 1 or now_ms() >= wk.deadline then
+            {st: supervisor.failed(st, now_ms()), wk: shutdown_wk(wk)}
+        else
+            {st: st, wk: {wk with buf: d}}
+    else if wk.phase == "vivo" then
+        let r = pipe_read_some(wk.pipe, 16384) in
+        let st1 = if r.n > 0 then supervisor.received(st, now_ms()) else st in
+        if r.n == 0 or r.n == 0 - 1 then {st: st1, wk: wk} else {st: st1, wk: {wk with buf: (svc_all(svc_extend(wk.buf, r.data))).d}}
+    else
+        {st: st, wk: wk}
+
+priv fn execute(exe, a, st, wk, ep) =
+    if a.k == "parar" then
+        {st: supervisor.stopped(st), wk: shutdown_wk(wk)}
+    else if a.k == "lancar" then
+        let w0 = if wk.phase != "nenhum" then shutdown_wk(wk) else wk in
+        launch(exe, a.session, if wk.phase != "nenhum" then supervisor.stopped(st) else st, ep)
+    else
+        {st: st, wk: wk}
+
+# Tick (§4.5): worker morto ou calado sai; depois sempre observa a sessão ativa.
+priv fn tick(exe, st, wk, ep) =
+    let died = wk.phase == "vivo" and win_proc_alive(wk.h) == 0 in
+    let silent = wk.phase == "vivo" and supervisor.silent(st, now_ms()) in
+    let r1 = if died or silent then (let s = wk.session in let w2 = shutdown_wk(wk) in let ws = supervisor.worker_exited(st, s, now_ms()) in execute(exe, ws.action, ws.st, w2, ep)) else {st: st, wk: wk} in
+    let o = supervisor.observe(r1.st, scm_target_session(), now_ms()) in
+    execute(exe, o.action, o.st, r1.wk, ep)
+
+# kids: the roles this service runs itself in session 0 (coordinator, relay; agent_child.child_role_new), kept alive.
+priv fn scm_loop(exe, d, ep, st, wk, next, kids) =
+    let w = epoll_wait_ev(ep, 100) in
+    let ev = svc_next_event(d.fd) in
+    if ev.kind == "stop" or ev.kind == "shutdown" or ev.kind == "preshutdown" then
+        {st: st, wk: wk, kids: kids}
+    else
+        let k2 = seq_map(kids, fn(k) => agent_child.child_turn(k, now_ms())) in
+        let c = tend_wk(st, wk) in
+        let r1 = if ev.kind == "sessionchange" and (supervisor.muda_session(ev.reason)).muda then (let o = supervisor.observe(c.st, scm_target_session(), now_ms()) in execute(exe, o.action, o.st, c.wk, ep)) else c in
+        if now_ms() >= next then (let t = tick(exe, r1.st, r1.wk, ep) in scm_loop(exe, d, ep, t.st, t.wk, now_ms() + supervisor.tick_ms(), k2)) else scm_loop(exe, d, ep, r1.st, r1.wk, next, k2)
+
+fn wait_start(d, deadline) =
+    let ev = svc_next_event(d.fd) in
+    if ev.kind == "start" then
+        {ok: true, err: ""}
+    else if ev.kind == "error" and ev.reason == 1063 then
+        {ok: false, err: "failed to connect to the Service Control Manager (use `service start`, not `run`, to launch it manually)"}
+    else if ev.kind == "error" then
+        {ok: false, err: "service dispatcher error " + str(ev.reason)}
+    else if now_ms() >= deadline then
+        {ok: false, err: "the service control manager did not start the service"}
+    else
+        let z = os_sleep_ms(20) in
+        wait_start(d, deadline)
+
+fn run_service(exe) =
+    let sb = scm_safeboot_once() in
+    let d = svc_dispatch_start(commands.display_name()) in
+    if d.ok != 1 then
+        {ok: false, err: "failed to connect to the Service Control Manager (use `service start`, not `run`, to launch it manually)"}
+    else
+        let i = wait_start(d, now_ms() + 30000) in
+        if not i.ok then
+            i
+        else
+            let s1 = svc_set_status("running", 0, 0) in
+            let ep = epoll_create_fd() in
+            let a = epoll_add(ep, d.fd, d.fd, epoll_in()) in
+            let kids = seq_map(seq_filter(seq_map(agent_child.child_roles(), fn(r) => agent_child.child_role_new(exe, r, now_ms())), fn(k) => k.on), fn(k) => k.c) in
+            let end = scm_loop(exe, d, ep, supervisor.supervisor_new(), wk_empty(), 0, kids) in
+            let s2 = svc_set_status("stop_pending", 0, wait_stop_ms()) in
+            let z = shutdown_wk(end.wk) + seq_fold(end.kids, 0, fn(acc, k) => acc + agent_child.child_stop(k)) in
+            let s3 = svc_set_status("stopped", 0, 0) in
+            let f = svc_finish() in
+            let c = net_close(ep) in
+            {ok: true, err: ""}
+
+# ---- Worker (§4.7), na sessão do usuário
+
+fn read_welcome(h, buf, deadline) =
+    let r = pipe_read_some(h, 16384) in
+    let d = if r.n > 0 then svc_extend(buf, r.data) else buf in
+    let f = svc_next(d) in
+    if f.type_tag == "frame" then
+        {ok: true, n: f.n, msg_body: f.msg_body, d: f.d}
+    else if f.type_tag == "erro" or r.n == 0 or r.n == 0 - 1 or now_ms() >= deadline then
+        {ok: false, n: 0, msg_body: "", d: d}
+    else
+        let z = os_sleep_ms(20) in
+        read_welcome(h, d, deadline)
+
+fn wst_new(h) = {h: h, buf: svc_new(), priv: worker.privacy_new(), window: 0, desktop: "", next_status: 0, child_on: false, child: agent_child.child_new("", Nil, 0)}
+
+fn apply_privacy(w, enable, conn) =
+    let p = worker.privacy(w.priv, enable, conn) in
+    if not p.ok then
+        w
+    else if p.st.active and w.window == 0 then
+        (let j = win_privacy_window_create() in {w with priv: p.st, window: if j.ok == 1 then j.hwnd else 0})
+    else if not p.st.active and w.window != 0 then
+        (let z = win_window_destroy(w.window) in {w with priv: p.st, window: 0})
+    else
+        {w with priv: p.st}
+
+fn follow_desktop(w) =
+    let d = win_input_desktop_open() in
+    if d == 0 then w else let ok = win_set_thread_desktop(d) in let display_name = win_desktop_name(d) in if ok == 1 then {w with desktop: display_name} else (let c = win_desktop_close(d) in w)
+
+fn commands_wk(w, fs) = match fs
+    Nil        => {exit: false, w: w}
+    Cons(f, t) => let c = worker.command(f.n, f.msg_body) in
+        if c.k == "sair" then
+            {exit: true, w: w}
+        else
+            commands_wk(if c.k == "privacidade" then apply_privacy(w, c.enable, c.conn_id) else if c.k == "seguir_desktop" then follow_desktop(w) else w, t)
+
+fn loop_wk(w) =
+    let m = win_pump_messages() in
+    let r = pipe_read_some(w.h, 16384) in
+    if r.n == 0 or r.n == 0 - 1 then
+        w
+    else
+        let t = svc_all(if r.n > 0 then svc_extend(w.buf, r.data) else w.buf) in
+        let c = commands_wk({w with buf: t.d}, t.frames) in
+        if c.exit or t.err != "" then
+            c.w
+        else
+            let now = now_ms() in
+            let st = if now >= c.w.next_status then send_out(c.w.h, svc_worker_status(), svc_e_status({current_desktop: c.w.desktop, backend: 0, privacy_active: c.w.priv.active, frames_captured: 0})) else 0 in
+            let z = if r.n == 0 - 2 then os_sleep_ms(20) else 0 in
+            loop_wk({c.w with next_status: if now >= c.w.next_status then now + 1000 else c.w.next_status, child: if c.w.child_on then agent_child.child_turn(c.w.child, now) else c.w.child})
+
+# The worker also runs the agent itself (`exe <options saved at install>`) as a child in this session, so the
+# installed service accepts sessions (09 §9 item 1); without saved options it only serves the service protocol.
+fn run_worker(args, exe) =
+    let session = process_session_id(os_getpid()) in
+    let c = pipe_client_open(svc_pipe_path(args.pipe), 10000) in
+    if c.ok != 1 then
+        {ok: false, err: "failed to open the service pipe " + svc_pipe_path(args.pipe) + ": " + c.err}
+    else
+        let z = send_out(c.h, svc_worker_hello(), svc_e_worker_hello({protocol_version: 1, session_id: if session < 0 then 0 else session, pid: os_getpid()})) in
+        let w = read_welcome(c.h, svc_new(), now_ms() + 15000) in
+        let ok = if w.ok then worker.welcome_ok(w.n, w.msg_body) else {ok: false, err: "expected ServiceWelcome from the service"} in
+        if not ok.ok then
+            (let x = pipe_close(c.h) in {ok: false, err: ok.err})
+        else
+            let o = agent_child.child_options_load() in
+            let end = loop_wk(follow_desktop({(wst_new(c.h)) with buf: w.d, child_on: o.ok, child: agent_child.child_new(exe, o.opts, now_ms())})) in
+            let k = agent_child.child_stop(end.child) in
+            let j = if end.window != 0 then win_window_destroy(end.window) else 0 in
+            let x = pipe_close(c.h) in
+            {ok: true, err: ""}
+
+# ---- Testes (fora do Windows o winsys responde "ausente": as falhas têm de ser limpas)
+
+fn test_scm_outside_of_windows() =
+    if os_platform() == "windows" then
+        true
+    else
+        (scm_install("C:" + chr(92) + "x.exe")).err != "" and not (scm_begin()).ok and not (uninstall()).ok and (uninstall()).err == "failed to open the service (is it installed?)" and not (run_service("x")).ok and not (run_worker({pipe: "1.1", has_session: false, session: 0, display: 0}, "x")).ok
+
+fn test_scm_launch_fail_clean() =
+    let ep = epoll_create_fd() in
+    let r = launch("x.exe", 1, supervisor.supervisor_new(), ep) in
+    let c = net_close(ep) in
+    if os_platform() == "windows" then true else r.wk.phase == "nenhum" and r.st.failures == 1 and r.st.counter == 1
+
+# ---- Request 27: which Windows session the agent shows. By default the console (the physical screen); the operator
+# can pick a Remote Desktop session instead by writing session.txt in the service folder (the panel's "Windows
+# sessions" page does it through the RMM): "console", "id:<n>" or "user:<name>". A choice that no longer exists (the
+# user signed out) falls back to the console, so the computer is never left without a screen to show.
+fn scm_session_file() = agent_child.child_dir() + "\\session.txt"
+
+priv fn digits(t) = count(t) > 0 and count(t) <= 9 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1
+
+priv fn low(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+priv fn first_line(t) = seq_fold(seq_range(0, count(t)), {done: false, w: ""}, fn(acc, i) => if acc.done then acc else if at(t, i) == "\n" or at(t, i) == "\r" then {acc with done: true} else {acc with w: acc.w + at(t, i)})
+
+# sessions = [{id, active (bool), user}]
+fn scm_pick_session(choice, sessions, console) =
+    let c = (first_line(choice)).w in
+    if count(c) > 3 and slice(c, 0, 3) == "id:" and digits(slice(c, 3, count(c))) then
+        (let n = toint(slice(c, 3, count(c))) in if seq_any(sessions, fn(s) => s.id == n and s.active) == 1 then n else console)
+    else if count(c) > 5 and slice(c, 0, 5) == "user:" then
+        seq_fold(sessions, console, fn(acc, s) => if acc != console then acc else if s.active and s.user != "" and low(s.user) == low(slice(c, 5, count(c))) then s.id else acc)
+    else
+        console
+
+fn scm_target_session() =
+    let console = wts_active_console_session() in
+    if fs_path_exists(scm_session_file()) == 0 then
+        console
+    else
+        let t = fs_read_file(scm_session_file()) in
+        if count(t) > 256 then console else scm_pick_session(t, seq_map(wts_sessions(), fn(s) => {id: s.id, active: s.state == "active", user: (wts_session_user(s.id)).user}), console)
+
+fn test_scm_pick_session() =
+    let ss = [{id: 1, active: true, user: "ana"}, {id: 3, active: true, user: "Bruno"}, {id: 4, active: false, user: "carla"}] in
+    scm_pick_session("", ss, 1) == 1 and scm_pick_session("id:3\n", ss, 1) == 3 and scm_pick_session("id:4", ss, 1) == 1 and scm_pick_session("id:9", ss, 1) == 1 and scm_pick_session("user:bruno", ss, 1) == 3 and scm_pick_session("user:carla", ss, 1) == 1 and scm_pick_session("console", ss, 1) == 1 and scm_pick_session("id:x", ss, 1) == 1
+
+# ---- Request 28: restart in safe mode and come back. The panel's "Restart in safe mode" registers both services under
+# SafeBoot\Network (so they start in safe mode with networking), writes safeboot-once.txt, sets the boot flag and
+# restarts. When the service starts in safe mode with that marker, it clears the boot flag at once and removes the
+# marker: the technician works in safe mode, and the next restart is a normal one, even if nobody remembers to undo it.
+fn scm_safeboot_marker() = agent_child.child_dir() + "\\safeboot-once.txt"
+
+# win_in_safe_mode (Lume, 10/12/2026): 0 normal, 1 safe mode, 2 safe mode with networking.
+fn scm_in_safe_mode() = win_in_safe_mode() != 0
+
+fn scm_safeboot_once() =
+    if fs_path_exists(scm_safeboot_marker()) == 0 or not scm_in_safe_mode() then
+        0
+    else
+        let r = win_set_safeboot(0, 0) in
+        let z = fs_remove(scm_safeboot_marker()) in
+        r
+
+fn test_scm_safeboot_marker() = strings_ends(scm_safeboot_marker(), "\\LumeDesk\\safeboot-once.txt")
+
+priv fn strings_ends(s, x) = count(s) >= count(x) and slice(s, count(s) - count(x), count(s)) == x

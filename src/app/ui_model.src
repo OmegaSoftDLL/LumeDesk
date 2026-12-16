@@ -1,0 +1,689 @@
+# ui_model.src — the screens of the LumeDesk window as data: the installer and the main
+# window, without any drawing. Each screen is a list of controls; each event gives the new state and an action.
+#
+#   uim_scale(px, dpi) -> px at that DPI (96 = 100 %)
+#   uim_installer(st) -> {title, w, h, controls}          st = uim_installer_new()
+#   uim_installer_event(st, ev) -> {st, action}           action: "" | "install" | "run" | "quit"
+#   uim_installer_progress(st, done, total, text) / uim_installer_finished(st, ok, text, password) -> st
+#   uim_main(m) -> {title, w, h, controls}                m = uim_main_new(name, id, password, status)
+#   uim_main_event(m, ev) -> {m, action}                  action: {kind, arg}, kind "" | "connect" | "files" |
+#                                                         "terminal" | "new_password" | "copy_password" | "join"
+#   uim_main_peers(m, peers) -> m                         peers = [{name, ip, online, direct, rtt_ms}]
+#
+# control = {id, kind, text, x, y, w, h, enabled, checked, items}; kind: "label", "title", "button", "default_button",
+# "edit", "password", "check", "progress", "list". ev = {kind: "click" | "text" | "check" | "select", id, text, on,
+# index}. The window code creates one native control per entry, keyed by id, and
+# turns its notifications into ev. Strings are in English (project rule); lang.src translates them when they are drawn.
+
+use seq
+use ../codec/version
+use known_pcs
+use utf8
+
+fn uim_scale(px, dpi) = if dpi <= 0 then px else (px * dpi + 48) / 96
+
+law uim_scale_identity(px: int) = if px >= 0 and px <= 10000 then (px * 96 + 48) / 96 == px else 1 == 1
+
+priv fn ctl(id, kind, text, x, y, w, h) = {id: id, kind: kind, text: text, x: x, y: y, w: w, h: h, enabled: true, checked: false, items: Nil}
+
+priv fn find(cs, id) = seq_filter(cs, fn(c) => c.id == id)
+
+fn uim_control(screen, id) =
+    let f = find(screen.controls, id) in
+    if f == Nil then
+        ctl("", "", "", 0, 0, 0, 0)
+    else
+        seq_nth(f, 0)
+
+# ---- Installer (17 §1)
+
+# update: an earlier version is installed; the screen says it will be removed and replaced.
+fn uim_installer_new() = {phase: "ask", autostart: true, desktop: true, done: 0, total: 0, text: "", password: "", shown: false, update: false, invite: ""}
+
+fn uim_installer(st) =
+    let head = [ctl("title", "title", if st.update then "Update LumeDesk" else "Install LumeDesk", 24, 20, 432, 32), ctl("intro", "label", if st.update then "LumeDesk is already installed on this computer." else "Remote access, mesh VPN and remote management in one app.", 24, 60, 432, 22), ctl("intro2", "label", if st.update then "The old version is removed and replaced by this one; your settings stay." else "It is installed in Program Files and starts with Windows.", 24, 84, 432, 22)] in
+    let body = if st.phase == "ask" then
+        [{(ctl("autostart", "check", "Start with Windows (unattended access)", 24, 124, 432, 24)) with checked: st.autostart}, {(ctl("desktop", "check", "Create a desktop shortcut", 24, 152, 432, 24)) with checked: st.desktop}, ctl("invite_label", "label", "Invite code of your network (leave empty to create a new one):", 24, 180, 432, 20), ctl("invite", "edit", st.invite, 24, 202, 432, 26), ctl("run", "button", "Just run", 236, 236, 104, 32), ctl("install", "default_button", if st.update then "Update" else "Install", 352, 236, 104, 32)]
+    else if st.phase == "working" then
+        [{(ctl("progress", "progress", str(st.done) + "/" + str(st.total), 24, 140, 432, 20)) with items: [str(if st.total > 0 then st.done * 100 / st.total else 0)]}, ctl("status", "label", st.text, 24, 168, 432, 24)]
+    else if st.phase == "done" then
+        [ctl("status", "label", if st.update then "The old version was removed; LumeDesk is updated." else "LumeDesk is installed and running.", 24, 124, 432, 24), ctl("pw_label", "label", "Access password (write it down, it is shown only now):", 24, 156, 432, 24), ctl("password", if st.shown then "edit" else "password", st.password, 24, 182, 320, 28), ctl("show", "button", if st.shown then "Hide" else "Show", 352, 182, 104, 28), ctl("open", "default_button", "Open LumeDesk", 316, 236, 140, 32)]
+    else
+        [ctl("status", "label", st.text, 24, 124, 432, 48), ctl("quit", "button", "Close", 352, 236, 104, 32)] in
+    {title: "LumeDesk Setup", w: 480, h: 290, controls: seq_concat(head, body)}
+
+fn uim_installer_event(st, ev) =
+    if ev.kind == "check" and ev.id == "autostart" and st.phase == "ask" then
+        {st: {st with autostart: ev.on}, action: ""}
+    else if ev.kind == "check" and ev.id == "desktop" and st.phase == "ask" then
+        {st: {st with desktop: ev.on}, action: ""}
+    else if ev.kind == "text" and ev.id == "invite" and st.phase == "ask" then
+        {st: {st with invite: trim(ev.text)}, action: ""}
+    else if ev.kind == "click" and ev.id == "install" and st.phase == "ask" then
+        {st: {st with phase: "working", text: "Installing..."}, action: "install"}
+    else if ev.kind == "click" and ev.id == "run" and st.phase == "ask" then
+        {st: st, action: "run"}
+    else if ev.kind == "click" and ev.id == "show" and st.phase == "done" then
+        {st: {st with shown: not st.shown}, action: ""}
+    else if ev.kind == "click" and ev.id == "open" and st.phase == "done" then
+        {st: st, action: "run"}
+    else if ev.kind == "click" and ev.id == "quit" then
+        {st: st, action: "quit"}
+    else if ev.kind == "close" then
+        {st: st, action: if st.phase == "working" then "" else "quit"}
+    else
+        {st: st, action: ""}
+
+fn uim_installer_progress(st, done, total, text) = {st with done: done, total: total, text: text}
+
+fn uim_installer_finished(st, ok, text, password) =
+    if ok then
+        {st with phase: "done", password: password, shown: false}
+    else
+        {st with phase: "failed", text: text}
+
+# ---- Main window (17 §2): a dark sidebar with the logo and five pages, white cards on the right
+
+fn uim_pages() = ["home", "computers", "connect", "network", "account", "log", "settings", "about"]
+
+priv fn page_label(p) =
+    if p == "home" then
+        "Home"
+    else if p == "computers" then
+        "Computers"
+    else if p == "connect" then
+        "Connect"
+    else if p == "network" then
+        "Network"
+    else if p == "account" then
+        "Account"
+    else if p == "log" then
+        "Log"
+    else if p == "settings" then
+        "Settings"
+    else
+        "About"
+
+# net: {joined, name (my mesh name), ip, vpn, coordinator (this computer runs the network), invite (to share)}.
+fn uim_net_none() = {joined: false, name: "", ip: "", vpn: false, coordinator: false, invite: ""}
+
+# opts: the settings page {autostart, clipboard, files, record, consent ("none" | "notify" | "ask"), paused}.
+fn uim_opts_default() = {autostart: true, clipboard: true, files: true, record: false, consent: "none", paused: false, terminal: false, shields: false, lock: false}
+
+fn uim_main_new(name, id, password, status) = {acct: uim_acct_none(), groups: Nil, group_sel: "", group_typed: "", hello_connect: false, brand: "LumeDesk", managed: Nil, nets: Nil, net_sel: 0 - 1, resources: Nil, res_sel: 0 - 1, page: "home", name: name, id: id, password: password, shown: true, status: status, target: "", remote_pw: "", invite: "", peers: Nil, selected: 0 - 1, net: uim_net_none(), opts: uim_opts_default(), version: version.ver_text(), device: "", lang: "en", log: Nil, events: Nil, rows: Nil, now: Nil, people: Nil, log_from: 0, saved: Nil, pinned: Nil, lock: uim_lock_none(), pin_new: "", card_page: 0, info: 0 - 1, key_warn: "", viewers: Nil}
+
+fn uim_main_status(m, status) = {m with status: status}
+
+fn uim_main_net(m, net) = {m with net: net}
+
+fn uim_main_peers(m, peers) = {m with peers: peers, selected: if m.selected >= count(peers) then 0 - 1 else m.selected}
+
+priv fn peer_row(p) = p.name + "    " + (if p.id != "" then "ID " + p.id + "    " else "") + p.ip + "    " + (if not p.online then "offline" else (if p.direct then "direct" else "relay") + (if p.rtt_ms >= 0 then ", " + str(p.rtt_ms) + " ms" else ""))
+
+priv fn masked(pw) = seq_fold(seq_range(0, count(pw)), "", fn(acc, i) => acc + "*")
+
+priv fn on(c, v) = {c with checked: v}
+
+priv fn en(c, v) = {c with enabled: v}
+
+priv fn sidebar(m) =
+    let head = [ctl("side", "sidebar", "", 0, 0, 200, 600), ctl("logo", "logo", "", 20, 20, 40, 40), ctl("brand", "side_title", m.brand, 70, 26, 120, 28)] in
+    let navs = seq_map(seq_range(0, count(uim_pages())), fn(i) => let p = seq_nth(uim_pages(), i) in on(ctl("nav_" + p, "nav", page_label(p), 12, 92 + 44 * i, 176, 36), m.page == p)) in
+    seq_concat(seq_concat(head, navs), [ctl("side_status", "side_label", if m.opts.paused then "Remote access paused" else m.status, 12, 560, 176, 22)])
+
+# Home, as RustDesk shows it: "Your ID" and "Password" in large type, the password visible (Hide masks it), with
+# copy buttons; then the quick connect card.
+priv fn page_home(m) =
+    seq_concat([if m.viewers == Nil then ctl("h_title", "title", "Welcome to LumeDesk", 224, 20, 652, 32) else ctl("h_title", "pill_off", "Being viewed by " + seq_fold(m.viewers, "", fn(acc, v) => if acc == "" then v else acc + ", " + v), 224, 24, 528, 26), ctl("end_sessions", if m.viewers == Nil then "muted" else "button", if m.viewers == Nil then "" else "End", 764, 22, 112, 30), ctl("card_me", "card", "", 224, 64, 652, 200), ctl("me_name", "muted", "This computer: " + m.name, 244, 74, 612, 22), ctl("me_id_label", "muted", "Your ID", 244, 100, 300, 22), ctl("me_id", "big", if m.id != "" then m.id else "-", 244, 122, 420, 40), ctl("copy_all", "button", "Share", 624, 126, 110, 32), ctl("copy_id", "button", "Copy", 744, 126, 110, 32), ctl("me_pw_label", "muted", "Password", 244, 166, 300, 22), ctl("me_pw", "big", if m.password == "" then "(set at installation)" else if m.shown then m.password else masked(m.password), 244, 188, 420, 40), ctl("show_pw", "button", if m.shown then "Hide" else "Show", 624, 192, 110, 32), ctl("copy_pw", "button", "Copy", 744, 192, 110, 32), ctl("status_pill", if m.opts.paused or m.key_warn != "" then "pill_off" else "pill_on", if m.opts.paused then "Paused" else if m.key_warn != "" then m.key_warn else m.status, 244, 236, 470, 22), ctl("ask_help", "button", "Ask for help", 584, 230, 130, 28), ctl("call_tech", "button", "Call technician", 722, 230, 136, 28), ctl("new_pw", "button", "New password", 724, 230, 130, 28), ctl("card_quick", "card", "", 224, 280, 652, 200), ctl("q_title", "heading", "Connect to another computer", 244, 294, 400, 26), ctl("target_label", "muted", "ID, name or IP", 244, 334, 120, 22), ctl("target", "edit", m.target, 374, 330, 480, 28), ctl("remote_pw_label", "muted", "Password", 244, 372, 120, 22), ctl("remote_pw", "password", m.remote_pw, 374, 368, 480, 28), en(ctl("connect", "default_button", "Connect", 374, 414, 114, 36), m.target != ""), en(ctl("files", "button", "Files", 496, 414, 114, 36), m.target != ""), en(ctl("terminal", "button", "Terminal", 618, 414, 114, 36), m.target != ""), en(ctl("chat", "button", "Chat", 740, 414, 114, 36), m.target != ""), ctl("now_title", "heading", if m.now == Nil and uim_steps_left(m) > 0 then "Getting started" else if m.now == Nil then "Connected now" else "Connected now (" + str(count(m.now)) + ")", 224, 490, 400, 24)], if m.now == Nil and uim_steps_left(m) > 0 then steps_ctls(m) else if m.now == Nil then [ctl("now", "muted", "Nobody is connected, and this computer is not connected to any other.", 224, 516, 652, 22)] else [{(ctl("now", "list", "", 224, 516, 652, 74)) with items: m.now}])
+
+priv fn page_connect(m) =
+    [ctl("c_title", "title", "Connect", 224, 20, 652, 32), ctl("card_c", "card", "", 224, 64, 652, 200), ctl("target_label", "muted", "ID, name or IP", 244, 88, 120, 22), ctl("target", "edit", m.target, 374, 84, 480, 28), ctl("remote_pw_label", "muted", "Password", 244, 126, 120, 22), ctl("remote_pw", "password", m.remote_pw, 374, 122, 480, 28), en(ctl("connect", "default_button", "Connect", 374, 172, 114, 36), m.target != ""), en(ctl("files", "button", "Files", 496, 172, 114, 36), m.target != ""), en(ctl("terminal", "button", "Terminal", 618, 172, 114, 36), m.target != ""), en(ctl("chat", "button", "Chat", 740, 172, 114, 36), m.target != ""), ctl("c_hint", "muted", "Pick a computer of your network:", 224, 282, 652, 22), {(ctl("peers", "list", "", 224, 310, 652, 250)) with items: seq_map(m.peers, fn(p) => peer_row(p))}]
+
+priv fn page_network(m) =
+    if not m.net.joined then
+        [ctl("n_title", "title", "Network", 224, 20, 652, 32), ctl("n_intro", "muted", "A private network between your computers (mesh VPN): each one reaches the others by name, directly or through a relay.", 224, 58, 652, 22), ctl("card_create", "card", "", 224, 96, 652, 170), ctl("cr_title", "heading", "Create a network", 244, 110, 400, 26), ctl("cr_text", "label", "This computer runs the network (coordinator and relay). The others join it with an invite code.", 244, 142, 612, 22), ctl("create_net", "default_button", "Create a network on this computer", 244, 206, 320, 40), ctl("card_join", "card", "", 224, 282, 652, 170), ctl("jn_title", "heading", "Join a network", 244, 296, 400, 26), ctl("invite_label", "label", "Paste the invite code (ldi_...) from the computer that runs the network:", 244, 328, 612, 22), ctl("invite", "edit", m.invite, 244, 362, 480, 28), en(ctl("join", "button", "Join", 734, 362, 120, 28), m.invite != ""), en(ctl("test_invite", "button", "Test", 734, 396, 120, 28), m.invite != "")]
+    else
+        let head = [ctl("n_title", "title", "Network", 224, 20, 652, 32), ctl("card_net", "card", "", 224, 64, 652, 120), ctl("net_name", "heading", m.net.name, 244, 78, 400, 26), ctl("net_ip", "label", "Network address: " + m.net.ip, 244, 108, 400, 22), on(ctl("vpn", "check", "VPN on (reach the other computers by name and IP)", 244, 140, 612, 28), m.net.vpn)] in
+        let share = if m.net.coordinator then [ctl("restore_backup", "button", "Restore backup", 736, 74, 130, 28), ctl("inv_label", "muted", "Invite code for another computer:", 224, 196, 340, 22), ctl("make_kit", "button", "Create installer for another computer", 576, 188, 300, 30), ctl("net_invite", "edit", m.net.invite, 224, 222, 532, 28), ctl("copy_invite", "button", "Copy", 766, 222, 110, 28)] else Nil in
+        let y = if m.net.coordinator then 266 else 200 in
+        let others = m.nets in
+        let nh0 = if others == Nil then 0 else 76 in
+        # Item 68: the resources the network's policy lets this computer reach, to open with a click.
+        let rs = seq_map(m.resources, fn(r) => r.name + "  —  " + r.address + (if r.ports == "*" then "" else ":" + r.ports)) in
+        let res = if rs == Nil then Nil else [ctl("res_title", "muted", "Resources you can reach:", 224, 452 - nh0 - 70, 652, 22), {(ctl("res", "list", "", 224, 452 - nh0 - 46, 532, 44)) with items: rs}, en(ctl("open_res", "button", "Open", 766, 452 - nh0 - 46, 110, 28), m.res_sel >= 0 and m.res_sel < count(rs))] in
+        let nh = nh0 + (if rs == Nil then 0 else 76) in
+        let nets = if others == Nil then Nil else [ctl("nets_title", "muted", "Other networks of this computer (the invite is kept in the Windows credential store):", 224, 452 - 70, 652, 22), {(ctl("nets", "list", "", 224, 452 - 46, 532, 44)) with items: others}, en(ctl("switch_net", "button", "Switch", 766, 452 - 46, 110, 28), m.net_sel >= 0 and m.net_sel < count(others))] in
+        seq_concat(seq_concat(seq_concat(seq_concat(head, share), nets), res), [ctl("peers_title", "heading", "Computers (" + str(count(m.peers)) + ")", 224, y, 652, 26), {(ctl("peers", "list", "", 224, y + 32, 652, 452 - y - nh)) with items: seq_map(m.peers, fn(p) => peer_row(p))}, ctl("invite_label", "muted", "Join another network instead (leaves this one): paste its invite code (ldi_...)", 224, 500, 652, 22), ctl("invite", "edit", m.invite, 224, 526, 412, 28), en(ctl("test_invite", "button", "Test", 646, 526, 110, 28), m.invite != ""), en(ctl("join", "button", "Join", 766, 526, 110, 28), m.invite != "")])
+
+priv fn page_settings(m) =
+    let o = m.opts in
+    seq_concat(if m.managed == Nil then Nil else [ctl("s_managed", "muted", "Some settings are set by your administrator: " + seq_fold(m.managed, "", fn(acc, k) => if acc == "" then k else acc + ", " + k), 224, 46, 652, 18)], [ctl("s_title", "title", "Settings", 224, 20, 652, 32), ctl("card_s", "card", "", 224, 64, 652, 300), on(ctl("opt_autostart", "check", "Start with Windows (unattended access)", 244, 80, 612, 28), o.autostart), on(ctl("opt_clipboard", "check", "Allow clipboard sharing in sessions", 244, 116, 300, 28), o.clipboard), on(ctl("opt_files", "check", "Allow file transfer", 244, 152, 300, 28), o.files), on(ctl("opt_shields", "check", "Block incoming connections (VPN)", 564, 152, 300, 28), o.shields), on(ctl("opt_record", "check", "Record every session", 244, 188, 300, 28), o.record), on(ctl("opt_lock", "check", "Lock Windows when a session ends", 564, 116, 300, 28), o.lock), on(ctl("opt_terminal", "check", "Allow the remote terminal", 564, 188, 300, 28), o.terminal), ctl("consent_label", "label", "When someone connects:", 244, 232, 300, 22), on(ctl("consent_none", "check", "Let them in", 244, 260, 180, 28), o.consent == "none"), on(ctl("consent_notify", "check", "Let them in and tell me", 434, 260, 220, 28), o.consent == "notify"), on(ctl("consent_ask", "check", "Ask me first", 664, 260, 190, 28), o.consent == "ask" or o.consent == "ask_allow"), en(on(ctl("consent_timeout_allow", "check", "If nobody answers in 30 seconds, allow the session", 244, 288, 612, 22), o.consent == "ask_allow"), o.consent == "ask" or o.consent == "ask_allow"), on(ctl("opt_paused", "check", "Pause remote access to this computer", 244, 312, 612, 28), o.paused), ctl("save_settings", "default_button", "Save", 224, 378, 140, 34), ctl("s_note", "muted", "Saving asks for administrator rights and restarts the service.", 380, 384, 496, 22), ctl("card_lang", "card", "", 224, 430, 652, 64), ctl("lang_label", "label", "Language:", 244, 450, 120, 24), on(ctl("lang_pt", "check", "Português", 374, 448, 200, 28), m.lang == "pt"), on(ctl("lang_en", "check", "English", 594, 448, 200, 28), m.lang == "en"), ctl("card_pin", "card", "", 224, 506, 652, 92), ctl("pin_label", "label", "PIN to open:", 244, 524, 120, 24), ctl("pin_new", "password", m.pin_new, 374, 520, 240, 28), ctl("pin_set", "button", "Set PIN", 624, 519, 120, 30), ctl("pin_clear", "button", "Remove", 754, 519, 100, 30), on(ctl("hello_connect", "check", "Ask for Windows Hello before connecting", 244, 562, 400, 28), m.hello_connect)])
+
+# Everything that happened, the newest first: connections of both sides, computers that come and go, errors.
+fn uim_log_rows() = 18
+
+priv fn page_log(m) =
+    [ctl("l_title", "title", "Log", 224, 20, 420, 32), ctl("copy_log", "button", "Copy", 646, 20, 110, 32), ctl("clear_log", "button", "Clear", 766, 20, 110, 32), ctl("l_intro", "muted", "Everything that happens in LumeDesk on this computer, the newest first.", 224, 58, 652, 22), {(ctl("log", "list", "", 224, 88, 652, 24 * uim_log_rows() + 2)) with items: seq_take(m.rows, uim_log_rows())}, ctl("l_note", "muted", "Copy takes the whole log.", 224, 560, 652, 22)]
+
+# What a connection shows before the first picture of the other screen.
+fn uim_waiting(title, detail) = {title: "LumeDesk", w: 640, h: 200, controls: [ctl("w_logo", "logo", "", 288, 20, 64, 64), ctl("w_title", "heading", title, 60, 100, 560, 26), ctl("w_text", "label", detail, 60, 134, 560, 24)]}
+
+# The window of "Files": what is dropped on it goes to the other computer; lines = what happened, the newest first.
+fn uim_files_lines() = 8
+
+fn uim_files(name, ready, lines) =
+    let rows = seq_map(seq_range(0, if count(lines) > uim_files_lines() then uim_files_lines() else count(lines)), fn(i) => ctl("f_" + str(i), "label", seq_nth(lines, i), 60, 190 + 26 * i, 560, 24)) in
+    {title: "LumeDesk", w: 680, h: 420, controls: seq_concat([ctl("f_title", "title", if ready then "Files for " + name else "Connecting...", 60, 30, 560, 32), ctl("f_text", "label", "Drop files on this window to send them.", 60, 80, 560, 24), ctl("f_where", "muted", "They arrive in the LumeDesk folder, inside Downloads, on the other computer.", 60, 108, 560, 24), ctl("f_head", "heading", "Transfers", 60, 154, 560, 26)], rows)}
+
+# Request 40: the chat window (lumedesk connect <target> --chat). lines: the newest first ("Me: ..." and "<name>: ..."),
+# the last uim_chat_lines() shown oldest at the top; typed: what is being written, sent with Enter. Files dropped on the
+# window are sent like on the files page. The rows are what people wrote, so they are never translated (chatline_).
+fn uim_chat_lines() = 10
+
+fn uim_chat(name, ready, lines, typed) =
+    let n = if count(lines) > uim_chat_lines() then uim_chat_lines() else count(lines) in
+    let rows = seq_map(seq_range(0, n), fn(i) => ctl("chatline_" + str(i), "label", seq_nth(lines, n - 1 - i), 40, 76 + 26 * i, 600, 24)) in
+    {title: "LumeDesk", w: 680, h: 470, controls: seq_concat(seq_concat([ctl("ch_title", "title", if ready then "Chat with " + name else "Connecting...", 40, 24, 600, 32)], rows), [ctl("chat_text", "edit", typed, 40, 352, 480, 30), ctl("chat_send", "default_button", "Send", 530, 350, 110, 34), ctl("ch_hint", "muted", "Type and press Enter. Drop files on this window to send them.", 40, 398, 600, 22)])}
+
+fn test_uim_chat() =
+    let s = uim_chat("acer", true, ["acer: oi", "Me: hello"], "typing") in
+    let many = uim_chat("acer", true, seq_map(seq_range(0, 30), fn(i) => str(i)), "") in
+    (uim_control(s, "ch_title")).text == "Chat with acer" and (uim_control(s, "chatline_0")).text == "Me: hello" and (uim_control(s, "chatline_1")).text == "acer: oi" and (uim_control(s, "chat_text")).text == "typing" and (uim_control(many, "chatline_0")).text == "9" and (uim_control(many, "chatline_9")).text == "0"
+
+# Two lists, each the newest first, as one (entries {at, text}).
+fn uim_log_merge(xs, ys) = match xs
+    Nil        => ys
+    Cons(x, t) => match ys
+        Nil        => xs
+        Cons(y, u) => if y.at > x.at then Cons(y, uim_log_merge(xs, u)) else Cons(x, uim_log_merge(t, ys))
+
+# The computers of this person, one card each: the saved ones and the ones of the network. Green = on the network now,
+# red = out of it. A card with a saved password connects in one click; the others ask for it on the Connect page.
+# Item 10 (pinned computers): the pinned ones come first, marked with a star; the order of each part stays.
+# Item 10 (groups): a computer may have a group such as "Office/Floor 2"; the bar above the cards shows the groups
+# one level at a time (a tree): choosing "Office" shows its computers and the subgroups of Office.
+fn uim_cards(m) =
+    let cs = seq_filter(kpc_cards(m.saved, m.peers, m.net.name, m.id), fn(c) => uim_in_group(uim_group_of(m.groups, c.key), m.group_sel)) in
+    let on = fn(c) => seq_any(m.pinned, fn(k) => k == c.key) == 1 in
+    seq_concat(seq_filter(cs, on), seq_filter(cs, fn(c) => not on(c)))
+
+fn uim_group_max() = 200
+
+fn uim_group_of(gs, key) = seq_fold(gs, "", fn(acc, g) => if g.key == key then g.group else acc)
+
+fn uim_in_group(g, sel) = sel == "" or g == sel or (count(g) > count(sel) and slice(g, 0, count(sel) + 1) == sel + "/")
+
+# The groups right under sel ("" = the top), each once, in the order first seen.
+fn uim_subgroups(gs, sel) =
+    seq_fold(gs, Nil, fn(acc, g) => if not uim_in_group(g.group, sel) or g.group == sel or g.group == "" then acc else (let rest = slice(g.group, if sel == "" then 0 else count(sel) + 1, count(g.group)) in let first = seq_fold(seq_range(0, count(rest)), {d: false, t: ""}, fn(a, i) => if a.d or at(rest, i) == "/" then {a with d: true} else {a with t: a.t + at(rest, i)}) in let full = if sel == "" then first.t else sel + "/" + first.t in if first.t == "" or seq_any(acc, fn(x) => x == full) == 1 then acc else seq_concat(acc, [full])))
+
+# "Office / Floor 2 " -> "Office/Floor 2": no empty part, no control character, at most 100 bytes.
+fn uim_group_clean(t) =
+    let parts = seq_filter(seq_map(uim_split_slash(t), fn(p) => uim_trim_sp(p)), fn(p) => p != "") in
+    let g = seq_fold(parts, "", fn(acc, p) => if acc == "" then p else acc + "/" + p) in
+    if count(g) > 100 or seq_any(seq_range(0, count(g)), fn(i) => ord(at(g, i)) < 32 or at(g, i) == "|") == 1 then "" else g
+
+priv fn uim_split_slash(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "/" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+priv fn uim_trim_sp(s) = let a = seq_fold(seq_range(0, count(s)), 0 - 1, fn(acc, i) => if acc < 0 and at(s, i) != " " then i else acc) in let b = seq_fold(seq_range(0, count(s)), 0 - 1, fn(acc, i) => if at(s, i) != " " then i else acc) in if a < 0 then "" else slice(s, a, b + 1)
+
+fn uim_groups_parse(text) = seq_take(seq_filter(seq_map(uim_lines(text), fn(l) => let k = seq_fold(seq_range(0, count(l)), 0 - 1, fn(acc, i) => if acc < 0 and at(l, i) == "|" then i else acc) in if k <= 0 or count(l) > 300 then {key: "", group: ""} else {key: slice(l, 0, k), group: uim_group_clean(slice(l, k + 1, count(l)))}), fn(g) => g.key != "" and g.group != ""), uim_group_max())
+
+fn uim_groups_text(gs) = seq_fold(gs, "", fn(acc, g) => acc + g.key + "|" + g.group + chr(10))
+
+fn uim_group_set(gs, key, group) = let g = uim_group_clean(group) in let rest = seq_filter(gs, fn(x) => x.key != key) in if g == "" then rest else seq_take(seq_concat(rest, [{key: key, group: g}]), uim_group_max())
+
+fn test_uim_groups() =
+    let gs = uim_group_set(uim_group_set(uim_group_set(Nil, "1", " Office / Floor 2 "), "2", "Office"), "3", "Home") in
+    uim_group_of(gs, "1") == "Office/Floor 2" and uim_subgroups(gs, "") == ["Office", "Home"] and uim_subgroups(gs, "Office") == ["Office/Floor 2"] and uim_in_group("Office/Floor 2", "Office") and not uim_in_group("Officer", "Office") and uim_groups_parse(uim_groups_text(gs)) == gs and uim_group_set(gs, "3", "") == seq_take(gs, 2)
+
+fn uim_pinned(m, c) = seq_any(m.pinned, fn(k) => k == c.key) == 1
+
+fn uim_pin_max() = 50
+
+fn uim_pins_parse(text) = seq_take(seq_filter(seq_map(uim_lines(text), fn(l) => if count(l) > 100 then "" else l), fn(l) => l != ""), uim_pin_max())
+
+fn uim_pins_text(keys) = seq_fold(keys, "", fn(acc, k) => acc + k + chr(10))
+
+priv fn uim_lines(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == chr(10) or at(t, i) == chr(13) then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs
+
+fn uim_pin_toggle(pins, key) = if seq_any(pins, fn(k) => k == key) == 1 then seq_filter(pins, fn(k) => k != key) else seq_take(seq_concat(pins, [key]), uim_pin_max())
+
+fn uim_cards_page() = 6
+
+priv fn cards_from(m) =
+    let n = count(uim_cards(m)) in
+    let last = if n == 0 then 0 else (n - 1) / uim_cards_page() in
+    (if m.card_page > last then last else m.card_page) * uim_cards_page()
+
+priv fn state_text(s) = if s == "on" then "Online" else if s == "off" then "Out of the network" else "Local network address"
+
+priv fn card_controls(c, k, n) =
+    let x = 224 + 222 * (k % 3) in
+    let y = 66 + 246 * (k / 3) in
+    let i = str(n) in
+    let base = [ctl("card_" + i, "card", "", x, y, 208, 234), ctl("pcpic_" + i, "pc_" + c.state, "", x + 1, y + 1, 206, 82), ctl("pcinfo_" + i, "button", "Details", x + 118, y + 8, 82, 26), ctl("pcname_" + i, "pcname", c.name, x + 12, y + 88, 184, 24), ctl("pcid_" + i, "muted", if c.id != "" then "ID " + c.id else c.target, x + 12, y + 111, 184, 20), ctl("pcst_" + i, if c.state == "on" then "pill_on" else if c.state == "off" then "pill_off" else "pill_none", state_text(c.state), x + 12, y + 132, 184, 20)] in
+    let keys = [ctl("pcgo_connect_" + i, "button", "Connect", x + 12, y + 158, 90, 30), ctl("pcgo_files_" + i, "button", "Files", x + 106, y + 158, 90, 30), ctl("pcgo_terminal_" + i, "button", "Terminal", x + 12, y + 194, 90, 30)] in
+    seq_concat(seq_concat(base, keys), if c.saved then [ctl("pcforget_" + i, "button", "Forget", x + 106, y + 194, 90, 30)] else Nil)
+
+# Item 10: the group above (when inside one) and up to five subgroups of the chosen group, under the cards.
+priv fn group_bar(m) =
+    let subs = seq_take(uim_subgroups(m.groups, m.group_sel), 5) in
+    let up = if m.group_sel == "" then Nil else [ctl("grp_up", "button", "< " + m.group_sel, 224, 558, 150, 28)] in
+    let x0 = if m.group_sel == "" then 224 else 380 in
+    if subs == Nil and up == Nil then Nil else seq_concat(up, seq_map(seq_range(0, count(subs)), fn(k) => ctl("grp_" + str(k), "button", seq_fold(uim_split_slash(seq_nth(subs, k)), "", fn(a, p) => p), x0 + 100 * k, 558, 96, 28)))
+
+priv fn page_computers(m) =
+    let cards = uim_cards(m) in
+    if m.info >= 0 and m.info < count(cards) then page_pcinfo(m, seq_nth(cards, m.info), m.info) else
+    let from = cards_from(m) in
+    let shown = seq_take(seq_drop(cards, from), uim_cards_page()) in
+    # Item 9: computers from other programs (files copied in Explorer) and repeated ones.
+    let head = seq_concat([ctl("p_title", "title", "Computers", 224, 20, 320, 32), ctl("pcs_import", "button", "Import", 556, 22, 106, 30), ctl("pcs_dupes", "button", "Duplicates", 670, 22, 108, 30)], group_bar(m)) in
+    let turn = if count(cards) <= uim_cards_page() then Nil else [en(ctl("cards_prev", "button", "<", 786, 22, 40, 30), from > 0), en(ctl("cards_next", "button", ">", 836, 22, 40, 30), from + uim_cards_page() < count(cards))] in
+    let none = if cards == Nil then [ctl("card_none", "card", "", 224, 66, 652, 100), ctl("none_text", "label", "No computer yet. Connect once by ID and password and it stays here.", 244, 104, 612, 24)] else Nil in
+    seq_fold(seq_range(0, count(shown)), seq_concat(seq_concat(head, turn), none), fn(acc, k) => let c = seq_nth(shown, k) in seq_concat(acc, card_controls(if uim_pinned(m, c) then {c with name: utf8_encode_cp(9733) + " " + c.name} else c, k, from + k)))
+
+# Request 1: the details of one computer, beside its actions: ID, address, state, the path (direct or through a relay)
+# and its latency, from the network state of this computer. The values are data (never translated: ids pi_v_*).
+priv fn peer_of_card(m, c) = seq_fold(m.peers, {found: false, direct: false, rtt_ms: 0 - 1}, fn(acc, p) => if not acc.found and (p.name == c.name or (c.id != "" and p.id == c.id)) then {found: true, direct: p.direct, rtt_ms: p.rtt_ms} else acc)
+
+fn uim_path_text(state, found, direct) =
+    if state != "on" or not found then
+        "—"
+    else if direct then
+        "Direct"
+    else
+        "Through a relay"
+
+fn uim_rtt_text(rtt) = if rtt < 0 then "—" else str(rtt) + " ms"
+
+priv fn page_pcinfo(m, c, n) =
+    let p = peer_of_card(m, c) in
+    let i = str(n) in
+    let row = fn(k, label, v, y) => [ctl("pi_l_" + k, "label", label, 244, y, 150, 22), ctl((if k == "st" or k == "path" then "pi_t_" else "pi_v_") + k, "label", v, 404, y, 452, 22)] in
+    let head = [ctl("pi_v_name", "title", c.name, 224, 20, 540, 32), ctl("info_back", "button", "Back", 776, 22, 100, 30), ctl("pi_card", "card", "", 224, 66, 652, 330), ctl("pi_pic", "pc_" + c.state, "", 225, 67, 650, 60)] in
+    let rows = seq_concat(seq_concat(seq_concat(seq_concat(row("id", "ID", if c.id != "" then c.id else "—", 142), row("ip", "Address", if c.ip != "" then c.ip else c.target, 172)), row("st", "State", state_text(c.state), 202)), row("path", "Connection", uim_path_text(c.state, p.found, p.direct), 232)), row("rtt", "Latency", uim_rtt_text(p.rtt_ms), 262)) in
+    let keys = [ctl("pcgo_connect_" + i, "button", "Connect", 244, 330, 114, 34), ctl("pcgo_files_" + i, "button", "Files", 366, 330, 114, 34), ctl("pcgo_terminal_" + i, "button", "Terminal", 488, 330, 114, 34), ctl("pcgo_chat_" + i, "button", "Chat", 610, 330, 114, 34)] in
+    let pin = [ctl("pcpin_" + i, "button", if seq_any(m.pinned, fn(k) => k == c.key) == 1 then "Unpin" else "Pin to top", 732, 290, 124, 34), ctl("pi_l_group", "label", "Group", 244, 292, 70, 22), ctl("pi_group", "edit", if m.group_typed != "" then m.group_typed else uim_group_of(m.groups, c.key), 320, 290, 280, 28), ctl("pcgroup_" + i, "button", "Save group", 608, 290, 116, 30)] in
+    seq_concat(seq_concat(seq_concat(seq_concat(head, rows), keys), pin), if c.saved then [ctl("pcforget_" + i, "button", "Forget", 732, 330, 124, 34)] else Nil)
+
+# "pcgo_files_3" -> {ok, kind: "files", card}
+priv fn card_at(m, text) =
+    let n = seq_fold(seq_range(0, count(text)), if text == "" or count(text) > 4 then 0 - 1 else 0, fn(acc, i) => let o = ord(at(text, i)) in if acc < 0 or o < 48 or o > 57 then 0 - 1 else acc * 10 + o - 48) in
+    let cs = uim_cards(m) in
+    if n >= 0 and n < count(cs) then {ok: true, c: seq_nth(cs, n)} else {ok: false, c: {key: "", name: "", target: "", id: "", ip: "", state: "", has_pw: false, saved: false}}
+
+priv fn card_event(m, id) =
+    let kind = if starts(id, "pcgo_connect_") then "connect" else if starts(id, "pcgo_files_") then "files" else if starts(id, "pcgo_terminal_") then "terminal" else if starts(id, "pcgo_chat_") then "chat" else "forget" in
+    let a = card_at(m, slice(id, if kind == "forget" then 9 else 6 + count(kind), count(id))) in
+    if not a.ok then
+        {m: m, action: act("", "")}
+    else if kind == "forget" then
+        {m: {m with saved: kpc_remove(m.saved, a.c.key), info: 0 - 1}, action: act("forget", a.c.key + chr(9) + a.c.name)}
+    else
+        let m1 = {m with target: a.c.target, remote_pw: ""} in
+        if a.c.has_pw then {m: m1, action: act(kind, a.c.target)} else {m: {m1 with page: "connect"}, action: act("", "")}
+
+# ---- Items 82/97: the Account page. acct = {who (e-mail of the saved login, "" = none), email, pw,
+# code, invite, remote_only, msg}. The password stays only in this record until gui_app uses it, and is cleared then.
+# otp: the otpauth:// address while the second factor is being turned on ("" = not now); otp_code: the app's code.
+fn uim_acct_none() = {who: "", email: "", pw: "", code: "", invite: "", remote_only: false, msg: "", otp: "", otp_code: ""}
+
+fn uim_main_acct(m, a) = {m with acct: a}
+
+priv fn page_account(m) =
+    let a = m.acct in
+    let msg = if a.msg == "" then Nil else [ctl("acct_v_msg", "label", a.msg, 224, 520, 652, 22)] in
+    if a.who == "" then
+        seq_concat([ctl("ac_title", "title", "Account", 224, 20, 652, 32), ctl("ac_intro", "muted", "Log in to reach your computers by ID from anywhere and to add computers without an invite.", 224, 58, 652, 22), ctl("card_ac", "card", "", 224, 92, 652, 410),
+            ctl("ac_email_l", "label", "E-mail", 244, 108, 300, 22), ctl("acct_email", "edit", a.email, 244, 132, 400, 28),
+            ctl("ac_pw_l", "label", "Password", 244, 170, 300, 22), ctl("acct_pw", "password", a.pw, 244, 194, 400, 28),
+            ctl("ac_code_l", "label", "Code (from the e-mail, or of the authenticator app)", 244, 232, 400, 22), ctl("acct_code", "edit", a.code, 244, 256, 200, 28),
+            ctl("ac_inv_l", "label", "Invite of the server (only the first time)", 244, 294, 400, 22), ctl("acct_invite", "edit", a.invite, 244, 318, 612, 28),
+            ctl("acct_login", "button", "Log in", 244, 366, 130, 32), ctl("acct_register", "button", "Create account", 384, 366, 160, 32), ctl("acct_verify", "button", "Confirm code", 554, 366, 150, 32),
+            ctl("acct_recover", "button", "Forgot the password", 244, 410, 200, 30), ctl("acct_reset", "button", "Change the password with the code", 454, 410, 300, 30),
+            ctl("ac_hint", "muted", "Create account sends a code to the e-mail; type it in Code and click Confirm code.", 244, 456, 612, 22)], msg)
+    else
+        seq_concat([ctl("ac_title", "title", "Account", 224, 20, 652, 32), ctl("card_ac", "card", "", 224, 64, 652, 250),
+            ctl("ac_who_l", "label", "Logged in as", 244, 80, 140, 22), ctl("acct_v_who", "heading", a.who, 384, 78, 472, 26),
+            on(ctl("acct_remote", "check", "Remote access only (this computer stays out of the network)", 244, 120, 612, 28), a.remote_only),
+            ctl("acct_join", "button", "Add this computer to the account", 244, 156, 300, 32), ctl("acct_logout", "button", "Log out", 736, 156, 120, 32),
+            ctl("ac_find_l", "label", "ID of a computer of another account, or the code shown by a computer logging in by QR", 244, 206, 612, 22), ctl("acct_code", "edit", a.code, 244, 230, 200, 28), ctl("acct_find", "button", "Find", 454, 230, 110, 28), ctl("acct_approve", "button", "Approve code", 574, 230, 150, 28),
+            ctl("ac_find_hint", "muted", "After Find, connect to it within 10 minutes; its own password is still asked.", 244, 270, 612, 22)], seq_concat(page_totp(a), msg))
+
+# The second factor of the account: Turn on shows the QR code of the otpauth:// address for the
+# authenticator app; its code and Confirm turn it on. Turn off asks a code of the app too.
+priv fn page_totp(a) =
+    let head = [ctl("card_tf", "card", "", 224, 326, 652, 184), ctl("ac_tf_l", "heading", "Two-step login (authenticator app)", 244, 340, 460, 26)] in
+    if a.otp == "" then
+        seq_concat(head, [ctl("ac_tf_hint", "muted", "With it on, every login asks the 6-digit code of the app as well as the password.", 244, 372, 612, 22),
+            ctl("acct_totp_on", "button", "Turn on", 244, 404, 140, 32),
+            ctl("ac_tf_code_l", "label", "Code of the app (to turn it off)", 244, 450, 260, 22), ctl("acct_otp_code", "edit", a.otp_code, 504, 446, 140, 28), ctl("acct_totp_off", "button", "Turn off", 654, 446, 120, 28)])
+    else
+        seq_concat(head, [ctl("acct_v_qr", "qr", a.otp, 716, 336, 150, 150),
+            ctl("ac_tf_scan", "muted", "Scan the code with the authenticator app,", 244, 372, 460, 22), ctl("ac_tf_scan2", "muted", "then type the 6 digits it shows and click Confirm.", 244, 394, 460, 22),
+            ctl("acct_otp_code", "edit", a.otp_code, 244, 428, 140, 28), ctl("acct_totp_confirm", "button", "Confirm", 394, 428, 120, 28), ctl("acct_totp_cancel", "button", "Cancel", 524, 428, 100, 28)])
+
+priv fn page_about(m) =
+    [ctl("a_title", "title", "About", 224, 20, 652, 32), ctl("card_a", "card", "", 224, 64, 652, 220), ctl("a_logo", "logo", "", 244, 84, 64, 64), ctl("a_name", "heading", "LumeDesk " + m.version, 324, 92, 400, 26), ctl("a_text", "label", "Remote access, mesh VPN and remote management in one app, written in Lume.", 324, 122, 532, 22), ctl("a_dev_label", "muted", "Device ID", 244, 172, 100, 22), ctl("a_dev", "edit", m.device, 344, 168, 510, 28), ctl("a_log_label", "muted", "Logs", 244, 212, 100, 22), ctl("a_log", "edit", "C:\\ProgramData\\LumeDesk\\agent.log", 344, 208, 510, 28), ctl("export_diag", "button", "Export diagnostic", 224, 300, 240, 36), ctl("diag_note", "muted", "A file with version, network and the log, no passwords, saved in your Downloads folder, to send for support.", 224, 344, 652, 40)]
+
+# Item 11 (PIN or master password to open LumeDesk): while locked the window shows only this, and every other
+# event is ignored. gui_app checks the PIN (PBKDF2, constant time, 5 tries then 60 s of wait).
+fn uim_lock_none() = {on: false, typed: "", err: "", fails: 0, until: 0}
+
+fn uim_lock_on() = {(uim_lock_none()) with on: true}
+
+priv fn page_locked(m) = {title: "LumeDesk", w: 900, h: 600, controls: [ctl("lk_logo", "logo", "", 418, 120, 64, 64), ctl("lk_title", "heading", "LumeDesk is locked", 250, 200, 400, 28), ctl("lk_text", "muted", "Type the PIN to open it.", 250, 232, 400, 22), ctl("unlock_pin", "password", m.lock.typed, 250, 268, 280, 30), ctl("unlock_go", "default_button", "Unlock", 540, 266, 110, 34), ctl("lk_err", "label", m.lock.err, 250, 312, 400, 22), ctl("unlock_hello", "button", "Use Windows Hello", 250, 346, 200, 32)]}
+
+fn uim_main(m) = if m.lock.on then page_locked(m) else uim_main_open(m)
+
+priv fn uim_main_open(m) =
+    let page = if m.page == "computers" then page_computers(m) else if m.page == "connect" then page_connect(m) else if m.page == "network" then page_network(m) else if m.page == "log" then page_log(m) else if m.page == "settings" then page_settings(m) else if m.page == "account" then page_account(m) else if m.page == "about" then page_about(m) else page_home(m) in
+    {title: "LumeDesk", w: 900, h: 600, controls: seq_concat(sidebar(m), page)}
+
+priv fn act(kind, arg) = {kind: kind, arg: arg}
+
+priv fn trim(s) =
+    let a = seq_fold(seq_range(0, count(s)), 0 - 1, fn(acc, i) => if acc < 0 and at(s, i) != " " then i else acc) in
+    let b = seq_fold(seq_range(0, count(s)), 0 - 1, fn(acc, i) => if at(s, i) != " " then i else acc) in
+    if a < 0 then "" else slice(s, a, b + 1)
+
+priv fn starts(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
+
+priv fn set_opt(m, id, v) =
+    let o = m.opts in
+    let o2 = if id == "opt_autostart" then {o with autostart: v} else if id == "opt_clipboard" then {o with clipboard: v} else if id == "opt_files" then {o with files: v} else if id == "opt_record" then {o with record: v} else if id == "opt_paused" then {o with paused: v} else if id == "opt_terminal" then {o with terminal: v} else if id == "opt_shields" then {o with shields: v} else if id == "opt_lock" then {o with lock: v} else if id == "consent_none" then {o with consent: "none"} else if id == "consent_notify" then {o with consent: "notify"} else if id == "consent_timeout_allow" then {o with consent: if v then "ask_allow" else "ask"} else if id == "consent_ask" then {o with consent: "ask"} else o in
+    {m: {m with opts: o2}, action: act("", "")}
+
+fn uim_main_event(m, ev) =
+    if m.lock.on then
+        (if ev.kind == "text" and ev.id == "unlock_pin" then {m: {m with lock: {m.lock with typed: if count(ev.text) > 64 then slice(ev.text, 0, 64) else ev.text}}, action: act("", "")}
+        else if (ev.kind == "click" and ev.id == "unlock_go") or (ev.kind == "enter" and ev.id == "unlock_pin") then {m: {m with lock: {m.lock with typed: ""}}, action: act("unlock", m.lock.typed)}
+        else if ev.kind == "click" and ev.id == "unlock_hello" then {m: m, action: act("unlock_hello", "")}
+        else {m: m, action: act("", "")})
+    else if ev.kind == "text" and ev.id == "pi_group" then
+        {m: {m with group_typed: if count(ev.text) > 100 then slice(ev.text, 0, 100) else ev.text}, action: act("", "")}
+    else if ev.kind == "click" and starts(ev.id, "pcgroup_") then
+        (let a = card_at(m, slice(ev.id, 8, count(ev.id))) in if not a.ok then {m: m, action: act("", "")} else (let gs = uim_group_set(m.groups, a.c.key, m.group_typed) in {m: {m with groups: gs, group_typed: "", info: 0 - 1}, action: act("groups", uim_groups_text(gs))}))
+    else if ev.kind == "click" and ev.id == "grp_up" then
+        {m: {m with group_sel: seq_fold(uim_split_slash(m.group_sel), {n: 0, t: ""}, fn(a, p) => {n: a.n + 1, t: if a.n + 1 == count(uim_split_slash(m.group_sel)) then a.t else (if a.t == "" then p else a.t + "/" + p)}).t, card_page: 0}, action: act("", "")}
+    else if ev.kind == "click" and starts(ev.id, "grp_") then
+        (let subs = seq_take(uim_subgroups(m.groups, m.group_sel), 5) in let k = toint(slice(ev.id, 4, count(ev.id))) in if k < 0 or k >= count(subs) then {m: m, action: act("", "")} else {m: {m with group_sel: seq_nth(subs, k), card_page: 0}, action: act("", "")})
+    else if ev.kind == "text" and ev.id == "pin_new" then
+        {m: {m with pin_new: if count(ev.text) > 64 then slice(ev.text, 0, 64) else ev.text}, action: act("", "")}
+    else if ev.kind == "text" and (ev.id == "acct_email" or ev.id == "acct_pw" or ev.id == "acct_code" or ev.id == "acct_invite" or ev.id == "acct_otp_code") then
+        (let a = m.acct in {m: {m with acct: if ev.id == "acct_email" then {a with email: ev.text} else if ev.id == "acct_pw" then {a with pw: ev.text} else if ev.id == "acct_code" then {a with code: ev.text} else if ev.id == "acct_otp_code" then {a with otp_code: if count(ev.text) > 16 then slice(ev.text, 0, 16) else ev.text} else {a with invite: ev.text}}, action: act("", "")})
+    else if ev.kind == "check" and ev.id == "acct_remote" then
+        {m: {m with acct: {m.acct with remote_only: ev.on}}, action: act("", "")}
+    else if ev.kind == "click" and starts(ev.id, "acct_") then
+        {m: m, action: act(ev.id, "")}
+    else if ev.kind == "check" and ev.id == "hello_connect" then
+        {m: {m with hello_connect: ev.on}, action: act("hello_connect", if ev.on then "1" else "")}
+    else if ev.kind == "click" and ev.id == "pin_set" then
+        {m: {m with pin_new: ""}, action: act("set_pin", m.pin_new)}
+    else if ev.kind == "click" and ev.id == "pin_clear" then
+        {m: {m with pin_new: ""}, action: act("set_pin", "")}
+    else if ev.kind == "click" and starts(ev.id, "nav_") then
+        {m: {m with page: slice(ev.id, 4, count(ev.id)), info: 0 - 1}, action: act("", "")}
+    else if ev.kind == "click" and (starts(ev.id, "pcgo_") or starts(ev.id, "pcforget_")) then
+        card_event(m, ev.id)
+    else if ev.kind == "click" and starts(ev.id, "pcpin_") then
+        (let a = card_at(m, slice(ev.id, 6, count(ev.id))) in if not a.ok then {m: m, action: act("", "")} else (let ps = uim_pin_toggle(m.pinned, a.c.key) in {m: {m with pinned: ps, info: 0 - 1}, action: act("pins", uim_pins_text(ps))}))
+    else if ev.kind == "click" and ev.id == "step_go" then
+        (let left = seq_filter(uim_steps(m), fn(s) => not s.done) in {m: if left == Nil then m else {m with page: (seq_nth(left, 0)).page, info: 0 - 1}, action: if left != Nil and (seq_nth(left, 0)).page == "home" then act("new_password", "") else act("", "")})
+    else if ev.kind == "click" and starts(ev.id, "pcinfo_") then
+        (let a = card_at(m, slice(ev.id, 7, count(ev.id))) in {m: if a.ok then {m with info: toint(slice(ev.id, 7, count(ev.id)))} else m, action: act("", "")})
+    else if ev.kind == "click" and ev.id == "info_back" then
+        {m: {m with info: 0 - 1, group_typed: ""}, action: act("", "")}
+    else if ev.kind == "click" and (ev.id == "cards_prev" or ev.id == "cards_next") then
+        (let n = cards_from(m) / uim_cards_page() + (if ev.id == "cards_next" then 1 else 0 - 1) in {m: {m with card_page: if n < 0 then 0 else n}, action: act("", "")})
+    else if ev.kind == "text" and ev.id == "target" then
+        {m: {m with target: ev.text}, action: act("", "")}
+    else if ev.kind == "text" and ev.id == "remote_pw" then
+        {m: {m with remote_pw: ev.text}, action: act("", "")}
+    else if ev.kind == "text" and ev.id == "invite" then
+        {m: {m with invite: ev.text}, action: act("", "")}
+    else if ev.kind == "select" and ev.id == "peers" then
+        (let ok = ev.index >= 0 and ev.index < count(m.peers) in {m: {m with selected: if ok then ev.index else 0 - 1, target: if ok then (seq_nth(m.peers, ev.index)).name else m.target, remote_pw: if ok then "" else m.remote_pw}, action: act("", "")})
+    else if ev.kind == "click" and (ev.id == "connect" or ev.id == "files" or ev.id == "terminal" or ev.id == "chat") and trim(m.target) != "" then
+        {m: m, action: act(ev.id, trim(m.target))}
+    else if ev.kind == "click" and ev.id == "show_pw" then
+        {m: {m with shown: not m.shown}, action: act("", "")}
+    else if ev.kind == "click" and ev.id == "copy_pw" then
+        {m: m, action: act("copy_password", m.password)}
+    else if ev.kind == "click" and ev.id == "copy_id" then
+        {m: m, action: act("copy_password", m.id)}
+    else if ev.kind == "click" and ev.id == "copy_all" then
+        {m: m, action: act("copy_all", "")}
+    else if ev.kind == "click" and ev.id == "end_sessions" and m.viewers != Nil then
+        {m: m, action: act("end_sessions", "")}
+    else if ev.kind == "click" and ev.id == "call_tech" then
+        {m: m, action: act("call_tech", trim(m.target))}
+    else if ev.kind == "click" and ev.id == "ask_help" then
+        {m: m, action: act("ask_help", "The person at this computer asks for help.")}
+    else if ev.kind == "click" and ev.id == "new_pw" then
+        {m: {m with shown: false}, action: act("new_password", "")}
+    else if ev.kind == "select" and ev.id == "res" then
+        {m: {m with res_sel: ev.index}, action: act("", "")}
+    else if ev.kind == "click" and ev.id == "open_res" then
+        (if m.res_sel >= 0 and m.res_sel < count(m.resources) then (let r = seq_nth(m.resources, m.res_sel) in {m: m, action: act("open_resource", r.address + "|" + r.ports)}) else {m: m, action: act("", "")})
+    else if ev.kind == "select" and ev.id == "nets" then
+        {m: {m with net_sel: ev.index}, action: act("", "")}
+    else if ev.kind == "click" and ev.id == "switch_net" then
+        (let others = m.nets in if m.net_sel >= 0 and m.net_sel < count(others) then {m: {m with net_sel: 0 - 1}, action: act("switch_net", seq_nth(others, m.net_sel))} else {m: m, action: act("", "")})
+    else if ev.kind == "click" and ev.id == "join" and trim(m.invite) != "" then
+        {m: {m with invite: ""}, action: act("join", trim(m.invite))}
+    else if ev.kind == "click" and ev.id == "create_net" then
+        {m: m, action: act("create_network", "")}
+    else if ev.kind == "click" and ev.id == "copy_log" then
+        {m: m, action: act("copy_password", seq_fold(m.rows, "", fn(acc, r) => acc + r + chr(13) + chr(10)))}
+    else if ev.kind == "click" and ev.id == "clear_log" then
+        {m: {m with log: Nil, events: Nil, rows: Nil, log_from: 0 - 1}, action: act("clear_log", "")}
+    else if ev.kind == "click" and ev.id == "pcs_import" then
+        {m: m, action: act("import_pcs", "")}
+    else if ev.kind == "click" and ev.id == "pcs_dupes" then
+        {m: m, action: act("dedupe_pcs", "")}
+    else if ev.kind == "click" and ev.id == "export_diag" then
+        {m: m, action: act("export_diag", "")}
+    else if ev.kind == "click" and ev.id == "test_invite" and trim(m.invite) != "" then
+        {m: m, action: act("test_invite", trim(m.invite))}
+    else if ev.kind == "click" and ev.id == "restore_backup" and m.net.coordinator then
+        {m: m, action: act("restore_backup", "latest")}
+    else if ev.kind == "click" and ev.id == "make_kit" and m.net.invite != "" then
+        {m: m, action: act("make_kit", m.net.invite)}
+    else if ev.kind == "click" and ev.id == "copy_invite" then
+        {m: m, action: act("copy_password", m.net.invite)}
+    else if ev.kind == "check" and ev.id == "vpn" then
+        {m: {m with net: {m.net with vpn: ev.on}}, action: act("vpn", if ev.on then "on" else "off")}
+    else if ev.kind == "check" and (ev.id == "lang_pt" or ev.id == "lang_en") then
+        (let l = slice(ev.id, 5, 7) in {m: {m with lang: l}, action: act("language", l)})
+    else if ev.kind == "click" and ev.id == "save_settings" then
+        {m: m, action: act("options", "")}
+    else if ev.kind == "check" and (starts(ev.id, "opt_") or starts(ev.id, "consent_")) then
+        set_opt(m, ev.id, ev.on)
+    else
+        {m: m, action: act("", "")}
+
+# ---- Tests
+
+fn test_uim_scale() = uim_scale(100, 96) == 100 and uim_scale(100, 144) == 150 and uim_scale(24, 120) == 30 and uim_scale(7, 0) == 7
+
+# Every control of every screen is inside its window and has a unique id.
+priv fn fits(s) = seq_all(s.controls, fn(c) => c.x >= 0 and c.y >= 0 and c.x + c.w <= s.w and c.y + c.h <= s.h) == 1
+
+priv fn unique(s) = seq_all(s.controls, fn(c) => count(find(s.controls, c.id)) == 1) == 1
+
+fn test_uim_installer_flow() =
+    let s0 = uim_installer_new() in
+    let a = uim_installer_event(s0, {kind: "check", id: "desktop", text: "", on: false, index: 0}) in
+    let b = uim_installer_event(a.st, {kind: "click", id: "install", text: "", on: false, index: 0}) in
+    let c = uim_installer_progress(b.st, 3, 12, "Installing the service") in
+    let blocked = uim_installer_event(c, {kind: "close", id: "", text: "", on: false, index: 0}) in
+    let d = uim_installer_finished(c, true, "", "abcdefghjkmnpqrs") in
+    let shown = uim_installer_event(d, {kind: "click", id: "show", text: "", on: false, index: 0}) in
+    let f = uim_installer_finished(c, false, "needs administrator", "") in
+    not a.st.desktop and b.action == "install" and b.st.phase == "working" and (uim_control(uim_installer(c), "progress")).items == ["25"] and blocked.action == "" and (uim_control(uim_installer(d), "password")).kind == "password" and (uim_control(uim_installer(shown.st), "password")).kind == "edit" and (uim_control(uim_installer(f), "status")).text == "needs administrator" and (uim_installer_event(s0, {kind: "click", id: "run", text: "", on: false, index: 0})).action == "run"
+
+# An update says so: the previous version is removed and replaced.
+fn test_uim_installer_update() =
+    let a = uim_installer({(uim_installer_new()) with update: true}) in
+    (uim_control(a, "title")).text == "Update LumeDesk" and (uim_control(a, "install")).text == "Update" and (uim_control(uim_installer(uim_installer_new()), "install")).text == "Install" and (uim_control(uim_installer(uim_installer_finished({(uim_installer_new()) with update: true}, true, "", "pw")), "status")).text == "The old version was removed; LumeDesk is updated."
+
+fn test_uim_screens_fit() =
+    let st = uim_installer_new() in
+    let m = uim_main_peers(uim_main_new("pc-01", "pc-01.lume", "secret12", "online"), [{name: "acer.lume", ip: "100.64.0.2", online: true, direct: true, rtt_ms: 4, id: ""}]) in
+    seq_all([uim_installer(st), uim_installer({st with phase: "working"}), uim_installer({st with phase: "done"}), uim_installer({st with phase: "failed"}), uim_main(m)], fn(s) => fits(s) and unique(s)) == 1
+
+# The main window: the password is hidden until shown, connect needs a target, a peer click fills it, joining clears it.
+fn test_uim_main_events() =
+    let m0 = uim_main_peers(uim_main_new("pc-01", "192.168.0.7:7070", "secret12", "online"), [{name: "acer.lume", ip: "100.64.0.2", online: true, direct: false, rtt_ms: 31, id: ""}, {name: "dell.lume", ip: "100.64.0.3", online: false, direct: false, rtt_ms: 0 - 1, id: ""}]) in
+    let w = uim_main(m0) in
+    let hidden = uim_main((uim_main_event(m0, {kind: "click", id: "show_pw", text: "", on: false, index: 0})).m) in
+    let empty = uim_main_event(m0, {kind: "click", id: "connect", text: "", on: false, index: 0}) in
+    let sel = uim_main_event(m0, {kind: "select", id: "peers", text: "", on: false, index: 0}) in
+    let go = uim_main_event(sel.m, {kind: "click", id: "terminal", text: "", on: false, index: 0}) in
+    let j = uim_main_event((uim_main_event(m0, {kind: "text", id: "invite", text: " ldi_abc ", on: false, index: 0})).m, {kind: "click", id: "join", text: "", on: false, index: 0}) in
+    let nav = uim_main_event(m0, {kind: "click", id: "nav_network", text: "", on: false, index: 0}) in
+    let cw = uim_main({m0 with page: "connect"}) in
+    (uim_control(w, "me_id")).text == "192.168.0.7:7070" and (uim_control(w, "me_pw")).text == "secret12" and (uim_control(hidden, "me_pw")).text == "********" and not (uim_control(w, "connect")).enabled and empty.action.kind == "" and sel.m.target == "acer.lume" and go.action.kind == "terminal" and go.action.arg == "acer.lume" and j.action.kind == "join" and j.action.arg == "ldi_abc" and j.m.invite == "" and nav.m.page == "network" and (uim_control(cw, "peers")).items == ["acer.lume    100.64.0.2    relay, 31 ms", "dell.lume    100.64.0.3    offline"] and (uim_control(w, "nav_home")).checked and not (uim_control(w, "nav_network")).checked
+
+# Network page: not joined shows Create and Join; joined shows the VPN switch and, on the network's own computer, the
+# invite to share; the VPN switch and the settings become actions.
+fn test_uim_network_and_settings() =
+    let m0 = uim_main_new("pc", "x", "pw", "online") in
+    let a = uim_main({m0 with page: "network"}) in
+    let joined = uim_main_net({m0 with page: "network"}, {joined: true, name: "pc.lume", ip: "100.64.0.1", vpn: false, coordinator: true, invite: "ldi_zz"}) in
+    let b = uim_main(joined) in
+    let v = uim_main_event(joined, {kind: "check", id: "vpn", text: "", on: true, index: 0}) in
+    let c = uim_main_event(m0, {kind: "click", id: "create_net", text: "", on: false, index: 0}) in
+    let s = uim_main_event(m0, {kind: "check", id: "consent_ask", text: "", on: true, index: 0}) in
+    let save = uim_main_event(s.m, {kind: "click", id: "save_settings", text: "", on: false, index: 0}) in
+    (uim_control(a, "create_net")).kind == "default_button" and (uim_control(b, "net_invite")).text == "ldi_zz" and (uim_control(b, "vpn")).kind == "check" and v.action.kind == "vpn" and v.action.arg == "on" and v.m.net.vpn and c.action.kind == "create_network" and s.m.opts.consent == "ask" and s.action.kind == "" and save.action.kind == "options" and save.m.opts.consent == "ask"
+
+fn test_uim_all_pages_fit() =
+    let m = uim_main_peers(uim_main_new("pc-01", "pc-01.lume", "secret12", "online"), [{name: "acer.lume", ip: "100.64.0.2", online: true, direct: true, rtt_ms: 4, id: ""}]) in
+    let joined = uim_main_net(m, {joined: true, name: "pc.lume", ip: "100.64.0.1", vpn: true, coordinator: true, invite: "ldi_x"}) in
+    seq_all(seq_concat(seq_map(uim_pages(), fn(p) => uim_main({m with page: p})), [uim_main({joined with page: "network"})]), fn(s) => fits(s) and unique(s)) == 1
+
+# A peer that has a nine-digit ID shows it in the list, as RustDesk shows its IDs.
+fn test_uim_peer_id() =
+    let m = uim_main_peers(uim_main_new("pc", "123 456 789", "pw", "online"), [{name: "acer.lume", ip: "100.64.0.2", online: true, direct: true, rtt_ms: 0 - 1, id: "987 654 321"}]) in
+    (uim_control(uim_main({m with page: "connect"}), "peers")).items == ["acer.lume    ID 987 654 321    100.64.0.2    direct"] and (uim_control(uim_main(m), "me_id")).text == "123 456 789"
+
+# The language takes effect at once, without the Save button.
+fn test_uim_language() =
+    let m = uim_main_new("pc", "x", "pw", "online") in
+    let r = uim_main_event({m with page: "settings"}, {kind: "check", id: "lang_pt", text: "", on: true, index: 0}) in
+    let s = uim_main(r.m) in
+    r.m.lang == "pt" and r.action.kind == "language" and r.action.arg == "pt" and (uim_control(s, "lang_pt")).checked and not (uim_control(s, "lang_en")).checked
+
+# The invite typed in the installer and the "join another network" field of a computer that is already in one.
+fn test_uim_invite() =
+    let i = uim_installer_event(uim_installer_new(), {kind: "text", id: "invite", text: " ldi_a ", on: false, index: 0}) in
+    let m = uim_main_net({(uim_main_new("pc", "x", "pw", "online")) with page: "network"}, {joined: true, name: "pc", ip: "100.64.0.1", vpn: false, coordinator: true, invite: "ldi_z"}) in
+    let t = uim_main_event(m, {kind: "text", id: "invite", text: "ldi_b", on: false, index: 0}) in
+    let j = uim_main_event(t.m, {kind: "click", id: "join", text: "", on: false, index: 0}) in
+    let k = uim_main_event(m, {kind: "click", id: "make_kit", text: "", on: false, index: 0}) in
+    i.st.invite == "ldi_a" and (uim_control(uim_installer(i.st), "invite")).text == "ldi_a" and j.action.kind == "join" and j.action.arg == "ldi_b" and k.action.kind == "make_kit" and k.action.arg == "ldi_z" and (uim_control(uim_main(m), "make_kit")).kind == "button"
+
+# The Log page shows the newest rows and copies all of them; the home page shows who is connected.
+fn test_uim_log() =
+    let rows = seq_map(seq_range(0, 40), fn(i) => "row " + str(i)) in
+    let m = {(uim_main_new("pc", "x", "pw", "online")) with page: "log", rows: rows} in
+    let c = uim_main_event(m, {kind: "click", id: "copy_log", text: "", on: false, index: 0}) in
+    let z = uim_main_event(m, {kind: "click", id: "clear_log", text: "", on: false, index: 0}) in
+    let home = uim_main({m with page: "home", now: ["Connected to DELL"]}) in
+    let g = uim_log_merge([{at: 9, text: "a"}, {at: 3, text: "b"}], [{at: 5, text: "c"}, {at: 1, text: "d"}]) in
+    count((uim_control(uim_main(m), "log")).items) == uim_log_rows() and count(c.action.arg) > 40 * 5 and z.m.rows == Nil and z.action.kind == "clear_log" and (uim_control(home, "now")).items == ["Connected to DELL"] and fits(home) and fits(uim_waiting("a", "b")) and seq_fold(g, "", fn(acc, e) => acc + e.text) == "acbd"
+
+# Computers page: one card a computer, never this one; a saved password connects at once, without it the Connect page
+# opens with the computer filled in; Forget takes it out; more than six turn pages.
+fn test_uim_computers() =
+    let p = fn(n, id, on) => {name: n, ip: "100.64.0.2", online: on, direct: true, rtt_ms: 0, id: id} in
+    let m0 = {(uim_main_peers(uim_main_new("pc", "111 111 111", "pw", "online"), [p("pc.lume", "111 111 111", true), p("dell.lume", "222 222 222", true), p("acer.lume", "333 333 333", false)])) with page: "computers", remote_pw: "stale", saved: [{key: "222222222", name: "DELL", target: "222 222 222", has_pw: true, last: 1}]} in
+    let w = uim_main(m0) in
+    let click = fn(m, id) => uim_main_event(m, {kind: "click", id: id, text: "", on: false, index: 0}) in
+    let go = click(m0, "pcgo_files_0") in
+    let ask = click(m0, "pcgo_connect_1") in
+    let out = click(m0, "pcforget_0") in
+    let many = {m0 with peers: seq_map(seq_range(0, 8), fn(i) => p("n" + str(i) + ".lume", "", true)), saved: Nil} in
+    let next = (click(many, "cards_next")).m in
+    count(uim_cards(m0)) == 2 and (uim_control(w, "pcst_0")).kind == "pill_on" and (uim_control(w, "pcst_1")).kind == "pill_off" and go.action.kind == "files" and go.action.arg == "222 222 222" and go.m.remote_pw == "" and ask.action.kind == "" and ask.m.page == "connect" and ask.m.target == "333 333 333" and out.action.kind == "forget" and slice(out.action.arg, 0, 10) == "222222222" + chr(9) and out.m.saved == Nil and (uim_control(uim_main(next), "pcname_7")).text == "n7.lume" and fits(uim_main(many)) and unique(uim_main(next)) and (click(m0, "pcgo_connect_99")).action.kind == ""
+
+# The About page exports a diagnostic: the button asks the app to write the file.
+fn test_uim_about_diag() =
+    let m = {(uim_main_new("pc", "1", "pw", "online")) with page: "about"} in
+    let w = uim_main(m) in
+    let e = uim_main_event(m, {kind: "click", id: "export_diag", text: "", on: false, index: 0}) in
+    (uim_control(w, "export_diag")).kind == "button" and e.action.kind == "export_diag" and fits(w) and unique(w)
+
+# Request 24: while someone is in a session on this computer, the top of the Home page says who, in red, with an End
+# button; with nobody, the title and no button.
+fn test_uim_viewers_banner() =
+    let m = uim_main_new("pc", "1", "pw", "online") in
+    let a = uim_main(m) in
+    let b = uim_main({m with viewers: ["ana", "dell.lume"]}) in
+    let e = uim_main_event({m with viewers: ["ana"]}, {kind: "click", id: "end_sessions", text: "", on: false, index: 0}) in
+    let n = uim_main_event(m, {kind: "click", id: "end_sessions", text: "", on: false, index: 0}) in
+    (uim_control(a, "h_title")).text == "Welcome to LumeDesk" and (uim_control(a, "end_sessions")).text == "" and (uim_control(b, "h_title")).text == "Being viewed by ana, dell.lume" and (uim_control(b, "end_sessions")).kind == "button" and e.action.kind == "end_sessions" and n.action.kind == ""
+
+# Request 1: Details opens the card of one computer with its path and latency; Back and the menu close it.
+fn test_uim_pcinfo() =
+    let m0 = uim_main_peers(uim_main_new("pc", "123 456 789", "pw", "online"), [{name: "acer.lume", ip: "100.64.0.2", online: true, direct: true, rtt_ms: 7, id: "987 654 321"}]) in
+    let a = uim_main_event({m0 with page: "computers"}, {kind: "click", id: "pcinfo_0", text: "", on: false, index: 0}) in
+    let w = uim_main(a.m) in
+    let back = uim_main_event(a.m, {kind: "click", id: "info_back", text: "", on: false, index: 0}) in
+    a.m.info == 0 and (uim_control(w, "pi_v_rtt")).text == "7 ms" and (uim_control(w, "pi_t_path")).text == "Direct" and (uim_control(w, "pcgo_chat_0")).text == "Chat" and back.m.info == 0 - 1 and uim_rtt_text(0 - 1) == "—"
+
+# ---- Request 3: getting started in steps. Until every step is done, Home shows them in place of "Connected now",
+# each one ticked when it is done, and "Next step" opens the page of the first one left.
+fn uim_steps(m) = [{done: m.net.joined, text: "Network of this computer ready", page: "network"}, {done: m.password != "", text: "Access password set", page: "home"}, {done: m.peers != Nil, text: "Another computer added (Network: Create installer)", page: "network"}, {done: m.saved != Nil, text: "First connection made", page: "connect"}]
+
+fn uim_steps_left(m) = count(seq_filter(uim_steps(m), fn(s) => not s.done))
+
+priv fn steps_ctls(m) =
+    let ss = uim_steps(m) in
+    let marks = seq_map(seq_range(0, count(ss)), fn(i) => let s = seq_nth(ss, i) in en(on(ctl("step_" + str(i), "check", s.text, 224 + 326 * (i % 2), 514 + 26 * (i / 2), 320, 24), s.done), false)) in
+    seq_concat(marks, [ctl("step_go", "button", "Next step", 764, 486, 112, 28)])
+
+fn test_uim_pins() =
+    let m = {(uim_main_new("pc", "111 111 111", "pw", "online")) with saved: [{key: "222222222", name: "DELL", target: "222 222 222", has_pw: true, last: 1}, {key: "333333333", name: "ACER", target: "333 333 333", has_pw: true, last: 2}]} in
+    let first = (seq_nth(uim_cards(m), 0)).key in
+    let p = {m with pinned: ["333333333"]} in
+    uim_pin_toggle(["a"], "a") == Nil and uim_pin_toggle(Nil, "a") == ["a"] and uim_pins_parse("a\r\nb\n\n") == ["a", "b"] and uim_pins_text(["a", "b"]) == "a\nb\n" and (seq_nth(uim_cards(p), 0)).key == "333333333" and count(uim_cards(p)) == count(uim_cards(m)) and first != ""
+
+fn test_uim_lock() =
+    let m = {(uim_main_new("pc", "1", "pw", "online")) with lock: uim_lock_on()} in
+    let t = uim_main_event(m, {kind: "text", id: "unlock_pin", text: "1234", on: false, index: 0}) in
+    let go = uim_main_event(t.m, {kind: "click", id: "unlock_go", text: "", on: false, index: 0}) in
+    let nav = uim_main_event(m, {kind: "click", id: "nav_computers", text: "", on: false, index: 0}) in
+    count((uim_main(m)).controls) == 7 and (uim_main_event(m, {kind: "click", id: "unlock_hello", text: "", on: false, index: 0})).action.kind == "unlock_hello" and go.action.kind == "unlock" and go.action.arg == "1234" and go.m.lock.typed == "" and nav.m.page == "home" and nav.action.kind == ""
+
+fn test_uim_steps() =
+    let m = uim_main_new("pc", "123456789", "", "") in
+    let peer = {name: "dell.lume", ip: "100.64.0.2", online: true, direct: true, rtt_ms: 0, id: "222 222 222"} in
+    let full = {(uim_main_peers({m with net: {m.net with joined: true}, password: "x", saved: [{key: "222222222", name: "DELL", target: "222 222 222", has_pw: true, last: 1}]}, [peer])) with page: "home"} in
+    uim_steps_left(m) == 4 and uim_steps_left(full) == 0 and seq_any((uim_main(m)).controls, fn(c) => c.id == "step_go") == 1 and seq_any((uim_main(full)).controls, fn(c) => c.id == "step_go") == 0 and ((uim_main_event(m, {kind: "click", id: "step_go", text: "", on: false, index: 0})).m).page == "network"
+
+fn test_uim_account() =
+    let m = {(uim_main_new("pc", "1", "pw", "online")) with page: "account"} in
+    let e = fn(mm, k, id, t) => (uim_main_event(mm, {kind: k, id: id, text: t, on: true, index: 0})) in
+    let a = (e((e((e(m, "text", "acct_email", "ana@example.com")).m, "text", "acct_pw", "a long password")).m, "check", "acct_remote", "")).m in
+    let c = e(a, "click", "acct_login", "") in
+    let logged = uim_main({a with acct: {a.acct with who: "ana@example.com"}}) in
+    a.acct.email == "ana@example.com" and a.acct.pw == "a long password" and a.acct.remote_only and c.action.kind == "acct_login" and (uim_control(uim_main(a), "acct_login")).text == "Log in" and (uim_control(logged, "acct_join")).text == "Add this computer to the account" and (uim_control(logged, "acct_v_who")).text == "ana@example.com"
+
+# The second factor on the Account page: Turn on while logged in; with the address the QR code appears with the code
+# field and Confirm; everything fits the window and no id repeats.
+fn test_uim_account_totp() =
+    let m = {(uim_main_new("pc", "1", "pw", "online")) with page: "account"} in
+    let logged = {m with acct: {m.acct with who: "ana@example.com"}} in
+    let s0 = uim_main(logged) in
+    let on = {logged with acct: {logged.acct with otp: "otpauth://totp/LumeDesk:ana@example.com?secret=JBSWY3DPEHPK3PXP&issuer=LumeDesk"}} in
+    let typed = (uim_main_event(on, {kind: "text", id: "acct_otp_code", text: "123 456", on: false, index: 0})).m in
+    let s1 = uim_main(typed) in
+    (uim_control(s0, "acct_totp_on")).text == "Turn on" and seq_any(s0.controls, fn(c) => c.id == "acct_v_qr") == 0
+        and (uim_control(s1, "acct_v_qr")).kind == "qr" and (uim_control(s1, "acct_otp_code")).text == "123 456" and (uim_control(s1, "acct_totp_confirm")).text == "Confirm"
+        and fits(s0) and unique(s0) and fits(s1) and unique(s1)
+        and ((uim_main_event(typed, {kind: "click", id: "acct_totp_confirm", text: "", on: false, index: 0})).action).kind == "acct_totp_confirm"

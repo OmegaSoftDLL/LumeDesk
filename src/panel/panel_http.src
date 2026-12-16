@@ -1,0 +1,1093 @@
+# panel_http.src — the operator panel's HTTP layer, without I/O
+#
+#   panel_read(buf) -> {type_tag: "more" | "error" | "request", status, cause, r, rest}
+#       r = {method (GET | POST; PUT, PATCH, DELETE only under /scim/v2/), path, query: [{k, v}], headers, cookie_session, form: [{k, v}], body}
+#   panel_serve(ps, st, r, now_ms, random) -> {ps, st, reply (bytes), changed, audit: [{kind, outcome, detail}]}
+#       ps = {users, auth} (panel_auth); st = the admin state {token, rmm, links, key_links, c} that admin.treat uses
+#       random = 64 + admin.random_bytes() fresh bytes
+#
+# Every action goes through admin.treat with the server's own admin token, so the panel has exactly the rights,
+# checks and audit of `lumedesk-server admin`; the requests are built by cli_admin.assemble and the answers shown
+# with cli_admin.render. Defenses: only GET and POST; a POST body only as application/x-www-form-urlencoded and at
+# most 8 KiB, with Content-Length (Transfer-Encoding refused: no request smuggling); every POST except /login needs
+# the session's CSRF token; the session cookie is __Host- prefixed, Secure, HttpOnly, SameSite=Strict; the CSP is
+# default-src 'none' (no script, no style, no frame); every answer carries the security headers, errors included.
+
+use seq
+use sysinfo
+use ../codec/octets
+use ../codec/strings
+use ../codec/control
+use ../codec/protobuf
+use ../gateway/http1
+use ../rmm/admin
+use ../rmm/cli_admin
+use panel_auth
+use panel_pages
+use oidc
+use oidc_idp
+use plugins
+use map
+use ../codec/json
+use ../codec/base64
+use ../rmm/service
+use ../rmm/links
+use ../rmm/wake
+use ../coordinator/coordinator
+use ../coordinator/session_log
+use ../policy/policy
+use ../crypto/crypto
+
+priv fn max_body() = 8192
+
+fn cookie_name() = "__Host-ldsess"
+
+law body_limited(n: int) = if n > 8192 then n > max_body() else 1 == 1
+
+# ---- Request
+
+priv fn pos_sub(t, x, i, lim) =
+    if i + count(x) > lim then
+        0 - 1
+    else if slice(t, i, i + count(x)) == x then
+        i
+    else
+        pos_sub(t, x, i + 1, lim)
+
+# Split on a separator of one or more bytes ("a&b" -> ["a", "b"]; "" -> [""]).
+priv fn split(t, sep) = split_go(t, sep, 0, 0, Nil)
+
+priv fn split_go(t, sep, start, i, acc) =
+    if i + count(sep) > count(t) then
+        seq_concat(acc, [slice(t, start, count(t))])
+    else if slice(t, i, i + count(sep)) == sep then
+        split_go(t, sep, i + count(sep), i + count(sep), seq_concat(acc, [slice(t, start, i)]))
+    else
+        split_go(t, sep, start, i + 1, acc)
+
+priv fn colon(l) = seq_fold(seq_range(0, count(l)), 0 - 1, fn(acc, i) => if acc < 0 and at(l, i) == ":" then i else acc)
+
+priv fn header_of(l) =
+    let k = colon(l) in
+    if k <= 0 then {ok: false, display_name: "", v: ""} else {ok: http1.token_ok(slice(l, 0, k)) and http1.value_ok(slice(l, k + 1, count(l))), display_name: strings.lowercase(slice(l, 0, k)), v: strings.trim(slice(l, k + 1, count(l)))}
+
+priv fn hv(hs, n) = seq_fold(hs, {found: false, v: ""}, fn(acc, h) => if not acc.found and h.display_name == n then {found: true, v: h.v} else acc)
+
+priv fn hexv(c) =
+    if c >= 48 and c <= 57 then
+        c - 48
+    else if c >= 65 and c <= 70 then
+        c - 55
+    else if c >= 97 and c <= 102 then
+        c - 87
+    else
+        0 - 1
+
+# application/x-www-form-urlencoded value: "+" is a space, %HH a byte; a bad escape keeps the text as it is.
+fn url_decode(t) =
+    (seq_fold(seq_range(0, count(t)), {s: "", skip: 0}, fn(acc, i) => if acc.skip > 0 then {acc with skip: acc.skip - 1} else let c = at(t, i) in if c == "+" then {acc with s: acc.s + " "} else if c == "%" and i + 2 < count(t) and hexv(ord(at(t, i + 1))) >= 0 and hexv(ord(at(t, i + 2))) >= 0 then {s: acc.s + chr(16 * hexv(ord(at(t, i + 1))) + hexv(ord(at(t, i + 2)))), skip: 2} else {acc with s: acc.s + c})).s
+
+fn form_parse(t) = seq_fold(split(t, "&"), Nil, fn(acc, p) => if p == "" then acc else let k = seq_fold(seq_range(0, count(p)), 0 - 1, fn(a, i) => if a < 0 and at(p, i) == "=" then i else a) in seq_concat(acc, [{k: url_decode(if k < 0 then p else slice(p, 0, k)), v: if k < 0 then "" else url_decode(slice(p, k + 1, count(p)))}]))
+
+fn field(xs, k) = seq_fold(xs, "", fn(acc, x) => if acc == "" and x.k == k then x.v else acc)
+
+priv fn session_cookie(hs) =
+    let c = hv(hs, "cookie") in
+    seq_fold(split(c.v, ";"), "", fn(acc, kv) => let t = strings.trim(kv) in if acc == "" and count(t) > count(cookie_name()) + 1 and slice(t, 0, count(cookie_name()) + 1) == cookie_name() + "=" then slice(t, count(cookie_name()) + 1, count(t)) else acc)
+
+priv fn r_empty() = {method: "", path: "", query: Nil, headers: Nil, cookie_session: "", form: Nil, body: ""}
+
+priv fn fail(st, cause) = {type_tag: "error", status: st, cause: cause, r: r_empty(), rest: ""}
+
+priv fn digits(t) = count(t) > 0 and count(t) <= 5 and seq_all(seq_range(0, count(t)), fn(i) => let c = ord(at(t, i)) in c >= 48 and c <= 57) == 1
+
+fn panel_read(buf) =
+    let lim = if count(buf) < http1.max_header() + 4 then count(buf) else http1.max_header() + 4 in
+    let end = pos_sub(buf, "\r\n\r\n", 0, lim) in
+    if end < 0 then
+        (if count(buf) > http1.max_header() then fail(431, "request header too large") else {type_tag: "more", status: 0, cause: "", r: r_empty(), rest: buf})
+    else
+        let ls = split(slice(buf, 0, end), "\r\n") in
+        let l1 = split(seq_nth(ls, 0), " ") in
+        let hs = seq_map(seq_drop(ls, 1), fn(l) => header_of(l)) in
+        let m = if count(l1) == 3 then seq_nth(l1, 0) else "" in
+        let goal = if count(l1) == 3 then seq_nth(l1, 1) else "" in
+        let q = seq_fold(seq_range(0, count(goal)), 0 - 1, fn(acc, i) => if acc < 0 and at(goal, i) == "?" then i else acc) in
+        let cl = hv(hs, "content-length") in
+        let n = if cl.found and digits(cl.v) then toint(cl.v) else 0 in
+        let ctype = strings.lowercase(seq_nth(split((hv(hs, "content-type")).v + ";", ";"), 0)) in
+        let scim = count(goal) >= 9 and slice(goal, 0, 9) == "/scim/v2/" in
+        let json_ok = ctype == "application/scim+json" or ctype == "application/json" in
+        if count(l1) != 3 or seq_nth(l1, 2) != "HTTP/1.1" then fail(400, "malformed request line")
+        else if not http1.target_ok(goal) then fail(400, "malformed request target")
+        else if count(hs) > http1.max_lines() or seq_any(hs, fn(h) => not h.ok) == 1 then fail(400, "malformed header field")
+        else if count(seq_filter(hs, fn(h) => h.display_name == "host")) != 1 then fail(400, "missing or repeated Host")
+        else if (hv(hs, "transfer-encoding")).found then fail(400, "transfer-encoding not allowed")
+        else if m != "GET" and m != "POST" and not (scim and (m == "PUT" or m == "PATCH" or m == "DELETE")) then fail(405, "method not allowed")
+        else if (m == "GET" or m == "DELETE") and n != 0 then fail(400, "request body not allowed")
+        else if (m == "POST" or m == "PUT" or m == "PATCH") and (not cl.found or not digits(cl.v)) then fail(411, "length required")
+        else if n > max_body() then fail(413, "request body too large")
+        else if scim and (m == "POST" or m == "PUT" or m == "PATCH") and not json_ok then fail(415, "SCIM JSON expected")
+        else if not scim and m == "POST" and ctype != "application/x-www-form-urlencoded" then fail(415, "form expected")
+        else if count(buf) < end + 4 + n then {type_tag: "more", status: 0, cause: "", r: r_empty(), rest: buf}
+        else {type_tag: "request", status: 0, cause: "", r: {method: m, path: if q < 0 then goal else slice(goal, 0, q), query: if q < 0 then Nil else form_parse(slice(goal, q + 1, count(goal))), headers: hs, cookie_session: session_cookie(hs), form: if scim then Nil else form_parse(slice(buf, end + 4, end + 4 + n)), body: if scim then slice(buf, end + 4, end + 4 + n) else ""}, rest: slice(buf, end + 4 + n, count(buf))}
+
+# ---- Replies
+
+fn csp() = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+fn sec_headers() = [["Cache-Control", "no-store"], ["Content-Security-Policy", csp()], ["X-Content-Type-Options", "nosniff"], ["X-Frame-Options", "DENY"], ["Referrer-Policy", "no-referrer"], ["Cross-Origin-Opener-Policy", "same-origin"], ["Cross-Origin-Resource-Policy", "same-origin"], ["Strict-Transport-Security", "max-age=31536000"]]
+
+fn answer(st, body, extras) =
+    let hs = seq_concat(seq_concat([["Content-Type", "text/html; charset=utf-8"], ["Content-Length", str(count(body))]], sec_headers()), seq_concat(extras, [["Connection", "close"]])) in
+    "HTTP/1.1 " + str(st) + " " + http1.text_status(st) + "\r\n" + oct_unite(seq_map(hs, fn(h) => seq_nth(h, 0) + ": " + seq_nth(h, 1) + "\r\n")) + "\r\n" + body
+
+# Request 140: a text file to download (the audit), never HTML.
+# Item 139 (Prometheus metrics): GET /metrics on the panel (HTTPS only), with "Authorization: Bearer <admin token>"
+# (compared in constant time). Counts only: no names, addresses or keys.
+fn phttp_bearer(headers) =
+    let v = seq_fold(headers, "", fn(acc, x) => if acc == "" and x.display_name == "authorization" then x.v else acc) in
+    if count(v) > 7 and slice(v, 0, 7) == "Bearer " then strings.trim(slice(v, 7, count(v))) else ""
+
+fn phttp_metrics(st, now_s) =
+    let ns = map_fold(st.c.nodes, Nil, fn(acc, d, n) => Cons(n, acc)) in
+    let online = map_fold(st.rmm.invs, 0, fn(acc, d, i) => if i.online then acc + 1 else acc) in
+    let maint = map_fold(st.c.maint, 0, fn(acc, d, u) => if u > now_s then acc + 1 else acc) in
+    let help = map_size(st.c.help) in
+    let keys = map_size(st.c.keys) in
+    let g = fn(name, help_text, v) => "# HELP " + name + " " + help_text + "\n# TYPE " + name + " gauge\n" + name + " " + str(v) + "\n" in
+    g("lumedesk_nodes", "Computers registered in the network.", count(ns)) + g("lumedesk_nodes_online", "Computers online now.", online) + g("lumedesk_nodes_maintenance", "Computers in maintenance mode.", maint) + g("lumedesk_help_requests", "Open help requests.", help) + g("lumedesk_preauth_keys", "Pre-auth keys kept by the coordinator.", keys)
+
+fn answer_metrics(body) =
+    let hs = seq_concat(seq_concat([["Content-Type", "text/plain; version=0.0.4; charset=utf-8"], ["Content-Length", str(count(body))]], sec_headers()), [["Connection", "close"]]) in
+    "HTTP/1.1 200 " + http1.text_status(200) + "\r\n" + oct_unite(seq_map(hs, fn(h) => seq_nth(h, 0) + ": " + seq_nth(h, 1) + "\r\n")) + "\r\n" + body
+
+fn test_phttp_bearer() = phttp_bearer([{display_name: "authorization", v: "Bearer abc "}]) == "abc" and phttp_bearer([{display_name: "authorization", v: "Basic abc"}]) == "" and phttp_bearer(Nil) == ""
+
+fn answer_file(st, body, name) =
+    let hs = seq_concat(seq_concat([["Content-Type", "text/plain; charset=utf-8"], ["Content-Length", str(count(body))], ["Content-Disposition", "attachment; filename=\"" + name + "\""]], sec_headers()), [["Connection", "close"]]) in
+    "HTTP/1.1 " + str(st) + " " + http1.text_status(st) + "\r\n" + oct_unite(seq_map(hs, fn(h) => seq_nth(h, 0) + ": " + seq_nth(h, 1) + "\r\n")) + "\r\n" + body
+
+fn redirect(to, extras) = answer(303, "", seq_concat([["Location", to]], extras))
+
+fn set_cookie(token) = ["Set-Cookie", cookie_name() + "=" + token + "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=28800"]
+
+fn clear_cookie() = ["Set-Cookie", cookie_name() + "=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"]
+
+fn panel_error(st, cause) = answer(st, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>" + str(st) + "</title></head><body><p>" + panel_pages.html_esc(cause) + "</p></body></html>", Nil)
+
+# ---- Routes
+
+priv fn no_fetch() = {has: false, req: {method: "", url: "", headers: Nil, body: "", ms: 0}, nonce: ""}
+
+priv fn out(ps, st, reply, changed, audit) = {ps: ps, st: st, reply: reply, changed: changed, audit: audit, fetch: no_fetch()}
+
+# One admin request through admin.treat with the server's own token; the answer as CLI text.
+priv fn ask(st, args, now, random) =
+    let q = cli_admin.assemble(args) in
+    if not q.ok then
+        {st: st, text: "error: " + q.err + "\n", changed: false, operation: ""}
+    else
+        let t = admin.treat(st, ctl_e_admin_req({token: st.token, n: q.n, msg_body: q.msg_body}), now / 1000, random) in
+        let a = ctl_d_admin_resp(t.reply) in
+        {st: t.st, text: if a.ok then cli_admin.render(a.n, a.msg_body, now / 1000) else "error: malformed admin reply\n", changed: t.changed, operation: if t.changed then (let ch = admin.adm_change(st, t.st) in if ch == "" then t.operation else t.operation + " [" + ch + "]") else t.operation}
+
+# ---- Item 118: the machines on a world map drawn here (equirectangular SVG, 720 x 360, no tiles from outside), from
+# the places of --geoip-csv, and how many there are per country and city. Without the CSV it says how to turn it on.
+fn phttp_map(c) =
+    let ns = map_fold(c.nodes, Nil, fn(acc, did, n) => if n.geo.found then Cons(n, acc) else acc) in
+    let all = map_size(c.nodes) in
+    if c.geo.n == 0 then panel_pages.notice("Start the server with --geoip-csv <DB-IP Lite CSV> to place the machines on the map.")
+    else
+        let dots = seq_fold(ns, "", fn(acc, n) => acc + "<circle cx=\"" + str((n.geo.lon + 180000000) * 720 / 360000000) + "\" cy=\"" + str((90000000 - n.geo.lat) * 360 / 180000000) + "\" r=\"4\" fill=\"#d33\"><title>" + panel_pages.html_esc(n.hostname + " — " + n.geo.city + ", " + n.geo.country) + "</title></circle>") in
+        let places = seq_fold(ns, Nil, fn(acc, n) => let k = n.geo.country + " " + n.geo.city in if seq_any(acc, fn(p) => p.k == k) == 1 then seq_map(acc, fn(p) => if p.k == k then {p with n: p.n + 1} else p) else seq_concat(acc, [{k: k, n: 1}])) in
+        "<svg viewBox=\"0 0 720 360\" width=\"720\" height=\"360\" style=\"background:#e8eef4;border:1px solid #9ab\"><line x1=\"0\" y1=\"180\" x2=\"720\" y2=\"180\" stroke=\"#bcd\"/><line x1=\"360\" y1=\"0\" x2=\"360\" y2=\"360\" stroke=\"#bcd\"/>" + dots + "</svg><p>" + str(count(ns)) + " of " + str(all) + " machines placed.</p><ul>" + seq_fold(places, "", fn(acc, p) => acc + "<li>" + panel_pages.html_esc(p.k) + ": " + str(p.n) + "</li>") + "</ul>"
+
+priv fn view(title, user, csrf, body) = answer(200, panel_pages.page(title, user, csrf, body), Nil)
+
+priv fn text_of(xs) = seq_fold(xs, "", fn(acc, x) => acc + x)
+
+priv fn listing(ps, st, s, title, args, extra, now, random) =
+    let a = ask(st, args, now, random) in
+    out(ps, a.st, view(title, s.user, s.csrf, panel_pages.text_block(a.text) + extra), false, Nil)
+
+priv fn action(ps, st, s, title, args, back, now, random) =
+    let a = ask(st, args, now, random) in
+    out(ps, a.st, view(title, s.user, s.csrf, panel_pages.text_block(a.text) + "<p><a href=\"" + back + "\">Back</a></p>"), a.changed, [{kind: "panel_action", outcome: if slice(a.text, 0, 6) == "error:" then "error" else "ok", detail: s.user + ": " + a.operation}])
+
+# Request 106: one script on many machines in one click: the names separated by commas, spaces or lines (at most
+# phttp_max_targets()); each run is its own admin request and audit line, the answers come together on one page.
+fn phttp_max_targets() = 50
+
+fn phttp_targets(t) =
+    let cut = seq_fold(seq_range(0, count(t)), {xs: Nil, w: ""}, fn(acc, i) => let c = at(t, i) in if c == "," or c == " " or c == "\n" or c == "\r" or c == "\t" or c == ";" then {xs: if acc.w == "" then acc.xs else seq_concat(acc.xs, [acc.w]), w: ""} else {acc with w: acc.w + c}) in
+    let all = if cut.w == "" then cut.xs else seq_concat(cut.xs, [cut.w]) in
+    seq_fold(all, Nil, fn(acc, d) => if count(acc) >= phttp_max_targets() or seq_any(acc, fn(x) => x == d) == 1 then acc else seq_concat(acc, [d]))
+
+# Item 142 (batch actions): the same admin command on up to 50 machines (phttp_targets), one audit line each.
+priv fn batch_many(ps, st, s, title, targets, args_of, now, random) =
+    let r = seq_fold(targets, {st: st, text: "", changed: false, audit: Nil}, fn(acc, d) => let a = ask(acc.st, args_of(d), now, random) in {st: a.st, text: acc.text + d + ": " + a.text, changed: acc.changed or a.changed, audit: seq_concat(acc.audit, [{kind: "panel_action", outcome: if slice(a.text, 0, 6) == "error:" then "error" else "ok", detail: s.user + ": " + title + " on " + d}])}) in
+    out(ps, r.st, view(title, s.user, s.csrf, panel_pages.text_block(r.text) + "<p><a href=\"/\">Back</a></p>"), r.changed, r.audit)
+
+priv fn maint_many(ps, st, s, targets, h, now) =
+    let r = seq_fold(targets, {c: st.c, text: "", audit: Nil}, fn(acc, d) => let rs = service.resolve_ref(st.rmm, d) in let m = if rs.ok and h >= 0 then coordinator.coordinator_maint_set(acc.c, rs.did, now / 1000 + h * 3600, now / 1000) else {ok: false, c: acc.c} in {c: m.c, text: acc.text + d + ": " + (if m.ok then "ok" else "error: unknown device or invalid hours") + "\n", audit: if m.ok then seq_concat(acc.audit, [{kind: "maintenance_mode", outcome: "ok", detail: s.user + ": " + rs.did + " hours=" + str(h)}]) else acc.audit}) in
+    out(ps, {st with c: r.c}, view("Maintenance mode", s.user, s.csrf, panel_pages.text_block(r.text) + "<p><a href=\"/\">Back</a></p>"), r.audit != Nil, r.audit)
+
+priv fn run_many(ps, st, s, targets, script, now, random) =
+    let r = seq_fold(targets, {st: st, text: "", changed: false, audit: Nil}, fn(acc, d) => let a = ask(acc.st, ["run", d, "--script", script], now, random) in {st: a.st, text: acc.text + d + ": " + a.text, changed: acc.changed or a.changed, audit: seq_concat(acc.audit, [{kind: "panel_action", outcome: if slice(a.text, 0, 6) == "error:" then "error" else "ok", detail: s.user + ": run " + script + " on " + d}])}) in
+    out(ps, r.st, view("Run script", s.user, s.csrf, panel_pages.text_block(if targets == Nil then "error: give at least one device\n" else r.text) + "<p><a href=\"/results\">Results</a></p>"), r.changed, r.audit)
+
+fn test_phttp_targets() = phttp_targets("a, b\nc a") == ["a", "b", "c"] and phttp_targets("") == Nil and count(phttp_targets(seq_fold(seq_range(0, 80), "", fn(acc, i) => acc + "d" + str(i) + ","))) == 50
+
+# ---- Request 143: minimum version. The updates page lists the machines whose agent is older than the version the
+# operator types (from each machine's last inventory), so the operator sees who still needs the update.
+
+priv fn version_parts(v) =
+    let r = seq_fold(seq_range(0, count(v)), {xs: Nil, w: ""}, fn(acc, i) => let c = at(v, i) in if c == "." then {xs: seq_concat(acc.xs, [acc.w]), w: ""} else if ord(c) >= 48 and ord(c) <= 57 and count(acc.w) < 9 then {acc with w: acc.w + c} else acc) in
+    seq_map(seq_concat(r.xs, [r.w]), fn(w) => if w == "" then 0 else toint(w))
+
+priv fn below_parts(a, b) = match a
+    Nil         => match b
+        Nil         => false
+        Cons(y, ys) => y > 0 or below_parts(Nil, ys)
+    Cons(x, xs) => match b
+        Nil         => false
+        Cons(y, ys) => if x != y then x < y else below_parts(xs, ys)
+
+# "0.2.3" is below "0.2.10"; missing parts count as 0; letters are ignored.
+fn phttp_version_below(v, min) = below_parts(version_parts(v), version_parts(min))
+
+priv fn outdated(st, min, now, random) =
+    let t = admin.treat(st, ctl_e_admin_req({token: st.token, n: ctl_req_list_devices(), msg_body: ctl_e_text1("")}), now / 1000, random) in
+    let a = ctl_d_admin_resp(t.reply) in
+    let ds = if a.ok then (ctl_d_device_list(pb_open(a.msg_body))).devices else Nil in
+    seq_fold(ds, {st: t.st, text: ""}, fn(acc, d) => let u = admin.treat(acc.st, ctl_e_admin_req({token: st.token, n: ctl_req_show_device(), msg_body: ctl_e_text1(d.device_id)}), now / 1000, random) in let b = ctl_d_admin_resp(u.reply) in let det = ctl_d_device_detail(pb_open(b.msg_body)) in let v = if b.ok and det.has_inventory then det.inventory.agent_version else "" in {st: u.st, text: acc.text + (if v == "" then d.hostname + "  (version unknown)\n" else if phttp_version_below(v, min) then d.hostname + "  " + v + "\n" else "")})
+
+fn test_phttp_version_below() = phttp_version_below("0.2.3", "0.2.10") and not phttp_version_below("0.2.10", "0.2.3") and not phttp_version_below("0.2.4", "0.2.4") and phttp_version_below("0.2", "0.2.1") and not phttp_version_below("1.0", "0.9.9")
+
+# ---- Request 101: the remote task manager. /device/tasks?device=X lists the processes and services of the last
+# inventory, each with a button; ending a process or stopping a service runs one PowerShell line on that machine
+# through the RMM (audited like any run). Names are checked against a narrow set of characters before they reach a
+# command line, so nothing typed can become part of the shell command.
+fn phttp_task_name_ok(n) = count(n) > 0 and count(n) <= 128 and seq_all(seq_range(0, count(n)), fn(i) => let c = ord(at(n, i)) in (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 45 or c == 95 or c == 32) == 1
+
+fn phttp_kill_line(name) =
+    let base = if count(name) > 4 and strings.lowercase(slice(name, count(name) - 4, count(name))) == ".exe" then slice(name, 0, count(name) - 4) else name in
+    "Stop-Process -Name '" + base + "' -Force"
+
+fn phttp_stop_line(name) = "Stop-Service -Name '" + name + "' -Force"
+
+priv fn task_rows(st, dev, now, random) =
+    let u = admin.treat(st, ctl_e_admin_req({token: st.token, n: ctl_req_show_device(), msg_body: ctl_e_text1(dev)}), now / 1000, random) in
+    let b = ctl_d_admin_resp(u.reply) in
+    let det = ctl_d_device_detail(pb_open(b.msg_body)) in
+    {st: u.st, ok: b.ok and det.has_inventory, procs: if b.ok and det.has_inventory then det.inventory.running_processes else Nil, svcs: if b.ok and det.has_inventory then det.inventory.running_services else Nil}
+
+priv fn task_form(action, csrf, dev, name, button) = "<form method=\"post\" action=\"" + action + "\" style=\"display:inline\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><input type=\"hidden\" name=\"name\" value=\"" + panel_pages.html_esc(name) + "\"><button>" + button + "</button></form>"
+
+priv fn tasks_page(ps, st, s, dev, now, random) =
+    let t = task_rows(st, dev, now, random) in
+    let row = fn(n, action, button) => "<li>" + panel_pages.html_esc(n) + " " + (if phttp_task_name_ok(n) then task_form(action, s.csrf, dev, n, button) else "") + "</li>" in
+    let body = if not t.ok then panel_pages.notice("No inventory of " + dev + " yet.") else "<h2>Processes</h2><ul>" + seq_fold(t.procs, "", fn(acc, n) => acc + row(n, "/device/kill", "End")) + "</ul><h2>Services</h2><ul>" + seq_fold(t.svcs, "", fn(acc, n) => acc + row(n, "/device/stop", "Stop")) + "</ul>" in
+    out(ps, t.st, view("Tasks of " + dev, s.user, s.csrf, body + "<p><a href=\"/device?device=" + phttp_url(dev) + "\">Back</a></p>"), false, Nil)
+
+fn test_phttp_tasks() = phttp_task_name_ok("chrome.exe") and not phttp_task_name_ok("a';rm") and not phttp_task_name_ok("") and phttp_kill_line("chrome.exe") == "Stop-Process -Name 'chrome' -Force" and phttp_stop_line("Spooler") == "Stop-Service -Name 'Spooler' -Force"
+
+# ---- Request 102: complete system information. Each report is one fixed PowerShell command (nothing typed by the
+# operator goes into it) run on the machine through the RMM; the answer appears in Results like any run.
+fn phttp_reports() = [
+    ["programs", "Installed programs", "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*, HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* | Where-Object DisplayName | Sort-Object DisplayName | Format-Table DisplayName, DisplayVersion, Publisher -AutoSize | Out-String -Width 200"],
+    ["smart", "Disk health (SMART)", "Get-PhysicalDisk | ForEach-Object \{ $r = $_ | Get-StorageReliabilityCounter; [pscustomobject]@\{Disk=$_.FriendlyName; Health=$_.HealthStatus; Temperature=$r.Temperature; Wear=$r.Wear; ReadErrors=$r.ReadErrorsTotal; Hours=$r.PowerOnHours} } | Format-Table -AutoSize | Out-String -Width 200"],
+    ["drivers", "Drivers", "Get-CimInstance Win32_PnPSignedDriver | Where-Object DeviceName | Sort-Object DeviceName | Format-Table DeviceName, DriverVersion, DriverProviderName -AutoSize | Out-String -Width 200"],
+    ["ports", "Open ports", "Get-NetTCPConnection -State Listen | Sort-Object LocalPort | ForEach-Object \{ [pscustomobject]@\{Port=$_.LocalPort; Address=$_.LocalAddress; Program=(Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName} } | Format-Table -AutoSize | Out-String -Width 200"],
+    ["sessions", "Windows sessions (console and Remote Desktop)", "query user 2>&1 | Out-String -Width 200"],
+    ["lumedesk", "LumeDesk diagnostics (version, network status, last 200 log lines)", "$d = Join-Path $env:ProgramData 'LumeDesk'; $s = Join-Path $env:ProgramData 'LumeDeskStatus\\status.txt'; 'version: ' + (Get-Item (Join-Path $env:ProgramFiles 'LumeDesk\\lumedesk.exe') -ErrorAction SilentlyContinue).VersionInfo.FileVersion; 'service: ' + (Get-Service LumeDeskAgent -ErrorAction SilentlyContinue).Status; '--- status'; Get-Content -LiteralPath $s -ErrorAction SilentlyContinue; '--- agent.log'; Get-Content -LiteralPath (Join-Path $d 'agent.log') -Tail 200 -ErrorAction SilentlyContinue | Out-String -Width 300"],
+    ["accounts", "Local accounts and administrators (risks)", "'--- administrators'; Get-LocalGroupMember -SID S-1-5-32-544 -ErrorAction SilentlyContinue | Format-Table Name, ObjectClass, PrincipalSource -AutoSize | Out-String -Width 200; '--- local accounts'; Get-LocalUser | Format-Table Name, Enabled, PasswordRequired, PasswordExpires, PasswordLastSet, LastLogon -AutoSize | Out-String -Width 220; '--- risks'; Get-LocalUser | Where-Object Enabled | ForEach-Object \{ if (-not $_.PasswordRequired) \{ $_.Name + ': no password required' }; if ($_.PasswordLastSet -and $_.PasswordLastSet -lt (Get-Date).AddDays(-365)) \{ $_.Name + ': password older than a year' }; if ($_.Name -eq 'Guest') \{ 'Guest account is enabled' } }"],
+    ["schtasks", "Scheduled tasks (not from Microsoft)", "Get-ScheduledTask | Where-Object \{ $_.TaskPath -notlike '\\Microsoft\\*' } | ForEach-Object \{ $i = $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue; [pscustomobject]@\{Task=$_.TaskPath + $_.TaskName; State=$_.State; LastRun=$i.LastRunTime; Result=$i.LastTaskResult; Runs=($_.Actions | ForEach-Object Execute) -join ' '} } | Format-Table -AutoSize | Out-String -Width 250"],
+    ["lan", "Devices on its local network, with or without LumeDesk", "'LDLAN1'; Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object State -in 'Reachable','Stale','Permanent' | Where-Object IPAddress -notlike '224.*' | Where-Object IPAddress -notlike '239.*' | Where-Object IPAddress -ne '255.255.255.255' | Sort-Object InterfaceAlias, IPAddress | Format-Table IPAddress, LinkLayerAddress, State, InterfaceAlias -AutoSize | Out-String -Width 200"],
+    ["printers", "Printers", "Get-Printer | Format-Table Name, DriverName, PortName, PrinterStatus -AutoSize | Out-String -Width 200"],
+    ["events", "Recent errors (System and Application)", "Get-WinEvent -FilterHashtable @\{LogName='System','Application'; Level=1,2} -MaxEvents 50 | Format-Table TimeCreated, LogName, ProviderName, Id, Message -Wrap | Out-String -Width 200"]]
+
+fn phttp_report_of(id) = seq_fold(phttp_reports(), {ok: false, title: "", cmd: ""}, fn(acc, r) => if seq_nth(r, 0) == id then {ok: true, title: seq_nth(r, 1), cmd: seq_nth(r, 2)} else acc)
+
+priv fn sysinfo_forms(csrf, dev) = "<h2>System information</h2>" + seq_fold(phttp_reports(), "", fn(acc, r) => acc + "<form method=\"post\" action=\"/device/report\" style=\"display:inline\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><input type=\"hidden\" name=\"report\" value=\"" + seq_nth(r, 0) + "\"><button>" + seq_nth(r, 1) + "</button></form> ") + "<h2>Registry (read only)</h2><form method=\"post\" action=\"/device/registry\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><label>Key <input name=\"key\" size=\"60\" placeholder=\"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\"></label> <button>Read</button></form>"
+
+# Item 110 (registry in the panel): one key is read, never written: its values and the names of its subkeys, by the
+# same "run" of the RMM as the reports (result on the Results page). The key is checked before it goes into the
+# command: one of the five roots, at most 255 characters, and only letters, digits, space and \ _ - . { } ( ) — no
+# quote, no $ or `, so it can never become another command.
+fn phttp_registry_cmd(key) =
+    let roots = ["HKLM\\", "HKCU\\", "HKU\\", "HKCR\\", "HKCC\\"] in
+    let k = strings.trim(key) in
+    let root_ok = seq_any(roots, fn(r) => count(k) > count(r) and slice(k, 0, count(r)) == r) == 1 or k == "HKLM" or k == "HKCU" or k == "HKU" in
+    let chars_ok = seq_all(seq_range(0, count(k)), fn(i) => let o = ord(at(k, i)) in (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 32 or o == 92 or o == 95 or o == 45 or o == 46 or o == 123 or o == 125 or o == 40 or o == 41) == 1 in
+    if count(k) > 255 or not root_ok or not chars_ok then {ok: false, cmd: ""}
+    else {ok: true, cmd: "$p = 'Registry::" + k + "'; Get-ItemProperty -LiteralPath $p | Format-List; 'Subkeys:'; Get-ChildItem -LiteralPath $p -ErrorAction SilentlyContinue | ForEach-Object \{ $_.PSChildName }"}
+
+fn test_phttp_registry_cmd() =
+    (phttp_registry_cmd("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")).ok and not (phttp_registry_cmd("HKLM\\x'; Remove-Item C:\\")).ok and not (phttp_registry_cmd("C:\\Windows")).ok and not (phttp_registry_cmd("HKLM\\$(calc)")).ok and not (phttp_registry_cmd("HKLMX\\a")).ok
+
+fn test_phttp_reports() = (phttp_report_of("ports")).ok and not (phttp_report_of("x")).ok and count(phttp_reports()) == 11 and (phttp_report_of("lumedesk")).ok and (phttp_report_of("accounts")).ok
+
+# Request 27: which Windows session the remote screen shows. "console" or a session number (from the "Windows
+# sessions" report); the agent's service reads session.txt (service/scm.src) and moves the screen there.
+fn phttp_session_choice(v) =
+    if v == "console" then
+        "console"
+    else if count(v) >= 1 and count(v) <= 9 and seq_all(seq_range(0, count(v)), fn(i) => ord(at(v, i)) >= 48 and ord(at(v, i)) <= 57) == 1 then
+        "id:" + v
+    else
+        ""
+
+fn phttp_session_line(choice) = "Set-Content -LiteralPath (Join-Path $env:ProgramData 'LumeDesk\\session.txt') -Value '" + choice + "' -Encoding ascii"
+
+priv fn session_form(csrf, dev) = "<form method=\"post\" action=\"/device/session\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><label>Show session (number or console) <input name=\"session\" value=\"console\" size=\"8\"></label> <button>Switch</button></form>"
+
+fn test_phttp_session() = phttp_session_choice("3") == "id:3" and phttp_session_choice("console") == "console" and phttp_session_choice("3;x") == "" and phttp_session_choice("") == "" and phttp_session_line("id:3") == "Set-Content -LiteralPath (Join-Path $env:ProgramData 'LumeDesk\\session.txt') -Value 'id:3' -Encoding ascii"
+
+# Request 103: install and uninstall programs. Install by winget package id; uninstall by the exact name shown in the
+# "Installed programs" report, with its quiet uninstall command (msiexec gets /X /qn). The name goes into a single-
+# quoted PowerShell string and is checked first (letters, digits, space . - _ + ( ) only; never a quote).
+fn phttp_program_ok(n) = count(n) > 0 and count(n) <= 128 and seq_all(seq_range(0, count(n)), fn(i) => let c = ord(at(n, i)) in (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 32 or c == 46 or c == 45 or c == 95 or c == 43 or c == 40 or c == 41) == 1
+
+fn phttp_install_line(id) = "winget install --id '" + id + "' -e --silent --accept-package-agreements --accept-source-agreements --scope machine 2>&1 | Out-String -Width 200"
+
+fn phttp_uninstall_line(name) = "$p = Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*, HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* | Where-Object DisplayName -eq '" + name + "' | Select-Object -First 1; if (-not $p) \{ 'not installed'; exit 1 }; $c = if ($p.QuietUninstallString) \{ $p.QuietUninstallString } else \{ $p.UninstallString }; if ($c -match 'msiexec') \{ $c = ($c -replace '/I', '/X') + ' /qn /norestart' }; Start-Process cmd.exe -ArgumentList '/c', $c -Wait -NoNewWindow; 'uninstalled'"
+
+priv fn program_forms(csrf, dev) = "<h2>Programs</h2>" + seq_fold([["install", "Install (winget id)"], ["uninstall", "Uninstall (exact name)"]], "", fn(acc, a) => acc + "<form method=\"post\" action=\"/device/program\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><input type=\"hidden\" name=\"op\" value=\"" + seq_nth(a, 0) + "\"><label>" + seq_nth(a, 1) + " <input name=\"name\" size=\"40\"></label> <button>Run</button></form>")
+
+fn test_phttp_program() = phttp_program_ok("Mozilla.Firefox") and phttp_program_ok("7-Zip 23.01 (x64)") and not phttp_program_ok("a'; rm") and not phttp_program_ok("") and phttp_install_line("Git.Git") == "winget install --id 'Git.Git' -e --silent --accept-package-agreements --accept-source-agreements --scope machine 2>&1 | Out-String -Width 200"
+
+# Request 105: a message for the person at the machine (a notification on its screen).
+# Item 109: comings and goings of the machine since the server started (newest first).
+# Item 117: what the "lan" report found on this machine's network, report after report: new ones and the ones gone
+# quiet are visible by their first and last time seen.
+priv fn lan_html(st, dev) =
+    let rs = service.resolve_ref(st.rmm, dev) in
+    let xs = if rs.ok then map_get_or(st.rmm.lan, rs.did, Nil) else Nil in
+    if xs == Nil then "" else "<h2>Devices seen on its network</h2><table><tr><th>MAC</th><th>IPv4</th><th>First seen (UTC)</th><th>Last seen (UTC)</th></tr>" + seq_fold(xs, "", fn(acc, e) => acc + "<tr><td>" + panel_pages.html_esc(e.mac) + "</td><td>" + panel_pages.html_esc(e.ip) + "</td><td>" + panel_pages.html_esc(phttp_time(e.first)) + "</td><td>" + panel_pages.html_esc(phttp_time(e.last)) + "</td></tr>") + "</table>"
+
+priv fn presence_html(st, dev) =
+    let rs = service.resolve_ref(st.rmm, dev) in
+    let p = if rs.ok then coordinator.coordinator_presence(st.c, rs.did) else Nil in
+    let m = if rs.ok and coordinator.coordinator_in_maint(st.c, rs.did, os_unix_time()) then "<p><b>In maintenance mode</b> (alerts go only to the audit journal).</p>" else "" in
+    m + "<h2>Presence</h2>" + (if p == Nil then "<p>No change seen since the server started.</p>" else "<ul>" + seq_fold(p, "", fn(acc, e) => acc + "<li>" + panel_pages.html_esc(phttp_time(e.at)) + " UTC: " + (if e.online then "came online" else "went offline") + "</li>") + "</ul>")
+
+# Item 17: notes about the machine, kept with its inventory.
+priv fn laps_form(csrf, dev) = "<h2>Local password (LAPS)</h2><form method=\"post\" action=\"/device/laps\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\">Windows account <input name=\"account\" value=\"Administrator\" maxlength=\"20\"> <button>Draw a new password</button></form>"
+
+# Item 112: the vault page shows only the names; a value is never sent back to the browser.
+priv fn vault_html(st, csrf) =
+    "<h2>Vault for scripts</h2><p>Only local passwords (laps_*) can be shown again, and each view is audited. Write <code>\{\{vault:NAME}" + "}</code> in a script; the value goes in only when the run is handed to the agent, and is masked in the results.</p><table><tr><th>Name</th><th></th></tr>" + seq_fold(service.service_vault_names(st.rmm), "", fn(acc, k) => acc + "<tr><td>" + panel_pages.html_esc(k) + "</td><td>" + (if count(k) > 5 and slice(k, 0, 5) == "laps_" then "<form method=\"post\" action=\"/vault/reveal\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"name\" value=\"" + panel_pages.html_esc(k) + "\"><button>Show</button></form>" else "") + "<form method=\"post\" action=\"/vault/delete\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"name\" value=\"" + panel_pages.html_esc(k) + "\"><button>Remove</button></form></td></tr>") + "</table><form method=\"post\" action=\"/vault/set\">" + panel_pages.hidden_csrf(csrf) + "Name <input name=\"name\" maxlength=\"64\"> Value <input name=\"value\" type=\"password\" maxlength=\"4096\" autocomplete=\"off\"> <button>Save</button></form>"
+
+priv fn notes_form(st, csrf, dev) =
+    let rs = service.resolve_ref(st.rmm, dev) in
+    let t = if rs.ok then (service.inv(st.rmm, rs.did)).notes else "" in
+    "<h2>Notes</h2><form method=\"post\" action=\"/device/notes\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><textarea name=\"notes\" rows=\"5\" cols=\"70\" maxlength=\"4096\">" + panel_pages.html_esc(t) + "</textarea><br><button>Save notes</button></form>"
+
+# Item 108: maintenance mode for N hours (0 ends it); alerts then go only to the journal.
+priv fn maint_form(csrf, dev) = "<h2>Maintenance mode</h2><form method=\"post\" action=\"/device/maintenance\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\">Hours (0 ends it, at most 720): <input name=\"hours\" size=\"4\" maxlength=\"3\" value=\"2\"> <button>Apply</button></form>"
+
+fn phttp_hours(t) =
+    if count(t) >= 1 and count(t) <= 3 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1 and toint(t) <= 720 then
+        toint(t)
+    else
+        0 - 1
+
+fn test_phttp_hours() = phttp_hours("2") == 2 and phttp_hours("0") == 0 and phttp_hours("721") == 0 - 1 and phttp_hours("x") == 0 - 1 and phttp_hours("") == 0 - 1
+
+priv fn message_form(csrf, dev) = "<h2>Message to the user</h2><form method=\"post\" action=\"/device/message\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><input name=\"text\" size=\"60\" maxlength=\"512\"> <button>Send</button></form>"
+
+# ---- Request 65: the policy as a draft. /policy shows the file the coordinator reloads (--policy) in an editor;
+# "Check" parses the draft and runs its tests without touching anything; "Apply" keeps the current file as
+# <policy>.prev and writes the draft (the coordinator reloads it within a few seconds, and refuses it if it does not
+# parse or a test fails); "Undo" puts <policy>.prev back. At most phttp_policy_max() bytes.
+fn phttp_policy_max() = 1048576
+
+fn test_phttp_policy_test() =
+    let c = coordinator.coordinator_new("k") in
+    phttp_policy_test(c, "a", "b", "") == "This coordinator runs without --policy: every computer of the same network reaches every other, and sessions follow each computer's own settings.\n" and not (phttp_find_node(c, "a")).has
+
+fn phttp_policy_check(text) =
+    if count(text) == 0 or count(text) > phttp_policy_max() then
+        {ok: false, text: "The policy must have 1 byte to 1 MiB."}
+    else
+        let r = policy.policy_parse(text) in
+        if r.ok then {ok: true, text: "The draft is valid" + (if r.p.tests == Nil then " (it has no tests)." else " and its " + str(count(r.p.tests)) + " tests pass.")} else {ok: false, text: "The draft was refused: " + r.err}
+
+priv fn policy_page(ps, st, s, draft, note) =
+    let body = if ps.policy_file == "" then panel_pages.notice("This coordinator runs without --policy, so there is no policy file to edit.") else panel_pages.notice(note) + "<form method=\"post\" action=\"/policy/check\">" + panel_pages.hidden_csrf(s.csrf) + "<textarea name=\"policy\" rows=\"30\" cols=\"100\" spellcheck=\"false\">" + panel_pages.html_esc(draft) + "</textarea><p><button>Check</button> <button formaction=\"/policy/apply\">Apply</button></p></form>" + panel_pages.form("/policy/undo", s.csrf, Nil, "Undo the last change") in
+    out(ps, st, view("Policy", s.user, s.csrf, body + "<p><a href=\"/policy/test\">Test who may reach whom</a></p>"), false, Nil)
+
+# ---- Request 64: policy simulator. Two computers (name, name.lume, IP or device ID) and an optional user for SSH:
+# the network rule, the session rule and the SSH rule that decide, with what each one gives. Read only.
+fn phttp_find_node(c, ref) =
+    let r = strings.lowercase(strings.trim(ref)) in
+    map_fold(c.nodes, {has: false, n: {did: ""}}, fn(acc, d, n) => if acc.has or r == "" then acc else if strings.lowercase(n.hostname) == r or strings.lowercase(n.fqdn) == r or n.did == ref or n.ipv4 == r or n.ipv6 == r then {has: true, n: n} else acc)
+
+fn phttp_policy_test(c, from_ref, to_ref, user_name) =
+    let a = phttp_find_node(c, from_ref) in
+    let b = phttp_find_node(c, to_ref) in
+    if not c.has_policy then
+        "This coordinator runs without --policy: every computer of the same network reaches every other, and sessions follow each computer's own settings.\n"
+    else if not a.has then
+        "Computer not found: " + from_ref + "\n"
+    else if not b.has then
+        "Computer not found: " + to_ref + "\n"
+    else if a.n.tenant != b.n.tenant then
+        "They are in different networks: " + a.n.hostname + " never sees " + b.n.hostname + ".\n"
+    else
+        let p = c.policy in
+        let pa = coordinator.node_policy(a.n) in
+        let pb = coordinator.node_policy(b.n) in
+        let nodes = seq_map(coordinator.of_tenant(c, a.n.tenant), fn(x) => coordinator.node_policy(x)) in
+        let net = policy.can_access(p, pa, pb, nodes) in
+        let acl = policy.policy_why_acl(p, pa, pb, nodes) in
+        let ses = policy.evaluate_session(p, pa, pb) in
+        let why = policy.policy_why_session(p, pa, pb) in
+        let ssh = policy.evaluate_ssh(p, pa, pb, user_name) in
+        let yes = fn(v) => if v then "yes" else "no" in
+        a.n.hostname + " -> " + b.n.hostname + "\n\n" +
+        "Network (acls): " + (if not net.ok then "error: " + net.err else if net.m then "allowed by acls entry " + str(acl) else "blocked (no acls entry allows it)") + "\n" +
+        "Remote session (sessions): " + (if not ses.ok then "error: " + ses.err else if why.rule == 0 then "denied (no sessions rule matches)" else "rule " + str(why.rule) + " (" + why.action + "): allowed " + yes(ses.d.allowed) + ", needs approval " + yes(ses.d.needs_request) + ", second factor " + yes(ses.d.require_mfa) + ", recorded " + yes(ses.d.record)) + "\n" +
+        "SSH" + (if user_name == "" then "" else " as " + user_name) + ": " + (if not ssh.ok then "error: " + ssh.err else if ssh.has then ssh.action + (if ssh.record then ", recorded" else "") else "denied") + "\n"
+
+priv fn policy_test_page(ps, st, s, from_ref, to_ref, user_name) =
+    let res = if from_ref == "" and to_ref == "" then "" else panel_pages.text_block(phttp_policy_test(st.c, from_ref, to_ref, user_name)) in
+    out(ps, st, view("Policy test", s.user, s.csrf, "<p>Who may reach whom, and which rule decides it, with the policy in force now.</p>" + panel_pages.form("/policy/test", s.csrf, [field_def("from", "From (name, IP or ID)", "text"), field_def("to", "To", "text"), field_def("user", "SSH user (optional)", "text")], "Test") + res + "<p><a href=\"/policy\">Policy</a></p>"), false, Nil)
+
+priv fn policy_current(ps) =
+    if ps.policy_file != "" and fs_path_exists(ps.policy_file) == 1 and fs_size(ps.policy_file) <= phttp_policy_max() then
+        fs_read_file(ps.policy_file)
+    else
+        ""
+
+priv fn policy_apply(ps, st, s, text) =
+    let c = phttp_policy_check(text) in
+    if ps.policy_file == "" or not c.ok then
+        policy_page(ps, st, s, text, c.text)
+    else
+        let keep = fs_write_private(ps.policy_file + ".prev", policy_current(ps)) in
+        let w = fs_write_private(ps.policy_file, text) in
+        out(ps, st, view("Policy", s.user, s.csrf, panel_pages.notice(if w == 1 then "Applied. The coordinator loads it within a few seconds; the previous file is kept for Undo." else "The policy file could not be written.") + "<p><a href=\"/policy\">Back</a></p>"), false, [{kind: "policy_draft_applied", outcome: if w == 1 then "ok" else "error", detail: s.user + ": " + str(count(text)) + " bytes"}])
+
+priv fn policy_undo(ps, st, s) =
+    let prev = ps.policy_file + ".prev" in
+    if ps.policy_file == "" or fs_path_exists(prev) == 0 then
+        policy_page(ps, st, s, policy_current(ps), "There is no earlier version to go back to.")
+    else
+        let t = fs_read_file(prev) in
+        let w = if (phttp_policy_check(t)).ok then fs_write_private(ps.policy_file, t) else 0 in
+        out(ps, st, view("Policy", s.user, s.csrf, panel_pages.notice(if w == 1 then "The previous policy is back." else "The previous policy could not be restored.") + "<p><a href=\"/policy\">Back</a></p>"), false, [{kind: "policy_draft_undone", outcome: if w == 1 then "ok" else "error", detail: s.user}])
+
+fn test_phttp_policy_check() = (phttp_policy_check("{\"acls\":[]}")).ok and not (phttp_policy_check("{nope")).ok and not (phttp_policy_check("")).ok
+
+# Item 93 (last use of each operator): the last login since the server started, on the Operators page.
+priv fn last_login_text(ps, name) =
+    if map_has(ps.auth.last_login, name) == 1 then
+        "  last login " + phttp_time(map_get_or(ps.auth.last_login, name, 0) / 1000) + " UTC"
+    else
+        "  no login since the server started"
+
+# Item 19 (notices from the administrator): one message to every machine of the network (item 105 on each; machines
+# without the message capability are skipped by the coordinator).
+priv fn notice_all_form(csrf) = "<h2>Notice to every computer</h2><form method=\"post\" action=\"/message/all\">" + panel_pages.hidden_csrf(csrf) + "<input name=\"text\" size=\"60\" maxlength=\"512\"> <button>Send to all</button></form>" + batch_forms(csrf)
+
+priv fn batch_forms(csrf) = "<h2>Several computers at once</h2><form method=\"post\" action=\"/device/message\">" + panel_pages.hidden_csrf(csrf) + "Computers (separated by commas): <input name=\"device\" size=\"40\"> Message: <input name=\"text\" size=\"40\" maxlength=\"512\"> <button>Send</button></form><form method=\"post\" action=\"/device/maintenance\">" + panel_pages.hidden_csrf(csrf) + "Computers (separated by commas): <input name=\"device\" size=\"40\"> Maintenance hours: <input name=\"hours\" size=\"4\" maxlength=\"3\" value=\"2\"> <button>Apply</button></form>"
+
+priv fn message_all(ps, st, s, text, now, random) =
+    let ds = map_fold(st.c.nodes, Nil, fn(acc, d, n) => if n.is_ephemeral then acc else Cons(d, acc)) in
+    let r = seq_fold(ds, {st: st, n: 0, changed: false}, fn(acc, d) => let a = ask(acc.st, ["device", "message", d, text], now, random) in {st: a.st, n: acc.n + (if slice(a.text, 0, 6) == "error:" then 0 else 1), changed: acc.changed or a.changed}) in
+    out(ps, r.st, view("Notice", s.user, s.csrf, panel_pages.notice(if strings.trim(text) == "" then "Write the notice first." else "Notice sent to " + str(r.n) + " of " + str(count(ds)) + " computers.") + "<p><a href=\"/\">Back</a></p>"), r.changed, [{kind: "notice_all", outcome: "ok", detail: s.user + ": bytes=" + str(count(text)) + " sent=" + str(r.n)}])
+
+# Request 5: the machines whose user asked for help, at the top of Devices, each with "Handled".
+priv fn help_section(st, csrf) =
+    let xs = coordinator.coordinator_help_list(st.c) in
+    if xs == Nil then "" else "<h2>Help requested (" + str(count(xs)) + ")</h2><ul>" + seq_fold(xs, "", fn(acc, h) => acc + "<li><strong>" + panel_pages.html_esc(h.hostname) + "</strong>: " + panel_pages.html_esc(h.text) + " <form method=\"post\" action=\"/help/clear\" style=\"display:inline\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"did\" value=\"" + panel_pages.html_esc(h.did) + "\"><button>Handled</button></form></li>") + "</ul>"
+
+# Request 28: restart in safe mode with networking and come back by itself. Both services are registered under
+# SafeBoot\Network (so the machine stays reachable), safeboot-once.txt tells the service to clear the boot flag as soon
+# as it starts in safe mode (scm_safeboot_once), and the restart waits 15 s so the result reaches the panel.
+fn phttp_safeboot_line() = "$k = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network'; New-Item -Path ($k + '\\LumeDeskAgent') -Value 'Service' -Force | Out-Null; New-Item -Path ($k + '\\LumeDeskRecovery') -Value 'Service' -Force | Out-Null; Set-Content -LiteralPath (Join-Path $env:ProgramData 'LumeDesk\\safeboot-once.txt') -Value '1' -Encoding ascii; bcdedit /set '\{current}' safeboot network; if ($LASTEXITCODE -eq 0) \{ shutdown /r /t 15 /c 'LumeDesk: restarting in safe mode' } else \{ Remove-Item -LiteralPath (Join-Path $env:ProgramData 'LumeDesk\\safeboot-once.txt'); exit 1 }"
+
+# Request 113: wake the machine through another one of its local network (rmm/wake.src).
+priv fn wake_form(csrf, dev) = "<form method=\"post\" action=\"/device/wake\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><button>Wake up (Wake-on-LAN)</button></form>"
+
+priv fn safeboot_form(csrf, dev) = "<form method=\"post\" action=\"/device/safeboot\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><button>Restart in safe mode (comes back on the next restart)</button></form>"
+
+fn test_phttp_safeboot() = has(phttp_safeboot_line(), "safeboot network") and has(phttp_safeboot_line(), "SafeBoot\\Network") and has(phttp_safeboot_line(), "\{current}")
+
+# ---- Request 115: the session history of a period, on the page or as CSV (one line per event, UTC times).
+
+# "2026-12-10" -> unix seconds at 00:00 UTC; anything else -> -1. Days from the civil calendar (H. Hinnant).
+fn phttp_day(t) =
+    let ok = count(t) == 10 and at(t, 4) == "-" and at(t, 7) == "-" and seq_all([0, 1, 2, 3, 5, 6, 8, 9], fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1 in
+    if not ok then
+        0 - 1
+    else
+        let y0 = toint(slice(t, 0, 4)) in
+        let m = toint(slice(t, 5, 7)) in
+        let d = toint(slice(t, 8, 10)) in
+        if m < 1 or m > 12 or d < 1 or d > 31 or y0 < 1970 or y0 > 9999 then
+            0 - 1
+        else
+            let y = if m <= 2 then y0 - 1 else y0 in
+            let era = y / 400 in
+            let yoe = y - era * 400 in
+            let doy = (153 * (if m > 2 then m - 3 else m + 9) + 2) / 5 + d - 1 in
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy in
+            (era * 146097 + doe - 719468) * 86400
+
+priv fn two(n) = if n < 10 then "0" + str(n) else str(n)
+
+# unix seconds -> "2026-12-10 14:05:09"
+fn phttp_time(u) =
+    let z = u / 86400 + 719468 in
+    let s = u % 86400 in
+    let era = z / 146097 in
+    let doe = z - era * 146097 in
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+    let mp = (5 * doy + 2) / 153 in
+    let d = doy - (153 * mp + 2) / 5 + 1 in
+    let m = if mp < 10 then mp + 3 else mp - 9 in
+    let y = yoe + era * 400 + (if m <= 2 then 1 else 0) in
+    str(y) + "-" + two(m) + "-" + two(d) + " " + two(s / 3600) + ":" + two(s % 3600 / 60) + ":" + two(s % 60)
+
+priv fn kind_word(k) =
+    if k == 1 then
+        "started"
+    else if k == 2 then
+        "ended"
+    else if k == 3 then
+        "guest joined"
+    else if k == 4 then
+        "guest left"
+    else if k == 5 then
+        "recording"
+    else
+        "event"
+
+# A CSV field: quoted, quotes doubled, line breaks become spaces; a leading = + - @ gets a ' so a spreadsheet never
+# runs it as a formula.
+fn phttp_csv_field(t) =
+    let clean = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = at(t, i) in acc + (if c == "\"" then "\"\"" else if c == "\n" or c == "\r" then " " else c)) in
+    let safe = if count(clean) > 0 and (at(clean, 0) == "=" or at(clean, 0) == "+" or at(clean, 0) == "-" or at(clean, 0) == "@") then "'" + clean else clean in
+    "\"" + safe + "\""
+
+fn phttp_csv(xs, from, until) =
+    let head = "time_utc,device,session,operator,transport,event,reason,guests,recording\r\n" in
+    seq_fold(seq_filter(xs, fn(e) => (from < 0 or e.at_unix >= from) and (until < 0 or e.at_unix < until)), head, fn(acc, e) => acc + seq_fold([phttp_time(e.at_unix), e.device, e.session_id, e.operator, e.transport, kind_word(e.kind), e.reason, str(e.guests), e.recording_name], "", fn(a, v) => (if a == "" then "" else a + ",") + phttp_csv_field(v)) + "\r\n")
+
+priv fn history_rows(st, device, operator, now, random) =
+    let t = admin.treat(st, ctl_e_admin_req({token: st.token, n: ctl_req_list_sessions(), msg_body: ctl_e_list_sessions({device: device, operator: operator, live_only: false, limit: 1000, recordings: false})}), now / 1000, random) in
+    let a = ctl_d_admin_resp(t.reply) in
+    {st: t.st, xs: if a.ok then ctl_d_session_list(pb_open(a.msg_body)) else Nil}
+
+fn test_phttp_csv() =
+    let e = {device: "pc", session_id: "s1", operator: "=cmd", transport: "relay", at_unix: 1765375509, live: false, kind: 2, reason: "a \"b\"", guests: 0, recording_name: ""} in
+    phttp_day("2025-12-10") == 1765324800 and phttp_day("2025-13-01") == 0 - 1 and phttp_day("x") == 0 - 1 and phttp_time(1765375509) == "2025-12-10 14:05:09" and phttp_time(0) == "1970-01-01 00:00:00" and phttp_csv([e], 1765324800, 1765324800 + 86400) == "time_utc,device,session,operator,transport,event,reason,guests,recording\r\n\"2025-12-10 14:05:09\",\"pc\",\"s1\",\"'=cmd\",\"relay\",\"ended\",\"a \"\"b\"\"\",\"0\",\"\"\r\n" and phttp_csv([e], 0, 100) == "time_utc,device,session,operator,transport,event,reason,guests,recording\r\n"
+
+# Request 140: the audit lines that contain flt, ignoring case ("" = all); a filter longer than 200 bytes is cut.
+fn phttp_filter(t, flt0) =
+    let flt = strings.lowercase(if count(flt0) > 200 then slice(flt0, 0, 200) else flt0) in
+    if flt == "" then t else seq_fold(lines_of(t), "", fn(acc, l) => if has_text(strings.lowercase(l), flt) then acc + l + "\n" else acc)
+
+priv fn has_text(s, p) = count(p) <= count(s) and seq_any(seq_range(0, count(s) - count(p) + 1), fn(i) => slice(s, i, i + count(p)) == p) == 1
+
+# Letters and digits stay; every other byte becomes %XX (for the download link).
+fn phttp_url(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = ord(at(t, i)) in if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) then acc + at(t, i) else acc + "%" + slice(oct_to_hex(chr(c)), 0, 2))
+
+fn test_phttp_filter() = phttp_filter("a ok\nB fail\nc OK\n", "ok") == "a ok\nc OK\n" and phttp_filter("x\n", "") == "x\n" and phttp_filter("x\n", "zz") == "" and phttp_url("a b/c") == "a%20b%2fc"
+
+# Request 122: what an action changed, for the audit: the listing of the page is taken before and after, and the lines
+# that went away and the lines that came are written next to who did it. Secrets (ldk_, ldl_, ldi_ and the legacy
+# odk_, odl_) never reach the audit; the record is cut to phttp_change_max() bytes.
+fn phttp_change_max() = 800
+
+fn phttp_hide(t) =
+    let n = count(t) in
+    let secret = fn(i) => i + 4 <= n and (slice(t, i, i + 4) == "ldk_" or slice(t, i, i + 4) == "ldl_" or slice(t, i, i + 4) == "ldi_" or slice(t, i, i + 4) == "odk_" or slice(t, i, i + 4) == "odl_") in
+    (seq_fold(seq_range(0, n), {out: "", hide: false}, fn(acc, i) => let c = at(t, i) in if acc.hide then (if c == " " or c == "\n" or c == "\t" then {out: acc.out + c, hide: false} else acc) else if secret(i) then {out: acc.out + slice(t, i, i + 4) + "...(hidden)", hide: true} else {out: acc.out + c, hide: false})).out
+
+priv fn lines_of(t) =
+    let r = seq_fold(seq_range(0, count(t)), {cur: "", xs: Nil}, fn(acc, i) => if at(t, i) == "\n" then {cur: "", xs: seq_concat(acc.xs, [acc.cur])} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_filter(seq_map(seq_concat(r.xs, [r.cur]), fn(l) => strings.trim(l)), fn(l) => l != "")
+
+fn phttp_change(before, after) =
+    let b = lines_of(before) in
+    let a = lines_of(after) in
+    let gone = seq_filter(b, fn(l) => seq_any(a, fn(x) => x == l) == 0) in
+    let came = seq_filter(a, fn(l) => seq_any(b, fn(x) => x == l) == 0) in
+    let j = fn(xs) => seq_fold(xs, "", fn(acc, l) => if acc == "" then l else acc + "; " + l) in
+    let t = if gone == Nil and came == Nil then "" else " | before: " + (if gone == Nil then "-" else j(gone)) + " | after: " + (if came == Nil then "-" else j(came)) in
+    let h = phttp_hide(t) in
+    if count(h) > phttp_change_max() then slice(h, 0, phttp_change_max()) + "..." else h
+
+priv fn action_seen(ps, st, s, title, args, back, list_args, now, random) =
+    let before = (ask(st, list_args, now, random)).text in
+    let a = ask(st, args, now, random) in
+    let after = (ask(a.st, list_args, now, random)).text in
+    out(ps, a.st, view(title, s.user, s.csrf, panel_pages.text_block(a.text) + "<p><a href=\"" + back + "\">Back</a></p>"), a.changed, [{kind: "panel_action", outcome: if slice(a.text, 0, 6) == "error:" then "error" else "ok", detail: s.user + ": " + a.operation + phttp_change(before, after)}])
+
+# 16 §5: who may sign in, never a hash or a secret: name and whether a TOTP code is required; then the SSO e-mails.
+# Item 93 (operator invitations): an administrator invites a name; the panel shows a one-use link valid for
+# phttp_invite_ms() and keeps only the SHA-256 of its code. Whoever opens it sets a password (12 characters or more,
+# Argon2id like `panel add-user`), and the line is added to the --panel-users file and to the panel at once. The person
+# adds TOTP later with `panel add-user --totp` if wanted. At most 32 invitations wait at a time.
+fn phttp_invite_ms() = 86400000
+
+fn phttp_invite_make(ps, name, now, random) =
+    let code = oct_to_hex(slice(random, 0, 16)) in
+    let live = map_fold(ps.invites, 0, fn(n, k, v) => if v.until > now then n + 1 else n) in
+    if ps.users_file == "" then
+        {ok: false, err: "This panel has no --panel-users file to add operators to.", ps: ps, code: ""}
+    else if count(name) == 0 or count(name) > 64 or seq_any(seq_range(0, count(name)), fn(i) => let c = ord(at(name, i)) in not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95 or c == 64)) == 1 then
+        {ok: false, err: "Invalid name (letters, digits, - . _ @).", ps: ps, code: ""}
+    else if seq_any(ps.users, fn(u) => u.name == name) == 1 then
+        {ok: false, err: "There is already an operator named " + name + ".", ps: ps, code: ""}
+    else if live >= 32 or count(random) < 16 then
+        {ok: false, err: "Too many invitations waiting; try again later.", ps: ps, code: ""}
+    else
+        {ok: true, err: "", ps: {ps with invites: map_put(map_fold(ps.invites, map_new(), fn(m, k, v) => if v.until > now then map_put(m, k, v) else m), oct_to_hex(crypto.crypto_sha256(code)), {name: name, until: now + phttp_invite_ms()})}, code: code}
+
+fn phttp_invite_find(ps, code, now) =
+    let k = oct_to_hex(crypto.crypto_sha256(code)) in
+    let v = map_get_or(ps.invites, k, {name: "", until: 0}) in
+    if count(code) != 32 or v.name == "" or v.until <= now then {ok: false, name: "", key: k} else {ok: true, name: v.name, key: k}
+
+priv fn q_of(r, k) = strings.trim(field(r.query, k))
+
+priv fn invite_page(message, code) = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Join — LumeDesk</title></head><body><main><h1>LumeDesk</h1>" + panel_pages.notice(message) + (if code == "" then "" else "<form method=\"post\" action=\"/join\"><input type=\"hidden\" name=\"code\" value=\"" + panel_pages.html_esc(code) + "\"><label>New password <input type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"12\"></label> <label>Again <input type=\"password\" name=\"again\" autocomplete=\"new-password\"></label> <button type=\"submit\">Create my access</button></form>") + "</main></body></html>"
+
+priv fn join_post(ps, st, r, now, random) =
+    let code = field(r.form, "code") in
+    let f = phttp_invite_find(ps, code, now) in
+    let pw = field(r.form, "password") in
+    if not f.ok then
+        out(ps, st, answer(400, invite_page("This invitation is not valid any more. Ask for a new one.", ""), Nil), false, [{kind: "panel_invite_used", outcome: "denied", detail: ""}])
+    else if count(pw) < 12 or count(pw) > 256 or pw != field(r.form, "again") then
+        out(ps, st, answer(400, invite_page("The password must have 12 to 256 characters, typed the same twice.", code), Nil), false, Nil)
+    else
+        let l = panel_auth.user_line_argon(f.name, pw, slice(random, 16, 32), 19456, 2, "") in
+        let old = if fs_path_exists(ps.users_file) == 1 then fs_read_file(ps.users_file) else "" in
+        let w = if l.ok then fs_write_sync(ps.users_file, old + (if old == "" or slice(old, count(old) - 1, count(old)) == "\n" then "" else "\n") + l.line + "\n") else 0 in
+        if not l.ok or w != 1 then
+            out(ps, st, answer(500, invite_page("The access could not be saved. Tell the administrator.", ""), Nil), false, [{kind: "panel_invite_used", outcome: "error", detail: f.name}])
+        else
+            let us = panel_auth.users_parse(old + "\n" + l.line + "\n") in
+            out({ps with users: us.users, invites: map_remove(ps.invites, f.key)}, st, answer(200, invite_page("Done. Log in with the name " + f.name + " and your new password.", "") + "", Nil), false, [{kind: "panel_invite_used", outcome: "ok", detail: f.name}])
+
+fn test_phttp_invite() =
+    let ps = {ps0() with users_file: "x"} in
+    let rnd = oct_repeat(5, 64) in
+    let a = phttp_invite_make(ps, "carol", 1000, rnd) in
+    let dup = phttp_invite_make(ps, "alice", 1000, rnd) in
+    let found = phttp_invite_find(a.ps, a.code, 2000) in
+    let late = phttp_invite_find(a.ps, a.code, 1000 + phttp_invite_ms()) in
+    let other = phttp_invite_find(a.ps, "f" + slice(a.code, 1, 32), 2000) in
+    let none = phttp_invite_make(ps0(), "carol", 1000, rnd) in
+    a.ok and count(a.code) == 32 and found.name == "carol" and not late.ok and not other.ok and not dup.ok and not none.ok
+
+priv fn invite_form(csrf) = "<h2>Invite an operator</h2><form method=\"post\" action=\"/operators/invite\">" + panel_pages.hidden_csrf(csrf) + "<label>Name <input name=\"name\" maxlength=\"64\"></label> <button type=\"submit\">Make an invitation link</button></form><p>Service accounts for scripts: <code>lumedesk-server api-client add</code> (scopes and expiry).</p>"
+
+priv fn operators_text(ps) = seq_fold(ps.users, "", fn(acc, u) => acc + u.name + (if u.totp != "" then "  (password + TOTP)" else "  (password)") + last_login_text(ps, u.name) + "\n") + (if ps.oidc.on then seq_fold(ps.oidc.emails, "", fn(acc, e) => acc + e + "  (SSO)\n") else "")
+
+priv fn field_def(name, label, kind) = {name: name, label: label, kind: kind}
+
+priv fn signed(ps, st, r, s, now, random) =
+    let g = fn(k) => strings.trim(field(r.form, k)) in
+    let q = fn(k) => strings.trim(field(r.query, k)) in
+    if r.method == "POST" and not panel_auth.csrf_ok(s, field(r.form, "csrf")) then
+        out(ps, st, panel_error(403, "invalid or missing CSRF token"), false, [{kind: "panel_csrf", outcome: "denied", detail: s.user}])
+    else if r.method == "POST" and r.path == "/logout" then
+        out({ps with auth: panel_auth.logout(ps.auth, r.cookie_session)}, st, redirect("/login", [clear_cookie()]), false, [{kind: "panel_logout", outcome: "ok", detail: s.user}])
+    else if r.method == "GET" and r.path == "/" then
+        listing(ps, st, s, "Devices", ["devices"], help_section(st, s.csrf) + notice_all_form(s.csrf) + panel_pages.form("/device", s.csrf, [field_def("device", "Device", "text")], "Show"), now, random)
+    else if r.path == "/device" then
+        listing(ps, st, s, "Device", ["device", "show", if r.method == "POST" then g("device") else q("device")], panel_pages.form("/run", s.csrf, [field_def("device", "Devices (one or more, separated by commas)", "text"), field_def("script", "Saved script", "text")], "Run script") + panel_pages.form("/device/remove", s.csrf, [field_def("device", "Device", "text")], "Remove this machine from the network") + "<p><a href=\"/device/tasks?device=" + phttp_url(if r.method == "POST" then g("device") else q("device")) + "\">Processes and services</a></p>" + sysinfo_forms(s.csrf, if r.method == "POST" then g("device") else q("device")) + plugins.plg_forms(ps.plugins, s.user, panel_pages.hidden_csrf(s.csrf), if r.method == "POST" then g("device") else q("device"), fn(x) => panel_pages.html_esc(x)) + session_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + safeboot_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + wake_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + program_forms(s.csrf, if r.method == "POST" then g("device") else q("device")) + message_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + maint_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + presence_html(st, if r.method == "POST" then g("device") else q("device")) + lan_html(st, if r.method == "POST" then g("device") else q("device")) + notes_form(st, s.csrf, if r.method == "POST" then g("device") else q("device")) + laps_form(s.csrf, if r.method == "POST" then g("device") else q("device")), now, random)
+    else if r.method == "GET" and r.path == "/map" then
+        out(ps, st, view("Map", s.user, s.csrf, phttp_map(st.c)), false, Nil)
+    else if r.method == "GET" and r.path == "/alerts" then
+        listing(ps, st, s, "Alerts", ["alerts", "--all"], "", now, random)
+    else if r.method == "GET" and r.path == "/scripts" then
+        listing(ps, st, s, "Scripts", ["scripts", "list"], panel_pages.form("/run", s.csrf, [field_def("device", "Device", "text"), field_def("script", "Saved script", "text")], "Run script"), now, random)
+    else if r.method == "GET" and r.path == "/results" then
+        listing(ps, st, s, "Results", ["results"], "", now, random)
+    else if r.method == "GET" and r.path == "/schedules" then
+        listing(ps, st, s, "Schedules", ["schedules", "list"], panel_pages.form("/schedules/add", s.csrf, [field_def("name", "Name", "text"), field_def("tenant", "Tenant", "text"), field_def("script", "Saved script", "text"), field_def("interval", "Interval (e.g. 1h, 1d)", "text"), field_def("device", "Device (optional)", "text")], "Add schedule"), now, random)
+    else if r.method == "POST" and r.path == "/schedules/add" then
+        action_seen(ps, st, s, "Schedules", seq_concat(["schedules", "add", "--name", g("name"), "--tenant", g("tenant"), "--script", g("script"), "--interval", g("interval")], if g("device") == "" then Nil else ["--device", g("device")]), "/schedules", ["schedules", "list"], now, random)
+    else if r.method == "GET" and r.path == "/sessions" then
+        listing(ps, st, s, "Live sessions", seq_concat(["sessions", "--live"], if q("device") == "" then Nil else ["--device", q("device")]), panel_pages.form("/sessions/end", s.csrf, [field_def("device", "Device", "text"), field_def("id", "Session", "text"), field_def("reason", "Reason", "text")], "End session") + "<p><a href=\"/sessions/history\">History</a></p>", now, random)
+    else if r.method == "GET" and r.path == "/sessions/history" and q("csv") == "1" then
+        # Request 115: the events of the period [from, until] (days, UTC) as CSV.
+        let h = history_rows(st, q("device"), q("operator"), now, random) in
+        let from = phttp_day(q("from")) in
+        let u = phttp_day(q("until")) in
+        out(ps, h.st, answer_file(200, phttp_csv(h.xs, from, if u < 0 then 0 - 1 else u + 86400), "lumedesk-sessions.csv"), false, [{kind: "panel_report", outcome: "ok", detail: s.user + ": sessions " + q("from") + " .. " + q("until")}])
+    else if r.method == "GET" and r.path == "/sessions/history" then
+        listing(ps, st, s, "Session history", seq_concat(seq_concat(["sessions", "--limit", "200"], if q("device") == "" then Nil else ["--device", q("device")]), if q("operator") == "" then Nil else ["--operator", q("operator")]), "<form method=\"get\" action=\"/sessions/history\"><input type=\"hidden\" name=\"csv\" value=\"1\"><label>From (YYYY-MM-DD) <input name=\"from\"></label> <label>Until <input name=\"until\"></label> <label>Device <input name=\"device\"></label> <button>Download CSV</button></form>", now, random)
+    else if r.method == "GET" and r.path == "/recordings" then
+        listing(ps, st, s, "Recordings", ["sessions", "--recordings", "--limit", "200"], panel_pages.notice("Recordings stay on each agent (privacy and disk); the list shows where each one is."), now, random)
+    else if r.method == "POST" and r.path == "/sessions/end" then
+        action_seen(ps, st, s, "Live sessions", ["end-session", g("device"), g("id"), "--reason", if g("reason") == "" then "ended by " + s.user else g("reason")], "/sessions", ["sessions", "--live"], now, random)
+    else if r.path == "/audit" then
+        # Request 140: the lines that contain the filter (any case), on the page or as a file.
+        let flt = if r.method == "POST" then g("filter") else q("filter") in
+        let t = phttp_filter((ps.audit_tail)(), flt) in
+        if q("download") == "1" then
+            out(ps, st, answer_file(200, t, "lumedesk-audit.txt"), false, [{kind: "panel_audit_download", outcome: "ok", detail: s.user}])
+        else
+            out(ps, st, view("Audit", s.user, s.csrf, panel_pages.form("/audit", s.csrf, [field_def("filter", "Show only lines with", "text")], "Filter") + "<p><a href=\"/audit?download=1&amp;filter=" + phttp_url(flt) + "\">Download</a></p>" + panel_pages.text_block(if t == "" then (if flt == "" then "No audit log (start the coordinator with --audit-log <file>)." else "No line has that text.") else t)), false, Nil)
+    else if r.method == "GET" and r.path == "/operators" then
+        out(ps, st, view("Operators", s.user, s.csrf, panel_pages.text_block(operators_text(ps)) + invite_form(s.csrf)), false, Nil)
+    else if r.method == "POST" and r.path == "/operators/invite" then
+        (let i = phttp_invite_make(ps, strings.trim(g("name")), now, random) in
+        if not i.ok then
+            out(ps, st, view("Operators", s.user, s.csrf, panel_pages.notice(i.err) + "<p><a href=\"/operators\">Back</a></p>"), false, Nil)
+        else
+            out(i.ps, st, view("Operators", s.user, s.csrf, panel_pages.notice("Send this link to " + strings.trim(g("name")) + " through a private channel. It works once, for 24 hours:") + "<p><code>/join?code=" + i.code + "</code> (on this panel's address)</p><p><a href=\"/operators\">Back</a></p>"), false, [{kind: "panel_invite_made", outcome: "ok", detail: s.user + " invited " + strings.trim(g("name"))}]))
+    else if r.method == "GET" and r.path == "/routes" then
+        listing(ps, st, s, "VPN routes", ["routes", "list"], panel_pages.form("/routes/approve", s.csrf, [field_def("node", "Node", "text"), field_def("cidr", "CIDR", "text")], "Approve") + panel_pages.form("/routes/revoke", s.csrf, [field_def("node", "Node", "text"), field_def("cidr", "CIDR", "text")], "Revoke"), now, random)
+    else if r.method == "GET" and r.path == "/keys" then
+        out(ps, st, view("Keys and links", s.user, s.csrf, panel_pages.form("/keys/preauth", s.csrf, [field_def("tenant", "Tenant", "text"), field_def("reusable", "Reusable", "checkbox"), field_def("ephemeral", "Ephemeral", "checkbox")], "Create pre-auth key") + panel_pages.form("/keys/link", s.csrf, [field_def("tenant", "Tenant", "text"), field_def("site", "Site", "text")], "Create deployment link") + panel_pages.form("/keys/revoke", s.csrf, [field_def("prefix", "Key prefix (16 hex after ldk_)", "text")], "Revoke invitation")), false, Nil)
+    else if r.method == "GET" and r.path == "/requests" then
+        listing(ps, st, s, "Access requests", ["requests", "list"], panel_pages.form("/requests/create", s.csrf, [field_def("requester", "Requester (user or node)", "text"), field_def("device", "Device", "text"), field_def("reason", "Reason", "text"), field_def("levels", "Approvals needed (1 or 2)", "text"), field_def("minutes", "Valid for (minutes)", "text"), field_def("start", "Starts in (minutes, 0 = now)", "text")], "Create request") + panel_pages.form("/requests/approve", s.csrf, [field_def("id", "Request number", "text")], "Approve as " + s.user) + panel_pages.form("/requests/deny", s.csrf, [field_def("id", "Request number", "text")], "Deny as " + s.user), now, random)
+    else if r.method == "GET" and r.path == "/updates" and q("min") != "" then
+        let o = outdated(st, q("min"), now, random) in
+        out(ps, o.st, view("Agent updates", s.user, s.csrf, panel_pages.text_block(if o.text == "" then "Every machine has version " + q("min") + " or later.\n" else "Machines below " + q("min") + ":\n" + o.text) + "<p><a href=\"/updates\">Back</a></p>"), false, Nil)
+    else if r.method == "GET" and r.path == "/updates" then
+        out(ps, st, view("Agent updates", s.user, s.csrf, "<form method=\"get\" action=\"/updates\"><label>Minimum version <input name=\"min\"></label> <button>Show machines below it</button></form>" + panel_pages.notice("Sign the release offline with: lumedesk-server release sign") + panel_pages.form("/updates/publish", s.csrf, [field_def("platform", "Platform", "text"), field_def("version", "Version", "text"), field_def("size", "Size (bytes)", "text"), field_def("sha256", "SHA-256 (hex)", "text"), field_def("signature", "Signature (hex)", "text"), field_def("path", "File path on the coordinator", "text")], "Publish")), false, Nil)
+    else if r.method == "POST" and r.path == "/run" then
+        run_many(ps, st, s, phttp_targets(g("device")), g("script"), now, random)
+    else if r.method == "POST" and (r.path == "/routes/approve" or r.path == "/routes/revoke") then
+        action_seen(ps, st, s, "VPN routes", ["routes", if r.path == "/routes/approve" then "approve" else "revoke", g("node"), g("cidr")], "/routes", ["routes", "list"], now, random)
+    else if r.method == "POST" and r.path == "/requests/create" then
+        action_seen(ps, st, s, "Access requests", ["requests", "create", "--requester", g("requester"), "--device", g("device"), "--reason", g("reason"), "--levels", if g("levels") == "" then "1" else g("levels"), "--ttl-minutes", if g("minutes") == "" then "60" else g("minutes"), "--start-in-minutes", if g("start") == "" then "0" else g("start")], "/requests", ["requests", "list"], now, random)
+    else if r.method == "POST" and (r.path == "/requests/approve" or r.path == "/requests/deny") then
+        action_seen(ps, st, s, "Access requests", ["requests", if r.path == "/requests/approve" then "approve" else "deny", g("id"), "--who", s.user], "/requests", ["requests", "list"], now, random)
+    else if r.method == "POST" and r.path == "/updates/publish" then
+        action(ps, st, s, "Agent updates", ["update", "publish", "--platform", g("platform"), "--version", g("version"), "--size", g("size"), "--sha256", g("sha256"), "--signature", g("signature"), "--path", g("path")], "/updates", now, random)
+    else if r.method == "POST" and r.path == "/keys/preauth" then
+        action(ps, st, s, "Pre-auth key", seq_concat(seq_concat(["preauth", "create", "--tenant", g("tenant")], if g("reusable") == "1" then ["--reusable"] else Nil), if g("ephemeral") == "1" then ["--ephemeral"] else Nil), "/keys", now, random)
+    else if r.method == "GET" and r.path == "/device/tasks" then
+        tasks_page(ps, st, s, q("device"), now, random)
+    else if r.method == "POST" and (r.path == "/device/kill" or r.path == "/device/stop") then
+        (if not phttp_task_name_ok(g("name")) then out(ps, st, view("Tasks", s.user, s.csrf, panel_pages.notice("Invalid name.")), false, Nil) else action(ps, st, s, if r.path == "/device/kill" then "End process" else "Stop service", ["run", g("device"), "--shell", "powershell", "--content", if r.path == "/device/kill" then phttp_kill_line(g("name")) else phttp_stop_line(g("name"))], "/device/tasks?device=" + phttp_url(g("device")), now, random))
+    else if r.method == "POST" and r.path == "/device/session" then
+        (let ch = phttp_session_choice(strings.trim(g("session"))) in if ch == "" then out(ps, st, view("Windows sessions", s.user, s.csrf, panel_pages.notice("Give a session number or console.")), false, Nil) else action(ps, st, s, "Show session " + ch, ["run", g("device"), "--shell", "powershell", "--content", phttp_session_line(ch)], "/results", now, random))
+    else if r.method == "POST" and r.path == "/device/wake" then
+        (let rs = service.resolve_ref(st.rmm, g("device")) in let p = if rs.ok then wake.wak_plan(st.rmm, rs.did, now / 1000) else {ok: false, err: rs.err, helper: "", mac: "", bcast: ""} in if not p.ok then out(ps, st, view("Wake up", s.user, s.csrf, panel_pages.notice("Cannot wake this machine: " + p.err)), false, Nil) else action(ps, st, s, "Wake up (through " + (service.inv(st.rmm, p.helper)).display_name + ")", ["run", p.helper, "--shell", "powershell", "--content", wake.wak_command(p.mac, p.bcast)], "/results", now, random))
+    else if r.method == "POST" and r.path == "/device/safeboot" then
+        action(ps, st, s, "Restart in safe mode", ["run", g("device"), "--shell", "powershell", "--content", phttp_safeboot_line()], "/results", now, random)
+    else if r.method == "POST" and r.path == "/message/all" then
+        (if strings.trim(g("text")) == "" or count(g("text")) > 512 then out(ps, st, view("Notice", s.user, s.csrf, panel_pages.notice("Write a notice of up to 512 bytes.")), false, Nil) else message_all(ps, st, s, g("text"), now, random))
+    else if r.method == "POST" and r.path == "/device/laps" then
+        (let l = service.service_laps(st.rmm, strings.trim(g("device")), strings.trim(g("account")), random) in if not l.ok then out(ps, st, view("Local password", s.user, s.csrf, panel_pages.notice(l.err)), false, Nil) else out(ps, {st with rmm: l.s}, view("Local password", s.user, s.csrf, panel_pages.notice("New password sent (run " + str(l.run_id) + "). See it under Vault once the result says it changed.")), true, [{kind: "laps_rotate", outcome: "ok", detail: s.user + ": " + strings.trim(g("device")) + " account=" + strings.trim(g("account"))}]))
+    else if r.method == "POST" and r.path == "/vault/reveal" then
+        (let n = strings.trim(g("name")) in let ok = count(n) > 5 and slice(n, 0, 5) == "laps_" and map_has(st.rmm.vault, n) == 1 in if not ok then out(ps, st, view("Vault", s.user, s.csrf, panel_pages.notice("Only local passwords (laps_*) can be shown.") + vault_html(st, s.csrf)), false, Nil) else out(ps, st, view("Vault", s.user, s.csrf, "<p>" + panel_pages.html_esc(n) + ": <code>" + panel_pages.html_esc(map_get_or(st.rmm.vault, n, "")) + "</code></p>"), true, [{kind: "laps_reveal", outcome: "ok", detail: s.user + ": " + n}]))
+    else if r.method == "GET" and r.path == "/vault" then
+        out(ps, st, view("Vault", s.user, s.csrf, vault_html(st, s.csrf)), false, Nil)
+    else if r.method == "POST" and r.path == "/vault/set" then
+        (let v = service.service_vault_set(st.rmm, strings.trim(g("name")), g("value")) in if not v.ok then out(ps, st, view("Vault", s.user, s.csrf, panel_pages.notice(v.err) + vault_html(st, s.csrf)), false, Nil) else out(ps, {st with rmm: v.s}, view("Vault", s.user, s.csrf, panel_pages.notice("Saved.") + vault_html({st with rmm: v.s}, s.csrf)), true, [{kind: "vault_set", outcome: "ok", detail: s.user + ": " + strings.trim(g("name"))}]))
+    else if r.method == "POST" and r.path == "/vault/delete" then
+        (let v = service.service_vault_del(st.rmm, strings.trim(g("name"))) in out(ps, {st with rmm: v}, view("Vault", s.user, s.csrf, panel_pages.notice("Removed.") + vault_html({st with rmm: v}, s.csrf)), true, [{kind: "vault_delete", outcome: "ok", detail: s.user + ": " + strings.trim(g("name"))}]))
+    else if r.method == "POST" and r.path == "/device/notes" then
+        (let rs = service.resolve_ref(st.rmm, g("device")) in let n = if rs.ok then service.service_set_notes(st.rmm, rs.did, g("notes")) else {ok: false, s: st.rmm} in if not n.ok then out(ps, st, view("Notes", s.user, s.csrf, panel_pages.notice("Unknown device or notes longer than 4096 bytes.")), false, Nil) else out(ps, {st with rmm: n.s}, view("Notes", s.user, s.csrf, panel_pages.notice("Notes saved.") + "<p><a href=\"/device?device=" + phttp_url(g("device")) + "\">Back</a></p>"), true, [{kind: "device_notes", outcome: "ok", detail: s.user + ": " + rs.did + " bytes=" + str(count(g("notes")))}]))
+    else if r.method == "POST" and r.path == "/device/maintenance" then
+        (if count(phttp_targets(g("device"))) > 1 then maint_many(ps, st, s, phttp_targets(g("device")), phttp_hours(strings.trim(g("hours"))), now) else let rs = service.resolve_ref(st.rmm, g("device")) in let h = phttp_hours(strings.trim(g("hours"))) in let m = if rs.ok and h >= 0 then coordinator.coordinator_maint_set(st.c, rs.did, now / 1000 + h * 3600, now / 1000) else {ok: false, c: st.c} in if not m.ok then out(ps, st, view("Maintenance mode", s.user, s.csrf, panel_pages.notice("Unknown device or invalid number of hours.")), false, Nil) else out(ps, {st with c: m.c}, view("Maintenance mode", s.user, s.csrf, panel_pages.notice(if h == 0 then "Maintenance mode ended." else "Maintenance mode for " + str(h) + " hours: alerts go only to the audit journal.") + "<p><a href=\"/\">Back</a></p>"), true, [{kind: "maintenance_mode", outcome: "ok", detail: s.user + ": " + rs.did + " hours=" + str(h)}]))
+    else if r.method == "POST" and r.path == "/help/clear" then
+        out(ps, {st with c: coordinator.coordinator_help_clear(st.c, g("did"))}, view("Help requests", s.user, s.csrf, panel_pages.notice("Marked as handled.") + "<p><a href=\"/\">Back</a></p>"), true, [{kind: "help_handled", outcome: "ok", detail: s.user + ": " + g("did")}])
+    else if r.method == "GET" and r.path == "/policy" then
+        policy_page(ps, st, s, policy_current(ps), "")
+    else if r.path == "/policy/test" then
+        policy_test_page(ps, st, s, if r.method == "POST" then g("from") else q("from"), if r.method == "POST" then g("to") else q("to"), if r.method == "POST" then g("user") else q("user"))
+    else if r.method == "POST" and r.path == "/policy/check" then
+        policy_page(ps, st, s, g("policy"), (phttp_policy_check(g("policy"))).text)
+    else if r.method == "POST" and r.path == "/policy/apply" then
+        policy_apply(ps, st, s, g("policy"))
+    else if r.method == "POST" and r.path == "/policy/undo" then
+        policy_undo(ps, st, s)
+    else if r.method == "POST" and r.path == "/device/program" then
+        (let nm = strings.trim(g("name")) in if not phttp_program_ok(nm) or (g("op") != "install" and g("op") != "uninstall") then out(ps, st, view("Programs", s.user, s.csrf, panel_pages.notice("Invalid program name.")), false, Nil) else action(ps, st, s, (if g("op") == "install" then "Install " else "Uninstall ") + nm, ["run", g("device"), "--shell", "powershell", "--content", if g("op") == "install" then phttp_install_line(nm) else phttp_uninstall_line(nm), "--timeout", "900"], "/results", now, random))
+    else if r.method == "POST" and r.path == "/device/message" then
+        (if count(phttp_targets(g("device"))) > 1 then batch_many(ps, st, s, "Message", phttp_targets(g("device")), fn(d) => ["device", "message", d, g("text")], now, random) else action(ps, st, s, "Message", ["device", "message", g("device"), g("text")], "/device?device=" + phttp_url(g("device")), now, random))
+    else if r.method == "POST" and r.path == "/device/plugin" then
+        # Item 146: a plug-in action, checked again here (the operator must be one the plug-in names).
+        (let f = plugins.plg_find(ps.plugins, g("plugin"), g("action"), s.user) in if not f.ok then out(ps, st, view("Plug-ins", s.user, s.csrf, panel_pages.notice("This plug-in action does not exist or is not for you.")), false, [{kind: "plugin_run", outcome: "denied", detail: g("plugin") + "/" + g("action")}]) else action(ps, st, s, f.a.label, ["run", g("device"), "--shell", f.a.shell, "--content", f.a.content, "--timeout", str(f.a.timeout)], "/results", now, random))
+    else if r.method == "POST" and r.path == "/device/report" then
+        (let rp = phttp_report_of(g("report")) in if not rp.ok then out(ps, st, view("System information", s.user, s.csrf, panel_pages.notice("Unknown report.")), false, Nil) else action(ps, st, s, rp.title, ["run", g("device"), "--shell", "powershell", "--content", rp.cmd, "--timeout", "120"], "/results", now, random))
+    else if r.method == "POST" and r.path == "/device/registry" then
+        (let rc = phttp_registry_cmd(g("key")) in if not rc.ok then out(ps, st, view("Registry", s.user, s.csrf, panel_pages.notice("Give a key that starts with HKLM\\, HKCU\\, HKU\\, HKCR\\ or HKCC\\ (letters, digits, spaces and \\ _ - . { } ( ) only).")), false, Nil) else action(ps, st, s, "Registry", ["run", g("device"), "--shell", "powershell", "--content", rc.cmd, "--timeout", "60"], "/results", now, random))
+    else if r.method == "POST" and r.path == "/device/remove" then
+        # Request 86: removing a machine, with the device list before and after in the audit.
+        action_seen(ps, st, s, "Remove machine", ["device", "remove", g("device")], "/", ["devices"], now, random)
+    else if r.method == "POST" and r.path == "/keys/revoke" then
+        action(ps, st, s, "Revoke invitation", ["preauth", "revoke", g("prefix")], "/keys", now, random)
+    else if r.method == "POST" and r.path == "/keys/link" then
+        action(ps, st, s, "Deployment link", ["links", "create", "--tenant", g("tenant"), "--site", g("site")], "/keys", now, random)
+    else
+        out(ps, st, panel_error(404, "not found"), false, Nil)
+
+# ---- Single sign-on (16 §6): /oidc/start redirects to the provider; /oidc/callback hands the code exchange to the
+# server (fetch), which runs it in the fetch helper and calls oidc_finish with the token endpoint's answer.
+fn oidc_pending_ms() = 600000
+
+priv fn oidc_start(ps, st, now, random) =
+    let state = oct_to_hex(slice(random, 0, 16)) in
+    let nonce = oct_to_hex(slice(random, 16, 32)) in
+    let verifier = oidc.b64url_encode(slice(random, 32, 64)) in
+    let pend = map_put(ps.oidc.pending, state, {nonce: nonce, verifier: verifier, expires: now + oidc_pending_ms()}) in
+    out({ps with oidc: {ps.oidc with pending: pend}}, st, redirect(oidc.auth_url(ps.oidc.cfg, state, nonce, verifier), Nil), false, Nil)
+
+priv fn oidc_callback(ps, st, r, now) =
+    let state = field(r.query, "state") in
+    let p = map_get_or(ps.oidc.pending, state, {nonce: "", verifier: "", expires: 0}) in
+    let ps1 = if map_has(ps.oidc.pending, state) == 1 then {ps with oidc: {ps.oidc with pending: map_remove(ps.oidc.pending, state)}} else ps in
+    if p.nonce == "" or now > p.expires or field(r.query, "code") == "" then
+        out(ps1, st, panel_error(400, "this sign-in link is invalid or expired; start again"), false, [{kind: "panel_login_oidc", outcome: "denied", detail: "bad or expired state"}])
+    else
+        {ps: ps1, st: st, reply: "", changed: false, audit: Nil, fetch: {has: true, req: {method: "POST", url: ps.oidc.cfg.token_endpoint, headers: [{k: "Content-Type", v: "application/x-www-form-urlencoded"}, {k: "Accept", v: "application/json"}], body: oidc.token_body(ps.oidc.cfg, field(r.query, "code"), p.verifier), ms: 10000}, nonce: p.nonce}}
+
+# The token endpoint answered: the id_token must check (oidc.jwt_verify) and its verified e-mail must be listed.
+fn oidc_finish(ps, result, nonce, now, random) =
+    let tok = (jsn_into_text((jsn_field((jsn_read(result.body)).v, "id_token")).v)).v in
+    let v = if result.ok and result.status == 200 then oidc.jwt_verify(tok, ps.oidc.jwks, ps.oidc.cfg, nonce, now / 1000) else {ok: false, err: "token endpoint answered " + str(result.status) + " " + result.err, claims: {sub: "", email: "", email_verified: false, name: ""}} in
+    let email = v.claims.email in
+    if not v.ok then
+        {ps: ps, reply: panel_error(403, "sign-in refused: " + v.err), audit: [{kind: "panel_login_oidc", outcome: "denied", detail: v.err}]}
+    else if not v.claims.email_verified or seq_any(ps.oidc.emails, fn(e) => e == email) == 0 then
+        {ps: ps, reply: panel_error(403, "sign-in refused: " + email + " is not an operator of this panel"), audit: [{kind: "panel_login_oidc", outcome: "denied", detail: email}]}
+    else
+        let l = panel_auth.login_external(ps.auth, "oidc:" + email, now, random) in
+        if not l.ok then {ps: ps, reply: panel_error(503, l.err), audit: Nil} else {ps: {ps with auth: l.a}, reply: redirect("/", [set_cookie(l.token)]), audit: [{kind: "panel_login_oidc", outcome: "ok", detail: email}]}
+
+# ---- Item 94 (directory sync): SCIM 2.0 (RFC 7643/7644) for Entra ID, Google Workspace and Okta. The directory
+# pushes its users and the panel keeps the "oidc:<email>" lines of the users file in step: an active user may sign in
+# through OIDC, a deactivated or deleted one no longer can (sessions already open end at their expiry). Only an API
+# client with the "scim" scope (lumedesk-server api-client add --scopes scim) is accepted, compared by its hash.
+# The id of a user is its lowercase e-mail. Groups are not synced (operators have one role).
+fn phttp_scim_email_ok(e) = count(e) >= 3 and count(e) <= 254 and seq_any(seq_range(0, count(e)), fn(i) => at(e, i) == "@") == 1 and seq_all(seq_range(0, count(e)), fn(i) => let o = ord(at(e, i)) in o > 32 and o < 127 and o != 58 and o != 124 and o != 34 and o != 60 and o != 62) == 1
+
+priv fn scim_lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+fn phttp_scim_user(email) = "\{\"schemas\": [\"urn:ietf:params:scim:schemas:core:2.0:User\"], \"id\": " + jsn_quotes(email) + ", \"userName\": " + jsn_quotes(email) + ", \"active\": true, \"emails\": [\{\"value\": " + jsn_quotes(email) + ", \"primary\": true}], \"meta\": \{\"resourceType\": \"User\", \"location\": " + jsn_quotes("/scim/v2/Users/" + email) + "}" + "}"
+
+# Item 98: the answers of the OIDC provider are JSON, never cached (sec_headers carries Cache-Control: no-store).
+priv fn idp_answer(st, body) =
+    let hs = seq_concat(seq_concat([["Content-Type", "application/json"], ["Content-Length", str(count(body))]], sec_headers()), [["Connection", "close"]]) in
+    "HTTP/1.1 " + str(st) + " " + http1.text_status(st) + "\r\n" + oct_unite(seq_map(hs, fn(h) => seq_nth(h, 0) + ": " + seq_nth(h, 1) + "\r\n")) + "\r\n" + body
+
+# "Authorization: Basic base64(id:secret)", both form-encoded (RFC 6749 §2.3.1) -> {id, secret}; {id: ""} without it.
+fn phttp_basic(headers) =
+    let v = seq_fold(headers, "", fn(acc, x) => if acc == "" and x.display_name == "authorization" then x.v else acc) in
+    let d = if count(v) > 6 and slice(v, 0, 6) == "Basic " then b64_decode(strings.trim(slice(v, 6, count(v)))) else {ok: false, data_bytes: ""} in
+    let k = if d.ok then seq_fold(seq_range(0, count(d.data_bytes)), 0 - 1, fn(acc, i) => if acc < 0 and at(d.data_bytes, i) == ":" then i else acc) else 0 - 1 in
+    if k <= 0 then {id: "", secret: ""} else {id: url_decode(slice(d.data_bytes, 0, k)), secret: url_decode(slice(d.data_bytes, k + 1, count(d.data_bytes)))}
+
+fn phttp_idp_off() = oidc_idp.idp_off()
+
+priv fn scim_answer(st, body) =
+    let hs = seq_concat(seq_concat([["Content-Type", "application/scim+json"], ["Content-Length", str(count(body))]], sec_headers()), [["Connection", "close"]]) in
+    "HTTP/1.1 " + str(st) + " " + http1.text_status(st) + "\r\n" + oct_unite(seq_map(hs, fn(h) => seq_nth(h, 0) + ": " + seq_nth(h, 1) + "\r\n")) + "\r\n" + body
+
+priv fn scim_error(st, detail) = scim_answer(st, "\{\"schemas\": [\"urn:ietf:params:scim:api:messages:2.0:Error\"], \"status\": " + jsn_quotes(str(st)) + ", \"detail\": " + jsn_quotes(detail) + "}")
+
+# The users file with the "oidc:" line of e (lowercase) present or absent; other lines untouched.
+fn phttp_scim_set(text, e, active) =
+    let ls = seq_filter(split(text, "\n"), fn(l) => l != "" and scim_lower(strings.trim(l)) != "oidc:" + e) in
+    seq_fold(if active then seq_concat(ls, ["oidc:" + e]) else ls, "", fn(acc, l) => acc + l + "\n")
+
+# A user's "active" from a SCIM body: the attribute itself (POST, PUT) or a PATCH replace of "active" (Entra sends
+# {"op": "Replace", "path": "active", "value": "False"} or {"op": "replace", "value": {"active": false}}).
+priv fn scim_bool(x) = match x
+    JBool(y)      => {has: true, on: y}
+    JText(s)      => {has: scim_lower(s) == "true" or scim_lower(s) == "false", on: scim_lower(s) == "true"}
+    JNull         => {has: false, on: true}
+    JNum(c, n, s) => {has: false, on: true}
+    JList(xs)     => {has: false, on: true}
+    JObj(ps)      => {has: false, on: true}
+
+fn phttp_scim_active(v) =
+    let b = fn(x) => scim_bool(x) in
+    let top = jsn_field(v, "active") in
+    if top.found then (b(top.v)).on
+    else seq_fold(jsn_items((jsn_field(v, "Operations")).v), true, fn(acc, op) => let path = scim_lower((jsn_into_text((jsn_field(op, "path")).v)).v) in let val = (jsn_field(op, "value")).v in if path == "active" then (let r = b(val) in if r.has then r.on else acc) else (let inner = jsn_field(val, "active") in if inner.found then (let r = b(inner.v) in if r.has then r.on else acc) else acc))
+
+priv fn scim_first_email(es) = match es
+    Nil           => ""
+    Cons(x, rest) => (jsn_into_text((jsn_field(x, "value")).v)).v
+
+priv fn scim_user_name(v) =
+    let u = (jsn_into_text((jsn_field(v, "userName")).v)).v in
+    let e = if u != "" then u else scim_first_email(jsn_items((jsn_field(v, "emails")).v)) in
+    scim_lower(strings.trim(e))
+
+priv fn scim_write(ps, st, e, active, code, audit_kind) =
+    let old = if fs_path_exists(ps.users_file) == 1 and fs_size(ps.users_file) <= 1048576 then fs_read_file(ps.users_file) else "" in
+    let w = if ps.users_file == "" then 0 else fs_write_sync(ps.users_file, phttp_scim_set(old, e, active)) in
+    let emails = seq_filter(ps.oidc.emails, fn(x) => x != e) in
+    let ps1 = {ps with oidc: {ps.oidc with emails: if active then seq_concat(emails, [e]) else emails}} in
+    if w != 1 then out(ps, st, scim_error(500, "the users file could not be written"), false, [{kind: audit_kind, outcome: "error", detail: e}])
+    else out(ps1, st, if code == 204 then scim_answer(204, "") else scim_answer(code, if active then phttp_scim_user(e) else "\{\"schemas\": [\"urn:ietf:params:scim:schemas:core:2.0:User\"], \"id\": " + jsn_quotes(e) + ", \"userName\": " + jsn_quotes(e) + ", \"active\": false}"), false, [{kind: audit_kind, outcome: "ok", detail: e + (if active then " active" else " inactive")}])
+
+fn phttp_scim(ps, st, r, now) =
+    let ok = (admin.admin_client_ok(st.clients, phttp_bearer(r.headers), "scim", now / 1000)).ok in
+    let rest = slice(r.path, 9, count(r.path)) in
+    let id = if count(rest) > 6 and slice(rest, 0, 6) == "Users/" then scim_lower(slice(rest, 6, count(rest))) else "" in
+    let j = if r.body == "" then {ok: false, v: JNull} else jsn_read(r.body) in
+    if not ok then out(ps, st, scim_error(401, "a SCIM token is required"), false, [{kind: "scim", outcome: "denied", detail: r.method + " " + r.path}])
+    else if not ps.oidc.on then out(ps, st, scim_error(501, "single sign-on (OIDC) is not configured on this panel"), false, Nil)
+    else if rest == "ServiceProviderConfig" and r.method == "GET" then out(ps, st, scim_answer(200, "\{\"schemas\": [\"urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig\"], \"patch\": \{\"supported\": true}, \"bulk\": \{\"supported\": false, \"maxOperations\": 0, \"maxPayloadSize\": 0}, \"filter\": \{\"supported\": true, \"maxResults\": 1000}, \"changePassword\": \{\"supported\": false}, \"sort\": \{\"supported\": false}, \"etag\": \{\"supported\": false}, \"authenticationSchemes\": [\{\"type\": \"oauthbearertoken\", \"name\": \"Bearer\", \"description\": \"API client token with the scim scope\"}]}"), false, Nil)
+    else if rest == "Users" and r.method == "GET" then
+        let f = field(r.query, "filter") in
+        let want = if count(f) > 14 and scim_lower(slice(f, 0, 12)) == "username eq " then scim_lower(strings.trim(seq_fold(seq_range(12, count(f)), "", fn(acc, i) => if at(f, i) == "\"" then acc else acc + at(f, i)))) else "" in
+        let xs = seq_take(seq_filter(ps.oidc.emails, fn(e) => want == "" or e == want), 1000) in
+        out(ps, st, scim_answer(200, "\{\"schemas\": [\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"], \"totalResults\": " + str(count(xs)) + ", \"startIndex\": 1, \"itemsPerPage\": " + str(count(xs)) + ", \"Resources\": [" + seq_fold(xs, "", fn(acc, e) => (if acc == "" then "" else acc + ", ") + phttp_scim_user(e)) + "]}"), false, Nil)
+    else if rest == "Users" and r.method == "POST" then
+        (let e = if j.ok then scim_user_name(j.v) else "" in if not phttp_scim_email_ok(e) then out(ps, st, scim_error(400, "userName must be an e-mail address"), false, Nil) else if seq_any(ps.oidc.emails, fn(x) => x == e) == 1 then out(ps, st, scim_error(409, "the user already exists"), false, Nil) else scim_write(ps, st, e, phttp_scim_active(j.v), 201, "scim_user_created"))
+    else if id != "" and not phttp_scim_email_ok(id) then out(ps, st, scim_error(404, "no such user"), false, Nil)
+    else if id != "" and r.method == "GET" then
+        (if seq_any(ps.oidc.emails, fn(x) => x == id) == 1 then out(ps, st, scim_answer(200, phttp_scim_user(id)), false, Nil) else out(ps, st, scim_error(404, "no such user"), false, Nil))
+    else if id != "" and (r.method == "PUT" or r.method == "PATCH") then
+        (if not j.ok then out(ps, st, scim_error(400, "invalid JSON"), false, Nil) else scim_write(ps, st, id, phttp_scim_active(j.v), 200, "scim_user_updated"))
+    else if id != "" and r.method == "DELETE" then scim_write(ps, st, id, false, 204, "scim_user_deleted")
+    else out(ps, st, scim_error(404, "unknown SCIM resource"), false, Nil)
+
+fn test_phttp_scim_parts() =
+    let a = phttp_scim_set("alice|hash\noidc:Bob@x.com\n", "bob@x.com", false) in
+    let b = phttp_scim_set("alice|hash\n", "carol@x.com", true) in
+    let p1 = jsn_read("\{\"Operations\": [\{\"op\": \"Replace\", \"path\": \"active\", \"value\": \"False\"}]}") in
+    let p2 = jsn_read("\{\"schemas\": [], \"Operations\": [\{\"op\": \"replace\", \"value\": \{\"active\": false}" + "}]}") in
+    let p3 = jsn_read("\{\"userName\": \"Dan@x.com\", \"active\": true}") in
+    a == "alice|hash\n" and b == "alice|hash\noidc:carol@x.com\n" and not phttp_scim_active(p1.v) and not phttp_scim_active(p2.v) and phttp_scim_active(p3.v) and scim_user_name(p3.v) == "dan@x.com" and phttp_scim_email_ok("a@b.c") and not phttp_scim_email_ok("a b@c") and not phttp_scim_email_ok("oidc:a@b") and not phttp_scim_email_ok("nobody")
+
+fn oidc_off() = {on: false, cfg: {issuer: "", authorization_endpoint: "", token_endpoint: "", client_id: "", client_secret: "", redirect_uri: ""}, jwks: "", emails: Nil, pending: map_new()}
+
+fn panel_serve(ps, st, r, now, random) =
+    if r.path == "/metrics" and r.method == "GET" then
+        (if admin.token_checks(st.token, phttp_bearer(r.headers)) then out(ps, st, answer_metrics(phttp_metrics(st, now / 1000)), false, Nil) else out(ps, st, panel_error(401, "unauthorized"), false, [{kind: "metrics", outcome: "denied", detail: ""}]))
+    else if count(r.path) >= 9 and slice(r.path, 0, 9) == "/scim/v2/" then
+        phttp_scim(ps, st, r, now)
+    else if r.path == "/.well-known/openid-configuration" and r.method == "GET" and oidc_idp.idp_on(ps.idp) then
+        out(ps, st, idp_answer(200, oidc_idp.idp_discovery(ps.idp)), false, Nil)
+    else if r.path == "/oauth/jwks" and r.method == "GET" and oidc_idp.idp_on(ps.idp) then
+        out(ps, st, idp_answer(200, oidc_idp.idp_jwks(ps.idp)), false, Nil)
+    else if r.path == "/oauth/token" and r.method == "POST" and oidc_idp.idp_on(ps.idp) then
+        (let tk = oidc_idp.idp_token(ps.idp, fn(k) => strings.trim(field(r.form, k)), phttp_basic(r.headers), now, slice(random, 0, 32)) in out({ps with idp: tk.st}, st, idp_answer(tk.status, tk.body), false, [{kind: "oidc_provider_token", outcome: if tk.status == 200 then "ok" else "denied", detail: strings.trim(field(r.form, "client_id"))}]))
+    else if r.path == "/oauth/userinfo" and r.method == "GET" and oidc_idp.idp_on(ps.idp) then
+        (let u = oidc_idp.idp_userinfo(ps.idp, phttp_bearer(r.headers), now) in out(ps, st, idp_answer(u.status, u.body), false, Nil))
+    else if r.path == "/oauth/authorize" and r.method == "GET" and oidc_idp.idp_on(ps.idp) then
+        let s = panel_auth.session_of(ps.auth, r.cookie_session, now) in
+        if not s.ok then out(ps, st, redirect("/login", Nil), false, Nil)
+        else
+            let a = oidc_idp.idp_authorize(ps.idp, fn(k) => q_of(r, k), s.user, now, slice(random, 0, 32)) in
+            if a.ok then out({ps with auth: s.a, idp: a.st}, st, redirect(a.location, Nil), false, [{kind: "oidc_provider_login", outcome: "ok", detail: s.user + " -> " + q_of(r, "client_id")}])
+            else out({ps with auth: s.a}, st, answer(400, panel_pages.page("Login refused", s.user, s.csrf, panel_pages.text_block(a.err)), Nil), false, [{kind: "oidc_provider_login", outcome: "denied", detail: a.err}])
+    else if r.path == "/oidc/start" and r.method == "GET" and ps.oidc.on then
+        oidc_start(ps, st, now, random)
+    else if r.path == "/oidc/callback" and r.method == "GET" and ps.oidc.on then
+        oidc_callback(ps, st, r, now)
+    else if r.path == "/join" and r.method == "GET" then
+        (let f = phttp_invite_find(ps, q_of(r, "code"), now) in out(ps, st, answer(if f.ok then 200 else 400, invite_page(if f.ok then "Welcome, " + f.name + ". Choose the password of your access to this panel." else "This invitation is not valid any more. Ask for a new one.", if f.ok then q_of(r, "code") else ""), Nil), false, Nil))
+    else if r.path == "/join" and r.method == "POST" then
+        join_post(ps, st, r, now, random)
+    else if r.path == "/login" and r.method == "GET" then
+        out(ps, st, answer(200, panel_pages.login_page_sso("", ps.oidc.on), Nil), false, Nil)
+    else if r.path == "/login" and r.method == "POST" then
+        let l = panel_auth.panel_login(ps.auth, ps.users, strings.trim(field(r.form, "name")), field(r.form, "password"), field(r.form, "code"), now, slice(random, 0, 64)) in
+        if l.ok then
+            out({ps with auth: l.a}, st, redirect("/", [set_cookie(l.token)]), false, [{kind: "panel_login", outcome: "ok", detail: strings.trim(field(r.form, "name"))}])
+        else
+            out({ps with auth: l.a}, st, answer(401, panel_pages.login_page_sso(l.err, ps.oidc.on), Nil), false, [{kind: "panel_login", outcome: "denied", detail: strings.trim(field(r.form, "name"))}])
+    else
+        let s = panel_auth.session_of(ps.auth, r.cookie_session, now) in
+        if not s.ok then
+            out(ps, st, redirect("/login", Nil), false, Nil)
+        else
+            signed({ps with auth: s.a}, st, r, s, now, slice(random, 64, count(random)))
+
+# ---- Tests
+
+priv fn raw_req(method, path, cookie, body) = method + " " + path + " HTTP/1.1\r\nHost: panel.example\r\n" + (if cookie == "" then "" else "Cookie: " + cookie_name() + "=" + cookie + "\r\n") + (if method == "POST" then "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " + str(count(body)) + "\r\n" else "") + "\r\n" + body
+
+priv fn rnd() = oct_repeat(5, 64) + oct_repeat(3, admin.random_bytes())
+
+priv fn ps0() = {users_file: "", invites: map_new(), users: (panel_auth.users_parse((panel_auth.user_line("alice", "correct horse battery", oct_repeat(7, 16), 100000, "")).line)).users, auth: panel_auth.auth_new(), oidc: oidc_off(), idp: oidc_idp.idp_off(), plugins: Nil, audit_tail: fn() => "{\"timestamp_ms\":5,\"kind\":\"policy_loaded\"}" + chr(10), policy_file: ""}
+
+priv fn st0() = {clients: Nil, ro_token: "", token: oct_to_hex(oct_repeat(9, 32)), rmm: service.service_new(), links: links.links_new(), key_links: links.key_of(oct_repeat(9, 32)), c: coordinator.base(), slog: slog_new(), ends: Nil}
+
+priv fn has(s, x) = seq_any(seq_range(0, count(s) - count(x) + 1), fn(i) => slice(s, i, i + count(x)) == x) == 1
+
+fn test_phttp_read() =
+    let g = panel_read(raw_req("GET", "/device?device=web%2001&x=1", "", "")) in
+    let p = panel_read(raw_req("POST", "/login", "", "name=al%69ce&password=a+b")) in
+    let big = panel_read(raw_req("POST", "/login", "", oct_repeat(97, 9000))) in
+    let te = panel_read("POST /login HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n") in
+    let put = panel_read("PUT / HTTP/1.1\r\nHost: a\r\n\r\n") in
+    let json = panel_read("POST /login HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}") in
+    let part = panel_read(slice(raw_req("POST", "/login", "", "name=alice"), 0, 90)) in
+    g.type_tag == "request" and field(g.r.query, "device") == "web 01" and g.r.path == "/device" and p.type_tag == "request" and field(p.r.form, "name") == "alice" and field(p.r.form, "password") == "a b" and big.status == 413 and te.status == 400 and put.status == 405 and json.status == 415 and part.type_tag == "more"
+
+# Login, then a signed page and a POST without CSRF; a page without a session goes to /login.
+fn test_phttp_flow() =
+    let anon = panel_serve(ps0(), st0(), (panel_read(raw_req("GET", "/", "", ""))).r, 1000, rnd()) in
+    let l = panel_serve(ps0(), st0(), (panel_read(raw_req("POST", "/login", "", "name=alice&password=correct+horse+battery"))).r, 1000, rnd()) in
+    let token = oct_to_hex(oct_repeat(5, 32)) in
+    let routes = panel_serve(l.ps, l.st, (panel_read(raw_req("GET", "/routes", token, ""))).r, 2000, rnd()) in
+    let nocsrf = panel_serve(l.ps, l.st, (panel_read(raw_req("POST", "/routes/approve", token, "node=x&cidr=10.0.0.0/8"))).r, 2000, rnd()) in
+    let bad = panel_serve(ps0(), st0(), (panel_read(raw_req("POST", "/login", "", "name=alice&password=nope"))).r, 1000, rnd()) in
+    has(anon.reply, "303 ") and has(anon.reply, "Location: /login") and has(l.reply, "Set-Cookie: __Host-ldsess=" + token + "; Path=/; Secure; HttpOnly; SameSite=Strict") and has(routes.reply, "200 ") and has(routes.reply, "no advertised or approved routes") and has(routes.reply, "Content-Security-Policy: default-src 'none'") and has(nocsrf.reply, "403 ") and has(bad.reply, "401 ") and has(bad.reply, "wrong name, password or code")
+
+priv fn ps_sso() = {(ps0()) with oidc: {(oidc_off()) with on: true, cfg: {issuer: "https://id.example", authorization_endpoint: "https://id.example/auth", token_endpoint: "https://id.example/token", client_id: "panel", client_secret: "", redirect_uri: "https://panel.example/oidc/callback"}, jwks: "{\"keys\":[]}", emails: ["ops@example.com"]}}
+
+# 16 §6: /oidc/start redirects with state and PKCE and remembers them; the callback with that state asks the server to
+# exchange the code; an unknown state, a provider error or a refused token never makes a session.
+fn test_phttp_oidc_flow() =
+    let s = panel_serve(ps_sso(), st0(), (panel_read(raw_req("GET", "/oidc/start", "", ""))).r, 1000, rnd()) in
+    let state = oct_to_hex(oct_repeat(5, 16)) in
+    let cb = panel_serve(s.ps, st0(), (panel_read(raw_req("GET", "/oidc/callback?code=abc&state=" + state, "", ""))).r, 2000, rnd()) in
+    let replay = panel_serve(cb.ps, st0(), (panel_read(raw_req("GET", "/oidc/callback?code=abc&state=" + state, "", ""))).r, 3000, rnd()) in
+    let f = oidc_finish(cb.ps, {ok: true, status: 400, body: "{}", err: ""}, cb.fetch.nonce, 4000, oct_repeat(2, 64)) in
+    let g = oidc_finish(cb.ps, {ok: true, status: 200, body: "{\"id_token\":\"a.b.c\"}", err: ""}, cb.fetch.nonce, 4000, oct_repeat(2, 64)) in
+    has(s.reply, "303 ") and has(s.reply, "Location: https://id.example/auth?response_type=code&client_id=panel") and has(s.reply, "state=" + state) and cb.fetch.has and cb.fetch.req.url == "https://id.example/token" and has(cb.fetch.req.body, "code=abc") and has(replay.reply, "400 ") and has(f.reply, "403 ") and has(g.reply, "403 ") and not has(g.reply, "Set-Cookie")
+
+# 16 §7, §9: the requests and updates pages render; an approval is made in the name of the logged-in operator and an
+# unknown request is reported, not hidden.
+fn test_phttp_requests_and_updates() =
+    let l = panel_serve(ps0(), st0(), (panel_read(raw_req("POST", "/login", "", "name=alice&password=correct+horse+battery"))).r, 1000, rnd()) in
+    let token = oct_to_hex(oct_repeat(5, 32)) in
+    let csrf = (panel_auth.session_of(l.ps.auth, token, 1500)).csrf in
+    let page = panel_serve(l.ps, l.st, (panel_read(raw_req("GET", "/requests", token, ""))).r, 2000, rnd()) in
+    let up = panel_serve(l.ps, l.st, (panel_read(raw_req("GET", "/updates", token, ""))).r, 2000, rnd()) in
+    let ap = panel_serve(l.ps, l.st, (panel_read(raw_req("POST", "/requests/approve", token, "csrf=" + csrf + "&id=9"))).r, 2000, rnd()) in
+    has(page.reply, "200 ") and has(page.reply, "no access requests") and has(page.reply, "Approve as alice") and has(up.reply, "lumedesk-server release sign") and has(ap.reply, "unknown request 9")
+
+# 16 §5: the schedules page lists through the admin API, and the operators page shows names and the TOTP requirement,
+# never a hash or a secret.
+fn test_phttp_schedules_and_operators() =
+    let l = panel_serve(ps0(), st0(), (panel_read(raw_req("POST", "/login", "", "name=alice&password=correct+horse+battery"))).r, 1000, rnd()) in
+    let token = oct_to_hex(oct_repeat(5, 32)) in
+    let sch = panel_serve(l.ps, l.st, (panel_read(raw_req("GET", "/schedules", token, ""))).r, 2000, rnd()) in
+    let ops = panel_serve(l.ps, l.st, (panel_read(raw_req("GET", "/operators", token, ""))).r, 2000, rnd()) in
+    has(sch.reply, "200 ") and has(sch.reply, "Add schedule") and has(ops.reply, "alice  (password)") and not has(ops.reply, "pbkdf2") and has((panel_serve(l.ps, l.st, (panel_read(raw_req("GET", "/audit", token, ""))).r, 2000, rnd())).reply, "policy_loaded")
+
+# 16 §5 (proposal of 22/11/2026): the live session shows up (escaped), ending it needs the CSRF token and queues the
+# terminate for the server; the recordings page lists what the agents reported.
+fn test_phttp_sessions() =
+    let c = (coordinator.enroll(coordinator.base(), coordinator.enroll_req(coordinator.tok(1), "pc"), coordinator.pub(10), 0)).c in
+    let lg0 = (slog_ingest(slog_new(), coordinator.did(10), {(slog_event_empty()) with id: "s1", kind: slog_started(), operator: "<b>bob</b>", transport: "mesh", at: 50}, 1000)).st in
+    let lg = (slog_ingest(lg0, coordinator.did(10), {(slog_event_empty()) with id: "s0", kind: slog_recording_ready(), transport: "mesh", at: 40, recording_name: "s0.ldrec", recording_size: 77}, 1001)).st in
+    let l = panel_serve(ps0(), {st0() with c: c, slog: lg}, (panel_read(raw_req("POST", "/login", "", "name=alice&password=correct+horse+battery"))).r, 1000, rnd()) in
+    let token = oct_to_hex(oct_repeat(5, 32)) in
+    let csrf = (panel_auth.session_of(l.ps.auth, token, 1500)).csrf in
+    let live = panel_serve(l.ps, l.st, (panel_read(raw_req("GET", "/sessions", token, ""))).r, 2000, rnd()) in
+    let recs = panel_serve(l.ps, l.st, (panel_read(raw_req("GET", "/recordings", token, ""))).r, 2000, rnd()) in
+    let nocsrf = panel_serve(l.ps, l.st, (panel_read(raw_req("POST", "/sessions/end", token, "device=pc&id=s1"))).r, 2000, rnd()) in
+    let ends = panel_serve(l.ps, l.st, (panel_read(raw_req("POST", "/sessions/end", token, "csrf=" + csrf + "&device=pc&id=s1"))).r, 2000, rnd()) in
+    has(live.reply, "pc.lume  s1  live") and has(live.reply, "&lt;b&gt;bob&lt;/b&gt;") and not has(live.reply, "<b>bob") and has(recs.reply, "s0.ldrec 77 B") and has(nocsrf.reply, "403 ") and nocsrf.st.ends == Nil and count(ends.st.ends) == 1 and (seq_nth(ends.st.ends, 0)).id == "s1"
+
+# Request 122: the audit says what changed (lines gone and lines new), never a secret, and nothing when nothing changed.
+fn test_phttp_change() =
+    phttp_change("a 1\nb 2\n", "a 1\nb 3\n") == " | before: b 2 | after: b 3" and phttp_change("x\n", "x\n") == "" and phttp_change("", "key ldk_abc_def made\n") == " | before: - | after: key ldk_...(hidden) made" and count(phttp_change("", seq_fold(seq_range(0, 300), "", fn(acc, i) => acc + "line " + str(i) + "\n"))) == 803 and phttp_hide("odl_x y") == "odl_...(hidden) y"

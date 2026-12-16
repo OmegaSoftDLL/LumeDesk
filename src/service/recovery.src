@@ -1,0 +1,139 @@
+# Request 111: the recovery agent. A second, tiny Windows service (LumeDeskRecovery: the same executable run as
+# `service recovery`) that only watches the main service LumeDeskAgent:
+#   - stopped for rcv_grace_ms() and not stopped on purpose (stopped.txt, written by `service stop`) -> start it;
+#   - rcv_max_starts() starts in a row that do not hold -> put back the last good copy (lumedesk-good.exe, refreshed
+#     whenever an update commits) and start again;
+#   - still down -> wait rcv_backoff_ms() and try the cycle again (never a tight loop).
+# It never talks to the network and holds no secret, so it cannot be used to reach the computer; it only keeps the
+# agent that can alive.
+#
+#   rcv_decide(st, state, now, has_good) -> {st, act}   act: "none" | "start" | "restore"   (pure, tested)
+#   rcv_install(exe) / rcv_uninstall() / rcv_stop()     installer and `service uninstall`
+#   rcv_run(exe)                                        the service body (`lumedesk service recovery`)
+
+use seq
+use winsys
+use commands
+use agent_child
+
+fn rcv_name() = "LumeDeskRecovery"
+
+fn rcv_grace_ms() = 90000
+
+fn rcv_check_ms() = 15000
+
+fn rcv_max_starts() = 3
+
+fn rcv_backoff_ms() = 600000
+
+fn rcv_good_path() = agent_child.child_dir() + "\\lumedesk-good.exe"
+
+fn rcv_stopped_path() = agent_child.child_dir() + "\\stopped.txt"
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+fn rcv_new() = {down_since: 0 - 1, starts: 0, restored: false, last_try: 0 - 1, hold_until: 0}
+
+# The number of starts is checked: it never passes rcv_max_starts() before a restore or a backoff resets it.
+fn rcv_starts_next(n) -> int
+  requires n >= 0 and n <= 3
+  ensures result >= 1 and result <= 4
+= n + 1
+
+law rcv_starts_bounded(n: int) = if n >= 0 and n <= 3 then rcv_starts_next(n) <= 4 else 1 == 1
+
+fn rcv_decide(st, state, now, has_good) =
+    if state == "running" or state == "start_pending" then
+        {st: {(rcv_new()) with hold_until: st.hold_until}, act: "none"}
+    else if state == "" or now < st.hold_until then
+        {st: st, act: "none"}
+    else if st.down_since < 0 then
+        {st: {st with down_since: now}, act: "none"}
+    else if now - st.down_since < rcv_grace_ms() or (st.last_try >= 0 and now - st.last_try < rcv_grace_ms()) then
+        {st: st, act: "none"}
+    else if st.starts < rcv_max_starts() then
+        {st: {st with starts: rcv_starts_next(st.starts), last_try: now}, act: "start"}
+    else if not st.restored and has_good then
+        {st: {st with restored: true, starts: 0, last_try: now}, act: "restore"}
+    else
+        {st: {(rcv_new()) with hold_until: now + rcv_backoff_ms()}, act: "none"}
+
+# The recovery service runs from its own copy (a running image is locked on Windows, and the good copy must stay
+# free to be refreshed and copied back). Reinstalling stops it first and keeps the service already registered.
+fn rcv_exe_path() = agent_child.child_dir() + "\\lumedesk-recovery.exe"
+
+fn rcv_install(exe) =
+    let a = rcv_stop() in
+    let z = os_sleep_ms(500) in
+    let c = fs_copy(exe, rcv_good_path()) + fs_copy(exe, rcv_exe_path()) in
+    let r = svc_install(rcv_name(), "LumeDesk Recovery", "Starts the LumeDesk agent again when it stops and puts back the last good version when an update leaves it unable to start.", rcv_exe_path(), "service recovery", 1) in
+    let s = svc_start(rcv_name()) in
+    c == 2 and s.ok == 1
+
+fn rcv_stop() = let r = svc_stop(rcv_name()) in r.ok == 1
+
+fn rcv_uninstall() = let a = rcv_stop() in let z = os_sleep_ms(500) in let r = svc_remove(rcv_name()) in r.ok == 1
+
+# After a committed update the running binary is the new good copy.
+fn rcv_keep_good(exe) = fs_copy(exe, rcv_good_path()) == 1
+
+priv fn act_on(exe, a) =
+    if a == "start" then
+        (let r = svc_start(commands.display_name()) in r.ok == 1)
+    else if a == "restore" then
+        (let c = fs_copy(rcv_good_path(), exe) in let r = svc_start(commands.display_name()) in c == 1 and r.ok == 1)
+    else
+        true
+
+priv fn loop(exe, d, st, next) =
+    let ev = svc_next_event(d.fd) in
+    if ev.kind == "stop" or ev.kind == "shutdown" or ev.kind == "preshutdown" then
+        0
+    else if now_ms() < next then
+        (let z = os_sleep_ms(250) in loop(exe, d, st, next))
+    else
+        let state = if fs_path_exists(rcv_stopped_path()) == 1 then "" else svc_state(commands.display_name()) in
+        let r = rcv_decide(st, state, now_ms(), fs_path_exists(rcv_good_path()) == 1) in
+        let ok = act_on(exe, r.act) in
+        loop(exe, d, r.st, now_ms() + rcv_check_ms())
+
+priv fn wait_start(d, deadline) =
+    let ev = svc_next_event(d.fd) in
+    if ev.kind == "start" then
+        true
+    else if ev.kind == "error" or now_ms() >= deadline then
+        false
+    else
+        let z = os_sleep_ms(20) in
+        wait_start(d, deadline)
+
+fn rcv_run(exe) =
+    let d = svc_dispatch_start(rcv_name()) in
+    if d.ok != 1 then
+        {ok: false, err: "failed to connect to the Service Control Manager"}
+    else if not wait_start(d, now_ms() + 30000) then
+        {ok: false, err: "the service control manager did not start the recovery service"}
+    else
+        let s1 = svc_set_status("running", 0, 0) in
+        let z = loop(exe, d, rcv_new(), now_ms() + rcv_check_ms()) in
+        let s2 = svc_set_status("stopped", 0, 0) in
+        let f = svc_finish() in
+        {ok: true, err: ""}
+
+# Down -> wait the grace -> 3 starts (each a grace apart) -> restore -> 3 more -> backoff; running resets everything;
+# a stop on purpose (state "") is left alone.
+fn test_rcv_decide() =
+    let g = rcv_grace_ms() in
+    let a = rcv_decide(rcv_new(), "stopped", 1000, true) in
+    let b = rcv_decide(a.st, "stopped", 1000 + g, true) in
+    let c = rcv_decide(b.st, "stopped", 1000 + 2 * g, true) in
+    let d = rcv_decide(c.st, "stopped", 1000 + 3 * g, true) in
+    let e = rcv_decide(d.st, "stopped", 1000 + 4 * g, true) in
+    let f = rcv_decide(e.st, "running", 1000 + 5 * g, true) in
+    let quiet = rcv_decide(rcv_new(), "", 5, true) in
+    a.act == "none" and b.act == "start" and c.act == "start" and d.act == "start" and e.act == "restore" and f.act == "none" and f.st.starts == 0 and quiet.act == "none" and (rcv_decide(b.st, "stopped", 1000 + g + 10, true)).act == "none"
+
+fn test_rcv_backoff() =
+    let st = {(rcv_new()) with down_since: 0, starts: 3, restored: true, last_try: 0} in
+    let r = rcv_decide(st, "stopped", rcv_grace_ms(), true) in
+    r.act == "none" and r.st.hold_until == rcv_grace_ms() + rcv_backoff_ms() and (rcv_decide(r.st, "stopped", rcv_grace_ms() + 1, true)).act == "none"

@@ -1,0 +1,978 @@
+# agent_host.src — the remote-access agent's sessions, with I/O
+#
+#   agent_new(cfg, t, ops, id, now_ms) -> h
+#       cfg: {name, password, input (bool), bitrate_bps, max_fps, preferred (display), source {st, displays, frame},
+#             totp {has, key}, recordings_dir, audit {has, d}, receive_dir ("" = no incoming files), send_files,
+#             srp {has, r} (srp_flow record: protocol v2, the password never travels; v1 clients still use password)}
+#       t / ops: the QUIC server and its functions, from ops_lan() (lan.lan_server) or ops_mesh() (QUIC over the mesh)
+#   agent_step(h, wait_ms) -> h       one turn: network, handshakes, sessions, video, grace periods
+#   agent_output(h) -> {xs (log lines), inputs (actions "entrada" for media/injector.src), h}
+#
+# One session at a time. A second client that passes the handshake gets "another session is already active"
+# instead of waiting: the Rust agent accepted sequentially, so a second client hung until the first left.
+# Audit lines go to the --audit-log journal (07 §4.18); a session whose policy asks for recording writes the
+# .ldrec file (07 §4.13) with every video frame and input event. The clipboard syncs text both ways (see Clipboard
+# below).
+
+use seq
+use utf8
+use winsys
+use ../codec/octets
+use ../codec/address
+use ../codec/protobuf
+use ../codec/session
+use ../codec/control
+use ../codec/framing
+use ../identity/identity
+use ../crypto/crypto
+use ../mesh/node
+use ../quic/connection
+use ../quic/over_mesh
+use ../quic/lan
+use ../media/h264
+use ../media/avc444
+use ../policy/mfa
+use ../policy/audit
+use ../policy/journal
+use ../policy/recorder
+use ../policy/recording
+use handshake
+use srp_limit
+use loop
+use audio_link
+use annotate
+use seckey
+use picture
+use clipboard
+use dlp
+use transfer_io
+use ../quicksupport/permissions
+use live_share
+use terminal
+use consent_ask
+use encoders
+use ../coordinator/session_log
+
+priv fn tick_qos_ms() = 1000
+
+fn grace_rejection_ms() = 2000
+
+priv fn msg_busy() = "another session is already active on this computer"
+
+# --paused (the window's "Pause remote access"): every session is refused at the gate, after the password check.
+priv fn msg_paused() = "remote access to this computer is paused by its owner"
+
+# 16 §7: the consent mode the coordinator sent in the grant of a mesh peer ("" on the LAN, where there is no grant).
+# "notify" shows a message in the console session (winsys.win_notify, it does not wait). "ask" needs a yes/no from
+# the person at the computer within 30 s (consent_ask.src): the question runs in a child process, so this agent's
+# other sessions keep running while it waits; no answer, a "no" or no console session refuses the session. The
+# handshake's gate deadline of these sessions is ask_gate_ms(), longer than the question's own limit.
+# The owner of the computer also picks a consent in the window (--consent, h.cfg.consent): the stricter of the two wins,
+# so neither the coordinator nor a local setting can weaken the other.
+priv fn grant_consent(p) = if p.has then p.grant.consent else ""
+
+# "ask_allow": ask, and allow if nobody answers in time. It ranks below "ask", so a
+# coordinator that demands "ask" still wins, and above "notify".
+priv fn consent_rank(c) = if c == "ask" then 3 else if c == "ask_allow" then 2 else if c == "notify" then 1 else 0
+
+priv fn asks(c) = c == "ask" or c == "ask_allow"
+
+fn agent_consent_stricter(g: int, l: int) -> int
+  ensures result >= g and result >= l
+= if l > g then l else g
+
+fn agent_consent_effective(grant, local) =
+    if agent_consent_stricter(consent_rank(grant), consent_rank(local)) == consent_rank(local) then
+        local
+    else
+        grant
+
+law consent_never_weaker(g: int, l: int) = agent_consent_stricter(g, l) >= g and agent_consent_stricter(g, l) >= l
+
+priv fn consent_of(h, x) = agent_consent_effective(grant_consent(x.ap.cfg.access.peer), h.cfg.consent)
+
+fn test_agent_consent_effective() = agent_consent_effective("", "") == "" and agent_consent_effective("notify", "") == "notify" and agent_consent_effective("", "ask") == "ask" and agent_consent_effective("ask", "notify") == "ask" and agent_consent_effective("notify", "none") == "notify" and agent_consent_effective("none", "notify") == "notify" and agent_consent_effective("ask", "ask_allow") == "ask" and agent_consent_effective("notify", "ask_allow") == "ask_allow" and agent_consent_effective("ask_allow", "") == "ask_allow"
+
+fn ask_gate_ms() = 40000
+
+# While a question is open the agent looks at the child this often.
+fn ask_poll_ms() = 100
+
+law ask_gate_after_question(x: int) = ask_gate_ms() > consent_ask.cas_timeout_s() * 1000 + consent_ask.cas_grace_ms()
+
+priv fn msg_refused() = "the user of this computer did not accept this session"
+
+# The "ask" consent: start the question; if it cannot be shown, the session is refused at once.
+priv fn ask_user(h, x, now) =
+    let r = consent_ask.cas_start(consent_ask.cas_exe(), consent_ask.cas_question(x.ap.who.label, x.remote_txt, consent_of(h, x) == "ask_allow"), now) in
+    if not r.ok then
+        apply_handshake(say(h, "session from " + x.remote_txt + " refused: " + r.err), x, handshake.gate(x.ap, h.amb, false, msg_consent(), now), now)
+    else
+        say(swap_conn(h, {x with ask: r.a}), "session from " + x.remote_txt + ": asking the user of this computer")
+
+# Item 129: a session is already open; ask the person in front of the computer whether this one may join too.
+priv fn ask_join(h, x, now) =
+    let r = consent_ask.cas_start(consent_ask.cas_exe(), consent_ask.cas_join_question(x.ap.who.label, x.remote_txt), now) in
+    if not r.ok then
+        apply_handshake(h, x, handshake.gate(x.ap, h.amb, false, msg_busy(), now), now)
+    else
+        say(swap_conn(h, {x with ask: r.a, joining: true}), "session from " + x.remote_txt + ": another session is open; asking the user of this computer")
+
+# Each turn: a finished question opens or refuses the gate (audited either way).
+priv fn ask_one(h, x, now) =
+    let p = consent_ask.cas_poll(x.ask, now) in
+    if not p.done then
+        h
+    else
+        let x1 = {x with ask: p.a} in
+        let yes = p.yes or (p.unanswered and consent_of(h, x) == "ask_allow" and not x.joining) in
+        let h1 = audit_all(swap_conn(h, x1), x1, [{kind: if yes then "consent_granted" else "consent_denied", outcome: if yes then "ok" else "denied", actor: x.ap.who.label, detail: if p.yes then "ask" else if yes then "ask: no answer, allowed by the owner's setting" else "ask"}]) in
+        let ok = yes and (x.joining or not session_active(h1)) in
+        apply_handshake(h1, x1, handshake.gate(x1.ap, h1.amb, ok, if yes then msg_busy() else msg_refused(), now), now)
+
+priv fn ask_pump(h, now) = seq_fold(seq_filter(h.conns, fn(x) => x.ask.pid >= 0), h, fn(acc, x) => let w = find_conn(acc, x.key) in if w.found and w.x.phase == "handshake" then ask_one(acc, w.x, now) else acc)
+
+priv fn ask_drop(h, x) = let z = consent_ask.cas_cancel(x.ask) in h
+
+# The text of the "notify" message: who connects, without control characters, at most 256 bytes.
+fn agent_notify_text(label, remote) = loop.chat_clean((if label != "" then label + " (" + remote + ")" else remote) + " is starting a remote session on this computer.", 256)
+
+priv fn notify_user(h, x) =
+    let n = win_notify("LumeDesk", agent_notify_text(x.ap.who.label, x.remote_txt)) in
+    say(h, "session from " + x.remote_txt + ": the user of this computer was notified" + (if n == 1 then "" else " (no console session: nobody saw the message)"))
+
+priv fn msg_consent() = "the user of this computer must accept this session, and nobody could be asked"
+
+law grace_2s(x: int) = grace_rejection_ms() == 2000
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn unix_ms() = os_unix_time() * 1000
+
+# ---- Transports
+
+priv fn no_peer() = {has: false, signing_key: "", fqdn: "", id: "", user: "", has_session: false, grant: ctl_grant_empty()}
+
+fn ops_lan() = {mode: "lan", step: fn(t, wait) => lan.srv_step(t, wait), events: fn(t) => let e = lan.srv_events(t) in {xs: e.xs, t: e.srv}, cxn: fn(t, k) => lan.lan_cxn(t, k), swap: fn(t, k, c) => lan.lan_swap(t, k, c), transmit: fn(t, now) => lan.srv_transmit(t, now), peer: fn(t, remote) => no_peer(), authenticated: fn(t, k) => lan.mark_as_authenticated(t, k), shut: fn(t) => lan.srv_close(t)}
+
+priv fn peer_ctx(p) =
+    if not p.found then
+        no_peer()
+    else
+        {has: true, signing_key: p.mesh_peer.pub.sgn, fqdn: p.mesh_peer.fqdn, id: identity.id_text(p.mesh_peer.id), user: p.mesh_peer.user, has_session: p.mesh_peer.has_session, grant: p.mesh_peer.session_grant}
+
+fn ops_mesh() = {mode: "mesh", step: fn(t, wait) => let p = over_mesh.over_mesh_step(t.qm, t.node, wait) in {qm: p.qm, node: p.node}, events: fn(t) => let e = over_mesh.over_mesh_event_list(t.qm) in {xs: e.xs, t: {t with qm: e.qm}}, cxn: fn(t, k) => over_mesh.cxn(t.qm, k), swap: fn(t, k, c) => {t with qm: over_mesh.swap(t.qm, k, c)}, transmit: fn(t, now) => let r = over_mesh.over_mesh_transmit(t.qm, t.node, now) in {qm: r.qm, node: r.node}, peer: fn(t, remote) => peer_ctx(over_mesh.peer_of(t.node, remote)), authenticated: fn(t, k) => t, shut: fn(t) => node.node_shut(t.node)}
+
+# ---- State
+
+fn agent_new(cfg, t, ops, id, now) = {wall: {hidden: false, saved: ""}, cfg: cfg, t: t, ops: ops, id: id, amb: {g: mfa.keeps_agent(), v: mfa.verifier(), srp_lim: srp_limit.srp_limit_new(), trust: map_new()}, conns: Nil, xs: Nil, inputs: Nil, source: cfg.source.st, last: Nil, encs: encoders.enc_pool(), sessions: 0, live: live_share.ls_new(""), live_owner: "", sev: Nil, clip_at: 0, clip_seq: 0 - 1, res_saved: Nil, trm: terminal.trm_pty_ops(), trm_acc: terminal.trm_account_here(), parked: terminal.trm_parked_new()}
+
+fn agent_output(h) = {xs: h.xs, inputs: h.inputs, h: {h with xs: Nil, inputs: Nil}}
+
+# ---- Session events for the coordinator (16 §5, proposal of 22/11/2026; sent only with sessions/1)
+
+fn max_session_events() = 256
+
+# The events that wait for the control session (the oldest go first when more than max_session_events() wait).
+fn agent_host_session_events(h) = {xs: h.sev, h: {h with sev: Nil}}
+
+priv fn sev_push(h, x, kind, id, reason) =
+    let who = if x.label != "" then x.label else x.remote_txt in
+    let e = {(slog_event_empty()) with id: id, kind: kind, operator: oct_take(who, slog_max_operator()), transport: if h.ops.mode == "lan" then "lan" else "mesh", at: os_unix_time(), permissions: x.perms, reason: oct_take(reason, slog_max_reason())} in
+    let xs = seq_concat(h.sev, [e]) in
+    if id == "" then h else {h with sev: if count(xs) > max_session_events() then seq_drop(xs, 1) else xs}
+
+# A recording that closed: RECORDING_READY with the file name (no folder). The size and the SHA-256 wait for a way to
+# measure and hash a file without reading it whole into memory.
+priv fn sev_recording(h, x, f) =
+    if not x.rec.active or f.g.active or x.rec.path == "" then h
+    else
+        let p = x.rec.path in
+        let k = seq_fold(seq_range(0, count(p)), 0 - 1, fn(acc, i) => if at(p, i) == "/" or at(p, i) == "\\" then i else acc) in
+        let h1 = sev_push(h, x, slog_recording_ready(), x.session_id, "") in
+        {h1 with sev: seq_map(h1.sev, fn(e) => if e.kind == slog_recording_ready() and e.id == x.session_id and e.recording_name == "" then {e with recording_name: oct_take(slice(p, k + 1, count(p)), slog_max_recording_name())} else e)}
+
+# A session that ends: ENDED for the operator, GUEST_LEFT for a guest (only for a connection that was in a session).
+priv fn sev_end(h, x, reason) =
+    if x.phase != "session" then
+        h
+    else if x.guest then
+        sev_push(h, x, slog_guest_left(), h.live.session, reason)
+    else
+        sev_push(h, x, slog_ended(), x.session_id, reason)
+
+# SessionTerminate from the coordinator: an admin ends a live session from the panel (the operator's, not a guest's).
+fn agent_host_terminate(h, id, reason, now) =
+    let w = seq_fold(h.conns, {found: false, x: 0}, fn(acc, x) => if not acc.found and x.session_id == id and x.phase == "session" and not x.guest then {found: true, x: x} else acc) in
+    if not w.found then h else shutdown(say(h, "session ended by an administrator: " + w.x.remote_txt + (if reason != "" then " (" + reason + ")" else "")), w.x, "done", now)
+
+# Request 24: the person at this computer ends every remote session, guests too (the End button of the window and the
+# icon next to the clock). Each one is closed as an ordinary end of session, so it is audited the same way.
+fn agent_host_end_all(h, now) =
+    seq_fold(seq_filter(h.conns, fn(x) => x.phase == "session"), h, fn(acc, x) => let w = find_conn(acc, x.key) in if w.found and w.x.phase == "session" then shutdown(say(acc, "session ended by the person at this computer: " + w.x.remote_txt), w.x, "done", now) else acc)
+
+priv fn say(h, t) = {h with xs: seq_concat(h.xs, [t])}
+
+priv fn cxn(h, x) = (h.ops.cxn)(h.t, x.key)
+
+priv fn qswap(h, x, c) = {h with t: (h.ops.swap)(h.t, x.key, c)}
+
+# Audit events of the handshake and of the recorder go to the journal (07 §4.18); a failed write never stops
+# the session (the journal only counts it).
+priv fn audit_all(h, x, evs) =
+    if not h.cfg.audit.has then
+        h
+    else
+        let d = seq_fold(evs, h.cfg.audit.d, fn(acc, a) => journal.journal_register(acc, audit_event(a, x))) in
+        {h with cfg: {h.cfg with audit: {has: true, d: d}}}
+
+priv fn audit_event(a, x) =
+    let e0 = audit.with_remote(audit.event(unix_ms(), "agent", a.kind, a.outcome), x.remote_txt) in
+    let e1 = if x.session_id != "" then audit.with_session(e0, x.session_id) else e0 in
+    let e2 = if a.actor != "" then audit.with_actor(e1, a.actor) else e1 in
+    if a.detail != "" then audit.with_detail(e2, a.detail) else e2
+
+priv fn conn_new(h, key, remote, now) =
+    let p = (h.ops.peer)(h.t, remote) in
+    let sid = session_id(key) in
+    {sk: seckey.skey_none(), ann: annotate.ann_off(), au: audio_link.alk_agent_off(), mask: Nil, mark: {has: false, user_name: "", ip: "", session: "", opacity: 0}, clip_files: Nil, clip_files_at: 0, key: key, remote: remote, remote_txt: address.socket_text(remote), session_id: sid, ap: handshake.handshake_new(cfg_handshake(h, remote, p, sid), now), phase: "handshake", ctrl: 0 - 1, video: 0 - 1, lac: loop.loop_agent(cfg_loop(h)), fr: fra_new(), deadline_end: 0, enc: {ok: false, w: 0, h: 0, st: 0, bps: 0}, aux: {ok: false, st: 0, w: 0, h: 0}, next_frame: 0, seq: 0, shown: 0, shown_at: 0, sharp: 0 - 1, last_qp: 0, last_size: 0, next_tick: 0, rec: recorder.g_empty(), label: "", xf: transfer_io.xfer_new("", Nil), perms: 0, guest: false, guest_rw: false, term: terminal.trm_new(), ask: consent_ask.cas_none(), joining: false, started: now, active_at: now}
+
+priv fn session_id(key) = oct_to_hex(oct_take(key + oct_repeat(0, 8), 8))
+
+priv fn cfg_loop(h) = {displays: seq_concat(h.cfg.source.displays, (h.cfg.source.windows)()), preferred: h.cfg.preferred, bitrate_bps: h.cfg.bitrate_bps, max_fps: h.cfg.max_fps, pol: dlp.policy_default(), clipboard: false}
+
+priv fn cfg_handshake(h, remote, p, sid) = {password: h.cfg.password, display_name: h.cfg.name, key: (identity.public(h.id)).sgn, encoders: [ses_codec_h264_444(), ses_codec_h264()], gate: true, deadline_gate_ms: if asks(agent_consent_effective(grant_consent(p), h.cfg.consent)) then ask_gate_ms() else 10000, access: {mode: h.ops.mode, policy_active: p.has and p.has_session, peer: p, remote_ip: remote.ip, remote_txt: address.socket_text(remote), has_dir_recording: h.cfg.recordings_dir != ""}, mfa: {has_key_material: h.cfg.totp.has, key: h.cfg.totp.key, goal: h.cfg.name}, session_id: sid, skew_unix_ms: unix_ms() - now_ms(), srp: h.cfg.srp}
+
+priv fn find_conn(h, key) = seq_fold(h.conns, {found: false, x: 0}, fn(acc, x) => if not acc.found and x.key == key then {found: true, x: x} else acc)
+
+priv fn swap_conn(h, x) = {h with conns: seq_map(h.conns, fn(y) => if y.key == x.key then x else y)}
+
+priv fn pop_conn(h, key) =
+    let w = find_conn(h, key) in
+    let p = if w.found then encoders.enc_give(h.encs, w.x.enc) else h.encs in
+    {h with encs: p, conns: seq_filter(h.conns, fn(y) => y.key != key)}
+
+priv fn session_active(h) = seq_any(h.conns, fn(x) => x.phase == "session") == 1
+
+priv fn write_ctrl(h, x, frames) =
+    if frames == Nil or x.ctrl < 0 then
+        h
+    else
+        qswap(h, x, (connection.connection_write(cxn(h, x), x.ctrl, oct_unite(frames), false)).c)
+
+# ---- Handshake (02 §4.2, §4.4)
+
+priv fn apply_handshake(h, x, r, now) =
+    let h1 = write_ctrl({h with amb: r.amb}, x, r.send) in
+    let x1 = {x with ap: r.st} in
+    seq_fold(r.action_list, {h: swap_conn(h1, x1), key: x.key}, fn(acc, a) => {h: action_handshake(acc.h, acc.key, a, now), key: acc.key}).h
+
+priv fn action_handshake(h, key, a, now) =
+    let w = find_conn(h, key) in
+    if not w.found then
+        h
+    else if a.k == "rejeitar" then
+        rejected(h, w.x, a.cause, now)
+    else if a.k == "aceito" then
+        accepts(h, w.x, now)
+    else if a.k == "perguntar" and h.cfg.paused then
+        say(apply_handshake(h, w.x, handshake.gate(w.x.ap, h.amb, false, msg_paused(), now), now), "session from " + w.x.remote_txt + " refused: remote access is paused")
+    else if a.k == "perguntar" then
+        let c = consent_of(h, w.x) in
+        let h1 = if c == "notify" then notify_user(h, w.x) else h in
+        if session_active(h1) then
+            ask_join(h1, w.x, now)
+        else if asks(c) then
+            ask_user(h1, w.x, now)
+        else
+            apply_handshake(h1, w.x, handshake.gate(w.x.ap, h1.amb, true, msg_busy(), now), now)
+    else if a.k == "convidado" then
+        guest_gate(h, w.x, a, now)
+    else if a.k == "auditoria" then
+        audit_all(h, w.x, [a.a])
+    else
+        h
+
+# ---- Live session sharing (14 §3.9, live_share.src)
+#
+# The operator's session owns h.live. A guest's Hello carries "<share id>:<code>"; the handshake skipped the password
+# but kept the policy and MFA checks, and always stops here: the code is checked (constant time, the link is revoked
+# after 5 wrong codes) before the guest gets its own view of the screen. A read-only guest never gets input,
+# clipboard or file permissions; a writable one gets at most what the operator has. Ending the operator's session
+# ends every guest and revokes every link.
+
+# Each guest has its own encoder, so their number is capped (CPU of the agent, rule 6).
+fn max_guests() = 4
+
+priv fn ticket_parts(t) =
+    let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == ":" then i else acc) in
+    if k <= 0 then {id: "", code: ""} else {id: slice(t, 0, k), code: slice(t, k + 1, count(t))}
+
+priv fn guest_gate(h, x, a, now) =
+    let p = ticket_parts(a.ticket) in
+    let joiner = if a.device_id != "" then a.device_id else x.remote_txt in
+    if h.live_owner == "" or not session_active(h) then
+        apply_handshake(h, x, handshake.gate(x.ap, h.amb, false, "there is no live session to join", now), now)
+    else if count(seq_filter(h.conns, fn(y) => y.guest and y.phase == "session")) >= max_guests() then
+        apply_handshake(h, x, handshake.gate(x.ap, h.amb, false, "this live session already has the most guests allowed", now), now)
+    else
+        let j = live_share.ls_join(h.live, p.id, joiner, p.code, unix_ms()) in
+        let x1 = {x with guest: j.ok, guest_rw: j.ok and j.writable} in
+        let h1 = swap_conn({h with live: j.c}, x1) in
+        let h2 = if j.ok then h1 else audit_all(h1, x1, [{kind: "session_denied", outcome: "denied", actor: joiner, detail: "live share " + p.id + ": " + j.err}]) in
+        apply_handshake(h2, x1, handshake.gate(x1.ap, h2.amb, j.ok, "share: " + j.err, now), now)
+
+# The terminal is never in the default permissions: whoever owns this computer turns it on here (--allow-terminal). A
+# rule of the network that names the permissions decides alone, so it can still say no.
+fn agent_perms(perms, by_policy, terminal) =
+    if terminal and not by_policy then
+        bit_or(perms, permissions.server_cmd())
+    else
+        perms
+
+fn test_agent_perms() = agent_perms(1, false, false) == 1 and agent_perms(1, true, true) == 1 and bit_and(agent_perms(1, false, true), permissions.server_cmd()) != 0
+
+priv fn guest_perms(x, perms) = if x.guest and not x.guest_rw then bit_and(perms, permissions.allows_see()) else perms
+
+priv fn clamp_ttl(s) = if s <= 0 then 900 else if s < 60 then 60 else if s > 86400 then 86400 else s
+
+# The operator asked for a code (ShareCreate): a fresh share id and a 64-bit code, answered with ShareInfo.
+# Item 30: only a session that may control (not a guest) may ask; the question goes to the window of the person
+# there through call.txt ("LDCALL|<who>|<target>|switch", read by gui_app.gui_call_take), and is audited. The
+# target may only hold the characters of an ID or a name, so it can never become another argument.
+# A computer id or name; never anything that reads as a command-line option ("-x", "a --password b").
+fn agent_switch_target_ok(t) = count(t) >= 1 and count(t) <= 255 and at(t, 0) != "-" and seq_any(seq_range(0, count(t)), fn(i) => i + 1 < count(t) and at(t, i) == " " and at(t, i + 1) == "-") == 0 and seq_all(seq_range(0, count(t)), fn(i) => let o = ord(at(t, i)) in (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 45 or o == 46 or o == 32) == 1
+
+priv fn switch_sides(h, x, target) =
+    if x.guest or bit_and(x.perms, permissions.every_inputs()) == 0 or not h.cfg.input or not agent_switch_target_ok(target) then
+        audit_all(h, x, [{kind: "switch_sides", outcome: "denied", actor: x.label, detail: "this session may not ask to switch sides"}])
+    else
+        let dir = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDeskStatus" in
+        let who = seq_fold(seq_range(0, count(x.label)), "", fn(acc, i) => if at(x.label, i) == "|" or ord(at(x.label, i)) < 32 then acc else acc + at(x.label, i)) in
+        let w = fs_write_sync(dir + "\\call.txt", "LDCALL|" + (if who != "" then who else "The technician") + "|" + target + "|switch") in
+        audit_all(h, x, [{kind: "switch_sides", outcome: if w == 1 then "ok" else "error", actor: x.label, detail: "asked to connect back to " + target}])
+
+fn test_agent_switch_target_ok() = agent_switch_target_ok("123 456 789") and agent_switch_target_ok("tech-pc.lume") and not agent_switch_target_ok("a|b") and not agent_switch_target_ok("x --password y") and not agent_switch_target_ok("")
+
+priv fn share_create(h, x, a) =
+    let r = crypto.random(12) in
+    let ttl = clamp_ttl(a.n) in
+    let writable = a.text == "rw" and bit_and(x.perms, permissions.every_inputs()) != 0 in
+    if x.guest or x.key != h.live_owner or not r.ok then
+        h
+    else
+        let id = oct_to_hex(slice(r.data_bytes, 0, 4)) in
+        let code = oct_to_hex(slice(r.data_bytes, 4, 12)) in
+        let s = live_share.ls_share(h.live, id, if x.label != "" then x.label else x.remote_txt, code, unix_ms() + ttl * 1000, Nil, writable) in
+        if not s.ok then
+            say(h, "live share refused: " + s.err)
+        else
+            let h1 = envelopes({h with live: s.c}, x, [ses_e_envelope(ses_share_info(), ses_e_share_info({share_id: id, code: code, expires_unix: unix_ms() / 1000 + ttl, writable: writable}))]) in
+            say(h1, "live session shared by " + x.remote_txt + " (" + (if writable then "can control" else "view only") + ", " + str(ttl) + " s)")
+
+priv fn end_guests(h, x, now) =
+    if x.key != h.live_owner then
+        h
+    else
+        let h1 = {h with live: live_share.ls_end(h.live), live_owner: ""} in
+        seq_fold(h1.conns, h1, fn(acc, y) => if y.guest and y.phase == "session" then shutdown(acc, y, "done", now) else acc)
+
+priv fn rejected(h, x, cause, now) =
+    let h1 = if x.ctrl >= 0 then qswap(ask_drop(h, x), x, (connection.connection_write(cxn(h, x), x.ctrl, "", true)).c) else ask_drop(h, x) in
+    say(swap_conn(h1, {x with phase: "rejecting", deadline_end: now + grace_rejection_ms(), ask: consent_ask.cas_none()}), "connection rejected: " + x.remote_txt + ": " + cause)
+
+priv fn opening(x) = x.ap.dialer
+
+priv fn accepts(h, x, now) =
+    let u = connection.open(cxn(h, x), false) in
+    if not u.ok then
+        rejected(qswap(h, x, connection.connection_shut(u.c, 0, "error")), x, "the video stream could not be opened", now)
+    else
+        let o = opening(x) in
+        let rec = if o.save then recorder.recorder_open(h.cfg.recordings_dir, unix_ms(), h.cfg.name, x.ap.who.subject, x.session_id, x.ap.who.label, x.remote_txt, x.ap.who.user) else {ok: false, err: "", g: recorder.g_empty(), audit: Nil} in
+        let rec = {rec with g: recorder.recorder_with_parts(rec.g, h.cfg.record_parts)} in
+        let lc = {(cfg_loop(h)) with pol: if o.has_dlp then {o.dlp with max_keypresses_per_s: (dlp.policy_default()).max_keypresses_per_s} else dlp.policy_default(), clipboard: clip_allowed(h, guest_perms(x, agent_perms(o.perms, o.by_policy, h.cfg.terminal)))} in
+        let x1 = {x with mask: o.mask, mark: o.mark, phase: "session", video: u.id, fr: x.ap.fr, started: now, active_at: now, lac: loop.loop_agent(lc), next_frame: now, next_tick: now + tick_qos_ms(), rec: rec.g, label: x.ap.who.label, perms: guest_perms(x, agent_perms(o.perms, o.by_policy, h.cfg.terminal)), xf: transfer_io.xfer_new(if bit_and(guest_perms(x, agent_perms(o.perms, o.by_policy, h.cfg.terminal)), permissions.file_upload()) != 0 then h.cfg.receive_dir else "", if bit_and(guest_perms(x, agent_perms(o.perms, o.by_policy, h.cfg.terminal)), permissions.file_download()) != 0 then h.cfg.send_files else Nil)} in
+        let h1 = qswap(h, x1, u.c) in
+        let h2 = {h1 with t: (h1.ops.authenticated)(h1.t, x.key), sessions: h1.sessions + 1, clip_seq: 0 - 1, live: if x.guest then h1.live else live_share.ls_new(x.session_id), live_owner: if x.guest then h1.live_owner else x.key} in
+        let h3 = audit_all(wall_hide(h2), x1, seq_concat(o.audit, rec.audit)) in
+        let h3e = if x.guest then sev_push(h3, x1, slog_guest_joined(), h3.live.session, "") else sev_push(h3, x1, slog_started(), x1.session_id, "") in
+        let h4a = write_ctrl(swap_conn(h3e, x1), x1, [(fra_encode(loop.agt_start(x1.lac))).frame]) in
+        let un = term_unpark(h4a, x1) in
+        let h4 = if not un.found then un.h else say(envelopes(swap_conn(un.h, un.x), un.x, un.send), "terminal: the shells of the dropped session were given back") in
+        say(h4, "client connected: " + (if x1.label != "" then x1.label + " (" + x1.remote_txt + ")" else x1.remote_txt))
+
+# ---- Active session (02 §4.5)
+
+priv fn envelopes(h, x, es) = write_ctrl(h, x, seq_map(es, fn(e) => (fra_encode(e)).frame))
+
+# Input actions reach the injector only with input enabled and the input permission of the grant (16 §2); every key /
+# pointer event goes to the recording either way.
+priv fn inputs(h, x, action_list, now) =
+    let ins = seq_filter(action_list, fn(a) => a.type_tag == "entrada") in
+    let r = seq_fold(ins, {g: x.rec, audit: Nil}, fn(acc, a) => let e = recorder.recorder_input(acc.g, ses_e_envelope(a.n, a.msg_body), recording.t_input(), unix_ms()) in {g: e.g, audit: seq_concat(acc.audit, e.audit)}) in
+    let x1 = {x with rec: r.g, active_at: if ins == Nil then x.active_at else now} in
+    let h1 = audit_all(swap_conn(h, x1), x1, r.audit) in
+    if not h1.cfg.input or bit_and(x.perms, permissions.every_inputs()) == 0 then h1 else {h1 with inputs: seq_concat(h1.inputs, ins)}
+
+priv fn agent_host_control(h, x, now) =
+    let p = fra_raw(x.fr) in
+    if p.type_tag == "faltam" then
+        swap_conn(h, {x with fr: p.d})
+    else if p.type_tag == "erro" then
+        shutdown(swap_conn(h, {x with fr: p.d}), {x with fr: p.d}, "error", now)
+    else
+        let lac0 = if loop.agt_is_select(p.msg) then loop.agt_with_windows(x.lac, (h.cfg.source.windows)()) else x.lac in
+        let r = loop.agt_envelope(lac0, p.msg, now, now * 1000) in
+        let x1 = {x with fr: p.d, lac: r.st} in
+        let h1 = envelopes(swap_conn(h, x1), x1, r.send) in
+        let w = find_conn(h1, x1.key) in
+        let h2 = seq_fold(seq_filter(r.action_list, fn(a) => a.type_tag == "chat"), inputs(h1, w.x, r.action_list, now), fn(acc, a) => say(acc, "chat from " + (if w.x.label != "" then w.x.label else w.x.remote_txt) + ": " + a.text)) in
+        let h2r = res_actions(h2, (find_conn(h2, x1.key)).x, r.action_list) in
+        let h2c = clip_actions(h2r, (find_conn(h2r, x1.key)).x, r.action_list) in
+        let h2t = term_actions(h2c, x1.key, r.action_list, now) in
+        let h3s = seq_fold(seq_filter(r.action_list, fn(a) => a.type_tag == "share"), h2t, fn(acc, a) => share_create(acc, (find_conn(acc, x1.key)).x, a)) in
+        let h3w = seq_fold(seq_filter(r.action_list, fn(a) => a.type_tag == "switch_sides"), h3s, fn(acc, a) => switch_sides(acc, (find_conn(acc, x1.key)).x, a.text)) in
+        let h3a = seq_fold(seq_filter(r.action_list, fn(a) => a.type_tag == "audio"), h3w, fn(acc, a) => audio_control(acc, (find_conn(acc, x1.key)).x, a.msg_body)) in
+        let h3n = seq_fold(seq_filter(r.action_list, fn(a) => a.type_tag == "annotate"), h3a, fn(acc, a) => annotate_one(acc, (find_conn(acc, x1.key)).x, a.msg_body, now)) in
+        let h3p = seq_fold(seq_filter(r.action_list, fn(a) => a.type_tag == "speed"), h3n, fn(acc, a) => speed_one(acc, (find_conn(acc, x1.key)).x, a.msg_body)) in
+        let h3 = seq_fold(seq_filter(r.action_list, fn(a) => a.type_tag == "seckey"), h3p, fn(acc, a) => seckey_one(acc, (find_conn(acc, x1.key)).x, a.msg_body)) in
+        if r.st.end != "" then shutdown(h3, (find_conn(h3, x1.key)).x, "error", now) else agent_host_control(h3, (find_conn(h3, x1.key)).x, now)
+
+# ---- Items 57/58: the sound of this computer, when the viewer asks for it (session/audio_link.src). Muting the
+# speakers here needs a session with input; the sound goes on the video stream, after the picture.
+priv fn audio_control(h, x, body) =
+    let c = ses_d_audio_control(pb_open(body)) in
+    let a = audio_link.alk_agent_control(x.au, c, h.cfg.input and bit_and(x.perms, permissions.every_inputs()) != 0) in
+    let h1 = swap_conn(h, {x with au: a}) in
+    if c.on != x.au.on then say(h1, "sound " + (if a.on then "on" else "off") + " for " + x.remote_txt) else h1
+
+# Item 83: the answer to a speed test: how much came, and the zero bytes asked for (both capped before allocating).
+priv fn speed_one(h, x, body) =
+    let d = ses_d_speed(pb_open(body)) in
+    if d.want < 0 or d.want > ses_speed_max() or count(d.data) > ses_speed_max() then h
+    else envelopes(h, x, [ses_e_envelope(ses_speed_test(), ses_e_speed({seq: d.seq, want: 0, data: buf_to_str(buf_new(d.want), 0, d.want), got: count(d.data)}))])
+
+# Item 99: the viewer offers its security key (only a session that may control this computer) or answers a request
+# Windows made here; seckey_pump hands the requests over.
+priv fn seckey_one(h, x, body) =
+    let d = ses_d_seckey(pb_open(body)) in
+    if not ses_seckey_ok(d) then
+        h
+    else if d.kind == ses_seckey_offer() then
+        if x.guest or not h.cfg.input or bit_and(x.perms, permissions.every_inputs()) == 0 or x.sk.on then h else say(swap_conn(h, {x with sk: seckey.skey_offer(x.sk)}), "security key of " + x.remote_txt + " offered for sign-ins here")
+    else if d.kind == ses_seckey_answer() then
+        swap_conn(h, {x with sk: seckey.skey_agent_answer(x.sk, d)})
+    else
+        h
+
+priv fn seckey_pump(h, x, now) =
+    let p = seckey.skey_agent_poll(x.sk, now) in
+    let e = seckey.skey_agent_expire(p.s, now) in
+    let x1 = {x with sk: e.s} in
+    envelopes(swap_conn(h, x1), x1, seq_map(seq_concat(p.out, e.out), fn(m) => ses_e_envelope(ses_security_key(), ses_e_seckey(m))))
+
+# Item 31: drawing over this screen, only for a session that may control it; on the display it is looking at.
+priv fn annotate_one(h, x, body, now) =
+    let d = seq_fold(x.lac.cat.displays, {found: false, d: {origin_x: 0, origin_y: 0, width: 0, height: 0}}, fn(acc, e) => if e.index == x.lac.monitor then {found: true, d: e} else acc) in
+    if not h.cfg.input or bit_and(x.perms, permissions.every_inputs()) == 0 or not d.found then h
+    else swap_conn(h, {x with ann: annotate.ann_apply(x.ann, d.d, ses_d_annotation(pb_open(body)), now)})
+
+priv fn audio_pump(h, x, now) =
+    let r = audio_link.alk_agent_turn(x.au, unix_ms() * 1000) in
+    let c = cxn(h, x) in
+    if r.frames == Nil then swap_conn(h, {x with au: r.a})
+    else
+        let c2 = seq_fold(r.frames, c, fn(cc, b) => (connection.connection_write(cc, x.video, (fra_encode(ses_e_envelope(ses_audio_frame(), b))).frame, false)).c) in
+        qswap(swap_conn(h, {x with au: r.a}), {x with au: r.a}, c2)
+
+# ---- Item 46 (--hide-wallpaper): a plain desktop while somebody is connected, through SystemParametersInfoW of
+# user32 (Windows' own, camaleão rule of 12/12). The change is not written to the profile, so a crash or a reboot
+# brings the person's wallpaper back by itself; the last session to leave puts it back at once.
+fn agent_wallpaper_get() =
+    if os_platform() != "windows" then ""
+    else
+        let b = buf_new(1040) in
+        let r = ws_callq("user32.dll", "SystemParametersInfoW", [115, 520, buf_addr(b), 0]) in
+        if r == 0 then "" else agent_utf16(b, 0, "")
+
+fn agent_utf16(b, i, acc) =
+    let u = if i + 1 < buf_len(b) then buf_get(b, i) + 256 * buf_get(b, i + 1) else 0 in
+    let lo = if i + 3 < buf_len(b) then buf_get(b, i + 2) + 256 * buf_get(b, i + 3) else 0 in
+    if u == 0 then
+        acc
+    else if u >= 55296 and u < 56320 and lo >= 56320 and lo < 57344 then
+        agent_utf16(b, i + 4, acc + utf8_encode_cp(65536 + (u - 55296) * 1024 + (lo - 56320)))
+    else
+        agent_utf16(b, i + 2, acc + utf8_encode_cp(u))
+
+priv fn wallpaper_set(path) =
+    if os_platform() != "windows" then
+        0
+    else
+        let w = ws_wstr(path) in
+        let r = ws_callq("user32.dll", "SystemParametersInfoW", [20, 0, buf_addr(w), 2]) in
+        if buf_len(w) >= 0 then
+            r
+        else
+            r
+
+priv fn wall_hide(h) =
+    if not h.cfg.hide_wallpaper or h.wall.hidden then h
+    else (let saved = agent_wallpaper_get() in let z = wallpaper_set("") in {h with wall: {hidden: true, saved: saved}})
+
+priv fn wall_restore(h) =
+    if not h.wall.hidden then
+        h
+    else
+        (let z = wallpaper_set(h.wall.saved) in {h with wall: {hidden: false, saved: ""}})
+
+fn test_agent_utf16() =
+    let b = buf_from_str("C" + chr(0) + ":" + chr(0) + chr(233) + chr(0) + chr(0) + chr(0)) in
+    agent_utf16(b, 0, "") == "C:" + utf8_encode_cp(233)
+
+priv fn shutdown(h, x0, ratio, now) =
+    let x = {x0 with au: audio_link.alk_agent_close(x0.au), ann: annotate.ann_close(x0.ann), sk: seckey.skey_agent_end(x0.sk)} in
+    let f = recorder.finalize(x.rec, unix_ms()) in
+    let park = ratio == "error" and terminal.trm_count(x.term) > 0 in
+    let hp = if park then term_drop(h, x) else h in
+    let x1 = {x with phase: "closing", deadline_end: now + grace_rejection_ms(), rec: f.g, term: if park then terminal.trm_new() else terminal.trm_close_all(x.term, h.trm)} in
+    let h1 = audit_all(qswap(hp, x, connection.connection_shut(cxn(h, x), 0, ratio)), x1, seq_concat(f.audit, [{kind: "session_disconnected", outcome: if ratio == "error" then "error" else "ok", actor: x.label, detail: ""}])) in
+    let lk = if agent_lock_due(h.cfg.lock_on_end, x.guest, x.phase, seq_any(h.conns, fn(o) => o.key != x.key and o.phase == "session" and not o.guest) == 1) then win_lock() else 0 in
+    let h1 = if x.phase == "session" and h1.cfg.input then {h1 with inputs: seq_concat(h1.inputs, [agent_release_action()])} else h1 in
+    # Request 51: the last session to leave puts every monitor it resized back as it was.
+    let h1 = if seq_any(h.conns, fn(o) => o.key != x.key and o.phase == "session") == 1 then h1 else wall_restore(res_restore_all(h1)) in
+    end_guests(sev_recording(sev_end(say(swap_conn(h1, x1), "session ended: " + x.remote_txt + (if x.guest then " (guest)" else "")), x, ratio), x, f), x1, now)
+
+priv fn period(fps) = if fps <= 0 then 1000 else 1000 / fps
+
+# The sessions going on now: who is connected, for the window of this computer.
+fn agent_host_people(h) = seq_map(seq_filter(h.conns, fn(x) => x.phase == "session"), fn(x) => let p = (h.ops.peer)(h.t, x.remote) in if x.label != "" then x.label else if p.has then p.fqdn else x.remote_txt)
+
+# Request 133 and the watermark: the masked areas go black and the forensic mark is drawn before the picture is encoded.
+priv fn agent_protect(x, f) =
+    let m = dlp.dlp_mask(f.bgra, f.stride_px, f.w, f.h, x.mask) in
+    if x.mark.has then dlp.dlp_watermark(m, f.stride_px, f.w, f.h, dlp.text_mark(x.mark.user_name, x.mark.ip, x.mark.session, unix_ms()), x.mark.opacity) else m
+
+# Request 55: a quiet screen gets sharper. The rate control may have sent the last picture with a high QP (blurry text);
+# once the screen has not changed for agent_sharp_after_ms(), one keyframe of that same picture goes again at QP
+# agent_sharp_qp(), then the rate control takes over again. Only once per picture, only with room in the connection
+# and with at least 0.5 Mbit/s of the QoS.
+fn agent_sharp_after_ms() = 700
+
+fn agent_sharp_qp() = 18
+
+fn agent_sharp_due(has, n, shown, sharp, shown_at, last_qp, bps, now) = has and n == shown and sharp != n and now - shown_at >= agent_sharp_after_ms() and last_qp > agent_sharp_qp() and bps >= 500000
+
+# The viewer is behind: pictures sent and not shown there yet. Sending more filled its queue, which dropped pictures and
+# asked for a whole new one, the slowest of all: the picture froze and jumped (11/12/2026). A keyframe that is owed goes
+# anyway, and so does everything when no answer came for 2 s (a viewer that stopped answering must not stop for good).
+fn agent_ahead_max() = 3
+
+fn agent_ahead(q, seq, keyframe, now) = q.has_ack and not keyframe and seq - q.larger_seq >= agent_ahead_max() and now - q.last_ack_ms < 2000
+
+fn test_agent_ahead() =
+    let q = {has_ack: true, larger_seq: 10, last_ack_ms: 5000} in
+    agent_ahead(q, 13, false, 5100) and not agent_ahead(q, 12, false, 5100) and not agent_ahead(q, 13, true, 5100) and not agent_ahead(q, 13, false, 7000) and not agent_ahead({q with has_ack: false}, 13, false, 5100)
+
+# ---- Item 52: the saver profile also halves the picture before coding it (a quarter of the pixels to send). The
+# scaling is GDI's StretchDIBits in HALFTONE mode (gdi32, Windows' own, camaleão rule of 12/12): native code, where a
+# loop in Lume would cost almost what it saves in the encoder. The pointer is normalized, so it still lands right.
+fn agent_half(f) =
+    let r = agent_gdi_half(f.bgra, f.stride_px, f.w, f.h) in
+    if r.ok then
+        {f with bgra: r.bgra, w: r.w, h: r.h, stride_px: r.w}
+    else
+        f
+
+priv fn bmi(w, h) = ws_put32(ws_put32(ws_put32(ws_put32(ws_put32(buf_new(44), 0, 40), 4, w), 8, 0 - h), 12, 65536 + 1 + 31 * 65536), 16, 0)
+
+fn agent_gdi_half(bgra, stride_px, w, h) =
+    let w2 = w / 4 * 2 in
+    let h2 = h / 4 * 2 in
+    if os_platform() != "windows" or w2 < 64 or h2 < 64 or count(bgra) < 4 * stride_px * h then {ok: false, bgra: "", w: 0, h: 0}
+    else
+        let dc = ws_callq("gdi32.dll", "CreateCompatibleDC", ws_l1(0)) in
+        let ppv = buf_new(8) in
+        let dst_info = bmi(w2, h2) in
+        let src_info = bmi(stride_px, h) in
+        let hbm = if dc == 0 then 0 else ws_callq("gdi32.dll", "CreateDIBSection", [dc, buf_addr(dst_info), 0, buf_addr(ppv), 0, 0]) in
+        let old = if hbm == 0 then 0 else ws_callq("gdi32.dll", "SelectObject", ws_l2(dc, hbm)) in
+        let m = if hbm == 0 then 0 else ws_callq("gdi32.dll", "SetStretchBltMode", ws_l2(dc, 4)) in
+        let o = if hbm == 0 then 0 else ws_callq("gdi32.dll", "SetBrushOrgEx", [dc, 0, 0, 0]) in
+        let src = buf_from_str(bgra) in
+        let n = if hbm == 0 then 0 else ws_callq("gdi32.dll", "StretchDIBits", [dc, 0, 0, w2, h2, 0, 0, w, h, buf_addr(src), buf_addr(src_info), 0, 13369376]) in
+        let fl = ws_callq("gdi32.dll", "GdiFlush", Nil) in
+        let bits = if n > 0 then ws_copyx(ws_u64(ppv, 0), 4 * w2 * h2) else buf_new(0) in
+        # The buffers handed to Windows stay alive until here (rule of the dev lume, 12/12).
+let keep = buf_len(dst_info) + buf_len(src_info) + buf_len(src) + buf_len(ppv) in let z = if old != 0 then ws_callq("gdi32.dll", "SelectObject", ws_l2(dc, old)) else 0 in let y = (if hbm != 0 then ws_callq("gdi32.dll", "DeleteObject", ws_l1(hbm)) else 0) + (if dc != 0 then ws_callq("gdi32.dll", "DeleteDC", ws_l1(dc)) else 0) in if n <= 0 then {ok: false, bgra: "", w: 0, h: 0} else {ok: true, bgra: buf_to_str(bits, 0, 4 * w2 * h2), w: w2, h: h2}
+
+priv fn video(h, x, now) =
+    if now < x.next_frame then
+        h
+    else if loop.loop_paused(x.lac) then
+        # Items 16 and 56: a hidden tab of the viewer; nothing is captured until it is shown again.
+        swap_conn(h, {x with next_frame: now + 200})
+    else
+        let c = cxn(h, x) in
+        let x0 = {x with next_frame: now + period(loop.loop_fps(x.lac))} in
+        if connection.pending(c, x.video) > x.last_size then
+            swap_conn(h, x0)
+        else
+            let g = (h.cfg.source.frame)(h.source, x.lac.monitor, now) in
+            let ps = picture.pic_put(h.last, g, x.lac.monitor) in
+            let f0 = picture.pic_for(ps, x.lac.monitor) in
+            let f = if x.lac.profile == ses_profile_saver() and f0.has then agent_half(f0) else f0 in
+            let h0 = {h with source: g.st, last: ps} in
+            let sharpen = not picture.pic_due(f, x.shown, x.lac.keyframe, x.lac.monitor) and f.monitor == x.lac.monitor and agent_sharp_due(f.has, f.n, x.shown, x.sharp, x.shown_at, x.last_qp, loop.loop_bps(x.lac), now) and loop.loop_sharpen_ok(x.lac.profile) in
+            if not sharpen and not picture.pic_due(f, x.shown, x.lac.keyframe, x.lac.monitor) then
+                swap_conn(h0, x0)
+            else
+                let et = encoders.enc_take(h0.encs, x0.enc, f.w, f.h, loop.loop_bps(x.lac), loop.loop_fps(x.lac)) in
+                let e0 = et.e in
+                let h1 = {h0 with encs: et.p} in
+                let xe = {x0 with enc: encoders.enc_none()} in
+                if not e0.ok then
+                    shutdown(swap_conn(h1, xe), xe, "error", now)
+                else
+                    let e1 = if e0.bps != loop.loop_bps(x.lac) then {e0 with st: h264.with_bitrate(e0.st, loop.loop_bps(x.lac)), bps: loop.loop_bps(x.lac)} else e0 in
+                    let s0 = if sharpen then h264.with_qp(h264.ask_idr(e1.st), agent_sharp_qp()) else if x.lac.keyframe then h264.ask_idr(e1.st) else e1.st in
+                    let t0 = os_monotonic_ns() / 1000 in
+                    let c4 = x.ap.codec == ses_codec_h264_444() in
+                    let q4 = if c4 then encode_444(x, s0, agent_protect(x, f), f, e1.bps, t0) else {k: encoders.enc_encode(e1, s0, agent_protect(x, f), f.stride_px, f.w, f.h, t0), aux: x.aux, aux_data: ""} in
+                    let k0 = q4.k in
+                    let k = if sharpen then {k0 with st: h264.with_bitrate(k0.st, e1.bps)} else k0 in
+                    let seen = {shown_at: if f.n != x.shown then now else x.shown_at, sharp: if sharpen then f.n else x.sharp, last_qp: k0.st.qp} in
+                    if not k.ok then
+                        shutdown(swap_conn(h1, xe), xe, "error", now)
+                    else if k.data_bytes == "" and q4.aux_data == "" then
+                        swap_conn(h1, {x0 with enc: {e1 with st: k.st}, aux: q4.aux, shown: f.n, shown_at: seen.shown_at, sharp: seen.sharp, last_qp: seen.last_qp})
+                    else
+                        let sq = x.seq + 1 in
+                        let pb = ses_e_video_frame_aux({sequence: sq, captured_at_micros: unix_ms() * 1000, host_processing_micros: os_monotonic_ns() / 1000 - t0, codec: if c4 then ses_codec_h264_444() else ses_codec_h264(), keyframe: k.key, display_index: x.lac.monitor, width: f.w, height: f.h, data: k.data_bytes}, q4.aux_data) in
+                        let vf = (fra_encode(ses_e_envelope(ses_video_frame(), pb))).frame in
+                        let w = connection.connection_write(c, x.video, vf, false) in
+                        let rf = recorder.recorder_frame(x.rec, pb, k.key, unix_ms()) in
+                        let lac0 = if k.key then loop.agt_probe_sent(loop.agt_keyframe_emitted(x.lac, now), sq, count(vf), unix_ms() * 1000) else x.lac in
+                        let lac = if rf.ask_keyframe then loop.ask_keyframe(lac0, now) else lac0 in
+                        let x1 = {x0 with enc: {e1 with st: k.st}, aux: q4.aux, seq: sq, shown: f.n, last_size: count(vf), lac: lac, rec: rf.g, shown_at: seen.shown_at, sharp: seen.sharp, last_qp: seen.last_qp} in
+                        audit_all(qswap(swap_conn(h1, x1), x1, w.c), x1, rf.audit)
+
+# Item 53 (4:4:4, media/avc444.src): the picture split in two 4:2:0 pictures of the same size, the main one through the
+# session's encoder state, the auxiliary one through a second state with half the bitrate; when the main one is due as
+# a keyframe the auxiliary one is too, so the viewer can always join both. Software encoder (planes in).
+priv fn encode_444(x, s0, bgra, f, bps, t0) =
+    let w2 = f.w - f.w % 2 in
+    let h2 = f.h - f.h % 2 in
+    let p = avc444.a444_planes(bgra, f.stride_px, w2, h2) in
+    if not p.ok then {k: {ok: false, err: p.err, st: s0, data_bytes: "", key: false}, aux: x.aux, aux_data: ""}
+    else
+        let sp = avc444.a444_split(p.y, p.u, p.v, w2, h2) in
+        let m = h264.encode_planes_at(s0, sp.main.y, sp.main.u, sp.main.v, t0) in
+        let fresh = not x.aux.ok or x.aux.w != w2 or x.aux.h != h2 in
+        let a0 = if fresh then (h264.new(w2, h2, 30)).st else x.aux.st in
+        let a1 = h264.with_bitrate(if s0.idr then h264.ask_idr(a0) else a0, bps / 2) in
+        let a = h264.encode_planes_at(a1, sp.aux.y, sp.aux.u, sp.aux.v, t0) in
+        {k: {ok: m.ok and a.ok, err: if m.ok then a.err else m.err, st: m.st, data_bytes: m.data_bytes, key: m.key}, aux: {ok: a.ok, st: a.st, w: w2, h: h2}, aux_data: a.data_bytes}
+
+# ---- Clipboard (04 §4.4, §4.10)
+#
+# A session syncs the clipboard only when the agent allows it (no --no-clipboard) and its permissions carry both
+# clipboard bits (a read-only guest never does). Text from the client is written to this computer's clipboard; every
+# clipboard.clipboard_poll_ms() the local text goes through each session's sync state, which sends only new content,
+# never echoes what that client sent, and passes the DLP limits of the grant (a blocked copy is audited, not sent).
+
+fn agent_clip_bits() = bit_or(permissions.clipboard_read(), permissions.clipboard_set())
+
+priv fn clip_allowed(h, perms) = h.cfg.clipboard and bit_and(perms, agent_clip_bits()) == agent_clip_bits()
+
+priv fn clip_audit(h, x, action_list) = audit_all(h, x, seq_map(seq_filter(action_list, fn(a) => a.type_tag == "auditoria"), fn(a) => {kind: "dlp_blocked", outcome: "denied", actor: x.label, detail: a.text}))
+
+# Request 128: allowed copies are audited too, by size only (the text itself never reaches the audit).
+fn agent_clip_detail(dir, text) = dir + " " + str(count(text)) + " bytes"
+
+# ---- Request 51: monitor resolution. Only a session with input (cfg.input and the input permission of the grant) may
+# change it. The size each monitor had before the first change is kept in res_saved, so "restore" (or the end of the
+# last session) puts it back; win_set_resolution persists the mode, which is why the undo matters.
+priv fn res_actions(h, x, action_list) =
+    let rs = seq_filter(action_list, fn(a) => a.type_tag == "resolucao") in
+    if rs == Nil then h
+    else if not h.cfg.input or bit_and(x.perms, permissions.every_inputs()) == 0 then audit_all(h, x, [{kind: "resolution_denied", outcome: "denied", actor: x.label, detail: "the session has no input permission"}])
+    else seq_fold(rs, h, fn(acc, a) => res_one(acc, x, a.n, a.text))
+
+priv fn res_one(h, x, idx, what) =
+    let saved = seq_filter(h.res_saved, fn(s) => s.index == idx) in
+    if what == "restore" then
+        (if saved == Nil then h else let s = seq_nth(saved, 0) in let ok = win_set_resolution(idx, s.w, s.h) in audit_all({h with res_saved: seq_filter(h.res_saved, fn(o) => o.index != idx)}, x, [{kind: "resolution_restored", outcome: if ok == 1 then "ok" else "error", actor: x.label, detail: "monitor " + str(idx) + ": " + str(s.w) + "x" + str(s.h)}]))
+    else
+        let p = agent_res_parse(what) in
+        let cur = seq_filter(win_displays(), fn(d) => d.index == idx) in
+        if not p.ok or cur == Nil then h
+        else
+            let d = seq_nth(cur, 0) in
+            let keep = if saved == Nil then seq_concat(h.res_saved, [{index: idx, w: d.width, h: d.height}]) else h.res_saved in
+            let ok = win_set_resolution(idx, p.w, p.h) in
+            audit_all({h with res_saved: if ok == 1 then keep else h.res_saved}, x, [{kind: "resolution_changed", outcome: if ok == 1 then "ok" else "error", actor: x.label, detail: "monitor " + str(idx) + ": " + what}])
+
+fn res_restore_all(h) = seq_fold(h.res_saved, {h with res_saved: Nil}, fn(acc, s) => let ok = win_set_resolution(s.index, s.w, s.h) in acc)
+
+# "1920x1080" -> {ok, w, h}; only sizes loop.loop_size_ok accepts.
+fn agent_res_parse(t) =
+    let i = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, k) => if acc < 0 and at(t, k) == "x" then k else acc) in
+    let w = if i > 0 then toint(slice(t, 0, i)) else 0 in
+    let hh = if i > 0 then toint(slice(t, i + 1, count(t))) else 0 in
+    {ok: i > 0 and loop.loop_size_ok(w, hh), w: w, h: hh}
+
+fn test_agent_res_parse() = (agent_res_parse("1920x1080")).ok and (agent_res_parse("1920x1080")).h == 1080 and not (agent_res_parse("10x10")).ok and not (agent_res_parse("abc")).ok
+
+priv fn clip_actions(h, x, action_list) =
+    let ins = seq_filter(action_list, fn(a) => a.type_tag == "escrever_clipboard") in
+    let w = seq_fold(ins, 0, fn(acc, a) => clipboard_set_text(a.text)) in
+    # Request 41: an image from the other side (already checked by clipboard.clp_dib_ok).
+    let imgs = seq_filter(action_list, fn(a) => a.type_tag == "escrever_imagem") in
+    let wi = seq_fold(imgs, 0, fn(acc, a) => clipboard_set_image(buf_from_str(a.text))) in
+    let audits = seq_concat(seq_map(ins, fn(a) => {kind: "clipboard_copied", outcome: "ok", actor: x.label, detail: agent_clip_detail("to this computer:", a.text)}), seq_map(imgs, fn(a) => {kind: "clipboard_copied", outcome: "ok", actor: x.label, detail: "image to this computer: " + str(count(a.text)) + " bytes"})) in
+    clip_audit(audit_all(h, x, audits), x, action_list)
+
+priv fn clip_pump(h, now) =
+    if now < h.clip_at or seq_any(h.conns, fn(x) => x.phase == "session" and x.lac.clip_on) == 0 then
+        h
+    else if not clipboard.clipboard_should_read(h.clip_seq, clipboard_sequence()) then
+        {h with clip_at: now + clipboard.clipboard_poll_ms()}
+    else
+        let sq = clipboard_sequence() in
+        let text = clipboard_get_text() in
+        let h0 = {h with clip_at: now + clipboard.clipboard_poll_ms(), clip_seq: sq} in
+        let h2 = seq_fold(seq_filter(h0.conns, fn(x) => x.phase == "session" and x.lac.clip_on), h0, fn(acc, x) => let r = loop.agt_clipboard_local(x.lac, text) in let x1 = {x with lac: r.st} in let h1 = clip_audit(envelopes(swap_conn(acc, x1), x1, r.send), x1, r.action_list) in if r.send == Nil then h1 else audit_all(h1, x1, [{kind: "clipboard_copied", outcome: "ok", actor: x1.label, detail: agent_clip_detail("to the other computer:", text)}])) in
+        # Request 41: an image on the clipboard goes too (packed DIB, checked and deduplicated by digest in clipboard.src).
+        let img = clipboard_get_image() in
+        let dib = buf_to_str(img, 0, buf_len(img)) in
+        if dib == "" then h2 else seq_fold(seq_filter(h2.conns, fn(x) => x.phase == "session" and x.lac.clip_on), h2, fn(acc, x) => let r = loop.agt_clipboard_image(x.lac, dib) in let x1 = {x with lac: r.st} in let h1 = clip_audit(envelopes(swap_conn(acc, x1), x1, r.send), x1, r.action_list) in if r.send == Nil then h1 else audit_all(h1, x1, [{kind: "clipboard_copied", outcome: "ok", actor: x1.label, detail: "image to the other computer: " + str(count(dib)) + " bytes"}]))
+
+# ---- Remote terminal (16 §3)
+#
+# TerminalResize with a new id opens a shell on a pseudo-terminal (only with the TERMINAL bit of the grant, only as
+# the logged-in user: terminal.trm_account); TerminalData is typed into it; every turn what the shells printed goes
+# back as TerminalData on the control stream. A recorded session records each terminal in asciicast v2 beside the
+# .ldrec. The shells are closed when the session ends, whatever the way.
+
+priv fn rec_stem(p) =
+    let k = seq_fold(seq_range(0, count(p)), 0 - 1, fn(acc, i) => if at(p, i) == "/" or at(p, i) == "\\" then i else acc) in
+    let base = slice(p, k + 1, count(p)) in
+    let d = seq_fold(seq_range(0, count(base)), 0 - 1, fn(acc, i) => if at(base, i) == "." then i else acc) in
+    {dir: if k < 0 then "." else slice(p, 0, k), name: if d > 0 then slice(base, 0, d) else base}
+
+priv fn term_one(h, key, a, now) =
+    let w = find_conn(h, key) in
+    if not w.found or w.x.phase != "session" then
+        h
+    else if a.type_tag == "terminal_data" then
+        swap_conn(h, {w.x with term: terminal.trm_input(w.x.term, h.trm, a.n, a.text, now)})
+    else
+        let z = ses_d_terminal_resize(pb_open(a.msg_body)) in
+        let s = rec_stem(w.x.rec.path) in
+        let req = {perms: w.x.perms, account: h.trm_acc, id: a.n, cols: z.cols, rows: z.rows, now_ms: unix_ms(), rec_dir: if w.x.rec.active then s.dir else "", rec_name: s.name, shell: terminal.trm_shell(os_platform(), os_getenv("COMSPEC"), os_getenv("SHELL"))} in
+        let r = terminal.trm_resize(w.x.term, h.trm, req) in
+        let h1 = swap_conn(h, {w.x with term: r.t}) in
+        let h2 = if r.log == "" then h1 else say(h1, r.log + " (" + w.x.remote_txt + ")") in
+        if terminal.trm_count(r.t) > terminal.trm_count(w.x.term) then audit_all(h2, w.x, [{kind: "terminal_opened", outcome: "ok", actor: w.x.label, detail: "terminal " + str(a.n)}]) else if r.log != "" then audit_all(h2, w.x, [{kind: "terminal_refused", outcome: "denied", actor: w.x.label, detail: r.log}]) else h2
+
+priv fn term_actions(h, key, action_list, now) = seq_fold(seq_filter(action_list, fn(a) => a.type_tag == "terminal_resize" or a.type_tag == "terminal_data"), h, fn(acc, a) => term_one(acc, key, a, now))
+
+priv fn term_pump(h, now) =
+    seq_fold(seq_filter(h.conns, fn(x) => x.phase == "session" and terminal.trm_count(x.term) > 0), h, fn(acc, x) => let p = terminal.trm_pump(x.term, acc.trm, unix_ms()) in let x1 = {x with term: p.t} in envelopes(swap_conn(acc, x1), x1, p.send))
+
+# With a terminal open the agent looks at the shells' output at least this often (typing echo stays interactive).
+fn term_poll_ms() = 20
+
+# Item 35: a session that drops leaves its shells parked for the same client (terminal.trm_park); guests never park.
+priv fn term_drop(h, x) =
+    if x.phase == "session" and not x.guest then {h with parked: terminal.trm_park(h.parked, h.trm, x.ap.who.subject, x.term, unix_ms())} else (let z = terminal.trm_close_all(x.term, h.trm) in h)
+
+priv fn term_unpark(h, x) =
+    if x.guest or bit_and(x.perms, permissions.server_cmd()) == 0 then {found: false, h: h, x: x, send: Nil}
+    else (let u = terminal.trm_unpark(h.parked, x.ap.who.subject) in if not u.found then {found: false, h: h, x: x, send: Nil} else {found: true, h: {h with parked: u.pk}, x: {x with term: u.t}, send: u.send})
+
+# Item 42 (inactivity and maximum time): with idle_minutes > 0 a session with no keyboard or mouse from the viewer for
+# that long ends; with max_minutes > 0 every session ends after that long. 0 = no limit (the default).
+fn agent_time_up(idle_minutes, max_minutes, started, active_at, now) =
+    if max_minutes > 0 and now - started >= max_minutes * 60000 then
+        "maximum session time reached"
+    else if idle_minutes > 0 and now - active_at >= idle_minutes * 60000 then
+        "no activity"
+    else
+        ""
+
+fn test_agent_time_up() = agent_time_up(0, 0, 0, 0, 999999999) == "" and agent_time_up(5, 0, 0, 0, 300000) == "no activity" and agent_time_up(5, 0, 0, 1, 300000) == "" and agent_time_up(0, 60, 0, 0, 3600000) == "maximum session time reached" and agent_time_up(10, 60, 0, 3599000, 3600000) == "maximum session time reached"
+
+priv fn tick_session(h, x, now) =
+    let why = agent_time_up(h.cfg.idle_minutes, h.cfg.max_minutes, x.started, x.active_at, now) in
+    if why != "" then
+        shutdown(say(h, "session of " + x.remote_txt + " ended: " + why), x, why, now)
+    else if now < x.next_tick then
+        h
+    else
+        swap_conn(h, {x with lac: loop.agt_tick(x.lac, now, x.seq), next_tick: now + tick_qos_ms()})
+
+# ---- QUIC events of one connection
+
+priv fn read_ctrl(h, x, now) =
+    let l = connection.parse(cxn(h, x), x.ctrl) in
+    let h1 = qswap(h, x, l.c) in
+    let h2 = if x.phase == "handshake" then apply_handshake(h1, x, handshake.feed(x.ap, h1.amb, l.data_bytes, now), now) else if x.phase == "session" then agent_host_control(h1, {x with fr: fra_extend(x.fr, l.data_bytes)}, now) else h1 in
+    if not l.fin then
+        h2
+    else
+        let w = find_conn(h2, x.key) in
+        if not w.found then h2
+        else if w.x.phase == "handshake" then apply_handshake(h2, w.x, handshake.handshake_was_closed(w.x.ap, h2.amb), now)
+        else if w.x.phase == "session" then shutdown(h2, w.x, "done", now)
+        else qswap(h2, w.x, connection.connection_shut(cxn(h2, w.x), 1, "rejected"))
+
+# Every bidirectional stream after the control one, in either direction, is a file transfer (04 §4.1).
+# Request 128: every line of a transfer (a file received or sent, refused or failed) also goes to the audit.
+# Files received in a row (less than agent_paste_gap_ms() apart) go together on the clipboard of this computer, so the
+# Ctrl+V the viewer sends after them, or the person's own, pastes them (the owner, 11/12/2026).
+fn agent_paste_gap_ms() = 15000
+
+# "received a.txt (10 bytes) -> C:\in\a.txt" -> "C:\in\a.txt" ("" for any other line).
+fn agent_received_path(t) =
+    if slice(t, 0, 9) != "received " then
+        ""
+    else
+        let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and slice(t, i, i + 4) == " -> " then i else acc) in
+        if k < 0 then "" else slice(t, k + 4, count(t))
+
+fn test_agent_received_path() = agent_received_path("received a b.txt (10 bytes) -> C:\\in\\a b.txt") == "C:\\in\\a b.txt" and agent_received_path("sent x (1 bytes)") == "" and agent_received_path("received x") == ""
+
+priv fn files_clip(x, lines) =
+    let got = seq_filter(seq_map(lines, fn(t) => agent_received_path(t)), fn(p) => p != "") in
+    if got == Nil then
+        x
+    else
+        let now = os_monotonic_ns() / 1000000 in
+        let all = seq_take(seq_concat(if now - x.clip_files_at < agent_paste_gap_ms() then x.clip_files else Nil, got), 100) in
+        let z = clipboard_set_files(all) in
+        {x with clip_files: all, clip_files_at: now}
+
+priv fn files_log(h, x) =
+    let l = transfer_io.xfer_log(x.xf) in
+    let x1 = files_clip({x with xf: l.x}, l.xs) in
+    let h1 = seq_fold(l.xs, swap_conn(h, x1), fn(acc, t) => say(acc, t)) in
+    if l.xs == Nil then h1 else audit_all(h1, x1, seq_map(l.xs, fn(t) => {kind: "file_transfer", outcome: "ok", actor: x1.label, detail: if count(t) > 256 then slice(t, 0, 256) else t}))
+
+priv fn files_stream(h, x, id) =
+    let r = transfer_io.xfer_stream(x.xf, cxn(h, x), id) in
+    let x1 = {x with xf: r.x} in
+    files_log(qswap(swap_conn(h, x1), x1, r.c), x1)
+
+priv fn files_pump(h, x, now) =
+    let r = transfer_io.xfer_pump(x.xf, cxn(h, x), now * 1000) in
+    let x1 = {x with xf: r.x} in
+    files_log(qswap(swap_conn(h, x1), x1, r.c), x1)
+
+priv fn event_quic(h, key, e, now) =
+    let w = find_conn(h, key) in
+    if not w.found then
+        h
+    else
+        let x = w.x in
+        if e.type_tag == "stream" and x.ctrl < 0 and bit_and(e.id, 3) == 0 then
+            read_ctrl(swap_conn(h, {x with ctrl: e.id}), {x with ctrl: e.id}, now)
+        else if (e.type_tag == "legivel" or e.type_tag == "stream") and e.id == x.ctrl then
+            read_ctrl(h, x, now)
+        else if (e.type_tag == "legivel" or e.type_tag == "stream") and x.phase == "session" and bit_and(e.id, 2) == 0 then
+            files_stream(h, x, e.id)
+        else
+            h
+
+priv fn events_conn(h, x, now) =
+    let e = connection.event_list(cxn(h, x)) in
+    let h1 = qswap(h, x, e.c) in
+    seq_fold(e.xs, h1, fn(acc, ev) => event_quic(acc, x.key, ev, now))
+
+priv fn time_conn(h, x, now) =
+    if x.phase == "handshake" then
+        let p = handshake.next_deadline(x.ap) in
+        if p >= 0 and now >= p then apply_handshake(h, x, handshake.handshake_tick(x.ap, h.amb, now), now) else h
+    else if x.phase == "session" then
+        let h1 = tick_session(h, x, now) in
+        let w = find_conn(h1, x.key) in
+        let h2 = if w.found and w.x.phase == "session" then video(h1, w.x, now) else h1 in
+        let w2 = find_conn(h2, x.key) in
+        let h2f = if w2.found and w2.x.phase == "session" then files_pump(h2, w2.x, now) else h2 in
+        let w3 = find_conn(h2f, x.key) in
+        let h2a = if w3.found and w3.x.phase == "session" and w3.x.au.on then audio_pump(h2f, w3.x, now) else h2f in
+        let w5 = find_conn(h2a, x.key) in
+        let h2k = if w5.found and w5.x.phase == "session" and w5.x.sk.on then seckey_pump(h2a, w5.x, now) else h2a in
+        let w4 = find_conn(h2k, x.key) in
+        if w4.found and w4.x.ann.on and w4.x.ann.dirty then swap_conn(h2k, {w4.x with ann: annotate.ann_flush(w4.x.ann, now)}) else h2k
+    else if now >= x.deadline_end then
+        qswap(h, x, connection.connection_shut(cxn(h, x), if x.phase == "rejecting" then 1 else 0, if x.phase == "rejecting" then "rejected" else "done"))
+    else
+        h
+
+priv fn single_conn(h, key, now) =
+    let w = find_conn(h, key) in
+    if not w.found then
+        h
+    else
+        let h1 = events_conn(h, w.x, now) in
+        let w2 = find_conn(h1, key) in
+        if w2.found then time_conn(h1, w2.x, now) else h1
+
+# New connections ("aceita") and the ones the server dropped (closed or expired).
+priv fn events_server(h, now) =
+    let e = (h.ops.events)(h.t) in
+    seq_fold(e.xs, {h with t: e.t}, fn(acc, ev) => if ev.type_tag == "aceita" then {acc with conns: seq_concat(acc.conns, [conn_new(acc, ev.key, ev.remote, now)])} else (let w = find_conn(acc, ev.key) in if w.found and w.x.phase == "session" then end_guests(say(pop_conn(term_drop(acc, w.x), ev.key), "session ended: " + w.x.remote_txt), w.x, now) else if w.found then pop_conn(ask_drop(acc, w.x), ev.key) else pop_conn(acc, ev.key)))
+
+# Connections the transport no longer has (closed) leave the table too. When the operator's connection goes this way
+# (the client closed the whole QUIC connection, or it timed out) its guests are ended and its links revoked, as when
+# the control stream ends (14 §3.9).
+priv fn gone(h, now) = seq_fold(h.conns, h, fn(acc, x) => if (cxn(acc, x)).closed and find_conn(acc, x.key).found then (let f = recorder.finalize(x.rec, unix_ms()) in end_guests(pop_conn(sev_recording(sev_end(audit_all(ask_drop(term_drop(acc, x), x), x, f.audit), x, "closed"), x, f), x.key), x, now)) else acc)
+
+priv fn wait_of(h, wait, now) =
+    let ps = seq_map(h.conns, fn(x) => if x.phase == "handshake" and x.ask.pid >= 0 then now + ask_poll_ms() else if x.phase == "handshake" then handshake.next_deadline(x.ap) else if x.phase == "session" then (let f = transfer_io.xfer_next_ms(x.xf, now) in let v0 = if x.next_frame < x.next_tick then x.next_frame else x.next_tick in let v = if terminal.trm_count(x.term) > 0 and now + term_poll_ms() < v0 then now + term_poll_ms() else v0 in if f >= 0 and f < v then f else v) else x.deadline_end) in
+    let p = seq_fold(ps, 0 - 1, fn(acc, v) => if acc < 0 then v else if v < 0 then acc else if v < acc then v else acc) in
+    if p < 0 then wait else if p <= now then 0 else if p - now < wait then p - now else wait
+
+fn agent_step(h, wait) =
+    let t1 = (h.ops.step)(h.t, wait_of(h, wait, now_ms())) in
+    let now = now_ms() in
+    let h1 = events_server({h with t: t1}, now) in
+    let h2p = ask_pump(term_pump(clip_pump(seq_fold(seq_map(h1.conns, fn(x) => x.key), h1, fn(acc, k) => single_conn(acc, k, now)), now), now), now) in
+    let h2 = if map_size(h2p.parked) == 0 then h2p else {h2p with parked: terminal.trm_parked_pump(h2p.parked, h2p.trm, unix_ms())} in
+    gone({h2 with t: (h2.ops.transmit)(h2.t, now)}, now)
+
+fn agent_close(h) = (h.ops.shut)(h.t)
+
+# ---- Tests
+
+# Both clipboard bits are needed; a read-only guest (only the "see" bits) never syncs.
+fn test_agent_clip_bits() =
+    let h = {cfg: {clipboard: true}} in
+    let off = {cfg: {clipboard: false}} in
+    clip_allowed(h, agent_clip_bits()) and not clip_allowed(h, permissions.clipboard_read()) and not clip_allowed(off, agent_clip_bits()) and not clip_allowed(h, permissions.allows_see())
+
+# The notify text names the peer and drops control characters (a label cannot forge lines in the message box).
+fn test_agent_notify_text() = agent_notify_text("ana@example.com", "10.0.0.2:4433") == "ana@example.com (10.0.0.2:4433) is starting a remote session on this computer." and agent_notify_text("", "[fd00::1]:9") == "[fd00::1]:9 is starting a remote session on this computer." and agent_notify_text("a" + chr(10) + "b", "x") == "a?b (x) is starting a remote session on this computer." and count(agent_notify_text(oct_repeat(97, 400), "x")) == 256
+
+# Request 128: an allowed copy is audited by its size, never its text.
+fn test_agent_clip_detail() = agent_clip_detail("to this computer:", "secret text") == "to this computer: 11 bytes"
+
+# Request 55: the sharper copy goes once per picture, after the screen stood still, only when the last one was blurry.
+fn test_agent_sharp_due() =
+    agent_sharp_due(true, 5, 5, 0 - 1, 1000, 30, 8000000, 1700) and not agent_sharp_due(true, 5, 5, 0 - 1, 1000, 30, 8000000, 1699) and not agent_sharp_due(true, 5, 5, 5, 1000, 30, 8000000, 9000) and not agent_sharp_due(true, 5, 5, 0 - 1, 1000, 18, 8000000, 9000) and not agent_sharp_due(true, 6, 5, 0 - 1, 1000, 30, 8000000, 9000) and not agent_sharp_due(true, 5, 5, 0 - 1, 1000, 30, 400000, 9000)
+
+# Request 26: with --lock-on-end the Windows session locks when the last remote session (not a guest's) that really
+# started ends, so the screen a technician left is never open to whoever sits there next.
+fn agent_lock_due(on, guest, phase, others) = on and not guest and phase == "session" and not others
+
+fn test_agent_lock_due() = agent_lock_due(true, false, "session", false) and not agent_lock_due(false, false, "session", false) and not agent_lock_due(true, true, "session", false) and not agent_lock_due(true, false, "handshake", false) and not agent_lock_due(true, false, "session", true)
+
+# Request 22: the action that makes media/injector release every key and button the ended session left pressed
+# (n = injector.inj_release_n(); it stays on this computer).
+fn agent_release_action() = {type_tag: "entrada", text: "", n: 0 - 22, msg_body: ""}
+
+# Item 59: --encoder (auto | hardware | software) for every encoder this agent makes.
+fn agent_with_encoder(h, mode) = {h with encs: encoders.enc_pool_mode(h.encs, mode)}

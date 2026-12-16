@@ -1,0 +1,475 @@
+# socket.src — o socket mágico do nó, sans-IO
+#
+# Junta o motor da mesh (motor.src), a netmap (pares de controle/cliente.src)
+# e os relays num "socket" onde cada par tem o endereço virtual
+# <IPv4 da mesh do par>:7070, que não muda quando o caminho troca entre direto
+# e relay. Valor puro; o laço de E/S está em no.src.
+#
+#   novo(id, eu, lan, stun_srv, n_relays, relay_only)       eu = registro do próprio nó (cliente.peer_de)
+#   aplicar_snapshot(ms, eu, pares, agora) / socket_upsert(ms, par, agora)
+#   endpoints_do_par(ms, chave_ass, eps, agora) / remover_por_chave(ms, chave_ass)
+#   enviar(ms, destino, datagrama, agora) -> {ok, err, ms}   destino = sock IPv4 :7070
+#   receber_udp(ms, de, dados, agora) / receber_relay(ms, i, chave_origem, dados, agora)
+#   relay_conectado(ms, i) / relay_desconectado(ms, i) / relay_peer_gone(ms, i, chave)
+#   socket_timeout(ms, agora) / prox_timeout(ms)
+#   saidas(ms) -> {udp: [{para, dados}], relay: [{indice, chave, dados}], tem_eps, eps, ms}
+#   entrada(ms) -> {xs: [{origem, dados}], ms}        datagramas QUIC recebidos
+#   resolver(ms, alvo) -> {achou, par}
+# Candidatos locais: candidatos(bind_ip, porta, interfaces).
+# Erros de enviar: "endereco_nao_disponivel" (não é IPv4 ou não é a porta 7070),
+# "nao_conectado" (IP sem par).
+#
+# Como no Rust: até 32 datagramas por par esperam a época do par (cheio, sai o
+# mais antigo e conta em dropped_tx); a fila de entrada tem 1024; o relay
+# escolhido é o primeiro conectado que não marcou o par com PeerGone, e quando
+# todos marcaram as marcas do par são limpas. A resolução aceita FQDN,
+# hostname ou IPv4 e trata .lume e .omega como o mesmo nome (06, Notas).
+
+use seq
+use netctl
+use ../codec/octets
+use ../codec/address
+use ../codec/strings
+use ../identity/identity
+use engine
+use ip_packet
+
+fn port_mesh() = 7070
+
+priv fn max_pending() = 32
+
+priv fn max_input() = 1024
+
+# ---- Contratos
+
+priv fn fits(n, ceiling)
+  requires n >= 0 and ceiling >= 1
+  ensures result == 1 or result == 0
+= if n < ceiling then 1 else 0
+
+law socket_pending_limited(n: int) = if n >= 0 and n < 32 then n + 1 <= 32 else 1 == 1
+
+# ---- Listas
+
+fn snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc(t, v))
+
+fn contains(xs, v) = match xs
+    Nil        => false
+    Cons(h, t) => h == v or contains(t, v)
+
+priv fn no_first(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+
+# ---- Estado
+
+fn stats0() = {dropped_tx: 0, rejected_rx: 0, dropped_rx: 0}
+
+fn relay_slot(i) = {index: i, is_connected: false, gone: Nil}
+
+fn socket_new(id, me, lan, stun_srv, n_relays, relay_only) =
+    let m0 = engine.engine_new(id, lan, stun_srv) in
+    {m: engine.set_relay_only(m0, relay_only), me: me, mesh_peers: Nil, pend: Nil, relays: seq_map(seq_range(0, n_relays), fn(i) => relay_slot(i)), input: Nil, stats: stats0(), udp: Nil, relay: Nil, has_eps: false, eps: Nil, vpn_on: false, vpn_in: Nil}
+
+fn my_ip(ms) = ms.me.ipv4
+
+fn local_addr(ms) = address.address_socket(my_ip(ms), port_mesh())
+
+priv fn did(p) = p.id
+
+priv fn find(ms, d) = seq_fold(ms.mesh_peers, {found: false, mesh_peer: ms.me}, fn(acc, p) => if p.id == d then {found: true, mesh_peer: p} else acc)
+
+fn per_ip(ms, ip) = seq_fold(ms.mesh_peers, {found: false, mesh_peer: ms.me}, fn(acc, p) => if p.ipv4 == ip then {found: true, mesh_peer: p} else acc)
+
+fn per_signature(ms, k) = seq_fold(ms.mesh_peers, {found: false, mesh_peer: ms.me}, fn(acc, p) => if p.pub.sgn == k then {found: true, mesh_peer: p} else acc)
+
+# Par com o ID QuickSupport (10 §4.2): o netmap é consultado antes do coordenador.
+fn by_qs(ms, qs) = seq_fold(ms.mesh_peers, {found: false, mesh_peer: ms.me}, fn(acc, p) => if not acc.found and p.has_qs and p.qs == qs then {found: true, mesh_peer: p} else acc)
+
+priv fn tally(ms, field) =
+    let s = ms.stats in
+    if field == 1 then
+        {ms with stats: {s with dropped_tx: s.dropped_tx + 1}}
+    else if field == 2 then
+        {ms with stats: {s with rejected_rx: s.rejected_rx + 1}}
+    else
+        {ms with stats: {s with dropped_rx: s.dropped_rx + 1}}
+
+# ---- Resolução de nomes
+
+fn ends(s, suf) = count(s) >= count(suf) and slice(s, count(s) - count(suf), count(s)) == suf
+
+priv fn no_suffix(s) =
+    if ends(s, ".lume") then
+        slice(s, 0, count(s) - 5)
+    else if ends(s, ".omega") then
+        slice(s, 0, count(s) - 6)
+    else
+        s
+
+fn has_suffix(s) = ends(s, ".lume") or ends(s, ".omega")
+
+fn no_dot_final(s) = if ends(s, ".") then slice(s, 0, count(s) - 1) else s
+
+fn match_name(p, goal) = p.fqdn == goal or p.hostname == goal or has_suffix(goal) and has_suffix(p.fqdn) and no_suffix(goal) == no_suffix(p.fqdn)
+
+fn resolve_peer(ms, goal) =
+    let v4 = address.read_ipv4(goal) in
+    if v4.ok then
+        per_ip(ms, v4.ip)
+    else
+        let a = strings.lowercase(no_dot_final(goal)) in
+        seq_fold(ms.mesh_peers, {found: false, mesh_peer: ms.me}, fn(acc, p) => if not acc.found and match_name(p, a) then {found: true, mesh_peer: p} else acc)
+
+# ---- Relays
+
+fn relay_to(ms, key) =
+    let free = seq_fold(ms.relays, 0 - 1, fn(acc, r) => if acc < 0 and r.is_connected and not contains(r.gone, key) then r.index else acc) in
+    if free >= 0 then
+        {i: free, ms: ms}
+    else
+        let clean = {ms with relays: seq_map(ms.relays, fn(r) => {r with gone: seq_filter(r.gone, fn(k) => k != key)})} in
+        {i: seq_fold(clean.relays, 0 - 1, fn(acc, r) => if acc < 0 and r.is_connected then r.index else acc), ms: clean}
+
+priv fn with_relay(ms, i, f) = {ms with relays: seq_map(ms.relays, fn(r) => if r.index == i then f(r) else r)}
+
+fn relay_connected(ms, i) = drain_out(with_relay(ms, i, fn(r) => {r with is_connected: true, gone: Nil}), 0)
+
+fn relay_disconnected(ms, i) = with_relay(ms, i, fn(r) => {r with is_connected: false})
+
+fn relay_peer_gone(ms, i, k) = with_relay(ms, i, fn(r) => if contains(r.gone, k) then r else {r with gone: snoc(r.gone, k)})
+
+fn relay_present(ms, i, k) = with_relay(ms, i, fn(r) => {r with gone: seq_filter(r.gone, fn(x) => x != k)})
+
+# ---- Envio das transmissões do motor e dos pendentes
+
+priv fn send_out(ms, t) =
+    if t.direct then
+        {ms with udp: snoc(ms.udp, {to: t.to, data_bytes: t.data_bytes})}
+    else
+        let e = relay_to(ms, t.relay) in
+        let on = e.ms in
+        if e.i < 0 then
+            tally(on, 1)
+        else
+            {on with relay: snoc(on.relay, {index: e.i, key: t.relay, data_bytes: t.data_bytes})}
+
+priv fn event_list(ms) =
+    let e = engine.engine_event_list(ms.m) in
+    seq_fold(e.xs, {ms with m: e.m}, fn(acc, ev) => if ev.type_tag == "endpoints" then {acc with has_eps: true, eps: ev.endpoints} else if ev.type_tag == "chave_rotacionada" then {acc with pend: seq_filter(acc.pend, fn(q) => q.did != ev.did)} else acc)
+
+fn ready_list(ms) = seq_filter(ms.pend, fn(q) => engine.ready(ms.m, q.did))
+
+priv fn encapsulate(ms, d, data_bytes, now) =
+    let a = find(ms, d) in
+    if not a.found then
+        ms
+    else
+        let ip = ip_packet.ipv4_udp(my_ip(ms).b, a.mesh_peer.ipv4.b, port_mesh(), port_mesh(), data_bytes) in
+        if not ip.ok then
+            tally(ms, 1)
+        else
+            let e = engine.encapsulate(ms.m, d, ip.packet, now) in
+            if e.ok then
+                {ms with m: e.m}
+            else if e.err == "epoca_do_par_desconhecida" then
+                enqueue(ms, d, data_bytes)
+            else
+                tally(ms, 1)
+
+priv fn enqueue(ms, d, data_bytes) =
+    let has = seq_any(ms.pend, fn(q) => q.did == d) == 1 in
+    let ms1 = if has then ms else {ms with pend: snoc(ms.pend, {did: d, queue: Nil})} in
+    let q = seq_fold(ms1.pend, {did: d, queue: Nil}, fn(acc, x) => if x.did == d then x else acc) in
+    let is_full = fits(seq_len(q.queue), max_pending()) == 0 in
+    let ms2 = if is_full then tally(ms1, 1) else ms1 in
+    let f = snoc(if is_full then no_first(q.queue) else q.queue, data_bytes) in
+    {ms2 with pend: seq_map(ms2.pend, fn(x) => if x.did == d then {did: d, queue: f} else x)}
+
+# Laço do flush do Rust: transmissões, eventos e pendentes que ficaram prontos.
+priv fn drain_out(ms, now) =
+    let t = engine.transmissions(ms.m) in
+    let ms1 = event_list(seq_fold(t.xs, {ms with m: t.m}, fn(acc, tr) => send_out(acc, tr))) in
+    let ok = ready_list(ms1) in
+    if ok == Nil then
+        ms1
+    else
+        let ms2 = {ms1 with pend: seq_filter(ms1.pend, fn(q) => not engine.ready(ms1.m, q.did))} in
+        drain_out(seq_fold(ok, ms2, fn(acc, q) => seq_fold(q.queue, acc, fn(acc2, dg) => encapsulate(acc2, q.did, dg, now))), now)
+
+# ---- Netmap
+
+fn upsert_no_flush(ms, p, now) =
+    let resto = seq_filter(ms.mesh_peers, fn(x) => x.id != p.id) in
+    {ms with mesh_peers: snoc(resto, p), m: engine.engine_peer_pq_key(engine.engine_upsert(ms.m, p.pub, p.endpoints, now), p.id, p.vpn.pq_key, now)}
+
+# Item 96, tunnel-pq/1: this node's ML-KEM-768 decapsulation key (its encapsulation key goes in the EnrollRequest).
+fn socket_set_pq(ms, dk) = {ms with m: engine.engine_set_pq(ms.m, dk)}
+
+fn socket_set_links(ms, mode) = {ms with m: engine.engine_set_links(ms.m, mode)}
+
+fn socket_upsert(ms, p, now) = drain_out(upsert_no_flush(ms, p, now), now)
+
+fn remove_no_flush(ms, d) = {ms with mesh_peers: seq_filter(ms.mesh_peers, fn(x) => x.id != d), pend: seq_filter(ms.pend, fn(q) => q.did != d), m: engine.engine_remove(ms.m, d)}
+
+fn remove_per_key(ms, k) = let a = per_signature(ms, k) in if a.found then remove_no_flush(ms, a.mesh_peer.id) else ms
+
+fn endpoints_of_peer(ms, k, eps, now) =
+    let a = per_signature(ms, k) in
+    if not a.found then
+        ms
+    else
+        let p = a.mesh_peer in
+        socket_upsert(ms, {p with endpoints: eps}, now)
+
+# Reinscrição completa: adota o próprio registro (IPv4 novo limpa os pendentes),
+# remove quem saiu e atualiza os presentes.
+fn apply_snapshot(ms, me, mesh_peers, now) =
+    let ms0 = if me.ipv4 != ms.me.ipv4 then {ms with me: me, pend: Nil} else {ms with me: me} in
+    let ids = seq_map(mesh_peers, fn(p) => p.id) in
+    let ms1 = seq_fold(ms0.mesh_peers, ms0, fn(acc, p) => if contains(ids, p.id) then acc else remove_no_flush(acc, p.id)) in
+    drain_out(seq_fold(mesh_peers, ms1, fn(acc, p) => upsert_no_flush(acc, p, now)), now)
+
+# ---- Envio e recepção
+
+fn socket_send(ms, dest, data_bytes, now) =
+    if dest.ip.v != 4 or dest.port != port_mesh() then
+        {ok: false, err: "endereco_nao_disponivel", ms: ms}
+    else
+        let a = per_ip(ms, dest.ip) in
+        if not a.found then
+            {ok: false, err: "nao_conectado", ms: ms}
+        else
+            {ok: true, err: "", ms: drain_out(encapsulate(ms, a.mesh_peer.id, data_bytes, now), now)}
+
+priv fn deliver(ms, d, packet) =
+    let a = find(ms, d) in
+    let u = ip_packet.payload_udp(packet) in
+    let quic = a.found and u.ok and u.origin.ip == a.mesh_peer.ipv4 and u.destination.ip == my_ip(ms) and u.destination.port == port_mesh() in
+    if not quic and ms.vpn_on and a.found then
+        (if fits(seq_len(ms.vpn_in), max_input()) == 0 then tally(ms, 3) else {ms with vpn_in: snoc(ms.vpn_in, {origin: a.mesh_peer.ipv4, packet: packet})})
+    else if not quic then
+        tally(ms, 2)
+    else if fits(seq_len(ms.input), max_input()) == 0 then
+        tally(ms, 3)
+    else
+        {ms with input: snoc(ms.input, {origin: u.origin, data_bytes: u.payload_data})}
+
+fn after_of_recv(ms, r, now) =
+    let ms1 = {ms with m: r.m} in
+    let ms2 = if r.has then deliver(ms1, r.did, r.packet) else if not r.ok and (r.err == "falha_autenticacao" or r.err == "pacote_ip_invalido" or ends(r.err, "") and slice(r.err, 0, 5) == "disco") then tally(ms1, 2) else ms1 in
+    drain_out(ms2, now)
+
+fn recv_udp(ms, from, data_bytes, now) = after_of_recv(ms, engine.recv(ms.m, {has: true, sock: from}, data_bytes, now), now)
+
+fn recv_relay(ms, i, origin, data_bytes, now) =
+    let ms1 = relay_present(ms, i, origin) in
+    after_of_recv(ms1, engine.recv(ms1.m, {has: false, sock: address.sock_empty()}, data_bytes, now), now)
+
+fn socket_timeout(ms, now) = drain_out({ms with m: engine.engine_timeout(ms.m, now)}, now)
+
+# Candidatos locais novos (troca de Wi-Fi, cabo, IP): o motor anuncia e sonda de novo.
+fn socket_set_lan(ms, lan, now) = drain_out({ms with m: engine.set_lan(ms.m, lan, now)}, now)
+
+fn socket_next_timeout(ms) = engine.engine_next_timeout(ms.m)
+
+fn outputs(ms) = {udp: ms.udp, relay: ms.relay, has_eps: ms.has_eps, eps: ms.eps, ms: {ms with udp: Nil, relay: Nil, has_eps: false, eps: Nil}}
+
+fn socket_input(ms) = {xs: ms.input, ms: {ms with input: Nil}}
+
+# ---- General VPN (15 §4.1): with the VPN on, a packet that is not QUIC to 7070 waits in vpn_in for the data plane
+# (which checks its source, destination and filter); off, it is counted and dropped as before.
+fn socket_vpn(ms, on) = {ms with vpn_on: on, vpn_in: if on then ms.vpn_in else Nil}
+
+fn vpn_input(ms) = {xs: ms.vpn_in, ms: {ms with vpn_in: Nil}}
+
+# One IP packet from the TUN to the peer whose mesh IPv4 is dest (no QUIC wrapping). A peer whose epoch is still
+# unknown drops it: the packet is not queued (TCP retransmits; the queue is for QUIC).
+fn socket_send_ip(ms, dest, packet, now) =
+    let a = per_ip(ms, dest) in
+    if not a.found then
+        {ok: false, err: "nao_conectado", ms: ms}
+    else
+        let e = engine.encapsulate(ms.m, a.mesh_peer.id, packet, now) in
+        if e.ok then {ok: true, err: "", ms: drain_out({ms with m: e.m}, now)} else {ok: false, err: e.err, ms: tally(ms, 1)}
+
+fn path(ms, d) = engine.engine_path(ms.m, d)
+
+# ---- Candidatos locais (05 §4.13 passo 2)
+
+# Never a candidate: this product's mesh (198.19.0.0/16, since 10/12/2026) and 100.64.0.0/10 (Tailscale, CGNAT, the old mesh).
+fn e_mesh(ip) = ip.v == 4 and (oct_on(ip.b, 0) == 100 and oct_on(ip.b, 1) >= 64 and oct_on(ip.b, 1) < 128 or oct_on(ip.b, 0) == 198 and oct_on(ip.b, 1) == 19)
+
+fn non_specified(ip) = ip.b == oct_repeat(0, count(ip.b))
+
+fn e_loopback(ip) = ip.v == 4 and oct_on(ip.b, 0) == 127
+
+fn e_link_local(ip) = ip.v == 4 and oct_on(ip.b, 0) == 169 and oct_on(ip.b, 1) == 254
+
+fn serve_of_candidate(ip) = ip.v == 4 and not e_loopback(ip) and not e_link_local(ip) and not non_specified(ip) and not e_mesh(ip)
+
+# local_ipv4_candidates do Rust: bind IPv4 específico é o único candidato;
+# senão, cada IPv4 das interfaces (os_ipv4_interfaces) que não seja loopback,
+# link-local, não especificado nem da faixa da mesh, com a porta do socket,
+# sem repetir. Nunca IPv6.
+# Candidatos locais. Bind específico: só ele. Bind 0.0.0.0: os IPv4 das interfaces (como o Rust).
+# Bind :: (socket duplo): os IPv4 e também os IPv6 globais (2000::/3) e ULA (fc00::/7), sem enlace
+# local, loopback e a faixa da mesh fd87:5ff5:7a5a::/48 (05, Notas da implementação Lume).
+fn candidates(bind_ip, port, interfaces) =
+    if not non_specified(bind_ip) then
+        [address.address_socket(bind_ip, port)]
+    else
+        seq_fold(interfaces, Nil, fn(acc, t) => let r = address.read_ip(t) in if not r.ok or not (serve_of_candidate(r.ip) or (bind_ip.v == 6 and serve_v6(r.ip))) then acc else let s = address.address_socket(r.ip, port) in if contains(acc, s) then acc else snoc(acc, s))
+
+fn serve_v6(ip) = ip.v == 6 and (bit_and(oct_on(ip.b, 0), 224) == 32 or bit_and(oct_on(ip.b, 0), 254) == 252) and not e_mesh_v6(ip)
+
+fn e_mesh_v6(ip) = oct_take(ip.b, 6) == "\xfd\x87\x5f\xf5\x7a\x5a"
+
+# Lista de interfaces que o nó usa: IPv4 e IPv6 (o IPv6 só vira candidato com socket duplo).
+fn interfaces() = seq_concat(os_ipv4_interfaces(), os_ipv6_interfaces())
+
+# ---- Testes: dois sockets ligados por uma rede de mentira
+
+fn ide(b) = (identity.of_keys(oct_repeat(b, 32), oct_repeat(b + 1, 32))).id
+
+fn forth() = ide(1)
+
+fn idb() = ide(5)
+
+fn socket_sk(t) = (address.read_socket(t)).sock
+
+priv fn ip4(t) = (address.read_ipv4(t)).ip
+
+fn mesh_peer(id, host, idx, eps) = {pub: identity.public(id), id: identity.id_of(id), tenant: "acme", hostname: host, fqdn: host + ".lume", ipv4: ip4("100.64.0." + str(idx)), ipv6: (address.read_ipv6("fd7a:115c:a1e0::" + str(idx))).ip, endpoints: eps, tags: Nil, ephemeral: false, has_qs: false, qs: 0, user: "", has_session: false, session_grant: 0, vpn: {capabilities: Nil, primary_routes: Nil, packet_filter: Nil, resources: Nil, split_dns: Nil, pq_key: ""}}
+
+priv fn end_a() = socket_sk("10.0.0.1:41641")
+
+priv fn end_b() = socket_sk("10.0.0.2:41641")
+
+fn pa() = mesh_peer(forth(), "alice-desk", 1, [end_a()])
+
+fn pb() = mesh_peer(idb(), "bob", 2, [end_b()])
+
+fn sock_a(relay_only) = socket_upsert(socket_new(forth(), pa(), [end_a()], Nil, 1, relay_only), pb(), 0)
+
+fn sock_b(relay_only) = socket_upsert(socket_new(idb(), pb(), [end_b()], Nil, 1, relay_only), pa(), 0)
+
+# Entrega as saídas de x para y: UDP se udp e o destino é end_y; relay pela chave de y.
+fn deliver_network(x, end_x, y, end_y, udp, now) =
+    let s = outputs(x) in
+    let y1 = seq_fold(s.udp, y, fn(acc, u) => if udp and u.to == end_y then recv_udp(acc, end_x, u.data_bytes, now) else acc) in
+    let y2 = seq_fold(s.relay, y1, fn(acc, r) => if r.key == acc.me.pub.exchange then recv_relay(acc, 0, x.me.pub.exchange, r.data_bytes, now) else acc) in
+    {x: s.ms, y: y2}
+
+priv fn round(a, b, udp, now) =
+    let r1 = deliver_network(a, end_a(), b, end_b(), udp, now) in
+    let r2 = deliver_network(r1.y, end_b(), r1.x, end_a(), udp, now) in
+    {a: r2.y, b: r2.x}
+
+# Cada rodada avança 600 ms e dá o timeout aos dois lados, como o laço de E/S faria.
+priv fn rounds(a, b, udp, now, n) =
+    if n == 0 then
+        {a: a, b: b}
+    else
+        let r = round(socket_timeout(a, now), socket_timeout(b, now), udp, now) in
+        rounds(r.a, r.b, udp, now + 600, n - 1)
+
+fn virtual_b() = socket_sk("100.64.0.2:7070")
+
+fn with_relays(a, b) = {a: relay_connected(a, 0), b: relay_connected(b, 0)}
+
+fn test_soc_resolution() =
+    let a = sock_a(false) in
+    (resolve_peer(a, "bob.lume")).found and (resolve_peer(a, "BOB.lume.")).found and (resolve_peer(a, "bob")).found and (resolve_peer(a, "100.64.0.2")).found and (resolve_peer(a, "bob.omega")).found and not (resolve_peer(a, "nobody.lume")).found and not (resolve_peer(a, "100.64.0.9")).found and (resolve_peer(a, "bob")).mesh_peer.id == identity.id_of(idb())
+
+fn test_soc_send_rejects() =
+    let a = sock_a(false) in
+    (socket_send(a, socket_sk("100.64.0.2:7071"), "x", 1)).err == "endereco_nao_disponivel" and (socket_send(a, socket_sk("[fd7a:115c:a1e0::2]:7070"), "x", 1)).err == "endereco_nao_disponivel" and (socket_send(a, socket_sk("100.64.0.9:7070"), "x", 1)).err == "nao_conectado" and address.socket_text(local_addr(a)) == "100.64.0.1:7070"
+
+# Antes da troca de épocas, até 32 datagramas esperam; o 33º derruba o mais antigo.
+priv fn fill(ms, n) = if n == 0 then ms else fill((socket_send(ms, virtual_b(), "d" + str(n), 1)).ms, n - 1)
+
+fn test_soc_pending() =
+    let a = fill(outputs(sock_a(false)).ms, 33) in
+    let q = seq_fold(a.pend, Nil, fn(acc, x) => x.queue) in
+    seq_len(q) == 32 and a.stats.dropped_tx >= 1 and not contains(q, "d33") and contains(q, "d1")
+
+# Pelo relay: os pendentes saem quando a época chega, e o datagrama aparece no outro lado.
+fn test_soc_via_relay() = let r0 = with_relays(sock_a(false), sock_b(false)) in let a1 = (socket_send(r0.a, virtual_b(), "oi bob", 1)).ms in let r = rounds(a1, r0.b, false, 2, 3) in let e = socket_input(r.b) in seq_len(e.xs) == 1 and (match e.xs
+    Cons(d, t) => d.data_bytes == "oi bob" and address.socket_text(d.origin) == "100.64.0.1:7070"
+    Nil        => false) and r.a.pend == Nil and r.b.stats.rejected_rx == 0
+
+# Com UDP, o caminho sobe para direto e o endereço virtual continua o mesmo.
+fn test_soc_direct() =
+    let r0 = with_relays(sock_a(false), sock_b(false)) in
+    let r = rounds(r0.a, r0.b, true, 2, 4) in
+    let a1 = (socket_send(r.a, virtual_b(), "direto", 5)).ms in
+    let s = outputs(a1) in
+    let b1 = seq_fold(s.udp, r.b, fn(acc, u) => if u.to == end_b() then recv_udp(acc, end_a(), u.data_bytes, 6) else acc) in
+    (path(r.a, identity.id_of(idb()))).direct and seq_len(s.relay) == 0 and seq_any((socket_input(b1)).xs, fn(d) => d.data_bytes == "direto" and address.socket_text(d.origin) == "100.64.0.1:7070") == 1
+
+# Relay-only: nunca usa UDP.
+fn test_soc_relay_only() =
+    let r0 = with_relays(sock_a(true), sock_b(false)) in
+    let r = rounds(r0.a, r0.b, true, 2, 4) in
+    let a1 = (socket_send(r.a, virtual_b(), "x", 5)).ms in
+    let s = outputs(a1) in
+    s.udp == Nil and seq_len(s.relay) >= 1 and not (path(r.a, identity.id_of(idb()))).direct
+
+# Sem relay conectado e sem caminho direto: a transmissão é descartada e contada.
+fn test_soc_no_relay() = let a = sock_a(false) in a.stats.dropped_tx >= 1 and seq_len((outputs(a)).relay) == 0
+
+# Escolha de relay com PeerGone: pula o relay que marcou o par; todos marcados limpa as marcas.
+fn test_soc_choice_of_relay() =
+    let ms = relay_connected(relay_connected(socket_new(forth(), pa(), Nil, Nil, 2, false), 0), 1) in
+    let k = (identity.public(idb())).exchange in
+    let g0 = relay_peer_gone(ms, 0, k) in
+    let e1 = relay_to(g0, k) in
+    let g1 = relay_peer_gone(g0, 1, k) in
+    let e2 = relay_to(g1, k) in
+    let e3 = relay_to(relay_disconnected(ms, 0), k) in
+    (relay_to(ms, k)).i == 0 and e1.i == 1 and e2.i == 0 and seq_all(e2.ms.relays, fn(r) => r.gone == Nil) == 1 and e3.i == 1 and (relay_to(relay_disconnected(relay_disconnected(ms, 0), 1), k)).i == 0 - 1
+
+# Datagrama de origem errada (IP de outro par) é recusado (rejected_rx).
+fn test_soc_origin_wrong() =
+    let r0 = with_relays(sock_a(false), sock_b(false)) in
+    let r = rounds(r0.a, r0.b, false, 2, 3) in
+    let fake = (ip_packet.ipv4_udp(ip4("100.64.0.7").b, ip4("100.64.0.2").b, 7070, 7070, "x")).packet in
+    let e = engine.encapsulate(r.a.m, identity.id_of(idb()), fake, 9) in
+    let t = engine.transmissions(e.m) in
+    let b1 = seq_fold(t.xs, r.b, fn(acc, tr) => recv_relay(acc, 0, r.a.me.pub.exchange, tr.data_bytes, 10)) in
+    b1.stats.rejected_rx == 1 and (socket_input(b1)).xs == Nil
+
+# Snapshot que muda o próprio IPv4 limpa os pendentes; par ausente sai.
+fn test_soc_snapshot() =
+    let a = fill(outputs(sock_a(false)).ms, 3) in
+    let p0 = pa() in
+    let me2 = {p0 with ipv4: ip4("100.64.0.9")} in
+    let s = apply_snapshot(a, me2, Nil, 5) in
+    s.pend == Nil and s.mesh_peers == Nil and address.socket_text(local_addr(s)) == "100.64.0.9:7070" and not (resolve_peer(s, "bob")).found
+
+fn test_soc_candidates() = candidates(ip4("192.168.1.10"), 4242, ["10.0.0.5"]) == [socket_sk("192.168.1.10:4242")] and candidates(ip4("0.0.0.0"), 4242, ["127.0.0.1", "10.0.0.5", "169.254.1.2", "100.64.0.7", "192.168.1.10", "10.0.0.5", "lixo"]) == [socket_sk("10.0.0.5:4242"), socket_sk("192.168.1.10:4242")] and candidates(ip4("127.0.0.1"), 9, Nil) == [socket_sk("127.0.0.1:9")] and e_mesh(ip4("100.64.0.1")) and e_mesh(ip4("100.127.255.254")) and not e_mesh(ip4("100.128.0.1")) and not e_mesh(ip4("192.168.1.10"))
+
+fn test_sock_candidates_ipv6() =
+    let ifs = ["192.168.1.5", "2804:14c::5", "fd12:3456::1", "fe80::1%2", "fd87:5ff5:7a5a::9", "::1", "fe80::2"] in
+    let dual = candidates((address.read_ip("::")).ip, 7070, ifs) in
+    let v4 = candidates((address.read_ip("0.0.0.0")).ip, 7070, ifs) in
+    let esp = candidates((address.read_ip("2804:14c::5")).ip, 9, ifs) in
+    seq_map(dual, fn(s) => address.socket_text(s)) == ["192.168.1.5:7070", "[2804:14c::5]:7070", "[fd12:3456::1]:7070"] and seq_map(v4, fn(s) => address.socket_text(s)) == ["192.168.1.5:7070"] and seq_map(esp, fn(s) => address.socket_text(s)) == ["[2804:14c::5]:9"]
+
+# 15 §4.1: with the VPN on at B, a raw IP packet from A (not QUIC to 7070) reaches vpn_in with A's mesh IPv4 as the
+# origin; with it off it is counted and dropped, and QUIC still goes to input either way.
+fn test_soc_vpn_queue() =
+    let r0 = with_relays(sock_a(false), sock_b(false)) in
+    let pkt = (ip_packet.ipv4_udp((ip4("100.64.0.1")).b, (ip4("100.64.0.2")).b, 5353, 9999, "dados")).packet in
+    let q = rounds((socket_send(r0.a, virtual_b(), "oi bob", 1)).ms, r0.b, false, 2, 3) in
+    let early = socket_send_ip(r0.a, ip4("100.64.0.2"), pkt, 1) in
+    let a1 = (socket_send_ip(q.a, ip4("100.64.0.2"), pkt, 2000)).ms in
+    let on = rounds(a1, socket_vpn(q.b, true), false, 2000, 2) in
+    let off = rounds(a1, q.b, false, 2000, 2) in
+    let v = vpn_input(on.b) in
+    seq_len(v.xs) == 1 and (match v.xs
+        Nil        => false
+        Cons(x, t) => x.packet == pkt and address.ip_text(x.origin) == "100.64.0.1") and seq_len((vpn_input(off.b)).xs) == 0 and not early.ok and not (socket_send_ip(r0.a, ip4("100.64.0.9"), pkt, 1)).ok

@@ -1,0 +1,104 @@
+# logo.src — the LumeDesk logo, drawn in code
+#
+#   logo_pixel(x, y, s) -> 4 bytes BGRA (straight alpha) of an s x s logo
+#   logo_picture(s, bg) -> {w, h, buf}   the logo over the colour bg (0xRRGGBB), ready to copy into a window
+#
+# On a 1024-unit grid: a rounded square with an indigo gradient, a light monitor in the middle and, on its screen, an
+# amber light ("lume" is light) glowing from the centre. Every pixel is the average of 4 x 4 samples, so the edges are
+# smooth at every size. scripts/make_icon.src writes the .ico and the PNG from logo_pixel.
+
+use sysinfo
+use seq
+use png
+
+priv fn larger(a, b) = if a > b then a else b
+
+# Inside a rounded rectangle (x0, y0)-(x1, y1) with corner radius r.
+priv fn in_rr(u, v, x0, y0, x1, y1, r) =
+    if u < x0 or u > x1 or v < y0 or v > y1 then
+        false
+    else
+        let dx = larger(larger(x0 + r - u, u - (x1 - r)), 0) in
+        let dy = larger(larger(y0 + r - v, v - (y1 - r)), 0) in
+        dx * dx + dy * dy <= r * r
+
+priv fn mix(a, b, t) = a + (b - a) * t / 1000
+
+# The colour of one sample at (u, v) on the 1024 grid: {a (0 or 1), r, g, b}.
+priv fn sample(u, v) =
+    if not in_rr(u, v, 0, 0, 1024, 1024, 230) then
+        {a: 0, r: 0, g: 0, b: 0}
+    else
+        let t = v * 1000 / 1024 in
+        let bg = {a: 1, r: mix(30, 67, t), g: mix(27, 56, t), b: mix(75, 202, t)} in
+        let screen = in_rr(u, v, 232, 292, 792, 652, 30) in
+        let frame = in_rr(u, v, 184, 244, 840, 700, 58) in
+        let neck = u >= 470 and u <= 554 and v >= 700 and v <= 800 in
+        let base = in_rr(u, v, 344, 792, 680, 846, 27) in
+        if screen then
+            let d2 = (u - 512) * (u - 512) + (v - 472) * (v - 472) in
+            if d2 <= 62 * 62 then
+                {a: 1, r: 254, g: 243, b: 199}
+            else if d2 <= 170 * 170 then
+                (let k = (170 * 170 - d2) * 1000 / (170 * 170 - 62 * 62) in {a: 1, r: mix(17, 251, k), g: mix(24, 191, k), b: mix(39, 36, k)})
+            else
+                {a: 1, r: 17, g: 24, b: 39}
+        else if frame or neck or base then
+            {a: 1, r: 224, g: 231, b: 255}
+        else
+            bg
+
+priv fn coverage(x, y, s) = seq_fold(seq_range(0, 16), {n: 0, r: 0, g: 0, b: 0}, fn(acc, k) => let i = k % 4 in let j = k / 4 in let p = sample(((x * 4 + i) * 2 + 1) * 1024 / (8 * s), ((y * 4 + j) * 2 + 1) * 1024 / (8 * s)) in if p.a == 0 then acc else {n: acc.n + 1, r: acc.r + p.r, g: acc.g + p.g, b: acc.b + p.b})
+
+# One pixel of an s x s image: colour weighted by coverage; {b, g, r, a} as bytes.
+fn logo_pixel(x, y, s) =
+    let acc = coverage(x, y, s) in
+    if acc.n == 0 then
+        chr(0) + chr(0) + chr(0) + chr(0)
+    else
+        chr(acc.b / acc.n) + chr(acc.g / acc.n) + chr(acc.r / acc.n) + chr(acc.n * 255 / 16)
+
+priv fn over(c, bg, n) = (c * n + bg * (16 - n)) / 16
+
+# Item 18: the logo of an own brand (a PNG, png.png_decode), scaled to s x s and laid over bg; LumeDesk's own logo when
+# the file is missing or not readable.
+fn logo_own(path, s, bg) =
+    let d = if fs_path_exists(path) == 1 and fs_size(path) <= png.png_max_file() then png.png_decode(fs_read_file(path), 512) else {ok: false, err: "", w: 0, h: 0, bgra: ""} in
+    if not d.ok or s < 1 then
+        logo_picture(s, bg)
+    else
+        let buf = buf_new(4 * s * s) in
+        let br = bit_and(bit_shr(bg, 16), 255) in
+        let bgc = bit_and(bit_shr(bg, 8), 255) in
+        let bb = bit_and(bg, 255) in
+        let side = if d.w > d.h then d.w else d.h in
+        let z = seq_fold(seq_range(0, s * s), 0, fn(acc, i) =>
+            let sx = (i % s) * side / s - (side - d.w) / 2 in
+            let sy = (i / s) * side / s - (side - d.h) / 2 in
+            let o = 4 * i in
+            if sx < 0 or sy < 0 or sx >= d.w or sy >= d.h then
+                buf_set(buf_set(buf_set(buf_set(buf, o, bb), o + 1, bgc), o + 2, br), o + 3, 255)
+            else
+                let p = 4 * (sy * d.w + sx) in
+                let a = ord(at(d.bgra, p + 3)) in
+                let mix = fn(c, b) => (c * a + b * (255 - a)) / 255 in
+                buf_set(buf_set(buf_set(buf_set(buf, o, mix(ord(at(d.bgra, p)), bb)), o + 1, mix(ord(at(d.bgra, p + 1)), bgc)), o + 2, mix(ord(at(d.bgra, p + 2)), br)), o + 3, 255)) in
+        {w: s, h: s, buf: buf}
+
+fn logo_picture(s, bg) =
+    let buf = buf_new(4 * s * s) in
+    let br = bit_and(bit_shr(bg, 16), 255) in
+    let bgc = bit_and(bit_shr(bg, 8), 255) in
+    let bb = bit_and(bg, 255) in
+    let z = seq_fold(seq_range(0, s * s), 0, fn(acc, i) => let a = coverage(i % s, i / s, s) in let r = if a.n == 0 then br else over(a.r / a.n, br, a.n) in let g = if a.n == 0 then bgc else over(a.g / a.n, bgc, a.n) in let b = if a.n == 0 then bb else over(a.b / a.n, bb, a.n) in let o = 4 * i in let q = buf_set(buf_set(buf_set(buf_set(buf, o, b), o + 1, g), o + 2, r), o + 3, 255) in acc) in
+    {w: s, h: s, buf: buf}
+
+law logo_mix_bounded(c: int, b: int, n: int) = if c >= 0 and c <= 255 and b >= 0 and b <= 255 and n >= 0 and n <= 16 then c * n + b * (16 - n) <= 255 * 16 else 1 == 1
+
+# The corners are transparent, the centre of the screen is the amber light, the frame is light indigo.
+fn test_logo_pixels() =
+    let s = 64 in
+    let corner = logo_pixel(0, 0, s) in
+    let light = logo_pixel(32, 29, s) in
+    let p = logo_picture(16, 16777215) in
+    ord(at(corner, 3)) == 0 and ord(at(light, 3)) == 255 and ord(at(light, 2)) > 240 and buf_len(p.buf) == 4 * 16 * 16 and buf_get(p.buf, 0) == 255 and buf_get(p.buf, 3) == 255

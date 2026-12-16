@@ -1,0 +1,326 @@
+# session_bar.src — the floating toolbar over the picture of another computer
+#
+#   sbar_new(now) -> st
+#   sbar_panels(st, info, w, s) -> [panel]        what is on the screen in a window w pixels wide at scale s (percent)
+#   sbar_draw(st, panels, s, render) -> {st, pics: [{x, y, w, h, buf, corners}]}
+#   sbar_event(st, info, w, s, e, now) -> {st, act}     e = a mouse event of the window; act = "" or what was asked
+#   sbar_tick(st, now) -> st
+#
+# info = {name, displays: [{index, name, ..}], active, mode: "fit" | "fill" | "real" | "zoom", maxed, zoom (percent),
+# keys: "always" | "full" | "off", minimap}. It opens at the top of the
+# picture, in the middle, closes by itself when the mouse leaves it (unless pinned) and then stays as a small tab; no
+# room is taken from the picture. act: "pin" | "mon<index>" | "fit" | "fill" | "real" | "sas" | "refresh" | "keys" | "type_clip" |
+# "max" | "close". The icons are letters of Windows' own icon font.
+
+use seq
+use ui_render
+use lang
+
+fn sbar_icons() = "Segoe MDL2 Assets"
+
+priv fn dark() = 2105636
+
+priv fn hot() = 3948611
+
+priv fn blue() = 1733608
+
+priv fn light() = 15264493
+
+priv fn line() = 6251368
+
+priv fn red() = 14233637
+
+fn sbar_new(now) = {color: dark(), open: true, pin: false, menu: "", hover: "", pressed: "", out_at: now + sbar_first_ms(), ui: uir_new()}
+
+# How long the open bar stays after the mouse leaves it, and at the beginning of a session.
+# Item 12 (frame colour by environment): frame-colors.txt in the user's LumeDesk folder, one rule a line,
+# "pattern=colour"; pattern is a computer name or "*suffix" (e.g. "*.prod.lume=red"). The first rule that matches
+# paints the session bar, so a production machine never looks like a test one. Colours: red, orange, yellow, green,
+# blue, purple; anything else is ignored.
+fn sbar_colors_file() = "frame-colors.txt"
+
+fn sbar_color_of(word) =
+    if word == "red" then
+        12597547
+    else if word == "orange" then
+        12866085
+    else if word == "yellow" then
+        10454784
+    else if word == "green" then
+        3046706
+    else if word == "blue" then
+        1787858
+    else if word == "purple" then
+        7029395
+    else
+        0 - 1
+
+fn sbar_env_color(rules, name) =
+    let ls = sbar_lines(rules) in
+    let n = sbar_lower(name) in
+    seq_fold(ls, 0 - 1, fn(acc, l) => if acc >= 0 then acc else (let i = sbar_eq(l) in if i <= 0 then acc else (let p = sbar_lower(sbar_strip(slice(l, 0, i))) in let c = sbar_color_of(sbar_lower(sbar_strip(slice(l, i + 1, count(l))))) in if c >= 0 and sbar_matches(p, n) then c else acc)))
+
+fn sbar_with_env(st, rules, name) = let c = sbar_env_color(rules, name) in if c >= 0 then {st with color: c} else st
+
+priv fn sbar_matches(p, n) =
+    if count(p) > 1 and at(p, 0) == "*" then
+        let s = slice(p, 1, count(p)) in
+        count(n) >= count(s) and slice(n, count(n) - count(s), count(n)) == s
+    else
+        p != "" and p == n
+
+priv fn sbar_eq(l) = seq_fold(seq_range(0, count(l)), 0 - 1, fn(acc, i) => if acc < 0 and at(l, i) == "=" then i else acc)
+
+priv fn sbar_strip(t) =
+    let a = seq_fold(seq_range(0, count(t)), count(t), fn(acc, i) => if acc == count(t) and at(t, i) != " " then i else acc) in
+    let b = seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => if at(t, i) != " " then i + 1 else acc) in
+    if a >= b then
+        ""
+    else
+        slice(t, a, b)
+
+priv fn sbar_lower(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = ord(at(t, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(t, i)))
+
+priv fn sbar_lines(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, w: ""}, fn(acc, i) => if at(t, i) == "\n" or at(t, i) == "\r" then {xs: if acc.w == "" or at(acc.w, 0) == "#" then acc.xs else seq_concat(acc.xs, [acc.w]), w: ""} else {acc with w: acc.w + at(t, i)}) in
+    if r.w == "" or at(r.w, 0) == "#" then r.xs else seq_concat(r.xs, [r.w])
+
+fn test_sbar_env_color() =
+    let rules = "# colours\n*.prod.lume = red\nlab-pc=green\nx=pink\n" in
+    sbar_env_color(rules, "DB1.prod.lume") == sbar_color_of("red") and sbar_env_color(rules, "lab-pc") == sbar_color_of("green") and sbar_env_color(rules, "x") == 0 - 1 and sbar_env_color(rules, "other") == 0 - 1 and sbar_env_color("", "a") == 0 - 1
+
+fn sbar_out_ms() = 1500
+
+fn sbar_first_ms() = 4000
+
+fn sbar_tick(st, now) =
+    if st.open and not st.pin and st.out_at > 0 and now >= st.out_at + sbar_out_ms() then
+        {st with open: false, menu: "", hover: ""}
+    else
+        st
+
+priv fn px(v, s) = (v * s + 50) / 100
+
+priv fn it(id, kind, glyph, text, w, on) = {id: id, kind: kind, glyph: glyph, text: text, w: w, on: on}
+
+priv fn icon(id, cp, on) = it(id, "icon", utf8_encode_cp(cp), "", 38, on)
+
+priv fn sep() = it("", "sep", "", "", 13, false)
+
+priv fn is_win(d) = d.index >= 2000
+
+# Item 36: the windows of the other computer go in their own menu, the monitors stay as buttons.
+priv fn wins(info) = seq_filter(info.displays, fn(d) => is_win(d))
+
+priv fn monitors(info0) =
+    let info = {info0 with displays: seq_filter(info0.displays, fn(d) => not is_win(d))} in
+    let n = count(info.displays) in
+    if n < 2 then
+        Nil
+    else
+        seq_concat(seq_map(seq_range(0, n), fn(i) => let d = seq_nth(info.displays, i) in let all = d.name == "All monitors" in it("mon" + str(d.index), if all then "word" else "mon", utf8_encode_cp(59380), if all then lang.lng_t("All") else str(i + 1), if all then 58 else 38, d.index == info.active)), [sep()])
+
+priv fn bar_items(st, info) =
+    seq_concat([icon("pin", if st.pin then 59458 else 59160, st.pin), sep()], seq_concat(monitors(info), seq_concat([icon("menu:view", 59814, st.menu == "view"), icon("menu:actions", 59717, st.menu == "actions")], seq_concat(if wins(info) == Nil then Nil else [icon("menu:windows", 59188, st.menu == "windows")], [icon("max", if info.maxed then 59199 else 59200, false), sep(), icon("collapse", 59150, false), it("close", "icon_red", utf8_encode_cp(59579), "", 38, false)]))))
+
+priv fn menu_items(st, info) =
+    if st.menu == "view" then
+        seq_concat([it("fit", "row", "", lang.lng_t("Fit to window"), 0, info.mode == "fit"), it("fill", "row", "", lang.lng_t("Stretch"), 0, info.mode == "fill"), it("real", "row", "", lang.lng_t("Real size"), 0, info.mode == "real"), it("zoom_in", "row", "", lang.lng_t("Zoom in") + (if info.mode == "zoom" then " (" + str(info.zoom) + "%)" else ""), 0, info.mode == "zoom"), it("zoom_out", "row", "", lang.lng_t("Zoom out"), 0, false), it("minimap", "row", "", lang.lng_t("Mini map"), 0, info.minimap), it("full", "row", "", lang.lng_t("Full screen"), 0, info.maxed), it("refresh", "row", "", lang.lng_t("Refresh the picture"), 0, false), it("prof:text", "row", "", lang.lng_t("Picture for text (sharper)"), 0, false), it("prof:motion", "row", "", lang.lng_t("Picture for video and games (more fluid)"), 0, false), it("prof:saver", "row", "", lang.lng_t("Save data (fewer frames)"), 0, false), it("prof:auto", "row", "", lang.lng_t("Picture automatic"), 0, false)], res_items())
+    else if st.menu == "windows" then
+        (let ws = wins(info) in if ws == Nil then [it("", "row", "", lang.lng_t("No window to show"), 0, false)] else seq_map(ws, fn(d) => it("mon" + str(d.index), "row", "", if count(d.name) > 8 and slice(d.name, 0, 8) == "Window: " then slice(d.name, 8, count(d.name)) else d.name, 0, d.index == info.active)))
+    else if st.menu == "actions" then
+        [it("sound", "row", "", lang.lng_t("Sound of the other computer"), 0, info.sound), it("mute_remote", "row", "", lang.lng_t("Silence the other computer"), 0, info.mute_remote), it("speed", "row", "", lang.lng_t("Test the speed"), 0, false), it("sas", "row", "", "Ctrl+Alt+Del", 0, false), it("tool:taskmgr", "row", "", lang.lng_t("Open Task Manager"), 0, false), it("tool:run", "row", "", lang.lng_t("Open Run (Win+R)"), 0, false), it("tool:explorer", "row", "", lang.lng_t("Open File Explorer"), 0, false), it("tool:settings", "row", "", lang.lng_t("Open Windows Settings"), 0, false), it("tool:lock", "row", "", lang.lng_t("Lock the remote computer"), 0, false), it("keys", "row", "", lang.lng_t("Release stuck keys"), 0, false), it("type_clip", "row", "", lang.lng_t("Type the clipboard text"), 0, false), it("login_type", "row", "", lang.lng_t("Type the saved Windows password"), 0, false), it("login_save", "row", "", lang.lng_t("Save the clipboard as this computer's Windows password"), 0, false), it("keys_always", "row", "", lang.lng_t("Windows keys go to the other computer"), 0, info.keys == "always"), it("keys_full", "row", "", lang.lng_t("Windows keys only in full screen"), 0, info.keys == "full"), it("keys_off", "row", "", lang.lng_t("Windows keys stay on this computer"), 0, info.keys == "off"), it("help", "row", "", lang.lng_t("Keyboard shortcuts"), 0, false), it("share_view", "row", "", lang.lng_t("Invite a guest to watch"), 0, false), it("share_control", "row", "", lang.lng_t("Invite a guest who may control"), 0, false), it("switch", "row", "", lang.lng_t("Switch sides"), 0, false), it("close", "row", "", lang.lng_t("Disconnect"), 0, false)]
+    else
+        Nil
+
+fn sbar_tip(id) =
+    if id == "pin" then
+        "Keep the bar open"
+    else if id == "menu:view" then
+        "Size of the picture"
+    else if id == "menu:actions" then
+        "Actions"
+    else if id == "menu:windows" then
+        "Show only one program"
+    else if id == "max" then
+        "Enlarge or restore the window"
+    else if id == "collapse" then
+        "Hide the bar"
+    else if id == "close" then
+        "Disconnect"
+    else if id == "mon1000" then
+        "All monitors side by side"
+    else if count(id) > 3 and slice(id, 0, 3) == "mon" and toint(slice(id, 3, count(id))) >= 2000 then
+        "Show only this program"
+    else if count(id) > 3 and slice(id, 0, 3) == "mon" then
+        "Show this monitor"
+    else
+        ""
+
+# Items one after another, each with its place inside the panel.
+priv fn across(xs, x, y, h, s) = match xs
+    Nil        => Nil
+    Cons(i, t) => Cons({i: i, x: x, y: y, w: px(i.w, s), h: h}, across(t, x + px(i.w, s) + px(2, s), y, h, s))
+
+priv fn total(cells, pad) = seq_fold(cells, pad, fn(acc, c) => if c.x + c.w + pad > acc then c.x + c.w + pad else acc)
+
+priv fn place(w, pw) = if pw >= w then 0 else (w - pw) / 2
+
+fn sbar_panels(st, info, w, s) =
+    let pad = px(6, s) in
+    if not st.open then
+        let c = [{i: it("open", "tab", utf8_encode_cp(59149), info.name, 0, false), x: 0, y: 0, w: px(190, s), h: px(26, s)}] in
+        [{id: "tab", x: place(w, px(190, s)), y: 0, w: px(190, s), h: px(26, s), top: true, cells: c}]
+    else
+        let cells = across(bar_items(st, info), pad, px(5, s), px(38, s), s) in
+        let bw = total(cells, pad) in
+        let bh = px(48, s) in
+        let bx = place(w, bw) in
+        let bar = {id: "bar", x: bx, y: 0, w: bw, h: bh, top: true, cells: cells} in
+        let rows = menu_items(st, info) in
+        let under = fn(id, pw) => let cx = seq_fold(cells, bw / 2, fn(acc, c) => if c.i.id == id then c.x + c.w / 2 else acc) in
+
+            let x = bx + cx - pw / 2 in
+            if x + pw > w then
+                w - pw
+            else if x < 0 then
+                0
+            else
+                x in
+        if rows != Nil then
+            let mw = px(250, s) in
+            let rh = px(36, s) in
+            let mc = seq_map(seq_range(0, count(rows)), fn(k) => {i: seq_nth(rows, k), x: pad, y: pad + k * rh, w: mw - 2 * pad, h: rh}) in
+            [bar, {id: "menu", x: under("menu:" + st.menu, mw), y: bh + px(4, s), w: mw, h: 2 * pad + count(rows) * rh, top: false, cells: mc}]
+        else if sbar_tip(st.hover) != "" then
+            let text = lang.lng_t(sbar_tip(st.hover)) in
+            let tw = px(utf8_len(text) * 7 + 24, s) in
+            [bar, {id: "tip", x: under(st.hover, tw), y: bh + px(4, s), w: tw, h: px(28, s), top: false, cells: [{i: it("", "tip", "", text, 0, false), x: 0, y: 0, w: tw, h: px(28, s)}]}]
+        else
+            [bar]
+
+# What is under a point: {on: over a panel that takes the mouse, id: of the item, "" when none}.
+fn sbar_hit(panels, x, y) =
+    seq_fold(panels, {on: false, id: ""}, fn(acc, p) => if p.id == "tip" or x < p.x or x >= p.x + p.w or y < p.y or y >= p.y + p.h then acc else {on: true, id: seq_fold(p.cells, "", fn(a, c) => if x - p.x >= c.x and x - p.x < c.x + c.w and y - p.y >= c.y and y - p.y < c.y + c.h then c.i.id else a)})
+
+priv fn menu_of(id) = if count(id) > 5 and slice(id, 0, 5) == "menu:" then slice(id, 5, count(id)) else ""
+
+priv fn clicked(st, id) =
+    if id == "open" then
+        {st: {st with open: true, hover: "", menu: ""}, act: ""}
+    else if id == "collapse" then
+        {st: {st with open: false, pin: false, hover: "", menu: ""}, act: ""}
+    else if id == "pin" then
+        {st: {st with pin: not st.pin}, act: ""}
+    else if menu_of(id) != "" then
+        {st: {st with menu: if st.menu == menu_of(id) then "" else menu_of(id)}, act: ""}
+    else
+        {st: {st with menu: ""}, act: id}
+
+fn sbar_event(st, info, w, s, e, now) =
+    let h = sbar_hit(sbar_panels(st, info, w, s), e.x, e.y) in
+    let out = if h.on or st.menu != "" then 0 else if st.out_at == 0 then now else st.out_at in
+    let s1 = {st with hover: h.id, out_at: out, menu: if st.menu != "" and menu_of(h.id) != "" then menu_of(h.id) else st.menu} in
+    if e.kind == "button_down" and e.button == 1 then
+        {st: {s1 with pressed: h.id, menu: if h.on then s1.menu else ""}, act: ""}
+    else if e.kind == "button_up" and e.button == 1 then
+        let s2 = {s1 with pressed: ""} in
+        if h.id != "" and h.id == st.pressed then clicked({s2 with menu: if menu_of(h.id) != "" then st.menu else s2.menu}, h.id) else {st: s2, act: ""}
+    else
+        {st: s1, act: ""}
+
+# ---- Drawing
+
+priv fn text_at(a, render, font, text, pt, fg, bg, x, y, w, h, center) =
+    let r = uir_text_pic(a.ui, render, font, text, pt, fg, bg) in
+    let tx = if center and r.pic.w < w then x + (w - r.pic.w) / 2 else x in
+    {ui: r.ui, c: uir_blit(a.c, r.pic, tx, y + (h - r.pic.h) / 2, w)}
+
+priv fn cell(a, k, hover, s, render) =
+    let i = k.i in
+    let over = i.id != "" and i.id == hover in
+    let bg = if i.kind == "icon_red" then (if over then 12000284 else red()) else if i.on and i.kind != "row" then blue() else if over then hot() else dark() in
+    let a1 = if bg == dark() then a else {a with c: uir_fill(a.c, k.x, k.y, k.w, k.h, bg)} in
+    if i.kind == "sep" then
+        {a with c: uir_fill(a.c, k.x + k.w / 2, k.y + k.h / 4, 1, k.h / 2, line())}
+    else if i.kind == "icon" or i.kind == "icon_red" then
+        text_at(a1, render, sbar_icons(), i.glyph, 12, light(), bg, k.x, k.y, k.w, k.h, true)
+    else if i.kind == "mon" then
+        let b = text_at(a1, render, sbar_icons(), i.glyph, 17, light(), bg, k.x, k.y, k.w, k.h, true) in
+        text_at(b, render, uir_font(), i.text, 8, light(), bg, k.x, k.y - px(3, s), k.w, k.h, true)
+    else if i.kind == "row" then
+        let m = if i.on then text_at(a1, render, sbar_icons(), utf8_encode_cp(59198), 10, light(), bg, k.x + px(8, s), k.y, px(24, s), k.h, false) else a1 in
+        text_at(m, render, uir_font(), i.text, 10, light(), bg, k.x + px(36, s), k.y, k.w - px(40, s), k.h, false)
+    else if i.kind == "tab" then
+        let t = text_at(a1, render, sbar_icons(), i.glyph, 8, light(), bg, k.x + px(10, s), k.y, px(20, s), k.h, false) in
+        text_at(t, render, uir_font(), i.text, 9, light(), bg, k.x + px(30, s), k.y, k.w - px(40, s), k.h, true)
+    else
+        text_at(a1, render, uir_font(), i.text, if i.kind == "tip" then 9 else 10, light(), bg, k.x, k.y, k.w, k.h, true)
+
+# The pixels outside the round corners of a w x h panel of radius r ([{x, y}]); a panel at the top edge is round only
+# below. The window puts the picture there.
+fn sbar_corners(w, h, r, top) =
+    let one = seq_fold(seq_range(0, r), Nil, fn(acc, y) => seq_fold(seq_range(0, r), acc, fn(b, x) => let dx = 2 * (r - x) - 1 in let dy = 2 * (r - y) - 1 in if dx * dx + dy * dy > 4 * r * r then Cons({x: x, y: y}, b) else b)) in
+    let low = seq_fold(one, Nil, fn(acc, p) => Cons({x: p.x, y: h - 1 - p.y}, Cons({x: w - 1 - p.x, y: h - 1 - p.y}, acc))) in
+    if top then low else seq_fold(one, low, fn(acc, p) => Cons(p, Cons({x: w - 1 - p.x, y: p.y}, acc)))
+
+fn sbar_draw(st, panels, s, render) =
+    let r = seq_fold(panels, {ui: st.ui, pics: Nil}, fn(acc, p) => let c = seq_fold(p.cells, {ui: acc.ui, c: uir_canvas(p.w, p.h, st.color)}, fn(a, k) => cell(a, k, st.hover, s, render)) in {ui: c.ui, pics: seq_concat(acc.pics, [{x: p.x, y: p.y, w: p.w, h: p.h, buf: c.c.buf, corners: sbar_corners(p.w, p.h, px(9, s), p.top)}])}) in
+    {st: {st with ui: r.ui}, pics: r.pics}
+
+# What the panels depend on: while it does not change, the pictures made before are still right.
+fn sbar_key(st, info, w) = seq_fold(info.displays, (if st.open then "o" else "c") + (if st.pin then "p" else "") + (if info.maxed then "m" else "") + "|" + st.menu + "|" + st.hover + "|" + info.name + "|" + str(info.active) + "|" + info.mode + "|" + str(info.zoom) + "|" + info.keys + "|" + (if info.minimap then "mm" else "") + "|" + str(w), fn(acc, d) => acc + "|" + str(d.index))
+
+law sbar_scale_whole(v: int) = if v >= 0 and v <= 1000 then (v * 100 + 50) / 100 == v else 1 == 1
+
+# ---- Tests
+
+priv fn info_t() = {name: "DELL", displays: [{index: 0, name: "a"}, {index: 1, name: "b"}, {index: 1000, name: "All monitors"}], active: 1, mode: "fit", maxed: false, zoom: 100, keys: "always", minimap: false, sound: true, mute_remote: false}
+
+priv fn at_item(st, id) =
+    seq_fold(sbar_panels(st, info_t(), 1280, 100), {x: 0 - 1, y: 0 - 1}, fn(acc, p) => seq_fold(p.cells, acc, fn(a, c) => if c.i.id == id then {x: p.x + c.x + c.w / 2, y: p.y + c.y + c.h / 2} else a))
+
+priv fn ev_t(kind, p) = {kind: kind, x: p.x, y: p.y, button: 1}
+
+priv fn click_t(st, id) =
+    let p = at_item(st, id) in
+    let a = sbar_event(st, info_t(), 1280, 100, ev_t("button_down", p), 10) in
+    sbar_event(a.st, info_t(), 1280, 100, ev_t("button_up", p), 20)
+
+# Each button does its own thing; a menu opens, its rows act and close it; a click outside closes it and asks nothing.
+fn test_sbar_clicks() =
+    let st = sbar_new(0) in
+    let v = click_t(st, "menu:view") in
+    let r = click_t(v.st, "real") in
+    let away = sbar_event(v.st, info_t(), 1280, 100, ev_t("button_down", {x: 5, y: 600}), 30) in
+    let c = click_t(st, "collapse") in
+    (click_t(st, "mon0")).act == "mon0" and (click_t(st, "mon1000")).act == "mon1000" and (click_t(st, "close")).act == "close" and (click_t(st, "pin")).st.pin and v.act == "" and v.st.menu == "view" and r.act == "real" and r.st.menu == "" and away.st.menu == "" and away.act == "" and not c.st.open and (click_t(c.st, "open")).st.open and (click_t(v.st, "menu:view")).st.menu == ""
+
+# Open bar: closes by itself after the mouse leaves; pinned or under the mouse it stays.
+fn test_sbar_hides() =
+    let st = sbar_new(0) in
+    let on = (sbar_event(st, info_t(), 1280, 100, ev_t("mouse_move", at_item(st, "pin")), 100)).st in
+    let off = (sbar_event(on, info_t(), 1280, 100, ev_t("mouse_move", {x: 5, y: 600}), 200)).st in
+    (sbar_tick(st, 5000)).open and not (sbar_tick(st, 5500)).open and (sbar_tick(on, 99999)).open and (sbar_tick(off, 1699)).open and not (sbar_tick(off, 1700)).open and (sbar_tick({off with pin: true}, 99999)).open
+
+# Every panel stays inside the window, at several scales; the tab takes the mouse only where it is.
+fn test_sbar_places() =
+    let st = sbar_new(0) in
+    let ok = fn(x, s) => seq_all(sbar_panels(x, info_t(), 1280, s), fn(p) => p.x >= 0 and p.y >= 0 and p.x + p.w <= 1280 and seq_all(p.cells, fn(c) => c.x >= 0 and c.y >= 0 and c.x + c.w <= p.w and c.y + c.h <= p.h) == 1) == 1 in
+    let shut = {st with open: false} in
+    ok(st, 100) and ok(st, 150) and ok({st with menu: "view"}, 125) and ok({st with menu: "actions"}, 100) and ok({st with hover: "close"}, 150) and ok(shut, 200) and (sbar_hit(sbar_panels(shut, info_t(), 1280, 100), 640, 5)).id == "open" and not (sbar_hit(sbar_panels(shut, info_t(), 1280, 100), 100, 5)).on
+
+fn test_sbar_draw() =
+    let fake = fn(text, font, pt, color) => {w: 4, h: 4, bgra: buf_new(64)} in
+    let st = {(sbar_new(0)) with menu: "view"} in
+    let d = sbar_draw(st, sbar_panels(st, info_t(), 1280, 100), 100, fake) in
+    count(d.pics) == 2 and seq_all(d.pics, fn(p) => buf_len(p.buf) == 4 * p.w * p.h) == 1 and count(sbar_corners(20, 20, 4, false)) == 2 * count(sbar_corners(20, 20, 4, true)) and sbar_key(st, info_t(), 9) != sbar_key({st with hover: "pin"}, info_t(), 9)
+
+# Every text of the bar has its Portuguese.
+fn test_sbar_texts() = seq_all(["Type the saved Windows password", "Save the clipboard as this computer's Windows password", "Invite a guest to watch", "Invite a guest who may control", "Guest invitation copied — valid for 15 minutes", "All", "Fit to window", "Stretch", "Real size", "Refresh the picture", "Release stuck keys", "Type the clipboard text", "Disconnect", "Keep the bar open", "Size of the picture", "Actions", "Enlarge or restore the window", "Hide the bar", "All monitors side by side", "Show this monitor", "Zoom in", "Zoom out", "Mini map", "Full screen", "Windows keys go to the other computer", "Windows keys only in full screen", "Windows keys stay on this computer", "Keyboard shortcuts"], fn(t) => lang.lng_pt(t) != t) == 1
+
+# Request 51: the remote monitor's resolution, from the View menu; "Original resolution" undoes it (the agent also
+# undoes it by itself when the last session ends).
+fn sbar_sizes() = ["1920x1080", "1600x900", "1366x768", "1280x720"]
+
+priv fn res_items() = seq_concat(seq_map(sbar_sizes(), fn(s) => it("res:" + s, "row", "", lang.lng_t("Remote resolution") + " " + s, 0, false)), [it("res:restore", "row", "", lang.lng_t("Original resolution"), 0, false)])

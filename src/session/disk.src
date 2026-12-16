@@ -1,0 +1,127 @@
+# disco.src — lado de disco da transferência de arquivos
+#
+#   tamanho(caminho) -> bytes (0 se não existe)
+#   sha256_arquivo(caminho, n) -> {ok, digest}     hash dos n primeiros bytes, em pedaços de 1 MiB
+#   ler_pedaco(caminho, offset, n) -> bytes          o emissor lê cada pedaço do disco (nada inteiro na memória)
+#   preparar_parcial(caminho, ter) -> {ok, tem}      corta o .odpart para "ter" bytes (0 apaga)
+#   gravar(caminho, dados) -> ok                     acrescenta ao .odpart com fsync
+#   colocar(parcial, destino) -> {ok, final}         renomeia sem nunca sobrescrever: destino, "x (1).ext"...
+#   travas() / travar(t, parcial) -> {ok, t} / soltar(t, parcial)
+# As funções de arquivo vêm do Lume (fs_read_range, fs_truncate, fs_rename_noreplace, fs_append_sync).
+# Diferenças do Rust:
+#   - 9.2-2 e 9.2-3: nem o emissor nem o receptor carregam o arquivo; o hash é feito em pedaços.
+#   - 9.2-4: o destino é escolhido por renomeação atômica que falha se o nome existe (sem testar antes), e
+#     duas transferências não escrevem no mesmo .odpart ao mesmo tempo (trava por parcial).
+
+use sysinfo
+use seq
+use map
+use fs
+use ../crypto/crypto
+use files
+
+fn size_block() = 1048576
+
+# Size of a file (0 when missing), without reading it.
+fn disk_size(c) = fs_size(c)
+
+# SHA-256 state after the first n bytes of c, read in 1 MiB pieces: {ok, st}.
+fn hash_feed(c, n, off, st) =
+    if off >= n then
+        {ok: true, st: st}
+    else
+        let chunk = fs_read_range(c, off, if n - off > size_block() then size_block() else n - off) in
+        if count(chunk) == 0 then {ok: false, st: st} else hash_feed(c, n, off + count(chunk), crypto.sha256_add(st, chunk))
+
+fn hash_go(c, n, off, st) =
+    let h = hash_feed(c, n, off, st) in
+    {ok: h.ok, digest: if h.ok then crypto.sha256_end(h.st) else ""}
+
+fn sha256_file(c, n) =
+    if n == 0 then
+        {ok: true, digest: crypto.crypto_sha256("")}
+    else
+        hash_go(c, n, 0, crypto.sha256_new())
+
+fn read_chunk(c, offset, n) = fs_read_range(c, offset, n)
+
+fn prepare_partial(c, have) =
+    if have <= 0 then
+        let r = if fs_path_exists(c) == 1 then fs_remove(c) else 0 in
+        {ok: fs_path_exists(c) == 0, has: 0}
+    else if disk_size(c) == have then
+        {ok: true, has: have}
+    else
+        {ok: fs_truncate(c, have) == 1, has: have}
+
+fn disk_append(c, data_bytes) = count(data_bytes) == 0 or fs_append_sync(c, data_bytes) == 1
+
+fn put_go(partial, destination, n) =
+    if n > files.max_suffix_unique() then
+        {ok: false, final: ""}
+    else
+        let goal = files.name_unique(destination, n) in
+        if fs_rename_noreplace(partial, goal) == 1 then {ok: true, final: goal} else put_go(partial, destination, n + 1)
+
+fn put(partial, destination) = put_go(partial, destination, 0)
+
+fn locks() = map_new()
+
+fn freeze(t, p) = if map_has(t, p) == 1 then {ok: false, t: t} else {ok: true, t: map_put(t, p, 1)}
+
+fn disk_unpress(t, p) = if map_has(t, p) == 1 then map_remove(t, p) else t
+
+law block_one_mib(x: int) = size_block() == 1048576
+
+# ---- Testes (arquivos reais em .tmp)
+
+priv fn dir() = let x = fs_mkdir_private(".tmp/t_disco_" + str(os_getpid())) in ".tmp/t_disco_" + str(os_getpid())
+
+priv fn bytes(n) = buf_to_str(seq_loop(0, n, buf_new(n), fn(i, b) => buf_set(b, i, i * 31 % 251)), 0, n)
+
+# Hash em pedaços = hash de uma vez (arquivo de 2,5 MiB, 3 pedaços); o emissor lê o pedaço certo.
+fn test_dsc_hash_in_chunks() =
+    let c = dir() + "/grande.bin" in
+    let d = bytes(2621440) in
+    let w = fs_write_sync(c, d) in
+    let h = sha256_file(c, count(d)) in
+    let middle = sha256_file(c, 1000) in
+    h.ok and h.digest == crypto.crypto_sha256(d) and middle.digest == crypto.crypto_sha256(slice(d, 0, 1000)) and read_chunk(c, 1048570, 10) == slice(d, 1048570, 1048580) and (sha256_file(c, 0)).digest == crypto.crypto_sha256("")
+
+# Retomada: o parcial é cortado para o que a reoferta pede; 0 apaga.
+fn test_dsc_partial() =
+    let c = dir() + "/r.odpart" in
+    let w = fs_write_sync(c, bytes(5000)) in
+    let a = prepare_partial(c, 3000) in
+    let b = prepare_partial(c, 0) in
+    a.ok and a.has == 3000 and b.ok and fs_path_exists(c) == 0 and disk_size(c) == 0
+
+# 15 e §9.2-4: com notes.md e notes (1).md existentes, o destino é notes (2).md, e os originais ficam intactos.
+fn test_dsc_never_overwrites() =
+    let d = dir() in
+    let x1 = fs_write_sync(d + "/notes.md", "original") in
+    let x2 = fs_write_sync(d + "/notes (1).md", "um") in
+    let x3 = fs_write_sync(d + "/p.odpart", "novo") in
+    let r = put(d + "/p.odpart", d + "/notes.md") in
+    r.ok and r.final == d + "/notes (2).md" and fs_read_file(d + "/notes.md") == "original" and fs_read_file(d + "/notes (1).md") == "um" and fs_read_file(d + "/notes (2).md") == "novo"
+
+# Recepção completa: pedaços gravados no .odpart, hash conferido e arquivo colocado no destino.
+fn test_dsc_complete_receive() =
+    let d = dir() in
+    let data_bytes = bytes(200000) in
+    let o = {transfer_id: 1, relative_path: "relatorio.bin", total_bytes: count(data_bytes), file_sha256: crypto.crypto_sha256(data_bytes), resume_offset: 0} in
+    let partial = files.name_partial(d + "/relatorio.bin", o.file_sha256) in
+    let p0 = prepare_partial(partial, 0) in
+    let n = files.rx_negotiate(o, disk_size(partial)) in
+    let st = seq_fold(seq_range(0, 4), {rx: n.rx, ok: true}, fn(acc, i) => let off = i * 65536 in let end = if off + 65536 > count(data_bytes) then count(data_bytes) else off + 65536 in let a = files.files_accept(acc.rx, {transfer_id: 1, offset: off, data: slice(data_bytes, off, end), eof: end == count(data_bytes)}) in {rx: a.rx, ok: acc.ok and a.ok and disk_append(partial, a.save)}) in
+    let h = sha256_file(partial, disk_size(partial)) in
+    let c = files.files_finish(st.rx, h.digest) in
+    let pos = put(partial, d + "/relatorio.bin") in
+    st.ok and c.ok and c.ack.verified and pos.ok and fs_read_file(pos.final) == data_bytes and fs_path_exists(partial) == 0
+
+# Duas transferências do mesmo arquivo não usam o mesmo .odpart ao mesmo tempo.
+fn test_dsc_lock() =
+    let a = freeze(locks(), "x.odpart") in
+    let b = freeze(a.t, "x.odpart") in
+    let c = freeze(disk_unpress(a.t, "x.odpart"), "x.odpart") in
+    a.ok and not b.ok and c.ok

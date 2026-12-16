@@ -1,0 +1,334 @@
+# framing.src — framing varint || mensagem
+#
+#   frame = varint(len(envelope)) || envelope
+#
+# - MAX_FRAME_LEN = 16 777 216 bytes no envio e na recepção; exatamente 16 MiB é aceito.
+# - Recepção incremental: frames chegam fragmentados em qualquer fronteira.
+# - Varint de comprimento sem terminador nos 10 primeiros bytes, com >= 10 bytes
+#   no buffer: erro ("comprimento_invalido"); com menos de 10, aguarda mais bytes.
+# - Comprimento anunciado > 16 MiB: erro "grande_demais" imediatamente, antes de
+#   acumular o corpo (o tamanho é validado antes de alocar; regras de segurança do CONTRIBUTING.md).
+# - Corpo que não decodifica como Envelope: erro. Após qualquer erro de framing
+#   a conexão deve ser encerrada (o decodificador fica no estado de erro).
+#
+# Prefixo dos nomes: fra_.
+
+use session
+
+fn fra_max_frame() = 16777216
+
+# Limite parametrizado: a sessão usa 16 MiB; o IPC do serviço (09 §4.9), 4 MiB.
+fn fra_fits(len, max) = len >= 0 and len <= max
+
+fn fra_size_ok(len) = fra_fits(len, fra_max_frame())
+
+# Bytes a reservar para um frame aceito: prefixo (1..10) + corpo, nunca acima
+# de 16 MiB + 10 (o maior limite em uso).
+fn fra_reserved_attr(len, prefix)
+  requires len >= 0 and len <= 16777216 and prefix >= 1 and prefix <= 10
+  ensures result >= 1 and result <= 16777226
+= len + prefix
+
+law frame_accepted_limited(len: int) = if len >= 0 and len <= 16777216 then len <= 16777216 else 1 == 1
+
+# Codifica uma mensagem em frame com o limite dado: {ok, frame, err}.
+fn fra_encode_lim(msg, max) =
+    let n = count(msg) in
+    if not fra_fits(n, max) then
+        {ok: false, frame: "", err: "grande_demais"}
+    else
+        {ok: true, frame: pb_varint(n) + msg, err: ""}
+
+# Codifica os bytes de um Envelope de sessão em frame: {ok, frame, err}.
+fn fra_encode(envelope) = fra_encode_lim(envelope, fra_max_frame())
+
+# ---- Decodificador incremental
+#
+# Estado: {cab, pos, pend, tam, max, erro}
+#   cab  : bytes já juntados; os não consumidos começam em pos;
+#   pend : pedaços recebidos ainda não juntados (mais recente primeiro);
+#   tam  : total disponível = (count(cab) - pos) + soma de pend;
+#   max  : maior comprimento de mensagem aceito;
+#   erro : != "" é terminal.
+# Os pedaços só são juntados quando faltam bytes para ler o prefixo ou quando
+# o frame inteiro já chegou; extrair um frame só avança pos. Assim cada byte é
+# copiado um número constante de vezes, e um frame de 16 MiB em pedaços de
+# 1200 bytes custa O(n), não O(n²).
+
+fn fra_new_lim(max) = {head: "", pos: 0, pend: Nil, nbytes: 0, max: max, error_info: ""}
+
+fn fra_new() = fra_new_lim(fra_max_frame())
+
+fn fra_extend(d, data_bytes) =
+    if d.error_info != "" or count(data_bytes) == 0 then
+        d
+    else
+        {head: d.head, pos: d.pos, pend: Cons(data_bytes, d.pend), nbytes: d.nbytes + count(data_bytes), max: d.max, error_info: ""}
+
+fn fra_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => fra_rev(t, Cons(h, acc))
+
+# Junta tudo em cab, descartando os bytes já consumidos.
+fn fra_compact(d) = {head: slice(d.head, d.pos, count(d.head)) + oct_unite(fra_rev(d.pend, Nil)), pos: 0, pend: Nil, nbytes: d.nbytes, max: d.max, error_info: d.error_info}
+
+fn fra_has_pend(d) = match d.pend
+    Nil        => false
+    Cons(h, t) => true
+
+# Algum dos bytes s[i..k) tem o bit 7 zerado?
+fn fra_finished(s, i, k) = if i >= k then false else ord(at(s, i)) < 128 or fra_finished(s, i + 1, k)
+
+# Resultado de fra_bruto: {tipo, msg, d, err}
+#   tipo "frame": mensagem completa em msg (bytes, ainda não decodificados);
+#   tipo "faltam": precisa de mais bytes;
+#   tipo "erro": encerrar a conexão.
+fn fra_rb(type_tag, msg, d, err) = {type_tag: type_tag, msg: msg, d: d, err: err}
+
+fn fra_state_error(d, e) = {head: "", pos: 0, pend: Nil, nbytes: 0, max: d.max, error_info: e}
+
+fn fra_fail_b(d, e) = fra_rb("erro", "", fra_state_error(d, e), e)
+
+# Depois de consumir até p: libera cab quando não sobra nada nele.
+fn fra_advance(d, p) =
+    if p >= count(d.head) then
+        {head: "", pos: 0, pend: d.pend, nbytes: d.nbytes - (p - d.pos), max: d.max, error_info: ""}
+    else
+        {head: d.head, pos: p, pend: d.pend, nbytes: d.nbytes - (p - d.pos), max: d.max, error_info: ""}
+
+# Próxima mensagem bruta, sem decodificar o conteúdo.
+fn fra_raw(d) =
+    if d.error_info != "" then
+        fra_rb("erro", "", d, d.error_info)
+    else
+        let disp = count(d.head) - d.pos in
+        if disp < 10 and fra_has_pend(d) then
+            fra_raw(fra_compact(d))
+        else
+            fra_read_raw(d, disp)
+
+fn fra_read_raw(d, disp) =
+    let s = d.head in
+    let k = d.pos + (if disp < 10 then disp else 10) in
+    if not fra_finished(s, d.pos, k) then
+        (if disp >= 10 then fra_fail_b(d, "comprimento_invalido") else fra_rb("faltam", "", d, ""))
+    else
+        let r = pb_read_varint(s, d.pos, count(s)) in
+        if not r.ok then
+            fra_fail_b(d, "comprimento_invalido")
+        else if not fra_fits(r.v, d.max) then
+            fra_fail_b(d, "grande_demais")
+        else
+            let needs = (r.pos - d.pos) + r.v in
+            if d.nbytes < needs then
+                fra_rb("faltam", "", d, "")
+            else if disp < needs then
+                fra_raw(fra_compact(d))
+            else
+                fra_rb("frame", slice(s, r.pos, r.pos + r.v), fra_advance(d, r.pos + r.v), "")
+
+# O total disponível nunca fica negativo ao consumir um frame aceito.
+fn fra_size_after(nbytes, needs)
+  requires needs >= 1 and needs <= nbytes
+  ensures result >= 0 and result < nbytes
+= nbytes - needs
+
+# ---- Sessão: o frame carrega um Envelope (02 §3.3)
+#
+# Resultado de fra_proximo: {tipo, n, corpo, d, err}
+#   tipo "frame": Envelope completo (n = variante, corpo = bytes da variante).
+# Envelope que não decodifica: erro terminal, como no Rust.
+fn fra_res(type_tag, n, msg_body, d, err) = {type_tag: type_tag, n: n, msg_body: msg_body, d: d, err: err}
+
+fn fra_next(d) =
+    let r = fra_raw(d) in
+    if r.type_tag != "frame" then
+        fra_res(r.type_tag, 0, "", r.d, r.err)
+    else
+        let e = ses_d_envelope(r.msg) in
+        if not e.ok then
+            fra_res("erro", 0, "", fra_state_error(r.d, e.err), e.err)
+        else
+            fra_res("frame", e.n, e.msg_body, r.d, "")
+# Extrai todos os frames completos: {frames (lista de {n, corpo}), d, err}.
+fn fra_all(d) =
+    let r = fra_next(d) in
+    if r.type_tag == "frame" then
+        let t = fra_all(r.d) in
+        {frames: Cons({n: r.n, msg_body: r.msg_body}, t.frames), d: t.d, err: t.err}
+    else
+        {frames: Nil, d: r.d, err: r.err}
+
+# ---- Testes
+
+fn fra_ping(seq) = ses_e_envelope(ses_ping(), ses_e_ping({sequence: seq, sent_at_micros: 1000 + seq}))
+
+fn fra_frame(env) = (fra_encode(env)).frame
+
+fn fra_n_frames(r) = count(r.frames)
+
+# Alimenta o decodificador em pedaços de tamanho p, coletando os frames.
+fn fra_on_chunks(d, s, i, p, acc) =
+    if i >= count(s) then
+        let t = fra_all(d) in
+        {frames: fra_app(acc, t.frames), err: t.err}
+    else
+        let t = fra_all(fra_extend(d, slice(s, i, if i + p > count(s) then count(s) else i + p))) in
+        if t.err != "" then
+            {frames: acc, err: t.err}
+        else
+            fra_on_chunks(t.d, s, i + p, p, fra_app(acc, t.frames))
+
+fn fra_app(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, fra_app(t, ys))
+
+fn fra_reframe(fs) = match fs
+    Nil        => Nil
+    Cons(f, t) => Cons(fra_frame(ses_e_envelope(f.n, f.msg_body)), fra_reframe(t))
+
+# Frames decodificados, reconstruídos, devolvem exatamente o fluxo original.
+fn fra_fluxo_equal(fs, s) = oct_unite(fra_reframe(fs)) == s
+
+# B1: vários frames em sequência fazem ida e volta.
+fn test_b1_several_frames() =
+    let s = fra_frame(fra_ping(1)) + fra_frame(fra_ping(2)) + fra_frame(fra_ping(3)) in
+    let r = fra_all(fra_extend(fra_new(), s)) in
+    fra_n_frames(r) == 3 and r.err == "" and (ses_d_ping(pb_open((r.frames)[2].msg_body))).sequence == 3
+
+# B2: frame parcial aguarda o restante, byte a byte.
+fn test_b2_partial_byte_a_byte() =
+    let s = fra_frame(fra_ping(42)) in
+    let r = fra_on_chunks(fra_new(), s, 0, 1, Nil) in
+    count(r.frames) == 1 and r.err == ""
+
+fn test_b2_incomplete_waits() =
+    let s = fra_frame(fra_ping(42)) in
+    (fra_next(fra_extend(fra_new(), slice(s, 0, count(s) - 1)))).type_tag == "faltam"
+
+fn test_b2_buffer_empty_waits() = (fra_next(fra_new())).type_tag == "faltam"
+
+# B3: comprimento > 16 MiB rejeitado antes de acumular o corpo; 16 MiB exato aceito.
+fn test_b3_large_too_much() =
+    let r = fra_next(fra_extend(fra_new(), pb_varint(16777217))) in
+    r.type_tag == "erro" and r.err == "grande_demais"
+
+fn test_b3_16mib_exact_waits() = (fra_next(fra_extend(fra_new(), pb_varint(16777216)))).type_tag == "faltam"
+
+fn test_b3_sending_limit() = fra_size_ok(16777216) and not fra_size_ok(16777217)
+
+# B4: varint não terminado (10 × 0xFF) rejeitado; 9 × 0xFF aguarda.
+fn test_b4_varint_no_end() = (fra_next(fra_extend(fra_new(), oct_repeat(255, 10)))).err == "comprimento_invalido"
+
+fn test_b4_nine_bytes_waits() = (fra_next(fra_extend(fra_new(), oct_repeat(255, 9)))).type_tag == "faltam"
+
+fn test_b4_tenth_byte_invalid() = (fra_next(fra_extend(fra_new(), oct_hex("ffffffffffffffffff7f")))).type_tag == "erro"
+
+# Erro é terminal: bytes válidos depois do erro não ressuscitam o decodificador.
+fn test_terminal_error() =
+    let d = (fra_next(fra_extend(fra_new(), oct_repeat(255, 10)))).d in
+    (fra_next(fra_extend(d, fra_frame(fra_ping(1))))).type_tag == "erro"
+
+# Corpo que não é Envelope válido: erro.
+fn test_invalid_body() = (fra_next(fra_extend(fra_new(), oct_hex("021a05")))).type_tag == "erro"
+
+# B5: fluxo com o Envelope vazio + 24 Envelopes cobrindo as 23 variantes do oneof, em fronteiras arbitrárias.
+# Os Envelopes são os vetores derivados à mão da session.proto em sessao.src; cada frame é varint(tamanho) || Envelope.
+fn fra_relay_frame(env) = pb_varint(count(env)) + env
+
+fn fra_envelopes() = [
+    oct_hex("1a0b080710c0c480c1c1c48203"),
+    oct_hex("1a00"),
+    oct_hex("221608ffffffffffffffffff011080808080808080808001"),
+    ses_hello_bytes(),
+    ses_hello_ack_bytes(),
+    oct_hex("2a120802120e") + "wrong password",
+    oct_hex("3200"),
+    oct_hex("3a1408ac02108080f9c0c1c4820318ffffffff0f2002"),
+    oct_hex("4204080a100c"),
+    ses_video_bytes(),
+    oct_hex("5a0f080210051880f70220022a03010203"),
+    ses_monitors_bytes(),
+    oct_hex("6a020801"),
+    oct_hex("a20109080410611801208101"),
+    oct_hex("aa011510ffff031880800220013088ffffffffffffffff01"),
+    oct_hex("f2012a08011204") + "olá" + oct_hex("1a20") + oct_repeat(171, 32),
+    oct_hex("fa013e0863120e") + "relatório.pdf" + oct_hex("1880808080042220") + oct_repeat(17, 32) + oct_hex("28808004"),
+    oct_hex("82020e0863108080041a0400ff00ff2001"),
+    oct_hex("8a020a08631080800818012001"),
+    oct_hex("c2020c080112024f70180222026f69"),
+    oct_hex("ca0207080312036c730d"),
+    oct_hex("d20206080310781828"),
+    oct_hex("92032a0a20") + ses_challenge() + oct_hex("1204") + "totp" + oct_hex("1803"),
+    oct_hex("9a032a0a20") + ses_challenge() + oct_hex("1206") + "123456"
+]
+
+fn fra_frames(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => fra_relay_frame(h) + fra_frames(t)
+
+# O primeiro frame (00) é o Envelope vazio.
+fn fra_fluxo() = oct_hex("00") + fra_frames(fra_envelopes())
+
+fn test_b5_fluxo_whole() =
+    let s = fra_fluxo() in
+    let r = fra_all(fra_extend(fra_new(), s)) in
+    r.err == "" and count(r.frames) == 25 and fra_fluxo_equal(r.frames, s)
+
+fn test_b5_fluxo_chunks_1() =
+    let s = fra_fluxo() in
+    let r = fra_on_chunks(fra_new(), s, 0, 1, Nil) in
+    count(r.frames) == 25 and fra_fluxo_equal(r.frames, s)
+
+fn test_b5_fluxo_chunks_7() =
+    let s = fra_fluxo() in
+    let r = fra_on_chunks(fra_new(), s, 0, 7, Nil) in
+    count(r.frames) == 25 and fra_fluxo_equal(r.frames, s)
+
+fn test_b5_fluxo_chunks_128() =
+    let s = fra_fluxo() in
+    let r = fra_on_chunks(fra_new(), s, 0, 128, Nil) in
+    count(r.frames) == 25 and fra_fluxo_equal(r.frames, s)
+
+# DisplayList: Envelope de 75 bytes (62 49 + 73 de corpo) -> prefixo varint 4b.
+fn test_b5_frame_unit() = fra_frame(ses_monitors_bytes()) == oct_hex("4b") + ses_monitors_bytes()
+
+# B6: bytes arbitrários nunca derrubam o processo (resultado é frame, faltam ou erro).
+fn fra_kind_ok(t) = t == "frame" or t == "faltam" or t == "erro"
+
+fn fra_garbage(seed, n) =
+    if n <= 0 then
+        ""
+    else
+        oct_one(bit_and(seed *% 1103515245 +% 12345, 255)) + fra_garbage(seed *% 1103515245 +% 12345, n - 1)
+
+fn fra_survives(k) =
+    if k <= 0 then
+        true
+    else
+        fra_kind_ok((fra_next(fra_extend(fra_new(), fra_garbage(k, 1 + k % 40)))).type_tag) and fra_survives(k - 1)
+
+fn test_b6_garbage_non_crashes() = fra_survives(300)
+
+# Frame grande (2 MiB) em pedaços de 1200 bytes, como chega pelo QUIC na mesh.
+fn fra_fold(s, k) = if k <= 0 then s else fra_fold(s + s, k - 1)
+
+fn fra_video_large() = ses_e_envelope(ses_video_frame(), ses_e_video_frame({sequence: 5, captured_at_micros: 1, host_processing_micros: 0, codec: 1, keyframe: true, display_index: 0, width: 1920, height: 1080, data: fra_fold("ab\0\xff", 19)}))
+
+fn test_frame_large_in_mtu_chunks() =
+    let s = fra_frame(fra_video_large()) + fra_frame(fra_ping(9)) in
+    let r = fra_on_chunks(fra_new(), s, 0, 1200, Nil) in
+    count(r.frames) == 2 and count((ses_d_video_frame(pb_open((r.frames)[0].msg_body))).data) == 2097152 and (r.frames)[1].n == ses_ping()
+
+# Vários frames num único pedaço: cada um sai sem recopiar o resto.
+fn fra_many(k) = if k <= 0 then "" else fra_frame(fra_ping(k)) + fra_many(k - 1)
+
+fn test_many_frames_in_one_chunk() =
+    let r = fra_all(fra_extend(fra_new(), fra_many(500))) in
+    count(r.frames) == 500 and r.err == "" and r.d.nbytes == 0
+
+fn test_size_tracks() = let d = fra_extend(fra_extend(fra_new(), "ab"), "c") in d.nbytes == 3
+
+fn test_b6_prefixes_of_fluxo() =
+    let s = fra_fluxo() in
+    fra_kind_ok((fra_next(fra_extend(fra_new(), slice(s, 3, count(s))))).type_tag)

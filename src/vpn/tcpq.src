@@ -1,0 +1,371 @@
+# tcpq.src — reliable streams between two mesh nodes, for TCP carried across the network
+#
+# On a link that loses packets, a TCP connection that crosses the mesh end to end slows down on every loss: its
+# window halves and its retransmission timer doubles, over the whole path. With tcp-proxy/1 the TCP connection ends on
+# each side at the node's own adapter (vpn/utcp.src) and, between the two nodes, its bytes travel in one of these
+# streams: selective acknowledgements, a lost segment sent again after two later ones arrived, a retransmission timer
+# measured from the path (100 ms to 3 s, growing 1.5 times per try instead of doubling), and a window of segments
+# instead of a congestion window. Sans-IO: frames in, frames out; the node carries them inside the tunnel as UDP to
+# port tq_port() of the other node's mesh address.
+#
+#   tq_new() -> t
+#   tq_open(t, key, sid, hello, now) -> {ok, t, id}        key = the peer; sid = 32 random bits; hello = what the
+#                                                          other side needs to start (its segment 0)
+#   tq_input(t, key, frame, now) -> {t, opened: [{id, key, hello}]}   streams the other side just opened
+#   tq_answer(t, id, ok) -> t                              the opened side's segment 0: "\x01" taken, "\x00" refused
+#   tq_reply(t, id) -> {got, ok}                           the opener: the answer, once it arrived
+#   tq_write(t, id, data) -> {t, took}   tq_read(t, id, max) -> {t, data, eof, dead}   tq_close(t, id) -> t (FIN)
+#   tq_reset(t, id) -> t (RST, the stream is gone)   tq_state(t, id) -> "open" | "done" | "dead" | "gone"
+#   ("done": both FINs went through; the stream still acknowledges for tq_linger_ms(), then it is forgotten)
+#   tq_tick(t, now) -> {t, out: [{key, frame}]}          new segments, retransmissions, acknowledgements, timeouts
+#
+# Frame: magic "LDTQ" (codec/wire.src), version 1, kind (1 data, 2 ack, 3 reset), the sender's side (0 opener,
+# 1 opened), sid (4 bytes, big endian), then
+#   data:  sn (4), ts (4, the sender's clock in ms), fin (1), bytes (at most tq_seg_max())
+#   ack:   una (4, the next sn expected), sack (4, bit i = sn una+1+i arrived), wnd (2, free segments), echo (4)
+# Segment 0 of each side is not stream data: the opener's carries the hello, the opened side's the answer.
+#
+# Bounded: tq_max_streams() streams, tq_max_per_peer() per peer, tq_window() segments in flight and waiting each way,
+# tq_max_buf() bytes queued each way per stream. A stream whose peer says nothing for tq_idle_ms() is reset (both
+# sides send an acknowledgement every tq_keepalive_ms()); after tq_max_tries() sends of one segment, too. A stream
+# is only created by its segment 0, and a closed one is remembered for tq_gone_ms() so a late copy of segment 0
+# never opens the same connection twice.
+
+use seq
+use map
+use ../codec/octets
+use ../codec/wire
+
+fn tq_port() = 7071
+
+fn tq_seg_max() = 1100
+
+fn tq_window() = 128
+
+fn tq_max_buf() = 262144
+
+fn tq_max_streams() = 256
+
+fn tq_max_per_peer() = 64
+
+fn tq_max_tries() = 12
+
+fn tq_idle_ms() = 120000
+
+fn tq_keepalive_ms() = 25000
+
+fn tq_gone_ms() = 120000
+
+fn tq_linger_ms() = 10000
+
+fn tq_rto_min() = 100
+
+fn tq_rto_max() = 3000
+
+law tq_limits() = tq_seg_max() * tq_window() <= tq_max_buf() and tq_window() <= 32 * 4 and tq_rto_min() < tq_rto_max() and tq_keepalive_ms() * 4 < tq_idle_ms()
+
+# The next timer after a try: 1.5 times, kept between the two limits.
+fn tq_backoff(rto: int) -> int
+  requires rto >= 0
+  ensures result >= tq_rto_min() and result <= tq_rto_max()
+= let r = rto + rto / 2 in if r < tq_rto_min() then tq_rto_min() else if r > tq_rto_max() then tq_rto_max() else r
+
+# How many segments may be in flight: the peer's free window, at least 1 (a zero window is probed).
+fn tq_flight_cap(pwnd: int) -> int
+  ensures result >= 1 and result <= 128
+= if pwnd < 1 then 1 else if pwnd > tq_window() then tq_window() else pwnd
+
+priv fn m32(x) = bit_and(x, 4294967295)
+
+priv fn be16(n) = chr(bit_and(n / 256, 255)) + chr(bit_and(n, 255))
+
+priv fn be32(n) = oct_u32be(m32(n))
+
+priv fn rd16(s, i) = ord(at(s, i)) * 256 + ord(at(s, i + 1))
+
+fn tq_new() = {streams: map_new(), gone: map_new()}
+
+priv fn none_stream() = {key: "", sid: 0, me: 0, st: "gone", hello: "", reply: "", got_reply: false, q: "", fin_q: false, fin_made: false, nxt: 0, flight: Nil, pwnd: 32, rnxt: 0, ooo: map_new(), ooo_bytes: 0, rout: "", rfin: false, ack_due: false, echo: 0, srtt: 0, rttvar: 0, rto: 300, heard: 0, sent_any: 0, rst_due: false}
+
+fn tq_id(key, sid, me) = key + "|" + str(sid) + "|" + str(me)
+
+priv fn per_peer(t, key) = map_fold(t.streams, 0, fn(acc, k, s) => if s.key == key then acc + 1 else acc)
+
+priv fn put(t, id, s) = {t with streams: map_put(t.streams, id, s)}
+
+priv fn seg_new(sn, data, fin) = {sn: sn, data: data, fin: fin, at: 0 - 1, rto_at: 0, tries: 0, skips: 0}
+
+fn tq_open(t, key, sid, hello, now) =
+    let id = tq_id(key, sid, 0) in
+    if map_size(t.streams) >= tq_max_streams() or per_peer(t, key) >= tq_max_per_peer() or map_has(t.streams, id) != 0 or count(hello) > tq_seg_max() then {ok: false, t: t, id: ""}
+    else {ok: true, t: put(t, id, {(none_stream()) with key: key, sid: m32(sid), me: 0, st: "open", hello: hello, nxt: 1, flight: [seg_new(0, hello, false)], heard: now, sent_any: now}), id: id}
+
+fn tq_answer(t, id, ok) =
+    let s = map_get_or(t.streams, id, none_stream()) in
+    if s.st != "open" or s.me != 1 or s.nxt != 0 then t
+    else put(t, id, {s with nxt: 1, flight: [seg_new(0, if ok then "\x01" else "\x00", false)]})
+
+fn tq_reply(t, id) =
+    let s = map_get_or(t.streams, id, none_stream()) in
+    {got: s.got_reply, ok: s.got_reply and s.reply == "\x01"}
+
+fn tq_state(t, id) = (map_get_or(t.streams, id, none_stream())).st
+
+fn tq_write(t, id, data) =
+    let s = map_get_or(t.streams, id, none_stream()) in
+    if s.st != "open" or s.fin_q then {t: t, took: 0}
+    else
+        let room = tq_max_buf() - count(s.q) in
+        let d = if count(data) > room then slice(data, 0, room) else data in
+        {t: put(t, id, {s with q: s.q + d}), took: count(d)}
+
+fn tq_read(t, id, max) =
+    let s = map_get_or(t.streams, id, none_stream()) in
+    if s.st == "gone" then {t: t, data: "", eof: true, dead: true}
+    else
+        let n = if max < count(s.rout) then (if max < 0 then 0 else max) else count(s.rout) in
+        let d = slice(s.rout, 0, n) in
+        let left = slice(s.rout, n, count(s.rout)) in
+        let eof = s.rfin and left == "" in
+        if s.st == "dead" then {t: forget(t, id, s), data: d, eof: true, dead: true}
+        else
+            let s2 = {s with rout: left, ack_due: s.ack_due or (n > 0 and wnd_of(s) == 0)} in
+            let done = eof and s2.fin_made and s2.flight == Nil and s2.q == "" in
+            {t: put(t, id, if done then {s2 with st: "done"} else s2), data: d, eof: eof, dead: false}
+
+fn tq_close(t, id) =
+    let s = map_get_or(t.streams, id, none_stream()) in
+    if s.st != "open" then
+        t
+    else
+        put(t, id, {s with fin_q: true})
+
+fn tq_reset(t, id) =
+    let s = map_get_or(t.streams, id, none_stream()) in
+    if s.st == "gone" then
+        t
+    else
+        put(t, id, {s with st: "dead", ack_due: false, rst_due: true})
+
+priv fn forget(t, id, s) = {streams: map_remove(t.streams, id), gone: if s.me == 1 then map_put(t.gone, s.key + "|" + str(s.sid), s.heard) else t.gone}
+
+# Free receive space in segments (0 when the bytes waiting for the reader already fill the buffer).
+priv fn wnd_of(s) =
+    let room = tq_max_buf() - count(s.rout) - s.ooo_bytes in
+    let w = tq_window() - map_size(s.ooo) in
+    if room < tq_seg_max() then
+        0
+    else if room / tq_seg_max() < w then
+        room / tq_seg_max()
+    else
+        w
+
+# ---- Frames
+
+priv fn head(kind, me, sid) = wire.magic_tcp_stream() + chr(1) + chr(kind) + chr(me) + be32(sid)
+
+priv fn data_frame(s, g, now) = head(1, s.me, s.sid) + be32(g.sn) + be32(now) + chr(if g.fin then 1 else 0) + g.data
+
+priv fn sack_bits(s) = seq_fold(seq_range(0, 32), 0, fn(acc, i) => if map_has(s.ooo, str(m32(s.rnxt + 1 + i))) != 0 then bit_or(acc, bit_shl(1, i)) else acc)
+
+priv fn ack_frame(s) = head(2, s.me, s.sid) + be32(s.rnxt) + be32(sack_bits(s)) + be16(wnd_of(s)) + be32(s.echo)
+
+priv fn rst_frame(s) = head(3, s.me, s.sid)
+
+fn tq_parse(f) =
+    if count(f) < 11 or slice(f, 0, 4) != wire.magic_tcp_stream() or ord(at(f, 4)) != 1 then {ok: false, kind: 0, side: 0, sid: 0}
+    else
+        let kind = ord(at(f, 5)) in
+        let side = ord(at(f, 6)) in
+        let n = count(f) in
+        let fits = (kind == 1 and n >= 20 and n - 20 <= tq_seg_max()) or (kind == 2 and n == 25) or (kind == 3 and n == 11) in
+        if not fits or side > 1 then {ok: false, kind: 0, side: 0, sid: 0}
+        else {ok: true, kind: kind, side: side, sid: oct_read_be(f, 7, 4)}
+
+fn tq_input(t, key, f, now) =
+    let p = tq_parse(f) in
+    if not p.ok then {t: t, opened: Nil}
+    else
+        let id = tq_id(key, p.sid, 1 - p.side) in
+        let s0 = map_get_or(t.streams, id, none_stream()) in
+        if s0.st == "gone" then
+            (if p.kind == 1 and p.side == 0 and oct_read_be(f, 11, 4) == 0 then new_stream(t, key, p.sid, id, f, now) else {t: t, opened: Nil})
+        else if s0.st == "dead" then {t: t, opened: Nil}
+        else if s0.st == "done" then (if p.kind == 1 then {t: put(t, id, {s0 with ack_due: true, echo: oct_read_be(f, 15, 4)}), opened: Nil} else {t: t, opened: Nil})
+        else
+            let s = {s0 with heard: now} in
+            if p.kind == 3 then {t: put(t, id, {s with st: "dead", rst_due: false}), opened: Nil}
+            else if p.kind == 2 then {t: put(t, id, on_ack(s, f, now)), opened: Nil}
+            else {t: put(t, id, on_data(s, f)), opened: Nil}
+
+# Segment 0 of a stream we do not know: a new stream, unless the limits are reached or it was just closed.
+priv fn new_stream(t, key, sid, id, f, now) =
+    let g = map_get_or(t.gone, key + "|" + str(sid), 0 - 1) in
+    if (g >= 0 and now - g < tq_gone_ms()) or map_size(t.streams) >= tq_max_streams() or per_peer(t, key) >= tq_max_per_peer() then {t: t, opened: Nil}
+    else
+        let s = on_data({(none_stream()) with key: key, sid: sid, me: 1, st: "open", nxt: 0, heard: now, sent_any: now}, f) in
+        {t: put(t, id, s), opened: [{id: id, key: key, hello: s.reply}]}
+
+priv fn on_data(s, f) =
+    let sn = oct_read_be(f, 11, 4) in
+    let ts = oct_read_be(f, 15, 4) in
+    let fin = ord(at(f, 19)) == 1 in
+    let d = slice(f, 20, count(f)) in
+    let ahead = m32(sn - s.rnxt) in
+    let s1 = {s with ack_due: true, echo: ts} in
+    if ahead >= 2147483648 then s1
+    else if ahead >= tq_window() or map_has(s.ooo, str(sn)) != 0 or s.ooo_bytes + count(d) + count(s.rout) > tq_max_buf() then s1
+    else drain({s1 with ooo: map_put(s.ooo, str(sn), {d: d, fin: fin}), ooo_bytes: s.ooo_bytes + count(d)})
+
+# Moves the segments that are now in order to the reader (segment 0: the hello or the answer).
+priv fn drain(s) =
+    let k = str(s.rnxt) in
+    if map_has(s.ooo, k) == 0 then s
+    else
+        let g = map_get_or(s.ooo, k, {d: "", fin: false}) in
+        let s1 = {s with ooo: map_remove(s.ooo, k), ooo_bytes: s.ooo_bytes - count(g.d), rnxt: m32(s.rnxt + 1)} in
+        let s2 = if s.rnxt == 0 then {s1 with reply: g.d, got_reply: true} else {s1 with rout: s1.rout + g.d, rfin: s1.rfin or g.fin} in
+        if g.fin then s2 else drain(s2)
+
+priv fn on_ack(s, f, now) =
+    let una = oct_read_be(f, 11, 4) in
+    let sack = oct_read_be(f, 15, 4) in
+    let wnd = rd16(f, 19) in
+    let echo = oct_read_be(f, 21, 4) in
+    let acked = fn(g) => (m32(una - g.sn) >= 1 and m32(una - g.sn) < 2147483648) or (m32(g.sn - una) >= 1 and m32(g.sn - una) <= 32 and bit_and(sack, bit_shl(1, m32(g.sn - una) - 1)) != 0) in
+    let high = seq_fold(seq_range(0, 32), 0 - 1, fn(acc, i) => if bit_and(sack, bit_shl(1, i)) != 0 then i else acc) in
+    let left = seq_filter(s.flight, fn(g) => not acked(g)) in
+    let skipped = seq_map(left, fn(g) => if high >= 0 and m32(g.sn - una) <= high and g.at >= 0 then {g with skips: g.skips + 1} else g) in
+    let r = m32(now) - echo in
+    let s1 = if echo > 0 and r >= 0 and r < 60000 then rtt(s, r) else s in
+    {s1 with flight: skipped, pwnd: wnd}
+
+# RFC 6298: srtt and rttvar from each sample, the timer between tq_rto_min() and tq_rto_max().
+priv fn rtt(s, r) =
+    let s1 = if s.srtt == 0 then {s with srtt: r, rttvar: r / 2} else {s with rttvar: (3 * s.rttvar + (if s.srtt > r then s.srtt - r else r - s.srtt)) / 4, srtt: (7 * s.srtt + r) / 8} in
+    let v = s1.srtt + (if 4 * s1.rttvar < 10 then 10 else 4 * s1.rttvar) in
+    {s1 with rto: if v < tq_rto_min() then tq_rto_min() else if v > tq_rto_max() then tq_rto_max() else v}
+
+# ---- Sending
+
+# New segments from the queue (and the FIN once it is empty) while the window has room.
+priv fn fill(s) =
+    if s.st != "open" or s.nxt == 0 or count(s.flight) >= tq_window() then s
+    else if s.q != "" then
+        let n = if count(s.q) < tq_seg_max() then count(s.q) else tq_seg_max() in
+        fill({s with q: slice(s.q, n, count(s.q)), nxt: m32(s.nxt + 1), flight: seq_concat(s.flight, [seg_new(s.nxt, slice(s.q, 0, n), false)])})
+    else if s.fin_q and not s.fin_made then {s with fin_made: true, nxt: m32(s.nxt + 1), flight: seq_concat(s.flight, [seg_new(s.nxt, "", true)])}
+    else s
+
+# Sends what is due among the first tq_flight_cap(pwnd) segments: never sent, timer expired, or skipped twice.
+priv fn send_due(s, now) =
+    let cap = tq_flight_cap(s.pwnd) in
+    let back = tq_backoff(s.rto) in
+    let r = seq_fold(s.flight, {i: 0, gs: Nil, out: Nil, dead: false, late: false}, fn(acc, g) =>
+        if acc.i >= cap or acc.dead then {acc with i: acc.i + 1, gs: Cons(g, acc.gs)}
+        else
+            let timed_out = g.at >= 0 and now >= g.rto_at and g.skips < 2 in
+            let due = g.at < 0 or now >= g.rto_at or g.skips >= 2 in
+            if not due then {acc with i: acc.i + 1, gs: Cons(g, acc.gs)}
+            else if g.tries >= tq_max_tries() then {acc with dead: true, gs: Cons(g, acc.gs)}
+            else {i: acc.i + 1, gs: Cons({g with at: now, rto_at: now + (if timed_out then back else s.rto), tries: g.tries + 1, skips: 0}, acc.gs), out: Cons(data_frame(s, g, now), acc.out), dead: false, late: acc.late or timed_out}) in
+    {s: {s with flight: seq_rev(r.gs), rto: if r.late then back else s.rto, st: if r.dead then "dead" else s.st, rst_due: r.dead}, out: seq_rev(r.out)}
+
+priv fn tick_one(s0, now) =
+    if s0.st == "done" then {s: {s0 with ack_due: false, echo: 0}, out: if s0.ack_due then [ack_frame(s0)] else Nil}
+    else if s0.st == "dead" then {s: {s0 with rst_due: false}, out: if s0.rst_due then [rst_frame(s0)] else Nil}
+    else if now - s0.heard > tq_idle_ms() then {s: {s0 with st: "dead", rst_due: false}, out: [rst_frame(s0)]}
+    else
+        let p = send_due(fill(s0), now) in
+        if p.s.st == "dead" then {s: {p.s with rst_due: false}, out: [rst_frame(p.s)]}
+        else
+            let keep = now - p.s.sent_any >= tq_keepalive_ms() in
+            let a = if p.s.ack_due or keep or (p.out != Nil and p.s.rnxt > 0) then [ack_frame(p.s)] else Nil in
+            let out = seq_concat(p.out, a) in
+            {s: {p.s with ack_due: false, echo: if a != Nil then 0 else p.s.echo, sent_any: if out != Nil then now else p.s.sent_any}, out: out}
+
+fn tq_tick(t, now) =
+    let g = map_fold(t.gone, map_new(), fn(acc, k, at0) => if now - at0 < tq_gone_ms() then map_put(acc, k, at0) else acc) in
+    map_fold(t.streams, {t: {t with gone: g}, out: Nil}, fn(acc, id, s) =>
+        if s.st == "done" and now - s.heard > tq_linger_ms() then {acc with t: forget(acc.t, id, s)}
+        else
+            let r = tick_one(s, now) in
+            {t: put(acc.t, id, r.s), out: seq_concat(acc.out, seq_map(r.out, fn(f) => {key: s.key, frame: f}))})
+
+# ---- Tests: two ends joined by a channel that may lose frames.
+
+priv fn deliver_all(t, outs, key_from, drop_fn, now) =
+    seq_fold(outs, {t: t, opened: Nil, n: 0}, fn(acc, o) =>
+        if drop_fn(acc.n, o.frame) then {acc with n: acc.n + 1}
+        else (let r = tq_input(acc.t, key_from, o.frame, now) in {t: r.t, opened: seq_concat(acc.opened, r.opened), n: acc.n + 1}))
+
+priv fn no_loss(n, f) = false
+
+# Opener a (key "A" on b's side) and opened b (key "B" on a's side): hello, answer, both ways, FIN.
+fn test_tq_open_answer_data_close() =
+    let o = tq_open(tq_new(), "B", 77, "hello", 0) in
+    let ta = tq_tick(o.t, 1) in
+    let b1 = deliver_all(tq_new(), ta.out, "A", no_loss, 2) in
+    let op = seq_nth(b1.opened, 0) in
+    let b2 = tq_answer(b1.t, op.id, true) in
+    let wb = tq_write(b2, op.id, "from b") in
+    let tb = tq_tick(wb.t, 3) in
+    let a1 = deliver_all(ta.t, tb.out, "B", no_loss, 4) in
+    let rep = tq_reply(a1.t, o.id) in
+    let wa = tq_write(a1.t, o.id, "from a") in
+    let ca = tq_close(wa.t, o.id) in
+    let ta2 = tq_tick(ca, 5) in
+    let b3 = deliver_all(tb.t, ta2.out, "A", no_loss, 6) in
+    let rb = tq_read(b3.t, op.id, 1000) in
+    let ra = tq_read(a1.t, o.id, 1000) in
+    o.ok and count(b1.opened) == 1 and op.hello == "hello" and rep.got and rep.ok and rb.data == "from a" and rb.eof and ra.data == "from b" and not ra.eof
+        and tq_state(b3.t, op.id) == "open" and tq_parse("LDTQ").ok == false
+
+# A large transfer over a channel that drops every 5th frame (data and acknowledgements alike) arrives intact.
+priv fn lossy(n, f) = n % 5 == 3
+
+priv fn pump(a, b, ida, idb, now, k, got) =
+    if k >= 400 then
+        {a: a, b: b, got: got, k: k}
+    else
+        let ta = tq_tick(a, now) in
+        let b1 = deliver_all(b, ta.out, "A", lossy, now + 5) in
+        let rb = tq_read(b1.t, idb, 1000000) in
+        let tb = tq_tick(rb.t, now + 10) in
+        let a1 = deliver_all(ta.t, tb.out, "B", lossy, now + 15) in
+        let got2 = got + rb.data in
+        if rb.eof then
+            {a: a1.t, b: tb.t, got: got2, k: k}
+        else
+            pump(a1.t, tb.t, ida, idb, now + 50, k + 1, got2)
+
+fn test_tq_lossy_transfer() =
+    let body = seq_fold(seq_range(0, 900), "", fn(acc, i) => acc + str(i % 10) + "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") in
+    let o = tq_open(tq_new(), "B", 5, "h", 0) in
+    let first = deliver_all(tq_new(), (tq_tick(o.t, 0)).out, "A", no_loss, 1) in
+    let op = seq_nth(first.opened, 0) in
+    let a0 = tq_close((tq_write(o.t, o.id, body)).t, o.id) in
+    let r = pump(a0, tq_answer(first.t, op.id, true), o.id, op.id, 10, 0, "") in
+    r.got == body and r.k < 400 and count(body) > 100000
+
+# Late copies of segment 0 do not open the stream again; frames with a bad size or magic are ignored; limits hold.
+fn test_tq_guards() =
+    let o = tq_open(tq_new(), "B", 9, "h", 0) in
+    let f0 = (seq_nth((tq_tick(o.t, 0)).out, 0)).frame in
+    let b1 = tq_input(tq_new(), "A", f0, 1) in
+    let id = (seq_nth(b1.opened, 0)).id in
+    let b2 = tq_reset(b1.t, id) in
+    let b3 = tq_tick(b2, 2) in
+    let gone = tq_read(b3.t, id, 10) in
+    let again = tq_input(gone.t, "A", f0, 3) in
+    let later = tq_input((tq_tick(gone.t, 3 + tq_gone_ms())).t, "A", f0, 4 + tq_gone_ms()) in
+    let bad = tq_input(tq_new(), "A", f0 + oct_repeat(1, tq_seg_max()), 1) in
+    let full = seq_fold(seq_range(0, tq_max_per_peer() + 1), {t: tq_new(), n: 0}, fn(acc, i) => let r = tq_open(acc.t, "P", i, "", 0) in {t: r.t, n: acc.n + (if r.ok then 1 else 0)}) in
+    count(b1.opened) == 1 and count((seq_nth(b3.out, 0)).frame) == 11 and gone.dead and again.opened == Nil and count(later.opened) == 1 and bad.opened == Nil and full.n == tq_max_per_peer()
+        and tq_backoff(2900) == tq_rto_max() and tq_backoff(10) == tq_rto_min() and tq_flight_cap(0) == 1
+
+# The peer that never answers: after tq_idle_ms() the stream is reset.
+fn test_tq_idle() =
+    let o = tq_open(tq_new(), "B", 1, "h", 0) in
+    let r = tq_tick(o.t, tq_idle_ms() + 1) in
+    tq_state(r.t, o.id) == "dead" and count(r.out) == 1

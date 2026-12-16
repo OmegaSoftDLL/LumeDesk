@@ -1,0 +1,81 @@
+# permissoes.src — ClientPermissions do QuickSupport, sem I/O
+#
+#   bits: reservado, entradas (controle, toque, caneta, mouse, teclado), operações (clipboard set/read, upload,
+#   download, comando no servidor), ações (listar, ver, abrir); padrao() = VIEW|LIST; tudo()
+#   mascarar(b) ; contem(p, q) ; cruza(p, q) ; pode_ver(p) -> {ok, err} ; sessao(p) -> {entrada, clipboard, arquivos}
+#   do_binario(so_ver) -> DEFAULT ∪ ALL_INPUTS, ou só DEFAULT com --view-only
+
+fn reserved() = 1
+
+fn input_controller() = 256
+
+fn input_touch() = 512
+
+fn input_pen() = 1024
+
+fn input_mouse() = 2048
+
+fn input_kbd() = 4096
+
+fn every_inputs() = 7936
+
+fn clipboard_set() = 65536
+
+fn clipboard_read() = 131072
+
+fn file_upload() = 262144
+
+fn file_download() = 524288
+
+fn server_cmd() = 1048576
+
+fn every_operations() = 2031616
+
+fn list_all() = 16777216
+
+fn see() = 33554432
+
+priv fn open() = 67108864
+
+fn every_actions() = 117440512
+
+fn allows_see() = 100663296
+
+priv fn default() = 50331648
+
+priv fn none() = 0
+
+fn everything() = 119480064
+
+fn do_mask(b) = bit_and(b, everything())
+
+priv fn contains(p, q) = bit_and(p, q) == q
+
+fn crosses(p, q) = bit_and(p, q) != 0
+
+priv fn union(p, q) = bit_or(p, q)
+
+fn can_see(p) =
+    if crosses(p, allows_see()) then
+        {ok: true, err: ""}
+    else
+        {ok: false, err: "the host revoked the permission to view the screen"}
+
+priv fn permissions_session(p) = {input: crosses(p, every_inputs()), clipboard: contains(p, bit_or(clipboard_read(), clipboard_set())), files: contains(p, file_upload())}
+
+fn of_binary(only_see) = if only_see then default() else union(default(), every_inputs())
+
+law everything_e_a_sum(x: int) = everything() == every_inputs() + every_operations() + every_actions()
+
+# ---- Testes
+
+fn test_prm_constants() = every_inputs() == bit_or(bit_or(bit_or(bit_or(input_controller(), input_touch()), input_pen()), input_mouse()), input_kbd()) and every_operations() == bit_or(bit_or(bit_or(bit_or(clipboard_set(), clipboard_read()), file_upload()), file_download()), server_cmd()) and every_actions() == bit_or(bit_or(list_all(), see()), open()) and allows_see() == bit_or(see(), open()) and default() == bit_or(see(), list_all()) and do_mask(0 - 1) == everything() and do_mask(reserved()) == 0
+
+# 6: DEFAULT tem VIEW e LIST e não mouse; teclado + clipboard sem ver -> revogado.
+fn test_prm_default_e_revoked() =
+    contains(default(), see()) and contains(default(), list_all()) and not contains(default(), input_mouse()) and not (can_see(bit_or(input_kbd(), clipboard_read()))).ok and (can_see(default())).ok
+
+fn test_prm_session_e_binary() =
+    let s = permissions_session(of_binary(false)) in
+    let v = permissions_session(of_binary(true)) in
+    s.input and not s.clipboard and not s.files and not v.input and (permissions_session(bit_or(clipboard_read(), clipboard_set()))).clipboard and not (permissions_session(clipboard_read())).clipboard and (permissions_session(file_upload())).files

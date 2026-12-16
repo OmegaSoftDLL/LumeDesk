@@ -1,0 +1,25 @@
+# bundled.src — the files carried inside lumedesk.exe
+#
+#   bdl_wintun_dll() -> the bytes of the official wintun-0.14.1 amd64 DLL (WireGuard LLC)
+#   bdl_wintun_license() -> its license text, which has to travel with it
+#   bdl_certificate() -> the public certificate lumedesk.exe is signed with (no private key)
+#
+# One file to download and install: the installer writes them into Program Files (owner's decision, done with Lume
+#). The compiler reads them from assets/ when it builds the program.
+
+@capability {fs, io, sys, panic, time, net}
+fn bdl_wintun_dll() = comptime(embed("../../assets/wintun/wintun.dll"))
+
+fn bdl_wintun_license() = comptime(embed("../../assets/wintun/LICENSE.txt"))
+
+fn bdl_certificate() = comptime(embed("../../assets/lumedesk-codesign.cer"))
+
+priv fn dll_size() -> int
+  ensures result > 0
+= 427552
+
+law bundled_dll_size_positive(n: int) = if n == dll_size() then n > 0 else 1 == 1
+
+# The whole DLL is there ("MZ" first), not a truncated or converted copy (installer.ins_wintun_ok pins its hash); the
+# certificate is a DER sequence.
+fn test_bdl_files() = count(bdl_wintun_dll()) == dll_size() and slice(bdl_wintun_dll(), 0, 2) == "MZ" and count(bdl_wintun_license()) > 1000 and count(bdl_certificate()) > 500 and slice(bdl_certificate(), 0, 1) == "0"

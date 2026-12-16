@@ -1,0 +1,441 @@
+# aperto.src — handshake da sessão no lado do agente, sem I/O
+#
+#   novo(cfg, agora) -> st
+#       cfg: {senha, nome, chave (Ed25519 pública do agente, 32 B), encoders (preferência do host), gate (bool:
+#             QuickSupport pergunta ao usuário), prazo_gate_ms, acesso (ctx de acesso.autorizar sem chave_hello e so),
+#             mfa {tem_segredo, chave, alvo}, sessao_id,
+#             desvio_unix_ms (relógio de parede menos o monotônico: o TOTP usa o de parede, os prazos o monotônico)}
+#   dados(st, amb, bytes, agora)      bytes que chegaram no stream de controle
+#   handshake_tick(st, amb, agora)              chamar em prox_prazo(st)
+#   gate(st, amb, ok, motivo, agora)  resposta do usuário ao "perguntar"
+#   fechou(st, amb)                   o cliente fechou o stream de controle
+#       cada uma -> {st, amb, enviar (frames prontos para o stream de controle), acoes}
+#       amb: {g, v}: guarda de força bruta e verificador de MFA do processo, compartilhados entre conexões
+#   acoes: {k: "perguntar", nome, device_id}   QuickSupport: device_id "" quando o Hello não traz chave válida
+#          {k: "rejeitar", motivo, senha_errada}: termine o stream (FIN), espere até 2 s e feche com (1, "rejected")
+#          {k: "aceito"}: abra o stream de vídeo e siga com laco.agente; st.fr guarda bytes que já chegaram
+#          {k: "auditoria", a}
+#   prox_prazo(st) -> ms (-1 = nenhum)
+# Depois do "aceito": st.hello (Hello decodificado), st.codec, st.abertura (acesso.abrir: DLP, marca, gravação),
+# st.quem (rótulo do par), st.fr (decodificador com o limite de 16 MiB da sessão).
+#
+# Diferenças do Rust (02 §9), anotadas na spec:
+#   - prazo de 10 s para o Hello (o Rust esperava para sempre e um cliente calado travava o agente);
+#   - durante o handshake um frame passa de 64 KiB só como erro (o Hello real tem menos de 1 KiB);
+#   - senha vazia no agente não aceita nada (falha fechada).
+
+use seq
+use map
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/session
+use ../codec/framing
+use ../crypto/crypto
+use ../identity/identity
+use ../policy/access
+use ../policy/policy
+use ../policy/mfa
+use ../policy/totp
+use srp_flow
+use srp_limit
+
+fn deadline_hello_ms() = 10000
+
+fn delay_password_ms() = 1000
+
+fn max_frame_handshake() = 65536
+
+priv fn grace_rejection_ms() = 2000
+
+law deadline_hello_10s(x: int) = deadline_hello_ms() == 10000
+
+law delay_password_1s(x: int) = delay_password_ms() == 1000
+
+fn no_deferred() = {has: false, until: 0, send: Nil, action_list: Nil, phase: ""}
+
+fn handshake_new(cfg, now) = {phase: "hello", cfg: cfg, fr: fra_new_lim(max_frame_handshake()), deadline: now + deadline_hello_ms(), deferred: no_deferred(), hello: ses_d_hello(pb_open("")), codec: 0, mfa_st: mfa.st_empty(), r: access.reject(0, "", {label: "", user: "", subject: ""}, Nil), dialer: {audit: Nil, save: false, has_dlp: false, dlp: {max_copy_of_host: 0, max_paste_node_host: 0, max_keypresses_per_s: 0}, mask: Nil, mark: {has: false, user_name: "", ip: "", session: "", opacity: 0}, perms: 0}, who: {label: "", user: "", subject: ""}, srp_st: srp_flow.agent_none(), guest: ""}
+
+priv fn res(st, amb, send, action_list) = {st: st, amb: amb, send: send, action_list: action_list}
+
+fn frame(n, msg_body) = (fra_encode(ses_e_envelope(n, msg_body))).frame
+
+fn error_frame(code, msg) = frame(ses_error(), ses_e_error({code: code, message: msg}))
+
+fn audits(xs) = seq_map(xs, fn(a) => {k: "auditoria", a: a})
+
+fn action_reject(cause, password) = {k: "rejeitar", cause: cause, password_wrong: password}
+
+# Rejeição com Error (passos 3 a 7 de 02 §4.2).
+priv fn reject(r, code, msg) = res({r.st with phase: "fim"}, r.amb, seq_concat(r.send, [error_frame(code, msg)]), seq_concat(r.action_list, [action_reject(msg, false)]))
+
+# Rejeição sem Error: primeiro frame que não é Hello, framing inválido, cliente calado.
+fn reject_muted(r, msg) = res({r.st with phase: "fim"}, r.amb, r.send, seq_concat(r.action_list, [action_reject(msg, false)]))
+
+fn with_actions(r, xs) = {r with action_list: seq_concat(r.action_list, xs)}
+
+fn with_sends(r, xs) = {r with send: seq_concat(r.send, xs)}
+
+# Guarda envios e ações até "ate"; frames que chegarem nesse meio esperam no decodificador.
+fn postpone(r, until, send, action_list, phase) = {r with st: {r.st with deferred: {has: true, until: until, send: send, action_list: action_list, phase: phase}}}
+
+fn device_id_text(key) = if count(key) == 32 then identity.id_text(identity.device_id(key)) else ""
+
+fn posture_os(h) =
+    if not h.has_posture then
+        {has: false, family_name: "", v: [0, 0, 0]}
+    else
+        let f = policy.family_name(h.posture.os_family) in
+        {has: f.ok, family_name: f.f, v: [h.posture.os_major, h.posture.os_minor, h.posture.os_patch]}
+
+fn ctx_of(st) =
+    let a = st.cfg.access in
+    {mode: a.mode, policy_active: a.policy_active, peer: a.peer, key_hello: st.hello.device_public_key, host_os: posture_os(st.hello), remote_ip: a.remote_ip, remote_txt: a.remote_txt, has_dir_recording: a.has_dir_recording}
+
+# ---- Passos do handshake
+
+priv fn hello(r, n, msg_body, now) =
+    if n != ses_hello() then
+        reject_muted(r, "client did not start with Hello")
+    else
+        let h = ses_d_hello(pb_open(msg_body)) in
+        let st = {r.st with hello: h} in
+        if h.share != "" and (h.protocol_version == ses_version_protocol() or h.protocol_version == ses_version_srp()) then
+            check_access({r with st: {st with guest: h.share}}, now)
+        else if h.protocol_version == ses_version_srp() and st.cfg.srp.has then
+            {r with st: {st with phase: "srp_start"}}
+        else if h.protocol_version != ses_version_protocol() then
+            reject({r with st: st}, ses_error_unsupported_version(), "unsupported protocol version")
+        else if st.cfg.password == "" or not oct_equal_ct(st.cfg.password, h.access_password) then
+            postpone({r with st: {st with phase: "atraso"}}, now + delay_password_ms(), [error_frame(ses_error_unauthorized(), "invalid password")], [action_reject("invalid password", true)], "fim")
+        else
+            check_access({r with st: st}, now)
+
+# Protocol v2 (16 §1): SrpStart -> SrpChallenge, SrpProof -> SrpConfirm, then the same access checks as v1. A wrong
+# proof is answered like a wrong v1 password (same delay, same message, same brute-force accounting). Before any
+# modular exponentiation the agent-wide limiter (srp_limit.src, kept in amb) must admit the peer's address, so an
+# unauthenticated peer can never keep the single loop busy (rule 6).
+fn srp_start(r, n, msg_body, now) =
+    let lim = srp_limit.srp_limit_admit(r.amb.srp_lim, oct_to_hex(r.st.cfg.access.remote_ip.b), now) in
+    let rnd = if lim.ok then crypto.random(32) else {ok: false, data_bytes: ""} in
+    if n != ses_srp_start() then
+        reject_muted(r, "client did not send SrpStart")
+    else if not lim.ok then
+        reject({r with amb: {r.amb with srp_lim: lim.l}}, ses_error_unauthorized(), lim.why)
+    else if not rnd.ok then
+        reject(r, ses_error_internal(), "no randomness for the password exchange")
+    else
+        let a = srp_flow.agent_start(srp_flow.agent_srp(r.st.cfg.srp.r, srp_flow.binding_of(r.st.hello.device_public_key), rnd.data_bytes), ses_d_srp_bytes(pb_open(msg_body))) in
+        if not a.ok then reject({r with amb: {r.amb with srp_lim: lim.l}}, ses_error_unauthorized(), "invalid password exchange") else with_sends({r with amb: {r.amb with srp_lim: lim.l}, st: {r.st with phase: "srp_proof", srp_st: a.st}}, [frame(ses_srp_challenge(), ses_e_srp_challenge({salt: a.salt, b_pub: a.b_pub, iterations: a.iterations}))])
+
+fn srp_proof(r, n, msg_body, now) =
+    if n != ses_srp_proof() then
+        reject_muted(r, "client did not send SrpProof")
+    else
+        let p = srp_flow.agent_proof(r.st.srp_st, ses_d_srp_bytes(pb_open(msg_body))) in
+        if not p.ok then
+            postpone({r with st: {r.st with phase: "atraso"}}, now + delay_password_ms(), [error_frame(ses_error_unauthorized(), "invalid password")], [action_reject("invalid password", true)], "fim")
+        else
+            check_access(with_sends({r with st: {r.st with phase: "hello_done"}}, [frame(ses_srp_confirm(), ses_e_srp_bytes(p.m2))]), now)
+
+fn check_access(r, now) =
+    let a = access.authorize(ctx_of(r.st)) in
+    let r1 = with_actions({r with st: {r.st with r: a, who: a.who}}, audits(a.audit)) in
+    if a.stage == "rejeitar" then
+        reject(r1, a.error_info.code, a.error_info.message)
+    else if a.stage == "mfa" and hs_trusted(r1.amb.trust, ctx_of(r1.st), a.who.subject, now) then
+        after_mfa(with_actions(r1, audits([{kind: "mfa_trusted_device", outcome: "ok", actor: a.who.label, detail: "second factor skipped: device confirmed in the last " + str(hs_trust_days()) + " days"}])), true, now)
+    else if a.stage == "mfa" then
+        let al = crypto.random(16) in
+        if not al.ok then
+            reject(r1, ses_error_internal(), "no randomness for the MFA challenge")
+        else
+            let c = r1.st.cfg.mfa in
+            mfa_res(r1, mfa.mfa_begin({subj: a.who.subject, goal: c.goal, has_key_material: c.has_key_material}, r1.amb.g, r1.amb.v, now + r1.st.cfg.skew_unix_ms, oct_to_hex(al.data_bytes)), now)
+    else
+        after_mfa(r1, false, now)
+
+# Item 89 (trusted devices for the second factor): a mesh peer (identity proven by its node key, not by what it says
+# in Hello) that passed the TOTP is not asked again for hs_trust_days(); only in memory, so a restart of the agent or
+# a new key of the peer asks again. LAN connections, where the peer only names its own key, are never trusted.
+fn hs_trust_days() = 7
+
+fn hs_trust_max() = 4096
+
+fn hs_trusted(trust, ctx, subject, now) = ctx.mode == "mesh" and subject != "" and map_get_or(trust, subject, 0) > now
+
+fn hs_trust_note(amb, ctx, subject, now) =
+    if ctx.mode != "mesh" or subject == "" or (map_has(amb.trust, subject) == 0 and map_size(amb.trust) >= hs_trust_max()) then amb
+    else {amb with trust: map_put(amb.trust, subject, now + hs_trust_days() * 86400000)}
+
+fn test_hs_trust() =
+    let a0 = {trust: map_new()} in
+    let a = hs_trust_note(a0, {mode: "mesh"}, "node-1", 1000) in
+    hs_trusted(a.trust, {mode: "mesh"}, "node-1", 2000) and not hs_trusted(a.trust, {mode: "mesh"}, "node-1", 1000 + hs_trust_days() * 86400000) and not hs_trusted((hs_trust_note(a0, {mode: "lan"}, "k", 1)).trust, {mode: "lan"}, "k", 2) and not hs_trusted(a.trust, {mode: "lan"}, "node-1", 2000)
+
+fn mfa_frames(xs) = seq_map(xs, fn(p) => frame(ses_mfa_required(), ses_e_mfa_required(p)))
+
+# Resultado de um passo do step-up (mfa.src): códigos errados esperam 500 ms antes do próximo MfaRequired.
+fn mfa_res(r, m, now) =
+    let r1 = with_actions({r with amb: {r.amb with g: m.g, v: m.v}, st: {r.st with mfa_st: m.st}}, audits(m.audit)) in
+    if m.end == "falhou" then
+        reject(r1, m.error_info.code, m.error_info.message)
+    else if m.end == "ok" then
+        after_mfa({r1 with amb: hs_trust_note(r1.amb, ctx_of(r1.st), r1.st.who.subject, now)}, true, now)
+    else if m.delay_ms > 0 then
+        postpone({r1 with st: {r1.st with phase: "atraso"}}, now + m.delay_ms, mfa_frames(m.send), Nil, "mfa")
+    else
+        with_sends({r1 with st: {r1.st with phase: "mfa"}}, mfa_frames(m.send))
+
+fn mfa_body(n, msg_body) =
+    if n == ses_mfa_response() then
+        ses_d_mfa_response(pb_open(msg_body))
+    else
+        {challenge_id: "", code: ""}
+
+fn decoders(h) = if h.has_capabilities then h.capabilities.decoders else Nil
+
+fn after_mfa(r, mfa_done, now) =
+    let st = r.st in
+    let ab = access.access_open(st.r, ctx_of(st), st.cfg.session_id, mfa_done) in
+    let r1 = with_actions({r with st: {st with dialer: ab}}, audits(ab.audit)) in
+    let codec = ses_negotiate_codec(st.cfg.encoders, decoders(st.hello)) in
+    if codec == 0 then
+        reject(r1, ses_error_node_common_codec(), "no common video codec")
+    else
+        let r2 = {r1 with st: {r1.st with codec: codec}} in
+        if st.guest != "" then
+            with_actions({r2 with st: {r2.st with phase: "gate", deadline: now + st.cfg.deadline_gate_ms}}, [{k: "convidado", ticket: st.guest, display_name: st.hello.device_name, device_id: device_id_text(st.hello.device_public_key)}])
+        else if st.cfg.gate then
+            with_actions({r2 with st: {r2.st with phase: "gate", deadline: now + st.cfg.deadline_gate_ms}}, [{k: "perguntar", display_name: st.hello.device_name, device_id: device_id_text(st.hello.device_public_key)}])
+        else
+            accept(r2)
+
+fn hello_ack(st) = frame(ses_hello_ack(), ses_e_hello_ack({protocol_version: ses_version_protocol(), device_public_key: st.cfg.key, device_name: st.cfg.display_name, has_capabilities: true, capabilities: {decoders: Nil, encoders: st.cfg.encoders}, selected_codec: st.codec}))
+
+priv fn accept(r) =
+    let st = {r.st with phase: "aceito", deadline: 0, fr: {r.st.fr with max: fra_max_frame()}} in
+    res(st, r.amb, seq_concat(r.send, [hello_ack(r.st)]), seq_concat(r.action_list, [{k: "aceito"}]))
+
+# ---- Consumo dos frames
+
+priv fn process_input(r, now) =
+    if r.st.deferred.has or not (r.st.phase == "hello" or r.st.phase == "mfa" or r.st.phase == "srp_start" or r.st.phase == "srp_proof") then
+        r
+    else
+        let p = fra_next(r.st.fr) in
+        let r1 = {r with st: {r.st with fr: p.d}} in
+        if p.type_tag == "faltam" then
+            r1
+        else if p.type_tag == "erro" then
+            reject_muted(r1, "invalid frame on the control stream")
+        else if r1.st.phase == "hello" then
+            process_input(hello(r1, p.n, p.msg_body, now), now)
+        else if r1.st.phase == "srp_start" then
+            process_input(srp_start(r1, p.n, p.msg_body, now), now)
+        else if r1.st.phase == "srp_proof" then
+            process_input(srp_proof(r1, p.n, p.msg_body, now), now)
+        else
+            process_input(mfa_res(r1, mfa.respond(r1.st.mfa_st, r1.amb.g, r1.amb.v, p.n, mfa_body(p.n, p.msg_body), r1.st.cfg.mfa.key, now + r1.st.cfg.skew_unix_ms), now), now)
+
+fn feed(st, amb, bytes, now) =
+    if st.phase == "fim" or st.phase == "aceito" then
+        res(st, amb, Nil, Nil)
+    else
+        process_input(res({st with fr: fra_extend(st.fr, bytes)}, amb, Nil, Nil), now)
+
+priv fn unpress(r, now) =
+    let a = r.st.deferred in
+    if a.has and now >= a.until then
+        process_input(res({r.st with deferred: no_deferred(), phase: a.phase}, r.amb, seq_concat(r.send, a.send), seq_concat(r.action_list, a.action_list)), now)
+    else
+        r
+
+fn handshake_tick(st, amb, now) =
+    let r = unpress(res(st, amb, Nil, Nil), now) in
+    if r.st.deferred.has then
+        r
+    else if (r.st.phase == "hello" or r.st.phase == "srp_start" or r.st.phase == "srp_proof") and now >= r.st.deadline then
+        reject_muted(r, "no Hello within " + str(deadline_hello_ms() / 1000) + " s")
+    else if r.st.phase == "mfa" then
+        mfa_res(r, mfa.beat(r.st.mfa_st, r.amb.g, r.amb.v, now + r.st.cfg.skew_unix_ms), now)
+    else if r.st.phase == "gate" and now >= r.st.deadline then
+        reject(r, ses_error_unauthorized(), "consent prompt could not be resolved")
+    else
+        r
+
+fn gate(st, amb, ok, cause, now) =
+    let r = res(st, amb, Nil, Nil) in
+    if st.phase != "gate" then
+        r
+    else if ok then
+        accept(r)
+    else
+        reject(r, ses_error_unauthorized(), cause)
+
+fn handshake_was_closed(st, amb) =
+    let r = res(st, amb, Nil, Nil) in
+    if st.phase == "fim" or st.phase == "aceito" then
+        r
+    else if st.phase == "mfa" or st.phase == "atraso" and st.deferred.phase == "mfa" then
+        let m = mfa.was_closed(st.mfa_st, amb.g, amb.v) in
+        reject_muted(with_actions({r with amb: {r.amb with g: m.g, v: m.v}}, audits(m.audit)), m.error_info.message)
+    else if st.phase == "atraso" then
+        res({st with phase: "fim", deferred: no_deferred()}, amb, Nil, st.deferred.action_list)
+    else
+        reject_muted(r, "client closed the control stream during the handshake")
+
+fn next_deadline(st) =
+    if st.deferred.has then
+        st.deferred.until
+    else if st.phase == "hello" or st.phase == "srp_start" or st.phase == "srp_proof" or st.phase == "gate" then
+        st.deadline
+    else if st.phase == "mfa" then
+        st.mfa_st.deadline - st.cfg.skew_unix_ms
+    else
+        0 - 1
+
+# ---- Testes (02 §4.2, §7; 10 §8 itens 13 e 14; B12 e B13)
+
+priv fn key_agent() = (identity.public((identity.of_keys(oct_repeat(3, 32), oct_repeat(4, 32))).id)).sgn
+
+fn key_technician() = (identity.public(identity.fixed())).sgn
+
+fn password_t() = "kq7mvx2p"
+
+# Senha errada derivada da certa em execução.
+priv fn wrong() = slice(password_t(), 1, count(password_t())) + "z"
+
+fn ctx_lan() = {mode: "lan", policy_active: false, peer: {has: false, signing_key: "", fqdn: "", id: "", user: "", has_session: false, grant: ""}, remote_ip: {v: 4, b: "\x7f\x00\x00\x01"}, remote_txt: "127.0.0.1:50000", has_dir_recording: false}
+
+fn cfg_t(gate) = {password: password_t(), display_name: "Reception PC", key: key_agent(), encoders: [ses_codec_h264()], gate: gate, deadline_gate_ms: 40000, access: ctx_lan(), mfa: {has_key_material: false, key: "", goal: "agente"}, session_id: "s1", skew_unix_ms: 0, srp: srp_flow.srp_off()}
+
+fn amb_t() = {g: mfa.keeps_agent(), v: mfa.verifier(), srp_lim: srp_limit.srp_limit_new(), trust: map_new()}
+
+fn hello_t(password, decs) = frame(ses_hello(), ses_e_hello({protocol_version: 1, device_public_key: key_technician(), device_name: "tech-client", has_capabilities: true, capabilities: {decoders: decs, encoders: Nil}, access_password: password, has_posture: true, posture: {os_family: "windows", os_major: 10, os_minor: 0, os_patch: 26200}}))
+
+priv fn kinds(xs) = seq_map(xs, fn(a) => a.k)
+
+fn only_one(xs) = match xs
+    Cons(h, Nil) => {ok: true, x: h}
+    _            => {ok: false, x: ""}
+
+priv fn error_of(send) =
+    let u = only_one(send) in
+    if not u.ok then
+        {code: 0 - 1, message: ""}
+    else
+        let p = fra_next(fra_extend(fra_new(), u.x)) in
+        if p.n != ses_error() then {code: 0 - 2, message: ""} else ses_d_error(pb_open(p.msg_body))
+
+fn rejection(xs) = seq_fold(xs, {has: false, cause: "", password: false}, fn(acc, a) => if a.k == "rejeitar" then {has: true, cause: a.cause, password: a.password_wrong} else acc)
+
+fn test_handshake_accepts_no_gate() =
+    let st = handshake_new(cfg_t(false), 1000) in
+    let r = feed(st, amb_t(), hello_t(password_t(), [1]), 1001) in
+    let p = fra_next(fra_extend(fra_new(), (only_one(r.send)).x)) in
+    let a = ses_d_hello_ack(pb_open(p.msg_body)) in
+    r.st.phase == "aceito" and seq_any(r.action_list, fn(x) => x.k == "aceito") == 1 and p.n == ses_hello_ack() and a.device_name == "Reception PC" and a.device_public_key == key_agent() and a.selected_codec == 1 and a.capabilities.encoders == [1] and r.st.fr.max == fra_max_frame()
+
+fn test_handshake_hello_on_chunks() =
+    let h = hello_t(password_t(), [1]) in
+    let r1 = feed(handshake_new(cfg_t(false), 0), amb_t(), slice(h, 0, 5), 1) in
+    let r2 = feed(r1.st, r1.amb, slice(h, 5, count(h)), 2) in
+    r1.st.phase == "hello" and r1.send == Nil and r2.st.phase == "aceito"
+
+fn test_handshake_password_wrong_delays_1s() =
+    let r = feed(handshake_new(cfg_t(true), 0), amb_t(), hello_t(wrong(), [1]), 100) in
+    let t1 = handshake_tick(r.st, r.amb, 1099) in
+    let t2 = handshake_tick(t1.st, t1.amb, 1100) in
+    let rj = rejection(t2.action_list) in
+    r.send == Nil and r.action_list == Nil and next_deadline(r.st) == 1100 and t1.send == Nil and error_of(t2.send) == {code: ses_error_unauthorized(), message: "invalid password"} and rj.has and rj.password and t2.st.phase == "fim" and seq_any(t2.action_list, fn(x) => x.k == "perguntar") == 0
+
+fn test_handshake_password_empty_node_agent_rejects() =
+    let r = feed(handshake_new({cfg_t(false) with password: ""}, 0), amb_t(), hello_t("", [1]), 1) in
+    r.st.phase == "atraso" and (rejection((handshake_tick(r.st, r.amb, 1001)).action_list)).password
+
+fn test_handshake_non_hello_version_codec() =
+    let a = feed(handshake_new(cfg_t(false), 0), amb_t(), frame(ses_ping(), ses_e_ping({sequence: 1, sent_at_micros: 2})), 1) in
+    let v = feed(handshake_new(cfg_t(false), 0), amb_t(), frame(ses_hello(), ses_e_hello({protocol_version: 2, device_public_key: "", device_name: "x", has_capabilities: false, capabilities: {decoders: Nil, encoders: Nil}, access_password: password_t(), has_posture: false, posture: ses_d_posture(pb_open(""))})), 1) in
+    let c = feed(handshake_new(cfg_t(true), 0), amb_t(), hello_t(password_t(), [2, 4]), 1) in
+    a.send == Nil and (rejection(a.action_list)).cause == "client did not start with Hello" and error_of(v.send) == {code: ses_error_unsupported_version(), message: "unsupported protocol version"} and error_of(c.send) == {code: ses_error_node_common_codec(), message: "no common video codec"} and seq_any(c.action_list, fn(x) => x.k == "perguntar") == 0
+
+fn test_handshake_gate_asks_e_decides() =
+    let r = feed(handshake_new(cfg_t(true), 0), amb_t(), hello_t(password_t(), [1]), 5) in
+    let p = seq_fold(r.action_list, {k: "", display_name: "", device_id: ""}, fn(acc, x) => if x.k == "perguntar" then {k: x.k, display_name: x.display_name, device_id: x.device_id} else acc) in
+    let yes = gate(r.st, r.amb, true, "", 6) in
+    let non = gate(r.st, r.amb, false, "the user declined the session", 6) in
+    r.st.phase == "gate" and r.send == Nil and p.display_name == "tech-client" and p.device_id == identity.id_text(identity.device_id(key_technician())) and yes.st.phase == "aceito" and seq_any(yes.action_list, fn(x) => x.k == "aceito") == 1 and error_of(non.send) == {code: ses_error_unauthorized(), message: "the user declined the session"} and not (rejection(non.action_list)).password
+
+fn test_handshake_deadlines() =
+    let h = handshake_new(cfg_t(false), 0) in
+    let silent = handshake_tick(h, amb_t(), 10000) in
+    let g = feed(handshake_new(cfg_t(true), 0), amb_t(), hello_t(password_t(), [1]), 0) in
+    let g2 = handshake_tick(g.st, g.amb, 40000) in
+    next_deadline(h) == 10000 and (handshake_tick(h, amb_t(), 9999)).action_list == Nil and silent.send == Nil and (rejection(silent.action_list)).cause == "no Hello within 10 s" and next_deadline(g.st) == 40000 and error_of(g2.send) == {code: ses_error_unauthorized(), message: "consent prompt could not be resolved"}
+
+fn test_handshake_frame_large_node_handshake() =
+    let r = feed(handshake_new(cfg_t(false), 0), amb_t(), pb_varint(max_frame_handshake() + 1), 1) in
+    r.st.phase == "fim" and r.send == Nil and (rejection(r.action_list)).has
+
+fn test_handshake_closed() =
+    let a = handshake_was_closed(handshake_new(cfg_t(false), 0), amb_t()) in
+    let r = feed(handshake_new(cfg_t(true), 0), amb_t(), hello_t(wrong(), [1]), 0) in
+    let b = handshake_was_closed(r.st, r.amb) in
+    (rejection(a.action_list)).has and b.st.phase == "fim" and (rejection(b.action_list)).password and b.send == Nil
+
+# Mesh: chave do Hello diferente da identidade do par no netmap.
+fn test_handshake_mesh_key_impostor() =
+    let ctx = {ctx_lan() with mode: "mesh", peer: {has: true, signing_key: oct_repeat(9, 32), fqdn: "tec.acme.lume", id: "x", user: "", has_session: false, grant: ""}} in
+    let r = feed(handshake_new({cfg_t(false) with access: ctx}, 0), amb_t(), hello_t(password_t(), [1]), 1) in
+    error_of(r.send) == {code: ses_error_unauthorized(), message: "the device key in Hello does not match the mesh identity of the connection"} and seq_any(r.action_list, fn(x) => x.k == "auditoria") == 1
+
+# B12: política com MFA: MfaRequired{totp, 3}; código errado -> 500 ms depois MfaRequired{mesmo id, 2}; certo -> HelloAck.
+fn t0_unix() = 1744070490000
+
+fn key_material_t() = "12345678901234567890"
+
+fn six_t(n) = let s = str(n) in seq_fold(seq_range(count(s), 6), "", fn(a, i) => a + "0") + s
+
+fn mfa_request(send) =
+    let u = only_one(send) in
+    let p = fra_next(fra_extend(fra_new(), u.x)) in
+    if u.ok and p.n == ses_mfa_required() then
+        ses_d_mfa_required(pb_open(p.msg_body))
+    else
+        {challenge_id: "", method: "", attempts_left: 0}
+
+fn reply_t(id, code_num) = frame(ses_mfa_response(), ses_e_mfa_response({challenge_id: id, code: code_num}))
+
+fn test_handshake_mfa_node_handshake() =
+    let cfg = {cfg_t(false) with access: access.ctx_having(access.access_grant_of(access.rule(""))), mfa: {has_key_material: true, key: key_material_t(), goal: "agente"}, skew_unix_ms: t0_unix() - 1000} in
+    let r = feed(handshake_new(cfg, 1000), amb_t(), hello_t(password_t(), [1]), 1000) in
+    let m1 = mfa_request(r.send) in
+    let code_num = totp.code_n(key_material_t(), t0_unix() / 1000) in
+    let e = feed(r.st, r.amb, reply_t(m1.challenge_id, six_t((code_num + 1) % 1000000)), 1100) in
+    let e2 = handshake_tick(e.st, e.amb, 1600) in
+    let m2 = mfa_request(e2.send) in
+    let ok = feed(e2.st, e2.amb, reply_t(m1.challenge_id, six_t(code_num)), 1700) in
+    r.st.phase == "mfa" and m1.method == "totp" and m1.attempts_left == 3 and count(m1.challenge_id) == 32 and e.send == Nil and next_deadline(e.st) == 1600 and m2.challenge_id == m1.challenge_id and m2.attempts_left == 2 and ok.st.phase == "aceito" and seq_any(ok.action_list, fn(x) => x.k == "aceito") == 1
+
+# B13: sem segredo TOTP no agente a política com MFA vira INTERNAL.
+fn test_handshake_mfa_no_key_material() =
+    let cfg = {cfg_t(false) with access: access.ctx_having(access.access_grant_of(access.rule("")))} in
+    let r = feed(handshake_new(cfg, 0), amb_t(), hello_t(password_t(), [1]), 1) in
+    error_of(r.send) == {code: ses_error_internal(), message: "policy requires MFA but the agent has no --totp-secret"}
+
+# 16 §1, rule 6: with the limiter's bucket for 127.0.0.1 empty, SrpStart is refused with its reason before any
+# exponentiation (no SrpChallenge is sent) and the limiter state stays in amb.
+fn test_handshake_srp_limited() =
+    let ip = oct_to_hex("\x7f\x00\x00\x01") in
+    let lim = seq_fold(seq_range(0, srp_limit.source_burst()), srp_limit.srp_limit_new(), fn(acc, i) => (srp_limit.srp_limit_admit(acc, ip, 0)).l) in
+    let r = srp_start(res(handshake_new(cfg_t(false), 0), {(amb_t()) with srp_lim: lim}, Nil, Nil), ses_srp_start(), ses_e_srp_bytes(oct_repeat(1, 384)), 10) in
+    r.st.phase == "fim" and seq_any(r.action_list, fn(a) => a.k == "rejeitar" and a.cause == "too many password attempts from this address; try again later") == 1 and seq_all(r.send, fn(f) => count(f) < 300) == 1
+
+# A guest ticket in Hello (field 200) skips the password but never opens the session by itself: it always stops at
+# the gate with the "convidado" action, where the agent checks the code (live_share.src); a refusal there rejects.
+fn test_handshake_guest_stops_at_gate() =
+    let hello = frame(ses_hello(), ses_e_hello_share({protocol_version: 1, device_public_key: key_technician(), device_name: "guest", has_capabilities: true, capabilities: {decoders: [1], encoders: Nil}, access_password: "", has_posture: true, posture: {os_family: "windows", os_major: 10, os_minor: 0, os_patch: 26200}}, "a1b2c3d4:0123456789abcdef")) in
+    let r = feed(handshake_new(cfg_t(false), 0), amb_t(), hello, 5) in
+    let g = seq_fold(r.action_list, {k: "", ticket: ""}, fn(acc, x) => if x.k == "convidado" then {k: x.k, ticket: x.ticket} else acc) in
+    let no = gate(r.st, r.amb, false, "share: invalid code", 6) in
+    r.st.phase == "gate" and g.ticket == "a1b2c3d4:0123456789abcdef" and seq_any(r.action_list, fn(x) => x.k == "aceito") == 0 and no.st.phase == "fim" and seq_any(no.action_list, fn(x) => x.k == "rejeitar") == 1

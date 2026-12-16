@@ -1,0 +1,120 @@
+# encoders.src — the video encoders of an agent, reused from one session to the next
+#
+#   enc_none() -> e ; enc_pool() -> p
+#   enc_take(p, e, w, h, bps, fps) -> {p, e}     the encoder for pictures of w x h; e = the one the session has now
+#   enc_give(p, e) -> p                          the session ended
+#   enc_pool_mode(p, mode) -> p                  --encoder: "auto" (the GPU when there is one), "hardware", "software"
+#   enc_encode(e, st, bgra, stride, w, h, now_us) -> {ok, err, st, data_bytes, key}    the frame, by the GPU or by Lume
+#
+# Item 59: with "auto" (the default) or "hardware" a new encoder is first asked of the graphics card through Media
+# Foundation (media/mf_encoder.src); st stays the h264 state the session already steers (ask_idr, with_bitrate), and
+# its idr and bitrate are handed to the GPU. "auto" falls back to the Lume encoder when there is no hardware encoder;
+# "hardware" then fails the session, as in the Rust version. A GPU encoder is closed when its session ends (consumer
+# cards limit how many run at once) instead of being kept for the next one.
+#
+# An encoder {ok, w, h, st, bps} splits its frames among worker processes over shared buffers. On Windows a program
+# gets 64 shared buffers in its whole life: a new encoder per session ran out at the second or third
+# one and stopped the agent (10/12/2026). So an encoder whose session ended waits here for the next picture of its
+# size, and when the shared buffers are over a new encoder works without helpers instead of stopping the agent.
+
+use seq
+use ../media/h264
+use ../media/mf_encoder
+
+fn enc_none() = {ok: false, w: 0, h: 0, st: 0, bps: 0, hw: mf_encoder.mfe_none()}
+
+fn enc_pool() = {spare: Nil, used: 0, mode: "auto"}
+
+fn enc_pool_mode(p, mode) =
+    if mode == "auto" or mode == "hardware" or mode == "software" then
+        {p with mode: mode}
+    else
+        p
+
+fn enc_encode(e, st, bgra, stride, w, h, now_us) =
+    if e.hw.ok then
+        (let r = mf_encoder.mfe_encode(e.hw, bgra, stride, w, h, st.idr, st.rate.bps, now_us) in {ok: r.ok, err: r.err, st: {st with idr: false}, data_bytes: r.data_bytes, key: r.key})
+    else
+        h264.encode_at(st, bgra, stride, w, h, now_us)
+
+# What Windows gives to one program, what one encoder takes besides its slices (h264.with_threads), and the most
+# helpers of one encoder, so that two encoders with helpers fit.
+fn enc_shared_limit() = 64
+
+fn enc_shared_base() = 23
+
+fn enc_windows_threads() = 8
+
+# Helpers of a new encoder: the processors but two, within the shared buffers left; 1 = none.
+fn enc_threads(cpus, windows, used) =
+    let a = if cpus > 3 then cpus - 2 else 1 in
+    let room = enc_shared_limit() - used - enc_shared_base() in
+    let b = if not windows or a <= enc_windows_threads() then a else enc_windows_threads() in
+    let c = if windows and b > room then room else b in
+    if c < 2 then 1 else c
+
+priv fn fits(e, w, h) = e.ok and e.w == w and e.h == h
+
+priv fn spare_of(p, w, h) = seq_fold(p.spare, enc_none(), fn(acc, e) => if not acc.ok and fits(e, w, h) then e else acc)
+
+# Only an encoder with helpers is worth keeping; at most one of each size and two on the whole beyond Windows, where
+# nothing is ever given back, so all of them stay.
+fn enc_give(p, e) =
+    if e.ok and e.hw.ok then
+        (let z = mf_encoder.mfe_close(e.hw) in p)
+    else if not e.ok or e.st.par.k <= 1 then
+        p
+    else if (os_platform() == "windows" or count(p.spare) < 2) and not (spare_of(p, e.w, e.h)).ok then
+        {p with spare: Cons(e, p.spare)}
+    else
+        let z = h264.close_threads(e.st) in p
+
+priv fn fresh(p, w, h, bps, fps) =
+    let n = h264.new(w, h, fps) in
+    let hw = if n.ok and p.mode != "software" then mf_encoder.mfe_open(w, h, bps, fps) else mf_encoder.mfe_none() in
+    if not n.ok or (p.mode == "hardware" and not hw.ok) then
+        {p: p, e: {(enc_none()) with w: w, h: h}}
+    else if hw.ok then
+        {p: p, e: {ok: true, w: w, h: h, st: h264.with_bitrate(n.st, bps), bps: bps, hw: hw}}
+    else
+        let k = enc_threads(os_cpu_count(), os_platform() == "windows", p.used) in
+        let st = h264.with_threads(h264.with_bitrate(n.st, bps), k) in
+        {p: {p with used: p.used + (if st.par.k > 1 then enc_shared_base() + st.par.s else 0)}, e: {ok: true, w: w, h: h, st: st, bps: bps, hw: mf_encoder.mfe_none()}}
+
+fn enc_take(p0, e, w, h, bps, fps) =
+    if fits(e, w, h) then
+        {p: p0, e: e}
+    else
+        let p = enc_give(p0, e) in
+        let s = spare_of(p, w, h) in
+        if s.ok then
+            {p: {p with spare: seq_filter(p.spare, fn(x) => not fits(x, w, h))}, e: {s with st: h264.ask_idr(h264.with_bitrate(s.st, bps)), bps: bps}}
+        else
+            fresh(p, w, h, bps, fps)
+
+# Two encoders with helpers always fit in what Windows gives.
+law two_encoders_fit(a: int, b: int) = if a >= 0 and a <= 8 and b >= 0 and b <= 8 then 23 + a + 23 + b <= 64 else 1 == 1
+
+fn test_enc_threads() = enc_threads(2, true, 0) == 1 and enc_threads(16, true, 0) == 8 and enc_threads(16, true, 31) == 8 and enc_threads(16, true, 62) == 1 and enc_threads(16, true, 38) == 3 and enc_threads(16, false, 500) == 14 and enc_threads(6, true, 0) == 4
+
+# Session after session, and one monitor size after another: the encoders come back instead of being made again.
+priv fn turns(p, i) =
+    if i >= 12 then
+        p
+    else
+        let t = enc_take(p, enc_none(), if i % 2 == 0 then 64 else 48, 48, 1000000, 30) in
+        turns(if t.e.ok then enc_give(t.p, t.e) else {t.p with used: 0 - 1000}, i + 1)
+
+fn test_enc_reuse() =
+    let p = turns(enc_pool(), 0) in
+    let a = enc_take(p, enc_none(), 64, 48, 2000000, 30) in
+    let b = enc_take(a.p, a.e, 64, 48, 2000000, 30) in
+    let z = seq_map(Cons(a.e, a.p.spare), fn(e) => if e.ok then h264.close_threads(e.st) else 0) in
+    p.used >= 0 and p.used <= enc_shared_limit() and a.e.ok and a.e.bps == 2000000 and a.p.used == p.used and b.e.ok and b.p == a.p and not (enc_take(enc_pool(), enc_none(), 1, 1, 1, 1)).e.ok and (enc_give(enc_pool(), enc_none())).spare == Nil
+
+# Item 59: the mode is kept and checked; "software" never asks the GPU (and outside Windows there is none to ask).
+fn test_enc_mode() =
+    let p = enc_pool_mode(enc_pool(), "software") in
+    let t = enc_take(p, enc_none(), 64, 48, 1000000, 30) in
+    let z = if t.e.ok then h264.close_threads(t.e.st) else 0 in
+    p.mode == "software" and (enc_pool_mode(p, "gpu")).mode == "software" and (enc_pool()).mode == "auto" and t.e.ok and not t.e.hw.ok

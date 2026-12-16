@@ -1,0 +1,1101 @@
+# no.src — o laço de E/S do socket mágico
+#
+# Um único epoll atende o socket UDP da mesh e as conexões com os relays; o
+# estado é o de socket.src. Tudo não bloqueante (netctl do Lume).
+#   abrir(id, eu, bind, grants, stun_srv, relay_only) -> {ok, err, no}
+#        bind = sock ("0.0.0.0:0" é o padrão: a porta vem de net_local_port e
+#        os candidatos das interfaces, socket.candidatos); grants = relays com ticket
+#   passo(no, espera_max_ms) -> no
+#   enviar(no, destino, datagrama) -> {ok, err, no}   destino = <IPv4 da mesh>:7070
+#   receber(no) -> {xs: [{origem, dados}], no}
+#   endpoints_novos(no) -> {tem, eps, no}             para o EndpointUpdate do controle
+#   fechar(no)
+# Um relay que cai é reconectado com back-off (1 s → 30 s) usando o grant que
+# o nó tem; trocar o grant por um novo do coordenador é com quem chama
+# (trocar_grant), como o TicketSource do Rust.
+#
+# Com o plano de controle (abrir_mesh), o nó também fala com o coordenador no
+# mesmo epoll, como uma máquina de estados: TCP (connect com prazo de 1,5 s por
+# tentativa), Noise IK, EnrollRequest e sessão ativa, com prazo de 15 s até a
+# inscrição (06 §4.10). A netmap e os relays vêm do coordenador; endpoints
+# locais novos viram EndpointUpdate; um relay que cai pede tickets novos
+# (RelayTicketRequest) antes de reconectar; o controle que cai volta com o
+# back-off de cliente.sup_* e ressincroniza a netmap (06 §4.11). Eventos que
+# são de quem usa o nó (script, consulta, inscrito) ficam em app:
+#   abrir_mesh(id, servidor_pub, endereco, cfg, bind, relay_only) -> {ok, err, code, message, no}
+#   eventos_app(no) -> {xs, no}
+
+use seq
+use netctl
+use ../codec/octets
+use ../codec/address
+use ../vpn/routes
+use ../codec/dialer
+use ../crypto/crypto
+use ../crypto/mlkem
+use ../identity/identity
+use ../relay/relay_client
+use ../relay/relay_connection
+use ../relay/relay_tls
+use ../relay/ticketing
+use ../relay/server
+use ../relay/region
+use socket
+use engine
+use dns
+use ../codec/wire
+use ../noise/noise
+use ../control/client
+use ../control/test_coordinator
+use ../codec/test_ports
+
+fn now_ms() = os_monotonic_ns() / 1000000
+
+fn tag_udp() = 1
+
+fn tag_relay(i) = 100 + i
+
+fn max_udp() = 65536
+
+# A cada 5 s o nó relê as interfaces: trocar de Wi-Fi, ligar o cabo ou mudar de IP
+# vira endpoints novos (EndpointUpdate) e sondas novas (requisito de Wi-Fi do dono).
+fn interval_interfaces() = 5000
+
+# Teto do que o coordenador pode mandar antes do fim da inscrição (o quadro Noise vai até 1 MiB) e do
+# que esperamos para escrever: acima disso a conexão é refeita (auditoria 16/11/2026).
+fn max_buf_ctl() = 1114112
+
+fn max_pend_ctl() = 4194304
+
+# ---- Contratos
+
+fn node_wait(max_allowed, deadline, now)
+  requires max_allowed >= 0
+  ensures result >= 0 and result <= max_allowed
+= if deadline < 0 then
+        max_allowed
+    else if deadline - now < 0 then
+        0
+    else if deadline - now < max_allowed then
+        deadline - now
+    else
+        max_allowed
+
+law relay_back_on_until_30s(b: int) = if b >= 1000 and b <= 15000 then b * 2 <= 30000 else 1 == 1
+
+# ---- Abertura
+
+priv fn fail(e) = {ok: false, err: e, node: {fd: 0 - 1, ep: 0 - 1, id: (identity.fail("")).id, ms: socket.socket_new((identity.fail("")).id, client.peer_empty(), Nil, Nil, 0, false), relays: Nil, home: region.region_new(), ctl: ctl_none(), app: Nil, bind_ip: address.ip_empty(), port: 0, next_ifaces: 0, skip: Nil}}
+
+fn tag_ctl() = 2
+
+# DNS do coordenador (fase "abrindo") e de cada relay (300 + índice): resolvidos pelo próprio laço.
+fn tag_ctl_dns() = 3
+
+fn tag_dns(i) = 300 + i
+
+fn ctl_none() = {pq: false, pqdk: "", ab: dialer.dialer_fail(""), phase: "nenhum", fd: 0 - 1, buf: "", hs: (noise.fail_ini("")).est, session: noise.session_empty(), est: client.est_empty(), pend: "", out: false, tls_on: false, tls: relay_tls.rt_none(), wire: "", deadline: 0, next: 0 - 1, sup: client.sup_new(client.config("", "", Nil)), server: {sgn: "", exchange: ""}, address: "", enrolled: false, snap: {active: false, s: client.snapshot_new(client.enr_empty(), 0)}, last_err: "", code: 0, message: "", cache: ""}
+
+# A conexão ao relay abre sem bloquear o laço (codec/abertura): o slot fica "abrindo" até o connect
+# concluir pelo epoll (auditoria de 16/11/2026: o connect bloqueante congelava o nó por até 10 s).
+fn slot_relay(g, i, now) =
+    let ab = dialer.dialer_open(g.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
+    {i: i, grant: g, ok: false, cr: relay_connection.cr_empty(), out: false, following: if ab.phase == "falhou" then now + relay_client.backoff_min_ms() else 0 - 1, backoff: relay_client.backoff_min_ms(), start: now, waiting: false, opening: ab.phase != "falhou", ab: ab}
+
+# Registra no epoll o fd da fase atual da abertura.
+fn register_ab(ep, i, ab) =
+    if ab.phase == "resolvendo" then
+        epoll_add(ep, ab.rs.fd, tag_dns(i), epoll_in())
+    else if ab.phase == "conectando" then
+        epoll_add(ep, ab.fd, tag_relay(i), epoll_out())
+    else
+        0
+
+# Novo estado da abertura de um relay: falhou -> espera e tenta de novo; conectado -> sessão do relay;
+# resolvendo -> conectando -> registra o fd do TCP.
+fn advance_slot(node, r, ab, now) =
+    if ab.phase == "falhou" then
+        swap_relay(node, {r with opening: false, ok: false, ab: ab, following: now + r.backoff, backoff: relay_client.next_backoff(r.backoff)})
+    else if ab.phase == "conectado" then
+        (let m = epoll_mod(node.ep, ab.fd, tag_relay(r.i), epoll_in()) in swap_relay(node, {r with opening: false, ok: true, ab: ab, cr: relay_connection.cr_of(ab.fd, r.grant, now), out: false, following: 0 - 1, start: now}))
+    else
+        let z = if ab.phase != r.ab.phase then register_ab(node.ep, r.i, ab) else 0 in
+        swap_relay(node, {r with ab: ab})
+
+# Bind 0.0.0.0 vira socket duplo em :: (IPv4 e IPv6); se o sistema não tem IPv6, fica no IPv4.
+fn enable(bind) =
+    if bind.ip.v == 4 and socket.non_specified(bind.ip) then
+        (let fd6 = net_udp_bind_addr("::", bind.port) in if fd6 >= 0 then {fd: fd6, ip: (address.read_ip("::")).ip} else {fd: net_udp_bind_addr("0.0.0.0", bind.port), ip: bind.ip})
+    else
+        {fd: net_udp_bind_addr(address.ip_text(bind.ip), bind.port), ip: bind.ip}
+
+fn node_open(id, me, bind0, grants, stun_srv, relay_only) =
+    let lg = enable(bind0) in
+    let fd = lg.fd in
+    let bind = {bind0 with ip: lg.ip} in
+    if fd < 0 then
+        fail("nao_foi_possivel_ligar_udp")
+    else
+        let port = net_local_port(fd) in
+        let lan = {xs: socket.candidates(bind.ip, port, socket.interfaces())} in
+        let nb = net_set_nonblocking(fd, 1) in
+        let ep = epoll_create_fd() in
+        let a = epoll_add(ep, fd, tag_udp(), epoll_in()) in
+        let now = now_ms() in
+        let rs = seq_map(seq_range(0, seq_len(grants)), fn(i) => slot_relay(node_nth(grants, i), i, now)) in
+        let rs2 = seq_map(rs, fn(r) => if r.opening then (let z = register_ab(ep, r.i, r.ab) in r) else r) in
+        {ok: true, err: "", node: {fd: fd, ep: ep, id: id, ms: socket.socket_new(id, me, if relay_only then Nil else lan.xs, stun_srv, seq_len(grants), relay_only), relays: rs2, home: region.region_new(), ctl: ctl_none(), app: Nil, bind_ip: bind.ip, port: port, next_ifaces: now + interval_interfaces(), skip: Nil}}
+
+priv fn node_nth(xs, i) = match xs
+    Cons(h, t) => if i == 0 then h else node_nth(t, i - 1)
+    Nil        => {host_port: "", exchange_key: "", ticket: ""}
+
+fn id_exchange(node) = {exchange: node.id.exchange, pub_exchange: node.id.pub_exchange}
+
+fn swap_relay(node, r) = {node with relays: seq_map(node.relays, fn(x) => if x.i == r.i then r else x)}
+
+# ---- Netmap (vinda do controle)
+
+fn upsert(node, p) = {node with ms: socket.socket_upsert(node.ms, p, now_ms())}
+
+priv fn apply_snapshot(node, me, mesh_peers) = {node with ms: socket.apply_snapshot(node.ms, me, mesh_peers, now_ms())}
+
+priv fn remove_per_key(node, k) = {node with ms: socket.remove_per_key(node.ms, k)}
+
+priv fn endpoints_of_peer(node, k, eps) = {node with ms: socket.endpoints_of_peer(node.ms, k, eps, now_ms())}
+
+fn swap_grant(node, i, g) =
+    let a = seq_fold(node.relays, {found: false, r: slot_relay({host_port: "", exchange_key: "", ticket: ""}, i, 0)}, fn(acc, r) => if r.i == i then {found: true, r: r} else acc) in
+    if a.found then
+        (let r = a.r in swap_relay(node, {r with grant: g}))
+    else
+        node
+
+# ---- Eventos dos relays
+
+fn event_relay(ms, i, e, now) =
+    if e.type_tag == "conectado" then
+        socket.relay_connected(ms, i)
+    else if e.type_tag == "pacote" then
+        socket.recv_relay(ms, i, e.key, e.packet, now)
+    else if e.type_tag == "peer_gone" then
+        socket.relay_peer_gone(ms, i, e.key)
+    else if e.type_tag == "desconectado" then
+        socket.relay_disconnected(ms, i)
+    else
+        ms
+
+fn fall(node, r, now) =
+    let d = epoll_del(node.ep, r.cr.fd) in
+    let z = relay_connection.relay_connection_shut(r.cr) in
+    let q = relay_client.after_drop(r.backoff, r.start, now) in
+    swap_relay({node with ms: socket.relay_disconnected(node.ms, r.i)}, {r with ok: false, out: false, following: now + q.wait, backoff: q.backoff})
+
+priv fn read_relay(node, r, now) =
+    let l = relay_connection.relay_connection_parse(r.cr, id_exchange(node), now) in
+    let ms = seq_fold(l.event_list, node.ms, fn(acc, e) => event_relay(acc, r.i, e, now)) in
+    let node2 = swap_relay({node with ms: ms}, {r with cr: l.cr}) in
+    if l.cr.c.closed then
+        fall(node2, {r with cr: l.cr}, now)
+    else
+        node2
+
+fn reconnect(node, r, now) =
+    let ab = dialer.dialer_open(r.grant.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
+    if ab.phase == "falhou" then
+        swap_relay(node, {r with following: now + r.backoff, backoff: relay_client.next_backoff(r.backoff)})
+    else
+        let z = register_ab(node.ep, r.i, ab) in
+        swap_relay(node, {r with ok: false, opening: true, ab: ab, out: false, following: 0 - 1})
+
+fn ticks_relays(node, now) = seq_fold(node.relays, node, fn(acc, r0) => let r = seq_fold(acc.relays, r0, fn(x, y) => if y.i == r0.i then y else x) in if r.opening then advance_slot(acc, r, dialer.dialer_tick(r.ab, now), now) else if not r.ok then (if r.following >= 0 and now >= r.following then ask_or_else_reconnect(acc, r, now) else acc) else let t = relay_connection.relay_connection_tick(r.cr, now) in let ms = seq_fold(t.event_list, acc.ms, fn(m, e) => event_relay(m, r.i, e, now)) in let acc2 = swap_relay({acc with ms: ms}, {r with cr: t.cr}) in if t.cr.c.closed then fall(acc2, {r with cr: t.cr}, now) else acc2)
+
+# Home relay (05 §3, relay/region.src): among the logged-in relays that answered a Ping, the nearest wins with
+# 15 ms of hysteresis; on a change the new home gets NotePreferred(true) and the old one NotePreferred(false).
+fn node_home_relay(node) =
+    let live = seq_filter(node.relays, fn(r) => r.ok and relay_client.relay_client_rtt(r.cr.c) >= 0) in
+    let p = region.region_pick(node.home, seq_map(node.relays, fn(r) => {id: r.i, avoid: false}), seq_map(live, fn(r) => {id: r.i, rtt_ms: relay_client.relay_client_rtt(r.cr.c)})) in
+    let old = region.region_preferred(node.home) in
+    if not p.has or (old.has and old.id == p.id) then
+        {node with home: p.sel}
+    else
+        seq_fold(node.relays, {node with home: p.sel}, fn(acc, r) => if r.ok and r.i == p.id then swap_relay(acc, {r with cr: relay_connection.relay_connection_note(r.cr, true)}) else if r.ok and old.has and r.i == old.id then swap_relay(acc, {r with cr: relay_connection.relay_connection_note(r.cr, false)}) else acc)
+
+# ---- UDP
+
+fn read_udp(node, now, n) =
+    if n == 0 then
+        node
+    else
+        let d = net_udp_recv_from(node.fd, max_udp()) in
+        if d == "" then
+            node
+        else
+            let ip = address.read_ip(net_last_peer_ip()) in
+            if not ip.ok then
+                read_udp(node, now, n - 1)
+            else
+                read_udp({node with ms: socket.recv_udp(node.ms, address.address_socket(address.unmap(ip.ip), net_last_peer_port()), d, now)}, now, n - 1)
+
+# ---- Escrita
+
+fn find_relay(node, i) = seq_fold(node.relays, {found: false, r: slot_relay({host_port: "", exchange_key: "", ticket: ""}, i, 0)}, fn(acc, r) => if r.i == i then {found: true, r: r} else acc)
+
+priv fn write(node) =
+    let s = socket.outputs(node.ms) in
+    let z = seq_fold(s.udp, 0, fn(acc, u) => acc + net_udp_send_to(node.fd, address.address_send_text(u.to.ip, node.bind_ip.v == 6 and socket.non_specified(node.bind_ip)), u.to.port, u.data_bytes)) in
+    let node1 = seq_fold(s.relay, {node with ms: s.ms}, fn(acc, x) => let a = find_relay(acc, x.index) in if not a.found or not a.r.ok then acc else let r = a.r in let e = relay_connection.relay_connection_send(r.cr, x.key, x.data_bytes) in swap_relay(acc, {r with cr: e.cr})) in
+    let node2 = seq_fold(node1.relays, node1, fn(acc, r) => if not r.ok then acc else let e = relay_connection.drain_out(r.cr) in let m = if e.wants_out != r.out then epoll_mod(acc.ep, r.cr.fd, tag_relay(r.i), if e.wants_out then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in swap_relay(acc, {r with cr: e.cr, out: e.wants_out})) in
+    let m2 = node2.ms in
+    ctl_write({node2 with ms: {m2 with has_eps: s.has_eps or m2.has_eps, eps: if s.has_eps then s.eps else m2.eps}}, s.has_eps, s.eps)
+
+# ---- Laço
+
+priv fn next_deadline(node) =
+    let p = smaller_def(socket.socket_next_timeout(node.ms), ctl_deadline(node)) in
+    seq_fold(node.relays, p, fn(acc, r) => let q = if r.ok then relay_client.relay_client_next_tick(r.cr.c) else if r.opening then dialer.deadline(r.ab) else r.following in if q < 0 then acc else if acc < 0 or q < acc then q else acc)
+
+fn step(node, wait_max) =
+    let now = now_ms() in
+    let w = epoll_wait_ev(node.ep, node_wait(wait_max, next_deadline(node), now)) in
+    let t = now_ms() in
+    let node1 = if w.tag == tag_udp() then read_udp(node, t, 64) else if w.tag == tag_ctl() then (if node.ctl.phase == "abrindo" then ctl_ab(node, dialer.finish(node.ctl.ab), t) else ctl_read(node, t)) else if w.tag == tag_ctl_dns() then (if node.ctl.phase == "abrindo" then ctl_ab(node, dialer.read_dns(node.ctl.ab, t), t) else node) else if w.tag >= 300 then (let a = find_relay(node, w.tag - 300) in if a.found and a.r.opening then advance_slot(node, a.r, dialer.read_dns(a.r.ab, t), t) else node) else if w.tag >= 100 then (let a = find_relay(node, w.tag - 100) in if a.found and a.r.opening then advance_slot(node, a.r, dialer.finish(a.r.ab), t) else if a.found and a.r.ok and bit_and(w.events, bit_or(epoll_in(), bit_or(epoll_err(), epoll_hup()))) != 0 then read_relay(node, a.r, t) else node) else node in
+    let node1b = if t >= node1.next_ifaces and not node1.ms.m.relay_only then reread_interfaces(node1, socket.interfaces(), t) else node1 in
+    let node2 = node_home_relay(ticks_relays(ctl_tick(node1b, t), t)) in
+    write({node2 with ms: socket.socket_timeout(node2.ms, t)})
+
+# Item 74 (choose the addresses to announce): candidates inside these networks are never announced (a guest Wi-Fi,
+# a VPN of another company). The interfaces are read again at the next tick.
+fn node_with_skip(node, cidrs) = {node with skip: cidrs, next_ifaces: 0}
+
+# Item 70: "backup", "redundant" or "off" (engine_set_links).
+fn node_with_links(node, mode) = {node with ms: socket.socket_set_links(node.ms, mode)}
+
+fn reread_interfaces(node, ifaces, now) =
+    # The own mesh addresses (TUN) are never candidates: since 0.2.6 the IPv6 /48 differs per network, so the fixed
+    # filter of socket.e_mesh_v6 alone no longer catches it.
+    let lan = seq_filter(socket.candidates(node.bind_ip, node.port, ifaces), fn(s) => s.ip != node.ms.me.ipv6 and s.ip != node.ms.me.ipv4 and seq_any(node.skip, fn(c) => routes.cidr_contains(c, s.ip)) == 0) in
+    let n1 = {node with next_ifaces: now + interval_interfaces()} in
+    if lan == n1.ms.m.lan then
+        n1
+    else
+        {n1 with ms: socket.socket_set_lan(n1.ms, lan, now)}
+
+# Rede nova em que o socket antigo deixou de servir (endereço local sumiu): socket UDP novo, a
+# porta muda, os candidatos são refeitos e anunciados, e o motor volta a procurar o caminho
+# direto. A conexão QUIC por cima não percebe: o endereço virtual da mesh não muda.
+fn swap_socket(node, bind) =
+    let lg = enable(bind) in
+    let fd = lg.fd in
+    if fd < 0 then
+        {ok: false, node: node}
+    else
+        let nb = net_set_nonblocking(fd, 1) in
+        let d = epoll_del(node.ep, node.fd) in
+        let c = net_close(node.fd) in
+        let a = epoll_add(node.ep, fd, tag_udp(), epoll_in()) in
+        let n1 = {node with fd: fd, bind_ip: lg.ip, port: net_local_port(fd)} in
+        {ok: true, node: reread_interfaces(n1, socket.interfaces(), now_ms())}
+
+priv fn run_until(node, deadline) = if now_ms() >= deadline then node else run_until(step(node, 20), deadline)
+
+fn node_send(node, dest, data_bytes) =
+    let e = socket.socket_send(node.ms, dest, data_bytes, now_ms()) in
+    if e.ok then
+        {ok: true, err: "", node: write({node with ms: e.ms})}
+    else
+        {ok: false, err: e.err, node: {node with ms: e.ms}}
+
+fn node_recv(node) = let e = socket.socket_input(node.ms) in {xs: e.xs, node: {node with ms: e.ms}}
+
+# General VPN (15 §4.1): turn the VPN queue on, send one raw IP packet to the peer with mesh IPv4 dest, and take
+# the packets that arrived for the VPN ({origin: mesh IPv4 of the sending peer, packet}).
+fn node_vpn(node, on) = {node with ms: socket.socket_vpn(node.ms, on)}
+
+fn node_send_ip(node, dest, packet, now) =
+    let e = socket.socket_send_ip(node.ms, dest, packet, now) in
+    {ok: e.ok, err: e.err, node: if e.ok then write({node with ms: e.ms}) else {node with ms: e.ms}}
+
+fn node_recv_ip(node) = let e = socket.vpn_input(node.ms) in {xs: e.xs, node: {node with ms: e.ms}}
+
+fn endpoints_new(node) =
+    let m = node.ms in
+    {has: m.has_eps, eps: m.eps, node: {node with ms: {m with has_eps: false, eps: Nil}}}
+
+fn node_shut(node) =
+    let a = seq_fold(node.relays, 0, fn(acc, r) => if r.ok then acc + relay_connection.relay_connection_shut(r.cr) else if r.opening then acc + dialer.dialer_shut(r.ab) else acc) in
+    let c = close_fd_ctl(node) in
+    let b = net_close(node.fd) in
+    net_close(node.ep)
+
+fn events_app(node) = {xs: node.app, node: {node with app: Nil}}
+
+# Consulta QuickSupport ao coordenador (10 §4.2). A resposta chega em eventos_app como "consulta" {tag, tem, peer}
+# ou "consulta_expirada" {tag}; quem perguntou faz upsert do par achado.
+fn node_lookup_qs(node, tag, qs) =
+    let c = node.ctl in
+    if c.phase != "ativo" then
+        {ok: false, err: "sem_controle", node: node}
+    else
+        let p = client.lookup_qs(c.est, tag, qs, now_ms()) in
+        if not p.ok then {ok: false, err: p.err, node: node} else {ok: true, err: "", node: with_ctl(node, {c with est: p.est, pend: c.pend + p.output})}
+
+# The control session is enrolled and open: messages handed to node_control leave on the next step.
+fn node_control_ready(node) = node.ctl.phase == "ativo" and not node.ctl.est.closed
+
+# Sends one control message built by make(est) (a client.send_* call, e.g. an RMM inventory or script result) over
+# the node's control session, so the mesh agent needs no second connection to the coordinator. Refused while the
+# session is down or when the coordinator is not reading (the pending output would pass max_pend_ctl()).
+fn node_control(node, make) =
+    let c = node.ctl in
+    if not node_control_ready(node) then
+        {ok: false, err: "sem_controle", node: node}
+    else
+        let m = make(c.est) in
+        if not m.ok then
+            {ok: false, err: m.err, node: node}
+        else if count(c.pend) + count(m.output) > max_pend_ctl() then
+            {ok: false, err: "coordenador_nao_le", node: node}
+        else
+            {ok: true, err: "", node: with_ctl(node, {c with est: m.est, pend: c.pend + m.output})}
+
+# ID QuickSupport que o coordenador deu a este nó (10 §4.4); tem = false antes da inscrição ou sem ID.
+fn my_qs(node) = {has: node.ctl.enrolled and node.ms.me.has_qs, qs: node.ms.me.qs}
+
+# ---- Plano de controle no laço do nó
+
+fn smaller_def(a, b) = if a < 0 then b else if b < 0 then a else if a < b then a else b
+
+fn with_ctl(node, c) = {node with ctl: c}
+
+fn grant_of_ctl(g) = {host_port: g.host_port, exchange_key: g.exchange_key, ticket: g.ticket.bytes}
+
+fn snoc_app(node, e) = {node with app: socket.snoc(node.app, e)}
+
+fn close_fd_ctl(node) =
+    let c = node.ctl in
+    if c.phase == "abrindo" then
+        dialer.dialer_shut(c.ab)
+    else if c.fd < 0 then
+        0
+    else
+        let a = epoll_del(node.ep, c.fd) in
+        net_close(c.fd)
+
+# Derruba a conexão de controle e agenda a próxima tentativa (back-off com jitter).
+fn ctl_schedule(node, cause, now) =
+    let z = close_fd_ctl(node) in
+    let c = node.ctl in
+    let r = crypto.random(4) in
+    let e = client.sup_wait(c.sup, oct_read_be(r.data_bytes, 0, 4)) in
+    with_ctl(node, {c with phase: "desligado", fd: 0 - 1, buf: "", pend: "", out: false, tls_on: false, tls: relay_tls.rt_none(), wire: "", next: now + e.delay_ms, sup: e.sup, last_err: cause})
+
+# Conexão ao coordenador sem bloquear: resolve, conecta (prazo de 1,5 s para o TCP) e só então
+# começa o handshake Noise (ctl_conectado).
+fn ctl_start(node, now) =
+    let c = node.ctl in
+    let ab = dialer.dialer_open(c.address, 1500, now) in
+    if ab.phase == "falhou" then
+        ctl_schedule(node, ab.err, now)
+    else
+        let z = register_ab_ctl(node.ep, ab) in
+        with_ctl(node, {c with phase: "abrindo", ab: ab, fd: 0 - 1, deadline: now + client.deadline_conn_ms(), next: 0 - 1})
+
+fn register_ab_ctl(ep, ab) =
+    if ab.phase == "resolvendo" then
+        epoll_add(ep, ab.rs.fd, tag_ctl_dns(), epoll_in())
+    else if ab.phase == "conectando" then
+        epoll_add(ep, ab.fd, tag_ctl(), epoll_out())
+    else
+        0
+
+fn ctl_ab(node, ab, now) =
+    let c = node.ctl in
+    if ab.phase == "falhou" then
+        ctl_schedule(with_ctl(node, {c with phase: "desligado", ab: ab}), ab.err, now)
+    else if ab.phase == "conectado" then
+        ctl_connected(node, ab, now)
+    else
+        let z = if ab.phase != c.ab.phase then register_ab_ctl(node.ep, ab) else 0 in
+        with_ctl(node, {c with ab: ab})
+
+fn ctl_connected(node, ab, now) =
+    let c = node.ctl in
+    let fd = ab.fd in
+    let m = epoll_mod(node.ep, fd, tag_ctl(), epoll_in()) in
+    let h = client.client_begin(node.id, c.server, c.sup.cfg) in
+    let node1 = with_ctl(node, {c with fd: fd, phase: "handshake", ab: ab}) in
+    if not h.ok then
+        ctl_schedule(node1, h.err, now)
+    else
+        # Coordinator on 443 (relay/ctl_proxy.src): TLS 1.3 asking for the control ALPN; the Noise handshake waits in pend
+        # until TLS is up and then goes out sealed (ctl_write).
+        let t = ctl_tls_start(c.address) in
+        let node2 = with_ctl(node1, {c with phase: "handshake", ab: ab, fd: fd, buf: "", hs: h.hs, pend: h.output, out: false, deadline: now + client.deadline_conn_ms(), next: 0 - 1, code: 0, message: "", tls_on: t.on, tls: t.st, wire: t.output}) in
+        if t.on then ctl_write(node2, false, Nil) else node2
+
+fn stun_of(gs) = seq_fold(gs, Nil, fn(acc, g) => if not g.has_stun then acc else let s = address.split_host_port(g.stun) in if not s.ok then acc else let ip = if (address.read_ipv4(s.host)).ok then s.host else dns_resolve_first(s.host) in let v = address.read_ipv4(ip) in if not v.ok then acc else let k = address.address_socket(v.ip, s.port) in if socket.contains(acc, k) then acc else socket.snoc(acc, k))
+
+# Primeira inscrição: relays e STUN do coordenador, netmap inteira.
+priv fn first_one(node, enr, now) =
+    let gs = seq_map(enr.relays, fn(g) => grant_of_ctl(g)) in
+    let rs = seq_map(seq_range(0, seq_len(gs)), fn(i) => slot_relay(node_nth(gs, i), i, now)) in
+    # Each slot is still opening: its descriptor must be in the epoll now, or nobody notices that it connected and the
+    # relay only comes up at the second attempt, 10 s later (the session gave up first; 09/12/2026).
+    let rs2 = seq_map(rs, fn(r) => if r.opening then (let z = register_ab(node.ep, r.i, r.ab) in r) else r) in
+    let ms = node.ms in
+    let m = ms.m in
+    let st = if m.relay_only then Nil else stun_of(enr.relays) in
+    let ms1 = {ms with relays: seq_map(seq_range(0, seq_len(gs)), fn(i) => socket.relay_slot(i)), m: {m with stun_srv: st}} in
+    {node with relays: rs2, ms: socket.apply_snapshot(ms1, enr.self, enr.peers, now)}
+
+# Grants novos para os relays que já existem (mesma chave do relay).
+fn update_grants(node, grants) =
+    let gs = seq_map(grants, fn(g) => grant_of_ctl(g)) in
+    {node with relays: seq_map(node.relays, fn(r) => {r with grant: relay_client.choose_grant(gs, r.grant)})}
+
+fn finalize_snap(node, now) =
+    let c = node.ctl in
+    let res = client.snapshot_result_value(c.snap.s) in
+    let ms = if res.destructive then socket.apply_snapshot(node.ms, res.self, res.peers, now) else seq_fold(res.peers, node.ms, fn(acc, p) => socket.socket_upsert(acc, p, now)) in
+    let node1 = snoc_app(with_ctl({node with ms: ms}, {c with snap: {active: false, s: c.snap.s}}), client.ev("inscrito")) in
+    let node2 = seq_fold(res.deferred_list, node1, fn(acc, e) => apply_event(acc, e, now)) in
+    if res.reconnect then
+        ctl_schedule(node2, "eof", now)
+    else
+        node2
+
+fn ctl_enrolled(node, i, now) =
+    let c = node.ctl in
+    let saved = node_cache_save(c.cache, i.raw, node_cache_key(c.server)) in
+    let c1 = {c with pq: c.pq or client.client_enroll_pq(i.raw), phase: "ativo", est: i.est, buf: "", sup: client.sup_enrolled(c.sup, i.enr), enrolled: true} in
+    if not c.enrolled then
+        (let node1 = first_one(with_ctl(node, c1), i.enr, now) in seq_fold(i.event_list, snoc_app(node1, client.ev("inscrito")), fn(acc, e) => apply_event(acc, e, now)))
+    else
+        let s0 = client.snapshot_events(client.snapshot_new(i.enr, now), i.event_list) in
+        let node1 = update_grants(with_ctl(node, {c1 with snap: {active: true, s: s0}}), i.enr.relays) in
+        if client.snapshot_ready(s0, now) then
+            finalize_snap(node1, now)
+        else
+            node1
+
+fn reconnect_relay(node, i, now) =
+    let a = find_relay(node, i) in
+    if not a.found or a.r.ok then
+        node
+    else
+        let r = a.r in
+        reconnect(node, {r with waiting: false}, now)
+
+priv fn tickets(node, e, now) = let node1 = update_grants(node, e.grants) in reconnect_relay(node1, e.tag, now)
+
+fn apply_event(node, e, now) =
+    if e.type_tag == "upsert" and e.peer.pub.sgn == node.ms.me.pub.sgn then
+        # Our own NodeInfo (vpn/1 nodes only, 15 §4.2): new packet filter or routes for this node, never a peer.
+        snoc_app({node with ms: {node.ms with me: {node.ms.me with vpn: e.peer.vpn}}}, client.ev("vpn_self"))
+    else if e.type_tag == "upsert" then
+        {node with ms: socket.socket_upsert(node.ms, e.peer, now)}
+    else if e.type_tag == "endpoints" then
+        {node with ms: socket.endpoints_of_peer(node.ms, e.key, e.endpoints, now)}
+    else if e.type_tag == "removido" then
+        {node with ms: socket.remove_per_key(node.ms, e.key)}
+    else if e.type_tag == "tickets" then
+        tickets(node, e, now)
+    else if e.type_tag == "tickets_expirados" then
+        reconnect_relay(node, e.tag, now)
+    else if e.type_tag == "desconectado" then
+        node
+    else
+        snoc_app(node, e)
+
+fn apply_events(node, evs, now) =
+    let c = node.ctl in
+    if c.snap.active then
+        (let s1 = client.snapshot_events(c.snap.s, evs) in let node1 = with_ctl(node, {c with snap: {active: true, s: s1}}) in if client.snapshot_ready(s1, now) then finalize_snap(node1, now) else node1)
+    else
+        seq_fold(evs, node, fn(acc, e) => apply_event(acc, e, now))
+
+fn ctl_process(node, now) =
+    let c = node.ctl in
+    if c.phase == "handshake" then
+        (if count(c.buf) < noise.size_msg2() then node
+        else if c.pq then (let p = client.client_pq_begin(c.hs, oct_take(c.buf, noise.size_msg2())) in if not p.ok then ctl_schedule(node, p.err, now) else ctl_process(with_ctl(node, {c with phase: "pq", session: p.session, pqdk: p.dk, pend: c.pend + p.output, buf: oct_drop(c.buf, noise.size_msg2())}), now))
+        else let a = client.after_handshake(c.hs, oct_take(c.buf, noise.size_msg2()), c.sup.cfg) in if not a.ok then ctl_schedule(node, a.err, now) else ctl_process(with_ctl(node, {c with phase: "inscrevendo", session: a.session, pend: c.pend + a.output, buf: oct_drop(c.buf, noise.size_msg2())}), now))
+    else if c.phase == "pq" then
+        (let r = client.client_pq_end(c.session, c.buf, c.pqdk, c.sup.cfg) in if r.st == 0 then node else if r.st == 2 then ctl_schedule(node, r.err, now) else ctl_process(with_ctl(node, {c with phase: "inscrevendo", session: r.session, pqdk: "", pend: c.pend + r.output, buf: r.resto}), now))
+    else if c.phase == "inscrevendo" then
+        (let i = client.read_enrollment(c.session, c.buf, now, client.idleness_ms()) in if i.st == 0 then node else if i.st == 2 then (let sup = if i.err == "rejeitado" then client.sup_rejected(c.sup, i.code) else c.sup in ctl_schedule(with_ctl(node, {c with sup: sup, code: i.code, message: i.message}), i.err, now)) else ctl_enrolled(node, i, now))
+    else
+        node
+
+fn ctl_read(node, now) =
+    let c = node.ctl in
+    if c.fd < 0 then
+        node
+    else
+        let r = net_recv_some(c.fd, 65536) in
+        if r.n == 0 - 2 then
+            node
+        else if r.n <= 0 then
+            ctl_schedule(node, "eof", now)
+        else if c.tls_on then
+            # TLS records in, plaintext to the control protocol; the TLS answer (Finished) and a held pend go out next.
+            (let t = relay_tls.rt_recv(c.tls, r.data) in if t.err != "" then ctl_schedule(node, "tls: " + t.err, now) else let node1 = ctl_write(with_ctl(node, {c with tls: t.st, wire: c.wire + t.output}), false, Nil) in if t.data_bytes == "" then node1 else ctl_got(node1, t.data_bytes, now))
+        else
+            ctl_got(node, r.data, now)
+
+# Plaintext from the coordinator (straight from the socket, or out of TLS on 443).
+fn ctl_got(node, data, now) =
+    let c = node.ctl in
+    let r = {n: count(data), data: data} in
+    if c.phase == "ativo" then
+        (let x = client.client_recv(c.est, r.data, now) in if count(c.pend) + count(x.output) > max_pend_ctl() then ctl_schedule(node, "coordenador_nao_le", now) else let node1 = apply_events(with_ctl(node, {c with est: x.est, pend: c.pend + x.output}), x.event_list, now) in if x.est.closed then ctl_schedule(node1, x.est.cause, now) else node1)
+    else if count(c.buf) + count(r.data) > max_buf_ctl() then
+        ctl_schedule(node, "buffer_excedido", now)
+    else
+        ctl_process(with_ctl(node, {c with buf: c.buf + r.data}), now)
+
+fn ctl_tick(node, now) =
+    let c = node.ctl in
+    if c.phase == "nenhum" then
+        node
+    else if c.phase == "desligado" then
+        (if c.next >= 0 and now >= c.next then ctl_start(node, now) else node)
+    else if c.phase == "abrindo" then
+        (if now >= c.deadline then ctl_schedule(node, "timeout", now) else ctl_ab(node, dialer.dialer_tick(c.ab, now), now))
+    else if c.phase != "ativo" then
+        (if now >= c.deadline then ctl_schedule(node, "timeout", now) else node)
+    else
+        let t = client.tick(c.est, now) in
+        let node1 = apply_events(with_ctl(node, {c with est: t.est, pend: c.pend + t.output}), t.event_list, now) in
+        let c2 = node1.ctl in
+        let node2 = if c2.snap.active and now >= c2.snap.s.deadline then finalize_snap(node1, now) else node1 in
+        if t.est.closed then
+            ctl_schedule(node2, t.est.cause, now)
+        else
+            node2
+
+fn ctl_deadline(node) =
+    let c = node.ctl in
+    if c.phase == "nenhum" then
+        0 - 1
+    else if c.phase == "desligado" then
+        c.next
+    else if c.phase == "abrindo" then
+        smaller_def(dialer.deadline(c.ab), c.deadline)
+    else if c.phase != "ativo" then
+        c.deadline
+    else if c.snap.active then
+        smaller_def(c.snap.s.deadline, client.next_tick(c.est))
+    else
+        client.next_tick(c.est)
+
+# Endpoints locais novos viram EndpointUpdate (e entram na próxima inscrição).
+fn ctl_write(node, has_eps, eps) =
+    let c = node.ctl in
+    if c.phase == "nenhum" then
+        node
+    else
+        let sup = if has_eps then client.sup_endpoints(c.sup, eps) else c.sup in
+        let u = if has_eps and c.phase == "ativo" then client.update_endpoints(c.est, eps) else {ok: false, err: "", est: c.est, output: ""} in
+        let c0 = {c with sup: sup, est: u.est, pend: c.pend + u.output} in
+        # With TLS (coordinator on 443) the plaintext in pend is sealed into wire once TLS is up; wire is what goes out.
+        let s = if c0.tls_on and relay_tls.rt_ready(c0.tls) and c0.pend != "" then relay_tls.rt_send(c0.tls, c0.pend) else {st: c0.tls, output: ""} in
+        let c1 = if c0.tls_on and s.output != "" then {c0 with tls: s.st, wire: c0.wire + s.output, pend: ""} else c0 in
+        let outgoing = if c1.tls_on then c1.wire else c1.pend in
+        if c1.fd < 0 or outgoing == "" then
+            with_ctl(node, c1)
+        else
+            let k = net_send_some(c1.fd, outgoing) in
+            if k < 0 then
+                ctl_schedule(with_ctl(node, c1), "escrita_falhou", now_ms())
+            else
+                let resto = oct_drop(outgoing, k) in
+                let wants = resto != "" in
+                let m = if wants != c1.out then epoll_mod(node.ep, c1.fd, tag_ctl(), if wants then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+                with_ctl(node, if c1.tls_on then {c1 with wire: resto, out: wants} else {c1 with pend: resto, out: wants})
+
+# Relay caído: com o controle ativo, pede tickets novos antes de reconectar.
+fn ask_or_else_reconnect(node, r, now) =
+    let c = node.ctl in
+    if r.waiting then
+        node
+    else if c.phase != "ativo" then
+        reconnect(node, r, now)
+    else
+        let p = client.ask_tickets(c.est, r.i, now) in
+        if not p.ok then
+            reconnect(node, r, now)
+        else
+            swap_relay(with_ctl(node, {c with est: p.est, pend: c.pend + p.output}), {r with waiting: true, following: 0 - 1})
+
+fn wait_ctl(node, deadline) =
+    if node.ctl.phase == "ativo" or node.ctl.phase == "desligado" or now_ms() >= deadline then
+        node
+    else
+        wait_ctl(step(node, 50), deadline)
+
+# Abre o nó já inscrito no coordenador (06 §4.10). cfg = cliente.config(...);
+# os endpoints vêm dos candidatos locais.
+# ---- Request 66: the network keeps working while the coordinator is down.
+# Every enrollment (the coordinator envelope, already authenticated by Noise) is kept in a private file; when the node
+# starts and the coordinator does not answer, it starts from that map (peers, endpoints, relays) if it is at most
+# node_cache_max_s() old, and keeps trying the coordinator in the background (the usual back-off). Trade-off
+# (written in the spec): while the coordinator is down, a machine removed in the meantime is only dropped when it
+# comes back. Format: "LDNM1\n<unix>\n" + envelope.
+fn node_cache_max_s() = 72 * 3600
+
+# LDNM2 (10/12/2026): the cache names the server key it came from. A map of another network (a new invite, another
+# server) is never used: in the first internet test the node kept dialing the relay of the old network. LDNM1 files
+# are not read (the node simply asks the coordinator again).
+fn node_cache_magic() = "LDNM2\n"
+
+# The bytes that name a server in the cache: its two public keys. The server key is a record, not a string: 0.2.6
+# handed the record itself to oct_to_hex, and every node died right after enrolling (11/12/2026).
+fn node_cache_key(server) = server.sgn + server.exchange
+
+fn node_cache_text(raw, now_s, server_pub) = node_cache_magic() + str(now_s) + "\n" + oct_to_hex(server_pub) + "\n" + raw
+
+fn node_cache_save(path, raw, server_pub) =
+    if path == "" or raw == "" then
+        0
+    else
+        fs_write_private(path, node_cache_text(raw, os_unix_time(), server_pub))
+
+# {ok, raw}: the envelope when the text has the magic, a time no older than node_cache_max_s() and not in the future.
+fn node_cache_read(text, now_s, server_pub) =
+    let m = count(node_cache_magic()) in
+    let nl = seq_fold(seq_range(m, if count(text) < m + 21 then count(text) else m + 21), 0 - 1, fn(acc, i) => if acc < 0 and at(text, i) == "\n" then i else acc) in
+    let ts = if nl > m then slice(text, m, nl) else "" in
+    let ok = count(text) > m and slice(text, 0, m) == node_cache_magic() and nl > m and seq_all(seq_range(0, count(ts)), fn(i) => ord(at(ts, i)) >= 48 and ord(at(ts, i)) <= 57) == 1 in
+    let t = if ok then toint(ts) else 0 in
+    let k = oct_to_hex(server_pub) + "\n" in
+    let rest = if ok then slice(text, nl + 1, count(text)) else "" in
+    let same = count(server_pub) > 0 and count(rest) > count(k) and slice(rest, 0, count(k)) == k in
+    if ok and same and t <= now_s + 300 and now_s - t <= node_cache_max_s() then {ok: true, raw: slice(rest, count(k), count(rest))} else {ok: false, raw: ""}
+
+fn test_node_cache_server_key() =
+    let k = node_cache_key(identity.public(socket.ide(21))) in
+    let t = node_cache_text("ENV", 1000, k) in
+    count(k) == 64 and (node_cache_read(t, 2000, k)).raw == "ENV" and not (node_cache_read(t, 2000, node_cache_key(identity.public(socket.ide(40))))).ok
+
+fn test_node_cache() =
+    let k = oct_repeat(7, 64) in
+    let t = node_cache_text("ENV", 1000, k) in
+    (node_cache_read(t, 2000, k)).raw == "ENV" and not (node_cache_read(t, 2000, oct_repeat(8, 64))).ok and not (node_cache_read(t, 1000 + node_cache_max_s() + 1, k)).ok and not (node_cache_read(t, 600, k)).ok and not (node_cache_read("junk", 2000, k)).ok and not (node_cache_read("LDNM1\n1000\nENV", 2000, k)).ok and not (node_cache_read(t, 2000, "")).ok
+
+# open_mesh with a cache file: as open_mesh, and when the coordinator does not answer, the cached map.
+# ---- tunnel-pq/1 (item 96): the node's ML-KEM-768 keys
+#
+# The encapsulation key goes to the coordinator in the EnrollRequest (field 202) and from there to the peers; the
+# decapsulation key stays in the engine. With a netmap cache the pair is kept in "<cache>.mlkem" (readable only by
+# the owner: the decapsulation key and the creation time, u64 BE) for 30 days, so peers that still read an older
+# copy of the netmap (coordinator unreachable) hold the right key; without a cache it lives only in memory.
+fn node_pq_days() = 30
+
+fn node_pq_keys(path, now) =
+    let old = if path != "" and fs_path_exists(path) == 1 and fs_is_private(path) == 1 then fs_read_file(path) else "" in
+    let n = mlkem.mlk_dk_bytes() in
+    let born = if count(old) == n + 8 then oct_read_be(old, n, 8) else 0 - 1 in
+    if born >= 0 and now >= born and now - born < node_pq_days() * 86400 then
+        {ok: true, dk: oct_take(old, n), ek: oct_slice_part(old, 1152, 1152 + mlkem.mlk_ek_bytes())}
+    else
+        let k = mlkem.mlk_keygen() in
+        let w = if k.ok and path != "" then fs_write_private(path, k.dk + oct_u64be(now)) else 0 in
+        {ok: k.ok, dk: k.dk, ek: k.ek}
+
+priv fn with_pq(node, cfg, path) =
+    let k = node_pq_keys(path, os_unix_time()) in
+    if not k.ok then {node: node, cfg: cfg} else {node: {node with ms: socket.socket_set_pq(node.ms, k.dk)}, cfg: {cfg with pq_key: k.ek}}
+
+fn open_mesh_cached(id, server, ender, cfg0, bind, relay_only, cache) =
+    let a0 = node_open(id, client.peer_empty(), bind, Nil, Nil, relay_only) in
+    let wq = with_pq(a0.node, cfg0, if cache != "" then cache + ".mlkem" else "") in
+    let a = {a0 with node: wq.node} in
+    let cfg = wq.cfg in
+    if not a.ok then
+        {ok: false, err: a.err, code: 0, message: "", node: a.node, cached: false}
+    else
+        let lan = if relay_only then Nil else a.node.ms.m.lan in
+        let c0 = ctl_none() in
+        let kc = if cache != "" and fs_path_exists(cache) == 1 then node_cache_read(fs_read_file(cache), os_unix_time(), node_cache_key(server)) else {ok: false, raw: ""} in
+        let node0 = with_ctl(a.node, {c0 with pq: kc.ok and client.client_enroll_pq(kc.raw), phase: "desligado", server: server, address: ender, sup: client.sup_new({cfg with endpoints: lan}), cache: cache}) in
+        let node1 = wait_ctl(ctl_start(node0, now_ms()), now_ms() + client.deadline_conn_ms() + 1000) in
+        if node1.ctl.phase == "ativo" then
+            {ok: true, err: "", code: 0, message: "", node: node1, cached: false}
+        else
+            let k = if cache != "" and fs_path_exists(cache) == 1 then node_cache_read(fs_read_file(cache), os_unix_time(), node_cache_key(server)) else {ok: false, raw: ""} in
+            let e = if k.ok then client.enrollment_of(k.raw) else client.fail_enr("no cache") in
+            if node1.ctl.code != 0 or not e.ok then
+                # A refusal by the coordinator (revoked, wrong key...) never falls back to the cache.
+                (let z = node_shut(node1) in {ok: false, err: if node1.ctl.last_err == "" then "timeout" else node1.ctl.last_err, code: node1.ctl.code, message: node1.ctl.message, node: node1, cached: false})
+            else
+                let c = node1.ctl in
+                let n2 = first_one(with_ctl(node1, {c with enrolled: true, sup: client.sup_enrolled(c.sup, e.enr)}), e.enr, now_ms()) in
+                {ok: true, err: if node1.ctl.last_err == "" then "timeout" else node1.ctl.last_err, code: 0, message: "", node: n2, cached: true}
+
+fn open_mesh(id, server, ender, cfg0, bind, relay_only) =
+    let a0 = node_open(id, client.peer_empty(), bind, Nil, Nil, relay_only) in
+    let wq = with_pq(a0.node, cfg0, "") in
+    let a = {a0 with node: wq.node} in
+    let cfg = wq.cfg in
+    if not a.ok then
+        {ok: false, err: a.err, code: 0, message: "", node: a.node}
+    else
+        let lan = if relay_only then Nil else a.node.ms.m.lan in
+        let c0 = ctl_none() in
+        let node0 = with_ctl(a.node, {c0 with phase: "desligado", server: server, address: ender, sup: client.sup_new({cfg with endpoints: lan})}) in
+        let node1 = wait_ctl(ctl_start(node0, now_ms()), now_ms() + client.deadline_conn_ms() + 1000) in
+        if node1.ctl.phase == "ativo" then
+            {ok: true, err: "", code: 0, message: "", node: node1}
+        else
+            let z = node_shut(node1) in
+            {ok: false, err: if node1.ctl.last_err == "" then "timeout" else node1.ctl.last_err, code: node1.ctl.code, message: node1.ctl.message, node: node1}
+
+# ---- Testes: relay + dois nós em três processos, na interface local
+
+fn port_base() = test_ports.range(4)
+
+fn node_key_material() = oct_repeat(7, 32)
+
+fn rel() = let s = oct_repeat(9, 32) in {sec: s, pub: (crypto.x25519_public(s)).key}
+
+fn grant_of(id, n, p) = {host_port: "127.0.0.1:" + str(p), exchange_key: rel().pub, ticket: ticketing.bytes(ticketing.do_emit(node_key_material(), oct_repeat(n, 16), id.pub_exchange, rel().pub, os_unix_time() + 300))}
+
+priv fn forth() = socket.forth()
+
+priv fn idb() = socket.idb()
+
+fn node_sk(t) = socket.socket_sk(t)
+
+fn peer_a(p) = socket.mesh_peer(forth(), "alice-desk", 1, [node_sk("127.0.0.1:" + str(p + 1))])
+
+fn peer_b(p) = socket.mesh_peer(idb(), "bob", 2, [node_sk("127.0.0.1:" + str(p + 2))])
+
+fn relay_alive(p, ms) =
+    let a = server.relay_srv_open(rel(), node_key_material(), "127.0.0.1", p, 0 - 1, 10) in
+    if not a.ok then
+        9
+    else
+        let s = server.relay_srv_serve_until(a.srv, now_ms() + ms) in
+        let z = server.relay_srv_shut(s) in
+        0
+
+# Nó B: devolve cada datagrama a quem mandou.
+fn eco(node, deadline) =
+    if now_ms() >= deadline then
+        node
+    else
+        let n1 = step(node, 20) in
+        let r = node_recv(n1) in
+        eco(seq_fold(r.xs, r.node, fn(acc, d) => (node_send(acc, d.origin, "eco:" + d.data_bytes)).node), deadline)
+
+fn node_b(p, relay_only, ms) =
+    let s = os_sleep_ms(300) in
+    let pb = peer_b(p) in
+    let a = node_open(idb(), pb, seq_head(pb.endpoints), [grant_of(idb(), 2, p)], Nil, relay_only) in
+    if not a.ok then
+        8
+    else
+        let n = eco(upsert(a.node, peer_a(p)), now_ms() + ms) in
+        let z = node_shut(n) in
+        0
+
+fn seq_head(xs) = match xs
+    Cons(h, t) => h
+    Nil        => address.sock_empty()
+
+fn wait_eco(node, deadline, goal) =
+    if now_ms() >= deadline then
+        {node: node, ok: false}
+    else
+        let n1 = step(node, 20) in
+        let r = node_recv(n1) in
+        if seq_any(r.xs, fn(d) => d.data_bytes == goal) == 1 then
+            {node: r.node, ok: true}
+        else
+            wait_eco(r.node, deadline, goal)
+
+fn do_ping(node, n, deadline) =
+    let e = node_send(node, node_sk("100.64.0.2:7070"), "ping" + str(n)) in
+    wait_eco(e.node, deadline, "eco:ping" + str(n))
+
+fn three_processes(relay_only_a, f) =
+    let p = if relay_only_a then test_ports.range(5) else port_base() in
+    let pr = os_fork() in
+    if pr == 0 then
+        os_exit(test_ports.guarded(fn() => relay_alive(p, 7000)))
+    else
+        let pbid = os_fork() in
+        if pbid == 0 then
+            os_exit(test_ports.guarded(fn() => node_b(p, false, 6000)))
+        else
+            let s = os_sleep_ms(600) in
+            let pa = peer_a(p) in
+            let a = node_open(forth(), pa, seq_head(pa.endpoints), [grant_of(forth(), 1, p)], Nil, relay_only_a) in
+            let r = if a.ok then f(upsert(a.node, peer_b(p))) else false in
+            let w1 = os_waitpid(pbid) in
+            let w2 = os_waitpid(pr) in
+            r
+
+# Eco pelo endereço virtual; depois de alguns segundos o caminho fica direto.
+priv fn node_flow(node) =
+    let e1 = do_ping(node, 1, now_ms() + 3000) in
+    let n2 = run_until(e1.node, now_ms() + 2000) in
+    let e2 = do_ping(n2, 2, now_ms() + 1500) in
+    let c = socket.path(e2.node.ms, identity.id_of(idb())) in
+    let z = node_shut(e2.node) in
+    e1.ok and e2.ok and c.direct and address.socket_text(c.remote) == "127.0.0.1:" + str(port_base() + 2) and e2.node.ms.stats.rejected_rx == 0
+
+fn test_node_echo_and_direct_path() = three_processes(false, node_flow)
+
+# Relay-only: o eco passa pelo relay e o caminho nunca fica direto.
+fn fluxo_relay(node) =
+    let e1 = do_ping(node, 1, now_ms() + 3000) in
+    let n2 = run_until(e1.node, now_ms() + 2000) in
+    let e2 = do_ping(n2, 2, now_ms() + 1500) in
+    let c = socket.path(e2.node.ms, identity.id_of(idb())) in
+    let z = node_shut(e2.node) in
+    e1.ok and e2.ok and not c.direct
+
+fn test_node_relay_only() = three_processes(true, fluxo_relay)
+
+# Bind genérico 0.0.0.0:0: a porta vem do sistema e os candidatos das interfaces (sem loopback).
+fn test_node_bind_generic() =
+    let a = node_open(forth(), peer_a(1), node_sk("0.0.0.0:0"), Nil, Nil, false) in
+    let p = net_local_port(a.node.fd) in
+    let c = a.node.ms.m.lan in
+    let z = node_shut(a.node) in
+    a.ok and p > 0 and seq_all(c, fn(s) => s.port == p and not socket.e_loopback(s.ip)) == 1 and seq_len(c) == seq_len(socket.candidates((address.read_ipv4("0.0.0.0")).ip, p, os_ipv4_interfaces()))
+
+# ---- Testes com o plano de controle: relay + coordenador de teste + nós
+
+fn coord_id() = socket.ide(21)
+
+fn port_coord(p) = p + 5
+
+fn coord_alive(p, ms) = test_coordinator.test_coordinator_serve_until(test_coordinator.test_coordinator_config(coord_id(), "127.0.0.1", port_coord(p), "127.0.0.1:" + str(p), rel().pub, node_key_material()), now_ms() + ms)
+
+fn mesh(id, host, p, relay_only) = open_mesh(id, identity.public(coord_id()), "127.0.0.1:" + str(port_coord(p)), client.config("ldk_teste", host, Nil), node_sk("127.0.0.1:0"), relay_only)
+
+fn eco_mesh(p, ms) =
+    let s = os_sleep_ms(400) in
+    let m = mesh(idb(), "bob", p, false) in
+    if not m.ok then
+        7
+    else
+        let n = eco(m.node, now_ms() + ms) in
+        let z = node_shut(n) in
+        0
+
+fn wait_name(node, goal, deadline) =
+    if now_ms() >= deadline then
+        {node: node, found: false, mesh_peer: node.ms.me}
+    else
+        let r = socket.resolve_peer(node.ms, goal) in
+        if r.found then
+            {node: node, found: true, mesh_peer: r.mesh_peer}
+        else
+            wait_name(step(node, 20), goal, deadline)
+
+# Manda o ping de novo a cada 500 ms até o eco chegar, como o QUIC retransmitiria:
+# um datagrama que sai antes de o relay terminar o login é descartado (dropped_tx), como no Rust.
+fn repeat_ping(node, goal, msg, deadline) =
+    if now_ms() >= deadline then
+        {node: node, ok: false}
+    else
+        let e = node_send(node, goal, msg) in
+        let r = wait_eco(e.node, smaller_def(deadline, now_ms() + 500), "eco:" + msg) in
+        if r.ok then
+            r
+        else
+            repeat_ping(r.node, goal, msg, deadline)
+
+fn kinds_app(node) = seq_map(node.app, fn(e) => e.type_tag)
+
+fn four_processes(ms, f) =
+    let p = test_ports.range(6) in
+    let pr = os_fork() in
+    if pr == 0 then
+        os_exit(test_ports.guarded(fn() => relay_alive(p, ms + 1000)))
+    else
+        let pc = os_fork() in
+        if pc == 0 then
+            os_exit(test_ports.guarded(fn() => coord_alive(p, ms + 1000)))
+        else
+            let pb = os_fork() in
+            if pb == 0 then
+                os_exit(test_ports.guarded(fn() => eco_mesh(p, ms)))
+            else
+                let s = os_sleep_ms(1200) in
+                let r = f(p) in
+                let w1 = os_waitpid(pb) in
+                let w2 = os_waitpid(pc) in
+                let w3 = os_waitpid(pr) in
+                r
+
+# 06 + 05: inscrição real, netmap do coordenador, nome resolvido, eco pelo relay e depois direto.
+fn fluxo_mesh(p) =
+    let m = mesh(forth(), "Alice Desk", p, false) in
+    if not m.ok then
+        false
+    else
+        let n = wait_name(m.node, "bob.lume", now_ms() + 3000) in
+        let goal = address.address_socket(n.mesh_peer.ipv4, 7070) in
+        let r = repeat_ping(n.node, goal, "ping1", now_ms() + 4000) in
+        let n2 = run_until(r.node, now_ms() + 2500) in
+        let c = socket.path(n2.ms, n.mesh_peer.id) in
+        let z = node_shut(n2) in
+        n.found and r.ok and n2.ms.me.fqdn == "alice-desk.lume" and address.socket_text(goal) == "100.64.0.1:7070" and socket.contains(kinds_app(n2), "inscrito") and c.direct and seq_len(n2.relays) == 1
+
+fn test_node_mesh_with_coordinator() = four_processes(7000, fluxo_mesh)
+
+# Relay only, joined through the coordinator: the echo comes back within 5 s. The relay used to come up only at the
+# second attempt, 10 s after enrolling, and every session gave up with "the QUIC handshake did not finish" (09/12/2026).
+priv fn flow_mesh_relay(p) =
+    let m = mesh(forth(), "Alice Desk", p, true) in
+    if not m.ok then
+        false
+    else
+        let n = wait_name(m.node, "bob.lume", now_ms() + 3000) in
+        let r = repeat_ping(n.node, address.address_socket(n.mesh_peer.ipv4, 7070), "ping1", now_ms() + 5000) in
+        let c = socket.path(r.node.ms, n.mesh_peer.id) in
+        let z = node_shut(r.node) in
+        n.found and r.ok and not c.direct
+
+fn test_node_mesh_relay_at_once() = four_processes(7000, flow_mesh_relay)
+
+# Chave do coordenador errada: ele derruba o handshake e a abertura falha.
+priv fn key_wrong(p) =
+    let m = open_mesh(forth(), identity.public(socket.ide(40)), "127.0.0.1:" + str(port_coord(p)), client.config("ldk_teste", "alice", Nil), node_sk("127.0.0.1:0"), false) in
+    not m.ok and m.err == "eof"
+
+fn test_node_mesh_wrong_key() =
+    let p = test_ports.range(7) in
+    let pc = os_fork() in
+    if pc == 0 then
+        os_exit(test_ports.guarded(fn() => 0) + test_coordinator.test_coordinator_serve_until(test_coordinator.test_coordinator_config(coord_id(), "127.0.0.1", port_coord(p), "127.0.0.1:" + str(p), rel().pub, node_key_material()), now_ms() + 2000))
+    else
+        let s = os_sleep_ms(300) in
+        let r = key_wrong(p) in
+        let w = os_waitpid(pc) in
+        r
+
+# O coordenador reinicia: o nó cai, volta com back-off e se reinscreve (06 §4.11).
+fn count_enrolled(node) = seq_len(seq_filter(node.app, fn(e) => e.type_tag == "inscrito"))
+
+# Roda o nó e lembra se a conexão de controle caiu em algum momento (amostrar a fase num instante fixo
+# era uma corrida com a reconexão).
+fn run_watching_fall(node, deadline, saw) =
+    if now_ms() >= deadline then
+        {node: node, saw: saw}
+    else
+        let n = step(node, 20) in
+        run_watching_fall(n, deadline, saw or n.ctl.phase == "desligado")
+
+fn reenrolls(p) =
+    let m = mesh(forth(), "alice", p, false) in
+    if not m.ok then
+        false
+    else
+        let r1 = run_watching_fall(m.node, now_ms() + 2500, false) in
+        let n1 = r1.node in
+        let dropped = r1.saw in
+        let n2 = run_until(n1, now_ms() + 4500) in
+        let z = node_shut(n2) in
+        dropped and n2.ctl.phase == "ativo" and count_enrolled(n2) == 2
+
+fn test_node_reenrollment() =
+    let p = test_ports.range(8) in
+    let pc = os_fork() in
+    if pc == 0 then
+        os_exit(test_ports.guarded(fn() => coord_alive(p, 1800)))
+    else
+        let s = os_sleep_ms(300) in
+        let pid2 = os_fork() in
+        if pid2 == 0 then
+            os_exit(test_ports.guarded(fn() => let t = os_sleep_ms(2500) in coord_alive(p, 5000)))
+        else
+            let r = reenrolls(p) in
+            let w1 = os_waitpid(pc) in
+            let w2 = os_waitpid(pid2) in
+            r
+
+# Troca de rede (Wi-Fi): interfaces novas viram endpoints novos e anúncio ao controle.
+fn test_node_network_change() =
+    let a = node_open(forth(), peer_a(1), node_sk("0.0.0.0:0"), Nil, Nil, false) in
+    let n0 = a.node in
+    let p = n0.port in
+    let n1 = reread_interfaces(n0, ["192.168.50.7", "10.1.2.3"], 1000) in
+    let e = endpoints_new(write(n1)) in
+    let n2 = reread_interfaces(e.node, ["192.168.50.7", "10.1.2.3"], 7000) in
+    let z = node_shut(n2) in
+    a.ok and n1.ms.m.lan == [node_sk("192.168.50.7:" + str(p)), node_sk("10.1.2.3:" + str(p))] and e.has and e.eps == n1.ms.m.lan and n1.next_ifaces == 6000 and not (endpoints_new(n2)).has
+
+# Bind 0.0.0.0 vira socket duplo: candidatos com IPv4 e (se houver) IPv6 global/ULA, nunca enlace local.
+fn test_node_dual_socket() =
+    let a = node_open(forth(), peer_a(1), node_sk("0.0.0.0:0"), Nil, Nil, false) in
+    let n = a.node in
+    let z = node_shut(n) in
+    a.ok and n.bind_ip.v == 6 and seq_all(n.ms.m.lan, fn(s) => not socket.e_loopback(s.ip) and (s.ip.v == 4 or socket.serve_v6(s.ip))) == 1
+
+# Caminho direto só por IPv6 (loopback ::1): eco pelo endereço virtual e caminho direto em [::1].
+fn peer_a6(p) = socket.mesh_peer(forth(), "alice-desk", 1, [node_sk("[::1]:" + str(p + 1))])
+
+fn peer_b6(p) = socket.mesh_peer(idb(), "bob", 2, [node_sk("[::1]:" + str(p + 2))])
+
+fn node_b6(p, ms) =
+    let s = os_sleep_ms(300) in
+    let pb = peer_b6(p) in
+    let a = node_open(idb(), pb, seq_head(pb.endpoints), [grant_of(idb(), 2, p)], Nil, false) in
+    if not a.ok then
+        8
+    else
+        let n = eco(upsert(a.node, peer_a6(p)), now_ms() + ms) in
+        let z = node_shut(n) in
+        0
+
+fn test_node_direct_path_ipv6() =
+    let p = test_ports.range(9) in
+    let pr = os_fork() in
+    if pr == 0 then
+        os_exit(test_ports.guarded(fn() => relay_alive(p, 7000)))
+    else
+        let pbid = os_fork() in
+        if pbid == 0 then
+            os_exit(test_ports.guarded(fn() => node_b6(p, 6000)))
+        else
+            let s = os_sleep_ms(600) in
+            let pa = peer_a6(p) in
+            let a = node_open(forth(), pa, seq_head(pa.endpoints), [grant_of(forth(), 1, p)], Nil, false) in
+            let r = if not a.ok then false else (let n0 = upsert(a.node, peer_b6(p)) in let e1 = do_ping(n0, 1, now_ms() + 3000) in let n2 = run_until(e1.node, now_ms() + 2000) in let e2 = do_ping(n2, 2, now_ms() + 1500) in let c = socket.path(e2.node.ms, identity.id_of(idb())) in let z = node_shut(e2.node) in e1.ok and e2.ok and c.direct and address.socket_text(c.remote) == "[::1]:" + str(p + 2)) in
+            let w1 = os_waitpid(pbid) in
+            let w2 = os_waitpid(pr) in
+            r
+
+# Relay morto (SYN descartado) não trava o laço: abrir e um passo voltam na hora e o slot fica abrindo
+# até o prazo do connect (antes: o nó parava 10 s dentro do connect; auditoria de 16/11/2026).
+fn test_node_dead_relay_no_block() =
+    let t0 = now_ms() in
+    let a = node_open(forth(), peer_a(1), node_sk("127.0.0.1:0"), [{host_port: "10.255.255.1:9", exchange_key: rel().pub, ticket: ""}], Nil, false) in
+    let n1 = step(a.node, 0) in
+    let dt = now_ms() - t0 in
+    let r = seq_nth_slot(n1.relays) in
+    let z = node_shut(n1) in
+    a.ok and dt < 500 and r.opening and r.ab.phase == "conectando" and not r.ok
+
+fn seq_nth_slot(xs) = match xs
+    Cons(h, t) => h
+    Nil        => slot_relay({host_port: "", exchange_key: "", ticket: ""}, 0, 0)
+
+# Coordinator on 443 (relay/ctl_proxy.src): an address ending in :443 means TLS 1.3 with the control ALPN; any other
+# port is the plain control protocol, as before. {on, st, output}: output is the ClientHello to send first.
+fn ctl_tls_start(host_port) =
+    let r = crypto.random(96) in
+    if not relay_connection.relay_connection_uses_tls(host_port) or not r.ok then
+        {on: false, st: relay_tls.rt_none(), output: ""}
+    else
+        let t = relay_tls.rt_client_alpn(slice(r.data_bytes, 0, 32), slice(r.data_bytes, 32, 64), slice(r.data_bytes, 64, 96), wire.alpn_control()) in
+        {on: true, st: t.st, output: t.output}
+
+fn test_node_ctl_tls_start() = (ctl_tls_start("coord.example:443")).on and (ctl_tls_start("coord.example:443")).output != "" and not (ctl_tls_start("10.0.0.1:8080")).on

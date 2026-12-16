@@ -1,0 +1,124 @@
+# links.src — links de implantação ldl_<link_id>_<mac>, sem I/O
+#
+#   chave_de(segredo_ticket) -> SHA-256("lumedesk-deployment-links-v1" ‖ segredo)
+#   criar(ls, chave, tenant, site, prefixo_chave, expira_s, max_usos, aleatorio6) -> {ok, err, ls, link, token}
+#   separar(token) -> {ok, link_id, mac}
+#   resgatar(ls, chave, dispositivo, token, agora_s) -> {ok, err, ls, prefixo, tenant, site}
+# MAC = HMAC-SHA256(chave, "{link_id}|{tenant}|{site}|any|{expira}|{max_usos}") em hex minúsculo.
+# Erros: "invalid or expired site deployment link: <motivo>", motivo Malformed token | Link not found |
+# Token signature mismatch | Link expired | Link max uses reached.
+#
+# Diferenças do Rust:
+#   - item 2: o MAC é verificado em tempo constante também no caminho de reconexão.
+#   - item 6: o estado guarda só o prefixo da pré-chave (o coordenador inscreve pelo prefixo) e não guarda o
+#     token do link: o MAC é recalculado a partir dos campos. Quem lê o arquivo não consegue inscrever nada.
+
+use seq
+use map
+use ../codec/octets
+use ../codec/strings
+use ../codec/wire
+use ../crypto/crypto
+
+fn expiration_default_s() = 604800
+
+fn key_of(key_material) = crypto.crypto_sha256(wire.domain_links_deployment() + key_material)
+
+fn link_error(m) = "invalid or expired site deployment link: " + m
+
+priv fn input_mac(l) = l.link_id + "|" + l.tenant + "|" + l.site + "|any|" + str(l.expires) + "|" + str(l.max_usages)
+
+fn mac(key, l) = crypto.crypto_hmac_sha256(key, input_mac(l))
+
+fn links_new() = {links: map_new(), enrolled: map_new()}
+
+fn link_empty() = {link_id: "", tenant: "", site: "", expires: 0, max_usages: 0, usages: 0, prefix: ""}
+
+priv fn expiration(now, on_s)
+  requires now >= 0 and on_s >= 0 and now <= 4611686018427387903 and on_s <= 4611686018427387903
+  ensures result > now
+= if on_s == 0 then now + 604800 else now + on_s
+
+law seven_days(a: int) = if a >= 0 and a <= 4611686018427387903 then expiration(a, 0) == a + 604800 else 1 == 1
+
+fn links_create(ls, key, tenant, site, prefix, expires, max_usages, random) =
+    let t = strings.trim(tenant) in
+    let s = strings.trim(site) in
+    if t == "" or s == "" then
+        {ok: false, err: "invalid argument: tenant and site are required", ls: ls, link: link_empty(), token: ""}
+    else if count(random) != 6 or max_usages < 0 then
+        {ok: false, err: "invalid argument: link", ls: ls, link: link_empty(), token: ""}
+    else
+        let l = {link_id: oct_to_hex(random), tenant: t, site: s, expires: expires, max_usages: max_usages, usages: 0, prefix: prefix} in
+        {ok: true, err: "", ls: {ls with links: map_put(ls.links, l.link_id, l)}, link: l, token: "ldl_" + l.link_id + "_" + oct_to_hex(mac(key, l))}
+
+fn sub(t, i) = if i >= count(t) then 0 - 1 else if at(t, i) == "_" then i else sub(t, i + 1)
+
+# Aceita ldl_ e odl_; divide no primeiro '_' depois do prefixo.
+priv fn split(token) =
+    let t = strings.trim(token) in
+    let semp = if count(t) > 4 and (slice(t, 0, 4) == "ldl_" or slice(t, 0, 4) == "odl_") then slice(t, 4, count(t)) else "" in
+    let k = sub(semp, 0) in
+    if semp == "" or k <= 0 or k == count(semp) - 1 then {ok: false, link_id: "", mac: ""} else {ok: true, link_id: slice(semp, 0, k), mac: slice(semp, k + 1, count(semp))}
+
+# Hex permissivo (aceita maiúsculas) e comparação dos bytes em tempo constante.
+fn mac_checks(key, l, mac_hex) =
+    let d = oct_of_hex(strings.lowercase(mac_hex)) in
+    d.ok and count(d.v) == 32 and oct_equal_ct(d.v, mac(key, l))
+
+priv fn fail(ls, m) = {ok: false, err: link_error(m), ls: ls, prefix: "", tenant: "", site: ""}
+
+fn redeem(ls, key, dev, token, now) =
+    let s = split(token) in
+    if not s.ok then
+        fail(ls, "Malformed token")
+    else if map_has(ls.links, s.link_id) == 0 then
+        fail(ls, "Link not found")
+    else
+        let l = map_get_or(ls.links, s.link_id, link_empty()) in
+        let already = map_get_or(ls.enrolled, dev, "") == s.link_id in
+        if already then
+            (if mac_checks(key, l, s.mac) then {ok: true, err: "", ls: ls, prefix: l.prefix, tenant: l.tenant, site: l.site} else fail(ls, "Token signature mismatch"))
+        else if now >= l.expires then
+            fail(ls, "Link expired")
+        else if l.max_usages > 0 and l.usages >= l.max_usages then
+            fail(ls, "Link max uses reached")
+        else if not mac_checks(key, l, s.mac) then
+            fail(ls, "Token signature mismatch")
+        else
+            {ok: true, err: "", ls: {links: map_put(ls.links, l.link_id, {l with usages: l.usages + 1}), enrolled: map_put(ls.enrolled, dev, l.link_id)}, prefix: l.prefix, tenant: l.tenant, site: l.site}
+
+# ---- Testes
+
+fn links_k() = key_of(oct_repeat(7, 32))
+
+priv fn one() = links_create(links_new(), links_k(), "acme", "site-rj", "p", 10000, 1, "\x01\x02\x03\x04\x05\x06")
+
+# 17: 1º resgate devolve a chave e o site; o mesmo dispositivo volta depois de expirado; outro passa da cota;
+# ldl_zz_zz e lixo falham; token adulterado falha (o adulterado é sempre diferente, §9 item 1).
+fn test_lnk_redeem() =
+    let c = one() in
+    let a = redeem(c.ls, links_k(), "dev1", c.token, 10) in
+    let back = redeem(a.ls, links_k(), "dev1", c.token, 20000) in
+    let other = redeem(a.ls, links_k(), "dev2", c.token, 20) in
+    let last = at(c.token, count(c.token) - 1) in
+    let forged = slice(c.token, 0, count(c.token) - 1) + (if last == "0" then "1" else "0") in
+    a.ok and a.prefix == "p" and a.site == "site-rj" and back.ok and other.err == link_error("Link max uses reached") and (redeem(a.ls, links_k(), "d", "ldl_zz_zz", 0)).err == link_error("Link not found") and (redeem(a.ls, links_k(), "d", "garbage", 0)).err == link_error("Malformed token") and (redeem(c.ls, links_k(), "dev3", forged, 0)).err == link_error("Token signature mismatch") and (redeem(a.ls, links_k(), "dev1", forged, 20000)).err == link_error("Token signature mismatch")
+
+# 20: formato e separação.
+fn test_lnk_split() =
+    let c = one() in
+    let s = split(c.token) in
+    slice(c.token, 0, 4) == "ldl_" and count(s.link_id) == 12 and count(s.mac) == 64 and not (split("ldl_ab12")).ok and not (split("ldl__zz")).ok and not (split("ldl_ab12_")).ok and not (split("ldk_a_b")).ok and (split(" odl_ab_cd ")).link_id == "ab"
+
+# 23: maiúsculas aceitas; nibble trocado, truncado, não hex e vazio recusados; outra chave invalida.
+fn test_lnk_mac() =
+    let c = one() in
+    let s = split(c.token) in
+    let l = c.link in
+    mac_checks(links_k(), l, strings.uppercase(s.mac)) and not mac_checks(links_k(), l, slice(s.mac, 0, 63)) and not mac_checks(links_k(), l, "zz" + slice(s.mac, 2, 64)) and not mac_checks(links_k(), l, "") and not mac_checks(key_of(oct_repeat(8, 32)), l, s.mac)
+
+# Link expirado para quem não se inscreveu; tenant ou site vazio.
+fn test_lnk_expired_and_validation() =
+    let c = one() in
+    (redeem(c.ls, links_k(), "dev9", c.token, 10000)).err == link_error("Link expired") and not (links_create(links_new(), links_k(), " ", "s", "p", 1, 0, "123456")).ok and expiration(100, 0) == 604900 and expiration(100, 3600) == 3700

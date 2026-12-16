@@ -1,0 +1,89 @@
+# comandos.src — subcomandos `lumedesk-agent service ...`
+#
+#   ler(args) -> {ok, err, acao, worker}     args: o que vem depois de "service"
+#       acao: "install" | "uninstall" | "start" | "stop" | "run" | "worker"
+#       worker: {pipe, tem_sessao, sessao, display}
+#   nome() / nome_exibicao() / descricao() ; linha_comando_servico(exe) ; linha_comando_worker(exe, pipe, sessao)
+#
+# Melhoria sobre o Rust: --pipe só aceita a instância que o supervisor gera
+# ("<pid>.<contador>", dígitos e um ponto); --session e --display são u32 validados (lixo é erro, não 0).
+
+use seq
+use ../codec/strings
+
+fn display_name() = "LumeDeskAgent"
+
+fn name_display() = "LumeDesk Remote Access Agent"
+
+fn description() = "Provides unattended remote access, including the Windows login screen, UAC secure desktop and lock screen, by launching a capture/input worker in the active user session."
+
+fn display_default() = 0
+
+# Caminho entre aspas e os argumentos depois (o SCM e o CreateProcessAsUserW quebram caminhos com espaço sem aspas).
+fn line_command_service(exe) = "\"" + exe + "\" service run"
+
+fn line_command_worker(exe, pipe, session) = "\"" + exe + "\" service worker --pipe " + pipe + " --session " + str(session) + " --display " + str(display_default())
+
+priv fn digits(s) = count(s) > 0 and count(s) <= 10 and seq_all(seq_range(0, count(s)), fn(i) => let c = ord(at(s, i)) in c >= 48 and c <= 57) == 1
+
+priv fn arg_u32(s) = if digits(s) and toint(s) <= 4294967295 then {ok: true, v: toint(s)} else {ok: false, v: 0}
+
+fn pos_dot(s, i) = if i >= count(s) then 0 - 1 else if at(s, i) == "." then i else pos_dot(s, i + 1)
+
+# Instância do pipe gerada pelo supervisor: "<pid>.<contador>". Compatível com o Rust, que também aceitava
+# "lumedesk-service.3" no teste: o prefixo do nome-base é tolerado.
+fn instance_ok(p0) =
+    let p = if count(p0) > 17 and slice(p0, 0, 17) == "lumedesk-service." then slice(p0, 17, count(p0)) else p0 in
+    let k = pos_dot(p, 0) in
+    if k < 0 then
+        digits(p)
+    else
+        digits(slice(p, 0, k)) and digits(slice(p, k + 1, count(p)))
+
+fn worker_empty() = {pipe: "", has_session: false, session: 0, display: 0}
+
+priv fn fail(e) = {ok: false, err: e, action: "", worker: worker_empty()}
+
+fn read_worker(xs, w) = match xs
+    Nil        => {ok: true, err: "", w: w}
+    Cons(a, t) => read_option(a, t, w)
+
+priv fn read_option(a, t, w) = match t
+    Nil         => {ok: false, err: if a == "--pipe" or a == "--session" or a == "--display" then "a value is required for '" + a + "'" else "unexpected argument '" + a + "'", w: w}
+    Cons(v, t2) => if a == "--pipe" then
+            (if instance_ok(v) then read_worker(t2, {w with pipe: v}) else {ok: false, err: "invalid value '" + v + "' for '--pipe'", w: w})
+        else if a == "--session" then
+            (let n = arg_u32(v) in if n.ok then read_worker(t2, {w with has_session: true, session: n.v}) else {ok: false, err: "invalid value '" + v + "' for '--session'", w: w})
+        else if a == "--display" then
+            (let n = arg_u32(v) in if n.ok then read_worker(t2, {w with display: n.v}) else {ok: false, err: "invalid value '" + v + "' for '--display'", w: w})
+        else
+            {ok: false, err: "unexpected argument '" + a + "'", w: w}
+
+fn simple(a) = a == "install" or a == "uninstall" or a == "start" or a == "stop" or a == "run"
+
+fn commands_parse(args) = match args
+    Nil        => fail("usage: lumedesk-agent service (install|uninstall|start|stop|run)")
+    Cons(a, t) => if simple(a) then
+            (if t == Nil then {ok: true, err: "", action: a, worker: worker_empty()} else fail("unexpected argument '" + seq_nth(t, 0) + "'"))
+        else if a == "worker" then
+            (let r = read_worker(t, worker_empty()) in if not r.ok then fail(r.err) else if r.w.pipe == "" then fail("the following required arguments were not provided: --pipe <PIPE>") else {ok: true, err: "", action: "worker", worker: r.w})
+        else
+            fail("unrecognized subcommand '" + a + "'")
+
+law display_default_zero(x: int) = display_default() == 0
+
+# ---- Testes
+
+# 1: install, uninstall, start, stop e run.
+fn test_cmd_simple() = seq_all(["install", "uninstall", "start", "stop", "run"], fn(a) => (commands_parse([a])).action == a) == 1 and not (commands_parse(["run", "x"])).ok
+
+# 2 e 3: worker com e sem --session/--display.
+fn test_cmd_worker() =
+    let a = commands_parse(["worker", "--pipe", "lumedesk-service.3", "--session", "2", "--display", "1"]) in
+    let b = commands_parse(["worker", "--pipe", "4242.7"]) in
+    a.ok and a.worker == {pipe: "lumedesk-service.3", has_session: true, session: 2, display: 1} and b.ok and b.worker == {pipe: "4242.7", has_session: false, session: 0, display: 0}
+
+# 4: worker sem --pipe e subcomando desconhecido; valores ruins recusados (melhoria).
+fn test_cmd_errors() = not (commands_parse(["worker"])).ok and (commands_parse(["frobnicate"])).err == "unrecognized subcommand 'frobnicate'" and not (commands_parse(Nil)).ok and not (commands_parse(["worker", "--pipe", "..\\x"])).ok and not (commands_parse(["worker", "--pipe", "1.2", "--session", "-1"])).ok and not (commands_parse(["worker", "--pipe", "1.2", "--display", "4294967296"])).ok and not (commands_parse(["worker", "--pipe"])).ok and not (commands_parse(["worker", "--pipe", "1.2", "--bogus", "1"])).ok
+
+fn test_cmd_lines() = line_command_service("C:\\Program Files\\LumeDesk\\lumedesk-agent.exe") == "\"C:\\Program Files\\LumeDesk\\lumedesk-agent.exe\" service run" and line_command_worker("C:\\a b\\x.exe", "10.1", 2) == "\"C:\\a b\\x.exe\" service worker --pipe 10.1 --session 2 --display 0" and display_name() == "LumeDeskAgent" and count(description()) > 50

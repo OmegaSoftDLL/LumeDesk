@@ -1,0 +1,137 @@
+# http1.src — HTTP/1.1 do gateway web, endurecido e sem I/O (RFC 9110/9112)
+#
+#   ler_pedido(buf) -> {tipo: "faltam" | "erro" | "pedido", status, motivo, p, resto}
+#       p: {metodo, alvo, versao, cabecalhos: [{nome (minúsculo), valor}]}
+#   cabecalho(p, nome) -> {achou, v} ; tokens(valor) -> [token minúsculo]
+#   resposta(status, tipo, corpo, extras) -> bytes (cabeçalhos de segurança, Content-Length, Connection: close)
+#
+# Defesas: cabeçalho até 8 KiB e 64 linhas, alvo até 2048 bytes; só GET; corpo recusado
+# (Content-Length > 0 ou Transfer-Encoding = 400: sem request smuggling); obs-fold, nome com espaço antes de ':',
+# caracteres de controle e Host duplicado ou ausente (HTTP/1.1) = 400.
+
+use seq
+use ../codec/octets
+use ../codec/strings
+use http_security
+
+fn max_header() = 8192
+
+fn max_lines() = 64
+
+fn max_target() = 2048
+
+law header_limited(n: int) = if n > 8192 then n > max_header() else 1 == 1
+
+priv fn pos_sub(t, x, i, lim) =
+    if i + count(x) > lim then
+        0 - 1
+    else if slice(t, i, i + count(x)) == x then
+        i
+    else
+        pos_sub(t, x, i + 1, lim)
+
+fn token_c(c) = c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42 or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96 or c == 124 or c == 126
+
+fn token_ok(s) = count(s) > 0 and seq_all(seq_range(0, count(s)), fn(i) => token_c(ord(at(s, i)))) == 1
+
+# Valor: sem CTL (exceto HT) e sem DEL.
+fn value_ok(s) = seq_all(seq_range(0, count(s)), fn(i) => let c = ord(at(s, i)) in c == 9 or c >= 32 and c != 127) == 1
+
+fn target_ok(a) = count(a) > 0 and count(a) <= max_target() and seq_all(seq_range(0, count(a)), fn(i) => let c = ord(at(a, i)) in c > 32 and c < 127) == 1 and (at(a, 0) == "/" or slice(a, 0, if count(a) >= 7 then 7 else count(a)) == "http://" or slice(a, 0, if count(a) >= 8 then 8 else count(a)) == "https://")
+
+priv fn parts(t, sep) = parts_go(t, sep, 0, Nil)
+
+priv fn parts_go(t, sep, i, acc) =
+    let k = pos_sub(t, sep, i, count(t)) in
+    if k < 0 then
+        seq_rev(Cons(slice(t, i, count(t)), acc))
+    else
+        parts_go(t, sep, k + count(sep), Cons(slice(t, i, k), acc))
+
+priv fn fail(st, m) = {type_tag: "erro", status: st, cause: m, p: {method: "", goal: "", version: "", headers: Nil}, resto: ""}
+
+priv fn read_header(l) =
+    let k = pos_sub(l, ":", 0, count(l)) in
+    if count(l) > 0 and (at(l, 0) == " " or at(l, 0) == "\t") then {ok: false, display_name: "", value: ""}
+    else if k <= 0 or not token_ok(slice(l, 0, k)) then {ok: false, display_name: "", value: ""}
+    else let v = strings.trim(slice(l, k + 1, count(l))) in if not value_ok(v) then {ok: false, display_name: "", value: ""} else {ok: true, display_name: strings.lowercase(slice(l, 0, k)), value: v}
+
+fn read_request(buf) =
+    let lim = if count(buf) < max_header() + 4 then count(buf) else max_header() + 4 in
+    let end = pos_sub(buf, "\r\n\r\n", 0, lim) in
+    if end < 0 then
+        (if count(buf) > max_header() then fail(431, "request header too large") else {type_tag: "faltam", status: 0, cause: "", p: {method: "", goal: "", version: "", headers: Nil}, resto: buf})
+    else
+        let ls = parts(slice(buf, 0, end), "\r\n") in
+        let l1 = parts(seq_nth(ls, 0), " ") in
+        let hs = seq_map(seq_drop(ls, 1), fn(l) => read_header(l)) in
+        let p = {method: if count(l1) == 3 then seq_nth(l1, 0) else "", goal: if count(l1) == 3 then seq_nth(l1, 1) else "", version: if count(l1) == 3 then seq_nth(l1, 2) else "", headers: seq_map(hs, fn(h) => {display_name: h.display_name, value: h.value})} in
+        let hosts = count(seq_filter(p.headers, fn(h) => h.display_name == "host")) in
+        let te = (header(p, "transfer-encoding")).found in
+        let cl = header(p, "content-length") in
+        if count(l1) != 3 or not token_ok(p.method) then fail(400, "malformed request line")
+        else if count(p.goal) > max_target() then fail(414, "request target too long")
+        else if not target_ok(p.goal) then fail(400, "malformed request target")
+        else if p.version != "HTTP/1.1" and p.version != "HTTP/1.0" then fail(505, "HTTP version not supported")
+        else if count(hs) > max_lines() then fail(431, "too many header fields")
+        else if seq_any(hs, fn(h) => not h.ok) == 1 then fail(400, "malformed header field")
+        else if hosts > 1 or (p.version == "HTTP/1.1" and hosts == 0) then fail(400, "missing or repeated Host")
+        else if p.method != "GET" then fail(405, "method not allowed")
+        else if te or (cl.found and cl.v != "0") then fail(400, "request body not allowed")
+        else {type_tag: "pedido", status: 0, cause: "", p: p, resto: slice(buf, end + 4, count(buf))}
+
+fn header(p, display_name) = seq_fold(p.headers, {found: false, v: ""}, fn(acc, h) => if not acc.found and h.display_name == display_name then {found: true, v: h.value} else acc)
+
+fn tokens(v) = seq_filter(seq_map(parts(v, ","), fn(t) => strings.lowercase(strings.trim(t))), fn(t) => t != "")
+
+fn text_status(s) =
+    if s == 200 then
+        "OK"
+    else if s == 101 then
+        "Switching Protocols"
+    else if s == 400 then
+        "Bad Request"
+    else if s == 403 then
+        "Forbidden"
+    else if s == 404 then
+        "Not Found"
+    else if s == 405 then
+        "Method Not Allowed"
+    else if s == 414 then
+        "URI Too Long"
+    else if s == 426 then
+        "Upgrade Required"
+    else if s == 429 then
+        "Too Many Requests"
+    else if s == 431 then
+        "Request Header Fields Too Large"
+    else if s == 500 then
+        "Internal Server Error"
+    else if s == 505 then
+        "HTTP Version Not Supported"
+    else
+        "Error"
+
+# Toda resposta leva os cabeçalhos de segurança (inclusive 403/429: melhoria do §9).
+fn reply(st, type_tag, msg_body, extras) =
+    let hs = seq_concat(seq_concat([["Content-Type", type_tag], ["Content-Length", str(count(msg_body))]], http_security.headers()), seq_concat(extras, [["Connection", "close"]])) in
+    "HTTP/1.1 " + str(st) + " " + text_status(st) + "\r\n" + oct_unite(seq_map(hs, fn(h) => seq_nth(h, 0) + ": " + seq_nth(h, 1) + "\r\n")) + "\r\n" + msg_body
+
+fn text_simple(st, msg) = reply(st, "text/plain; charset=utf-8", msg, Nil)
+
+# ---- Testes
+
+priv fn get(goal, extra) = "GET " + goal + " HTTP/1.1\r\nHost: localhost:18123\r\n" + extra + "\r\n"
+
+fn test_htt_valid_request() =
+    let r = read_request(get("/ws", "Upgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n") + "resto") in
+    r.type_tag == "pedido" and r.p.goal == "/ws" and (header(r.p, "upgrade")).v == "websocket" and tokens((header(r.p, "connection")).v) == ["keep-alive", "upgrade"] and r.resto == "resto" and (read_request("GET / HTTP/1.1\r\nHost: x\r\n")).type_tag == "faltam"
+
+priv fn status(b) = (read_request(b)).status
+
+fn test_htt_rejections() =
+    status(get("/", "Content-Length: 5\r\n")) == 400 and status(get("/", "Transfer-Encoding: chunked\r\n")) == 400 and status("POST / HTTP/1.1\r\nHost: x\r\n\r\n") == 405 and status("GET / HTTP/2.0\r\nHost: x\r\n\r\n") == 505 and status("GET / HTTP/1.1\r\n\r\n") == 400 and status(get("/", "Host: outro\r\n")) == 400 and status(get("/", " dobra\r\n")) == 400 and status(get("/", "Nome : v\r\n")) == 400 and status(get("/", "X: a\x01b\r\n")) == 400 and status("GET  / HTTP/1.1\r\nHost: x\r\n\r\n") == 400 and status(get("/" + oct_repeat(97, 2100), "")) == 414 and status(get("/a b", "")) == 400 and status(oct_repeat(97, 9000)) == 431 and status(get("/", oct_unite(seq_map(seq_range(0, 70), fn(i) => "X" + str(i) + ": v\r\n")))) == 431 and status(get("/", "Content-Length: 0\r\n")) == 0
+
+fn test_htt_reply() =
+    let r = text_simple(403, "Forbidden") in
+    slice(r, 0, 24) == "HTTP/1.1 403 Forbidden\r\n" and pos_sub(r, "X-Frame-Options: DENY\r\n", 0, count(r)) > 0 and pos_sub(r, "Content-Length: 9\r\n", 0, count(r)) > 0 and slice(r, count(r) - 13, count(r)) == "\r\n\r\nForbidden"

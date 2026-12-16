@@ -1,0 +1,769 @@
+# tls.src — TLS 1.3 para o QUIC (RFC 8446 §4, §7; RFC 9001 §4)
+#
+# Parte 1: a key schedule (RFC 8446 §7.1), com SHA-256 (as suítes
+# TLS_CHACHA20_POLY1305_SHA256 e TLS_AES_128_GCM_SHA256 usam SHA-256):
+#   early     = HKDF-Extract(0, 0)
+#   handshake = HKDF-Extract(Derive-Secret(early, "derived", ""), ECDHE)
+#   c/s hs    = Derive-Secret(handshake, "c hs traffic" / "s hs traffic", CH..SH)
+#   master    = HKDF-Extract(Derive-Secret(handshake, "derived", ""), 0)
+#   c/s ap    = Derive-Secret(master, "c ap traffic" / "s ap traffic", CH..Finished do servidor)
+#   Finished  = HMAC(HKDF-Expand-Label(base, "finished", "", 32), Hash(transcrito))
+# Validada com o rastro do RFC 8448 §3 (a suíte de lá é AES-128-GCM, mas a key
+# schedule só depende de SHA-256, HKDF e X25519).
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+use ../crypto/rfc
+use ../crypto/mlkem
+use ../codec/wire
+use ../identity/identity
+use codec
+use x509
+
+fn size_hash() = 32
+
+priv fn zeros() = oct_repeat(0, 32)
+
+# ---- Contratos
+
+fn size_verify_data(h)
+  requires h == 32
+  ensures result == 32
+= h
+
+law finished_fits(n: int) = if n == 32 then 4 + n == 36 else 1 == 1
+
+# ---- Key schedule
+
+fn hash(msgs) = crypto.crypto_sha256(msgs)
+
+fn derive(key_material, label, transcribed) = crypto.hkdf_expand_label(key_material, label, hash(transcribed), size_hash())
+
+fn early() = crypto.hkdf_extract(zeros(), zeros())
+
+# {handshake, c_hs, s_hs, master} a partir do segredo ECDHE e de ClientHello || ServerHello.
+fn tls_schedule(ecdhe, ch_sh) =
+    let hs = crypto.hkdf_extract(derive(early(), "derived", ""), ecdhe) in
+    {hs_secret: hs, c_hs: derive(hs, "c hs traffic", ch_sh), s_hs: derive(hs, "s hs traffic", ch_sh), master: crypto.hkdf_extract(derive(hs, "derived", ""), zeros())}
+
+# Segredos de aplicação, com o transcrito até o Finished do servidor.
+fn application(master, until_fin) = {c_ap: derive(master, "c ap traffic", until_fin), s_ap: derive(master, "s ap traffic", until_fin)}
+
+fn key_finished(base) = crypto.hkdf_expand_label(base, "finished", "", size_hash())
+
+fn verify_data(base, transcribed) = crypto.crypto_hmac_sha256(key_finished(base), hash(transcribed))
+
+# ---- Testes: RFC 8448 §3 (Simple 1-RTT Handshake)
+
+priv fn o(l) = rfc.rfc_octets(8448, l)
+
+fn ch() = o(177)
+
+fn sh() = o(241)
+
+fn until_cv() = ch() + sh() + o(376) + o(382) + o(415)
+
+fn until_fin() = until_cv() + o(441)
+
+fn test_tls_ecdhe_rfc8448() =
+    let r = crypto.x25519(o(162), o(236)) in
+    r.ok and r.key == o(267) and (crypto.x25519_public(o(162))).key == o(165)
+
+fn test_tls_early_e_derived_rfc8448() = early() == o(219) and derive(early(), "derived", "") == o(259)
+
+fn test_tls_handshake_rfc8448() =
+    let a = tls_schedule(o(267), ch() + sh()) in
+    a.hs_secret == o(270) and hash(ch() + sh()) == o(287) and a.c_hs == o(294) and a.s_hs == o(309) and derive(a.hs_secret, "derived", "") == o(324) and a.master == o(343)
+
+fn test_tls_finished_server_rfc8448() =
+    let a = tls_schedule(o(267), ch() + sh()) in
+    key_finished(a.s_hs) == o(433) and verify_data(a.s_hs, until_cv()) == o(436) and o(441) == "\x14\x00\x00\x20" + o(436)
+
+fn test_tls_application_rfc8448() =
+    let a = tls_schedule(o(267), ch() + sh()) in
+    let p = application(a.master, until_fin()) in
+    hash(until_fin()) == o(537) and p.c_ap == o(544) and p.s_ap == o(567)
+
+fn test_tls_finished_client_rfc8448() =
+    let a = tls_schedule(o(267), ch() + sh()) in
+    key_finished(a.c_hs) == o(684) and verify_data(a.c_hs, until_fin()) == o(687) and o(692) == "\x14\x00\x00\x20" + o(687)
+
+# ==== Parte 2: mensagens e máquinas de estado do handshake para o QUIC ====
+#
+# Sem camada de registros (RFC 9001 §4): as mensagens viajam em frames CRYPTO,
+# por nível (0 Initial, 2 Handshake, 3 1-RTT). O LumeDesk oferece só:
+#   suíte TLS_CHACHA20_POLY1305_SHA256 (0x1303), grupo x25519 (0x001d),
+#   assinatura ed25519 (0x0807), versão 0x0304, sem sessão legada (RFC 9001 §8.4),
+#   ALPN "lumedesk/1", SNI "lumedesk" e a extensão quic_transport_parameters (0x39).
+# A verificação do par é a do Rust (01 §4.5 e §4.6): no modo mesh, a chave Ed25519
+# do certificado tem de ser a esperada; no modo LAN, o SHA-256 do certificado tem
+# de ser o fingerprint fixado. Em ambos, o CertificateVerify é verificado.
+# O CertificateVerify ecdsa_secp256r1_sha256 (agente Rust na LAN) espera o
+# ECDSA P-256 na biblioteca do Lume.
+#
+#   cliente(cfg, aleatorio32, x25519_priv)  -> {est, saidas, eventos}
+#   servidor(cfg, aleatorio32, x25519_priv) -> est
+#   receber(est, nivel, dados)              -> {est, saidas, eventos}
+# saidas: [{nivel, dados}]; eventos: {tipo: "chaves" (nivel, envio, recepcao),
+# "pronto" (tp do par), "erro" (alerta)}. envio/recepcao vazios = sem mudança.
+
+fn suite() = 4867
+
+fn group() = 29
+
+# Item 96: X25519MLKEM768 (0x11EC, draft-ietf-tls-ecdhe-mlkem). The client offers it first and also an
+# x25519 share, so an older LumeDesk server still answers with x25519. Shares: client ek (1184) || x25519 (32),
+# server ct (1088) || x25519 (32); the secret is the ML-KEM key || the X25519 key. The ServerHello is in the
+# transcript that the server signs, so nobody in between can turn the hybrid group into plain x25519.
+fn group_hybrid() = 4588
+
+fn hybrid_client_len() = mlkem.mlk_ek_bytes() + 32
+
+fn hybrid_server_len() = mlkem.mlk_ct_bytes() + 32
+
+fn scheme_ed25519() = 2055
+
+priv fn scheme_p256() = 1027
+
+fn version_13() = 772
+
+priv fn max_msg() = 65536
+
+# Alertas (RFC 8446 §6)
+priv fn a_unexpected() = 10
+
+priv fn a_handshake() = 40
+
+fn a_bad_cert() = 42
+
+fn a_unsupported_cert() = 43
+
+priv fn a_illegal() = 47
+
+priv fn a_decode() = 50
+
+priv fn a_decrypt() = 51
+
+priv fn a_version() = 70
+
+priv fn a_internal() = 80
+
+fn a_extension() = 109
+
+priv fn a_alpn() = 120
+
+fn code_quic(alert)
+  requires alert >= 0 and alert <= 255
+  ensures result >= 256 and result <= 511
+= 256 + alert
+
+# ---- Codificação
+
+fn u8(v) = chr(v)
+
+fn u16(v) = oct_u16be(v)
+
+fn u24(v) = oct_be(v, 3)
+
+fn v8(d) = u8(count(d)) + d
+
+fn v16(d) = u16(count(d)) + d
+
+fn v24(d) = u24(count(d)) + d
+
+fn msg(type_tag, msg_body) = u8(type_tag) + v24(msg_body)
+
+fn ext(t, d) = u16(t) + v16(d)
+
+fn exts_client(cfg, pub) = exts_client_kem(cfg, pub, "")
+
+fn exts_client_kem(cfg, pub, ek) = ext(0, v16("\x00" + v16(cfg.sni))) + ext(10, v16((if ek != "" then u16(group_hybrid()) else "") + u16(group()))) + ext(13, v16(u16(scheme_ed25519()) + u16(scheme_p256()))) + ext(16, v16(v8(cfg.alpn))) + ext(43, v8(u16(version_13()))) + ext(51, v16((if ek != "" then u16(group_hybrid()) + v16(ek + pub) else "") + u16(group()) + v16(pub))) + ext(57, cfg.tp)
+
+fn client_hello(cfg, rnd, pub) = client_hello_kem(cfg, rnd, pub, "")
+
+fn client_hello_kem(cfg, rnd, pub, ek) = msg(1, u16(771) + rnd + v8("") + v16(u16(suite())) + v8("\x00") + v16(exts_client_kem(cfg, pub, ek)))
+
+priv fn server_hello(rnd, sid, grp, share) = msg(2, u16(771) + rnd + v8(sid) + u16(suite()) + "\x00" + v16(ext(43, u16(version_13())) + ext(51, u16(grp) + v16(share))))
+
+priv fn encrypted_extensions(alpn, tp) = msg(8, v16(ext(16, v16(v8(alpn))) + ext(57, tp)))
+
+fn tls_certificate(der) = msg(11, v8("") + v24(v24(der) + v16("")))
+
+fn contents_cv(label, transcribed) = oct_repeat(32, 64) + label + "\x00" + hash(transcribed)
+
+fn label_cv_server() = "TLS 1.3, server CertificateVerify"
+
+priv fn certificate_verify(cfg, transcribed) =
+    let c = contents_cv(label_cv_server(), transcribed) in
+    if cfg.p256 != "" then
+        msg(15, u16(scheme_p256()) + v16(crypto.p256_sign(cfg.p256, c)))
+    else
+        msg(15, u16(scheme_ed25519()) + v16(identity.sign(cfg.id, c)))
+
+fn finished(base, transcribed) = msg(20, verify_data(base, transcribed))
+
+# ---- Leitura
+
+fn rd_ok(v, i) = {ok: true, v: v, i: i}
+
+fn rd_fail() = {ok: false, v: 0, i: 0}
+
+fn rd_n(b, i, n) = if i + n > count(b) then rd_fail() else rd_ok(oct_read_be(b, i, n), i + n)
+
+fn rd_vec(b, i, n) =
+    let l = rd_n(b, i, n) in
+    if not l.ok or l.v > count(b) - l.i then
+        {ok: false, v: "", i: 0}
+    else
+        {ok: true, v: oct_slice_part(b, l.i, l.i + l.v), i: l.i + l.v}
+
+# Uma mensagem de handshake inteira no buffer. {st: 0 faltam | 1 | 2 erro, tipo, corpo, todo, resto}
+fn extract_msg(buf) =
+    if count(buf) < 4 then
+        {st: 0, type_tag: 0, msg_body: "", entire: "", resto: buf}
+    else
+        let n = oct_read_be(buf, 1, 3) in
+        if n > max_msg() then
+            {st: 2, type_tag: 0, msg_body: "", entire: "", resto: ""}
+        else if count(buf) < 4 + n then
+            {st: 0, type_tag: 0, msg_body: "", entire: "", resto: buf}
+        else
+            {st: 1, type_tag: oct_on(buf, 0), msg_body: oct_slice_part(buf, 4, 4 + n), entire: oct_take(buf, 4 + n), resto: oct_drop(buf, 4 + n)}
+
+# Extensões: [{t, d}]; repetida é erro (RFC 8446 §4.2).
+fn read_exts_of(b, i, acc) =
+    if i >= count(b) then
+        {ok: true, xs: acc}
+    else
+        let t = rd_n(b, i, 2) in
+        if not t.ok then
+            {ok: false, xs: Nil}
+        else
+            let d = rd_vec(b, t.i, 2) in
+            if not d.ok or seq_any(acc, fn(e) => e.t == t.v) == 1 then
+                {ok: false, xs: Nil}
+            else
+                read_exts_of(b, d.i, snoc_x(acc, {t: t.v, d: d.v}))
+
+fn snoc_x(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc_x(t, v))
+
+fn read_exts(b) = read_exts_of(b, 0, Nil)
+
+fn find_ext(xs, t) = seq_fold(xs, {has: false, d: ""}, fn(acc, e) => if e.t == t then {has: true, d: e.d} else acc)
+
+fn list_u16(d) = seq_map(seq_range(0, count(d) / 2), fn(k) => oct_read_be(d, 2 * k, 2))
+
+fn has_u16(d, v) = seq_any(list_u16(d), fn(x) => x == v) == 1
+
+# ALPN: lista de nomes de 1 byte de tamanho cada.
+fn names_alpn(d, i, acc) =
+    if i >= count(d) then
+        acc
+    else
+        let n = oct_on(d, i) in
+        if n < 1 or i + 1 + n > count(d) then
+            Cons("", acc)
+        else
+            names_alpn(d, i + 1 + n, Cons(oct_slice_part(d, i + 1, i + 1 + n), acc))
+
+fn alpn_has(ext_d, display_name) =
+    let l = rd_vec(ext_d, 0, 2) in
+    l.ok and l.i == count(ext_d) and seq_any(names_alpn(l.v, 0, Nil), fn(x) => x == display_name) == 1
+
+# key_share of the client for one group and length, "" when not offered.
+fn share_of(d, i, grp, len) =
+    if i + 4 > count(d) then
+        ""
+    else
+        let g = oct_read_be(d, i, 2) in
+        let n = oct_read_be(d, i + 2, 2) in
+        if i + 4 + n > count(d) then ""
+        else if g == grp and n == len then oct_slice_part(d, i + 4, i + 4 + n)
+        else share_of(d, i + 4 + n, grp, len)
+
+# key_share do cliente: a chave x25519 de 32 bytes, se oferecida.
+fn share_x25519(d, i) =
+    if i + 4 > count(d) then
+        ""
+    else
+        let g = oct_read_be(d, i, 2) in
+        let n = oct_read_be(d, i + 2, 2) in
+        if i + 4 + n > count(d) then
+            ""
+        else if g == group() and n == 32 then
+            oct_slice_part(d, i + 4, i + 36)
+        else
+            share_x25519(d, i + 4 + n)
+
+fn ch_empty() = {ok: false, alert: 0, rnd: "", sid: "", pub: "", tp: "", kem: ""}
+
+fn ch_error(a) = let c = ch_empty() in {c with alert: a}
+
+priv fn read_client_hello(b, cfg) =
+    let v = rd_n(b, 0, 2) in
+    let r = if v.ok and v.i + 32 <= count(b) then rd_ok(oct_slice_part(b, 2, 34), 34) else rd_fail() in
+    if not r.ok then
+        ch_error(a_decode())
+    else
+        let sid = rd_vec(b, 34, 1) in
+        let su = if sid.ok then rd_vec(b, sid.i, 2) else {ok: false, v: "", i: 0} in
+        let co = if su.ok then rd_vec(b, su.i, 1) else {ok: false, v: "", i: 0} in
+        let ex = if co.ok then rd_vec(b, co.i, 2) else {ok: false, v: "", i: 0} in
+        if not ex.ok or ex.i != count(b) or count(sid.v) > 32 then
+            ch_error(a_decode())
+        else
+            let es = read_exts(ex.v) in
+            if not es.ok then
+                ch_error(a_illegal())
+            else
+                let sv = find_ext(es.xs, 43) in
+                let ks = find_ext(es.xs, 51) in
+                let al = find_ext(es.xs, 16) in
+                let tp = find_ext(es.xs, 57) in
+                if not sv.has or not has_u16(oct_drop(sv.d, 1), version_13()) then
+                    ch_error(a_version())
+                else if not has_u16(su.v, suite()) or co.v != "\x00" then
+                    ch_error(a_handshake())
+                else if not tp.has then
+                    ch_error(a_extension())
+                else if not al.has or not alpn_has(al.d, cfg.alpn) then
+                    ch_error(a_alpn())
+                else
+                    let hy = if ks.has then share_of(oct_drop(ks.d, 2), 0, group_hybrid(), hybrid_client_len()) else "" in
+                    let pub = if hy != "" then oct_drop(hy, mlkem.mlk_ek_bytes()) else if ks.has then share_x25519(oct_drop(ks.d, 2), 0) else "" in
+                    if pub == "" then
+                        ch_error(a_handshake())
+                    else
+                        {ok: true, alert: 0, rnd: r.v, sid: sid.v, pub: pub, tp: tp.d, kem: if hy != "" then oct_take(hy, mlkem.mlk_ek_bytes()) else ""}
+
+fn sh_error(a) = {ok: false, alert: a, pub: "", ct: ""}
+
+fn hrr_random() = "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+
+fn read_server_hello(b, sid) =
+    if count(b) < 38 then
+        sh_error(a_decode())
+    else
+        let rnd = oct_slice_part(b, 2, 34) in
+        let s = rd_vec(b, 34, 1) in
+        if not s.ok or s.i + 3 > count(b) then
+            sh_error(a_decode())
+        else if rnd == hrr_random() then
+            sh_error(a_handshake())
+        else if s.v != sid or oct_read_be(b, s.i, 2) != suite() or oct_on(b, s.i + 2) != 0 then
+            sh_error(a_illegal())
+        else
+            let ex = rd_vec(b, s.i + 3, 2) in
+            if not ex.ok or ex.i != count(b) then
+                sh_error(a_decode())
+            else
+                let es = read_exts(ex.v) in
+                if not es.ok then
+                    sh_error(a_illegal())
+                else
+                    let sv = find_ext(es.xs, 43) in
+                    let ks = find_ext(es.xs, 51) in
+                    if not sv.has or sv.d != u16(version_13()) then
+                        sh_error(a_version())
+                    else if ks.has and count(ks.d) == 4 + hybrid_server_len() and oct_read_be(ks.d, 0, 2) == group_hybrid() and oct_read_be(ks.d, 2, 2) == hybrid_server_len() then
+                        {ok: true, alert: 0, pub: oct_drop(ks.d, 4 + mlkem.mlk_ct_bytes()), ct: oct_slice_part(ks.d, 4, 4 + mlkem.mlk_ct_bytes())}
+                    else if not ks.has or count(ks.d) != 36 or oct_read_be(ks.d, 0, 2) != group() or oct_read_be(ks.d, 2, 2) != 32 then
+                        sh_error(a_illegal())
+                    else
+                        {ok: true, alert: 0, pub: oct_drop(ks.d, 4), ct: ""}
+
+fn read_ee(b, alpn) =
+    let ex = rd_vec(b, 0, 2) in
+    if not ex.ok or ex.i != count(b) then
+        {ok: false, alert: a_decode(), tp: ""}
+    else
+        let es = read_exts(ex.v) in
+        if not es.ok then
+            {ok: false, alert: a_illegal(), tp: ""}
+        else
+            let al = find_ext(es.xs, 16) in
+            let tp = find_ext(es.xs, 57) in
+            if not tp.has then
+                {ok: false, alert: a_extension(), tp: ""}
+            else if not al.has or not alpn_has(al.d, alpn) then
+                {ok: false, alert: a_alpn(), tp: ""}
+            else
+                {ok: true, alert: 0, tp: tp.d}
+
+fn read_certificate(b) =
+    let c = rd_vec(b, 0, 1) in
+    let l = if c.ok then rd_vec(b, c.i, 3) else {ok: false, v: "", i: 0} in
+    if not l.ok or l.i != count(b) or c.v != "" then
+        {ok: false, der: ""}
+    else
+        let d = rd_vec(l.v, 0, 3) in
+        if not d.ok or count(d.v) == 0 then
+            {ok: false, der: ""}
+        else
+            {ok: true, der: d.v}
+
+fn read_cv(b) =
+    if count(b) < 4 then
+        {ok: false, scheme: 0, sig: ""}
+    else
+        let s = rd_vec(b, 2, 2) in
+        if not s.ok or s.i != count(b) then
+            {ok: false, scheme: 0, sig: ""}
+        else
+            {ok: true, scheme: oct_read_be(b, 0, 2), sig: s.v}
+
+# ---- Estado
+
+priv fn ev(type_tag) = {type_tag: type_tag, level: 0, sending: "", reception: "", alert: 0, tp: ""}
+
+fn ev_keys(level, sending, reception) =
+    let e = ev("chaves") in
+    {e with level: level, sending: sending, reception: reception}
+
+fn ev_error(a) = let e = ev("erro") in {e with alert: a}
+
+fn ev_ready(tp) = let e = ev("pronto") in {e with tp: tp}
+
+fn tls_est_empty() = {role: "", phase: "", cfg: {sni: "", alpn: "", tp: "", key_expected: "", fp: "", tofu: false, cert: "", id: (identity.fail("")).id, p256: ""}, kem_dk: "", priv: "", pub: "", rnd: "", transcribed: "", b0: "", b2: "", c_hs: "", s_hs: "", master: "", der_peer: "", tp_peer: ""}
+
+priv fn res(est) = {est: est, outputs: Nil, event_list: Nil}
+
+fn with_output(r, level, data_bytes) = {r with outputs: snoc_x(r.outputs, {level: level, data_bytes: data_bytes})}
+
+priv fn with_event(r, e) = {r with event_list: snoc_x(r.event_list, e)}
+
+fn error_r(r, a) = let e = r.est in with_event({r with est: {e with phase: "erro"}}, ev_error(a))
+
+# cfg do cliente: {sni, alpn, tp, chave_esperada (32 bytes ou ""), fp (32 bytes ou "")}
+fn tls_cfg_client(tp, key_expected, fp) = tls_cfg_client_tofu(tp, key_expected, fp, false)
+
+# tofu = true only for a LAN client without a pinned fingerprint (04 §4.9): any certificate is accepted, its
+# CertificateVerify is still checked (the server holds the key), and the caller compares the certificate's
+# fingerprint with what it trusts before sending any credential.
+fn tls_cfg_client_tofu(tp, key_expected, fp, tofu) =
+    let c = (tls_est_empty()).cfg in
+    {c with sni: wire.name_server_tls(), alpn: wire.alpn(), tp: tp, key_expected: key_expected, fp: fp, tofu: tofu}
+
+# cfg do servidor: {alpn, tp, cert (DER), id (identidade que assina)}
+fn tls_cfg_server(tp, cert, id) =
+    let c = (tls_est_empty()).cfg in
+    {c with alpn: wire.alpn(), tp: tp, cert: cert, id: id}
+
+fn tls_client(cfg, rnd, priv) =
+    let pub = (crypto.x25519_public(priv)).key in
+    let k = mlkem.mlk_keygen() in
+    let chm = client_hello_kem(cfg, rnd, pub, if k.ok then k.ek else "") in
+    let e0 = tls_est_empty() in
+    with_output(res({e0 with role: "cliente", phase: "espera_sh", cfg: cfg, kem_dk: if k.ok then k.dk else "", priv: priv, pub: pub, rnd: rnd, transcribed: chm}), 0, chm)
+
+# Servidor do modo LAN com certificado ECDSA P-256, como o agente Rust.
+fn cfg_server_p256(tp, cert, private) =
+    let c = (tls_est_empty()).cfg in
+    {c with alpn: wire.alpn(), tp: tp, cert: cert, p256: private}
+
+fn tls_server(cfg, rnd, priv) =
+    let e0 = tls_est_empty() in
+    {e0 with role: "servidor", phase: "espera_ch", cfg: cfg, priv: priv, pub: (crypto.x25519_public(priv)).key, rnd: rnd}
+
+# ---- Verificação do certificado do par (01 §4.5, §4.6)
+
+# Sem fingerprint e sem chave esperada não há como verificar o par: recusa (falha fechada).
+fn verify_peer(cfg, der) =
+    if cfg.fp == "" and cfg.tofu then
+        (let k = x509.key_of_certificate(der) in if k.ok then {ok: true, alert: 0, key: k.key} else {ok: false, alert: a_bad_cert(), key: ""})
+    else if cfg.fp != "" then
+        (if crypto.crypto_sha256(der) == cfg.fp then {ok: true, alert: 0, key: (x509.key_of_certificate(der)).key} else {ok: false, alert: a_bad_cert(), key: ""})
+    else
+        let k = x509.key_of_certificate(der) in
+        if not k.ok or cfg.key_expected == "" or not oct_equal_ct(k.key, cfg.key_expected) then
+            {ok: false, alert: a_bad_cert(), key: ""}
+        else
+            {ok: true, alert: 0, key: k.key}
+
+# ---- Cliente
+
+fn cli_sh(r, m) =
+    let e = r.est in
+    let s = read_server_hello(m.msg_body, "") in
+    if not s.ok then
+        error_r(r, s.alert)
+    else
+        let d = crypto.x25519(e.priv, s.pub) in
+        let q = if s.ct == "" then {ok: true, key: ""} else if e.kem_dk == "" then {ok: false, key: ""} else mlkem.mlk_decaps(e.kem_dk, s.ct) in
+        if not d.ok or not q.ok then
+            error_r(r, a_illegal())
+        else
+            let t = e.transcribed + m.entire in
+            let a = tls_schedule(q.key + d.key, t) in
+            with_event({r with est: {e with phase: "espera_ee", transcribed: t, c_hs: a.c_hs, s_hs: a.s_hs, master: a.master}}, ev_keys(2, a.c_hs, a.s_hs))
+
+fn cli_ee(r, m) =
+    let e = r.est in
+    let x = read_ee(m.msg_body, e.cfg.alpn) in
+    if not x.ok then
+        error_r(r, x.alert)
+    else
+        {r with est: {e with phase: "espera_cert", transcribed: e.transcribed + m.entire, tp_peer: x.tp}}
+
+fn cli_cert(r, m) =
+    let e = r.est in
+    let c = read_certificate(m.msg_body) in
+    if not c.ok then
+        error_r(r, a_decode())
+    else
+        {r with est: {e with phase: "espera_cv", transcribed: e.transcribed + m.entire, der_peer: c.der}}
+
+# ecdsa_secp256r1_sha256 só no modo LAN (fingerprint): no mesh a chave tem de ser a Ed25519 da identidade.
+fn cv_p256(r, e, c, m) =
+    if not e.cfg.tofu and (e.cfg.fp == "" or crypto.crypto_sha256(e.der_peer) != e.cfg.fp) then
+        error_r(r, a_bad_cert())
+    else
+        let k = x509.key_p256_of_certificate(e.der_peer) in
+        if not k.ok then
+            error_r(r, a_bad_cert())
+        else if not crypto.p256_verify(k.key, contents_cv(label_cv_server(), e.transcribed), c.sig) then
+            error_r(r, a_decrypt())
+        else
+            {r with est: {e with phase: "espera_fin", transcribed: e.transcribed + m.entire}}
+
+fn cli_cv(r, m) =
+    let e = r.est in
+    let c = read_cv(m.msg_body) in
+    if not c.ok then
+        error_r(r, a_decode())
+    else if c.scheme == scheme_p256() then
+        cv_p256(r, e, c, m)
+    else if c.scheme != scheme_ed25519() then
+        error_r(r, a_unsupported_cert())
+    else
+        let v = verify_peer(e.cfg, e.der_peer) in
+        if not v.ok then
+            error_r(r, v.alert)
+        else if not crypto.ed25519_verify(v.key, contents_cv(label_cv_server(), e.transcribed), c.sig) then
+            error_r(r, a_decrypt())
+        else
+            {r with est: {e with phase: "espera_fin", transcribed: e.transcribed + m.entire}}
+
+fn cli_fin(r, m) =
+    let e = r.est in
+    if not oct_equal_ct(m.msg_body, verify_data(e.s_hs, e.transcribed)) then
+        error_r(r, a_decrypt())
+    else
+        let t = e.transcribed + m.entire in
+        let p = application(e.master, t) in
+        let fc = finished(e.c_hs, t) in
+        with_event(with_event(with_output({r with est: {e with phase: "pronto", transcribed: t + fc}}, 2, fc), ev_keys(3, p.c_ap, p.s_ap)), ev_ready(e.tp_peer))
+
+fn cli_msg(r, m) =
+    let f = r.est.phase in
+    if f == "espera_sh" and m.type_tag == 2 then
+        cli_sh(r, m)
+    else if f == "espera_ee" and m.type_tag == 8 then
+        cli_ee(r, m)
+    else if f == "espera_cert" and m.type_tag == 11 then
+        cli_cert(r, m)
+    else if f == "espera_cv" and m.type_tag == 15 then
+        cli_cv(r, m)
+    else if f == "espera_fin" and m.type_tag == 20 then
+        cli_fin(r, m)
+    else
+        error_r(r, a_unexpected())
+
+# ---- Servidor
+
+priv fn srv_ch(r, m) =
+    let e = r.est in
+    let c = read_client_hello(m.msg_body, e.cfg) in
+    if not c.ok then
+        error_r(r, c.alert)
+    else
+        let d = crypto.x25519(e.priv, c.pub) in
+        let q = if c.kem == "" then {ok: true, key: "", ct: ""} else mlkem.mlk_encaps(c.kem) in
+        if not d.ok or not q.ok then
+            error_r(r, a_illegal())
+        else
+            let shm = if c.kem == "" then server_hello(e.rnd, c.sid, group(), e.pub) else server_hello(e.rnd, c.sid, group_hybrid(), q.ct + e.pub) in
+            let t1 = m.entire + shm in
+            let a = tls_schedule(q.key + d.key, t1) in
+            let eem = encrypted_extensions(e.cfg.alpn, e.cfg.tp) in
+            let cm = tls_certificate(e.cfg.cert) in
+            let t2 = t1 + eem + cm in
+            let cvm = certificate_verify(e.cfg, t2) in
+            let t3 = t2 + cvm in
+            let fm = finished(a.s_hs, t3) in
+            let t4 = t3 + fm in
+            let p = application(a.master, t4) in
+            let r1 = with_output(with_output({r with est: {e with phase: "espera_fin", transcribed: t4, c_hs: a.c_hs, s_hs: a.s_hs, master: a.master, tp_peer: c.tp}}, 0, shm), 2, eem + cm + cvm + fm) in
+            with_event(with_event(r1, ev_keys(2, a.s_hs, a.c_hs)), ev_keys(3, p.s_ap, ""))
+
+priv fn srv_fin(r, m) =
+    let e = r.est in
+    if not oct_equal_ct(m.msg_body, verify_data(e.c_hs, e.transcribed)) then
+        error_r(r, a_decrypt())
+    else
+        let p = application(e.master, e.transcribed) in
+        with_event(with_event({r with est: {e with phase: "pronto", transcribed: e.transcribed + m.entire}}, ev_keys(3, "", p.c_ap)), ev_ready(e.tp_peer))
+
+fn srv_msg(r, m) =
+    let f = r.est.phase in
+    if f == "espera_ch" and m.type_tag == 1 then
+        srv_ch(r, m)
+    else if f == "espera_fin" and m.type_tag == 20 then
+        srv_fin(r, m)
+    else
+        error_r(r, a_unexpected())
+
+# ---- Entrada por nível
+
+fn level_expected(est) = let f = est.phase in if f == "espera_sh" or f == "espera_ch" then 0 else 2
+
+priv fn process_input(r, level) =
+    let e = r.est in
+    if e.phase == "erro" or e.phase == "pronto" then
+        r
+    else
+        let buf = if level == 0 then e.b0 else e.b2 in
+        let m = extract_msg(buf) in
+        if m.st == 0 then
+            r
+        else if m.st == 2 then
+            error_r(r, a_decode())
+        else
+            let e1 = if level == 0 then {e with b0: m.resto} else {e with b2: m.resto} in
+            let r1 = if e.role == "cliente" then cli_msg({r with est: e1}, m) else srv_msg({r with est: e1}, m) in
+            process_input(r1, level_expected(r1.est))
+
+fn tls_recv(est, level, data_bytes) =
+    if est.phase == "erro" then
+        res(est)
+    else if level != 0 and level != 2 then
+        error_r(res(est), a_unexpected())
+    else if level != level_expected(est) and est.phase != "pronto" then
+        error_r(res(est), a_unexpected())
+    else
+        let e1 = if level == 0 then {est with b0: est.b0 + data_bytes} else {est with b2: est.b2 + data_bytes} in
+        process_input(res(e1), level)
+
+# ---- Testes do handshake (Lume contra Lume)
+
+fn idt(b) = (identity.of_keys(oct_repeat(b, 32), oct_repeat(b + 1, 32))).id
+
+fn tp_test(k) = let t = codec.tp_default() in codec.encode_tp({t with max_idle: 30000 + k})
+
+priv fn srv_test() =
+    let id = idt(7) in
+    tls_server(tls_cfg_server(tp_test(2), x509.certificate_with(id, oct_repeat(170, 16)), id), oct_repeat(3, 32), oct_repeat(4, 32))
+
+fn cli_test(key, fp) = tls_client(tls_cfg_client(tp_test(1), key, fp), oct_repeat(1, 32), oct_repeat(2, 32))
+
+# Entrega as saídas de um lado ao outro, nível por nível.
+priv fn deliver(est, outputs) = seq_fold(outputs, res(est), fn(acc, s) => let r = tls_recv(acc.est, s.level, s.data_bytes) in {est: r.est, outputs: snoc_all(acc.outputs, r.outputs), event_list: snoc_all(acc.event_list, r.event_list)})
+
+fn snoc_all(a, b) = seq_fold(b, a, fn(acc, x) => snoc_x(acc, x))
+
+priv fn tls_handshake(key, fp) =
+    let c0 = cli_test(key, fp) in
+    let s1 = deliver(srv_test(), c0.outputs) in
+    let c1 = deliver(c0.est, s1.outputs) in
+    let s2 = deliver(s1.est, c1.outputs) in
+    {c0: c0, s1: s1, c1: c1, s2: s2}
+
+fn keys_of_level(es, n) = seq_filter(es, fn(e) => e.type_tag == "chaves" and e.level == n)
+
+fn test_tls_handshake_mesh() =
+    let a = tls_handshake((idt(7)).pub_sig, "") in
+    let cs2 = keys_of_level(a.c1.event_list, 2) in
+    let ss2 = keys_of_level(a.s1.event_list, 2) in
+    a.c1.est.phase == "pronto" and a.s2.est.phase == "pronto" and seq_any(a.c1.event_list, fn(e) => e.type_tag == "pronto" and e.tp == tp_test(2)) == 1 and seq_any(a.s2.event_list, fn(e) => e.type_tag == "pronto" and e.tp == tp_test(1)) == 1 and a.c1.est.c_hs == a.s1.est.c_hs and a.c1.est.s_hs == a.s1.est.s_hs and seq_len(cs2) == 1 and seq_len(ss2) == 1 and a.c1.est.transcribed == a.s2.est.transcribed
+
+fn test_tls_keys_of_application_match() =
+    let a = tls_handshake((idt(7)).pub_sig, "") in
+    let c3 = seq_head_ev(keys_of_level(a.c1.event_list, 3)) in
+    let s3a = seq_head_ev(keys_of_level(a.s1.event_list, 3)) in
+    let s3b = seq_head_ev(keys_of_level(a.s2.event_list, 3)) in
+    c3.sending == s3b.reception and c3.reception == s3a.sending and c3.sending != c3.reception and count(c3.sending) == 32
+
+fn seq_head_ev(xs) = match xs
+    Cons(h, t) => h
+    Nil        => ev("")
+
+fn test_tls_msgs_per_level() =
+    let a = tls_handshake((idt(7)).pub_sig, "") in
+    seq_map(a.c0.outputs, fn(s) => s.level) == [0] and seq_map(a.s1.outputs, fn(s) => s.level) == [0, 2] and seq_map(a.c1.outputs, fn(s) => s.level) == [2]
+
+fn test_tls_lan_fingerprint() =
+    let d = x509.certificate_with(idt(7), oct_repeat(170, 16)) in
+    (tls_handshake("", crypto.crypto_sha256(d))).c1.est.phase == "pronto" and seq_any((tls_handshake("", oct_repeat(0, 32))).c1.event_list, fn(e) => e.type_tag == "erro" and e.alert == a_bad_cert()) == 1
+
+fn test_tls_key_wrong_rejected() =
+    let a = tls_handshake((idt(9)).pub_sig, "") in
+    a.c1.est.phase == "erro" and seq_any(a.c1.event_list, fn(e) => e.type_tag == "erro" and e.alert == a_bad_cert()) == 1 and a.c1.outputs == Nil
+
+fn test_tls_alpn_wrong() =
+    let cf = tls_cfg_client(tp_test(1), "", "") in
+    let c0 = tls_client({cf with alpn: "h3"}, oct_repeat(1, 32), oct_repeat(2, 32)) in
+    let s1 = deliver(srv_test(), c0.outputs) in
+    s1.est.phase == "erro" and seq_any(s1.event_list, fn(e) => e.alert == a_alpn()) == 1 and code_quic(a_alpn()) == 376
+
+fn test_tls_finished_tampered() =
+    let a = tls_handshake((idt(7)).pub_sig, "") in
+    let fin = (seq_head_saida(a.c1.outputs)).data_bytes in
+    let bad = oct_take(fin, 10) + chr(bit_xor(oct_on(fin, 10), 1)) + oct_drop(fin, 11) in
+    let s = tls_recv(a.s1.est, 2, bad) in
+    s.est.phase == "erro" and seq_any(s.event_list, fn(e) => e.alert == a_decrypt()) == 1
+
+fn seq_head_saida(xs) = match xs
+    Cons(h, t) => h
+    Nil        => {level: 0, data_bytes: ""}
+
+fn test_tls_outside_of_order_e_garbage() =
+    let c0 = cli_test("", "") in
+    (tls_recv(c0.est, 2, "\x08\x00\x00\x00")).est.phase == "erro" and (tls_recv(srv_test(), 0, "\x01\xff\xff\xff")).est.phase == "erro" and (tls_recv(srv_test(), 0, "\x01\x00\x00")).est.phase == "espera_ch" and (tls_recv(srv_test(), 0, msg(2, "x"))).est.phase == "erro"
+
+# O ClientHello do LumeDesk em pedaços: o servidor espera a mensagem inteira.
+fn test_tls_msg_on_chunks() =
+    let c0 = cli_test("", "") in
+    let ch = (seq_head_saida(c0.outputs)).data_bytes in
+    let s1 = tls_recv(srv_test(), 0, oct_take(ch, 50)) in
+    let s2 = tls_recv(s1.est, 0, oct_drop(ch, 50)) in
+    s1.outputs == Nil and seq_len(s2.outputs) == 2
+
+# Modo LAN contra um servidor com certificado ECDSA P-256 (como o agente Rust).
+fn srv_p256() =
+    let k = oct_repeat(5, 32) in
+    tls_server(cfg_server_p256(tp_test(2), x509.certificate_p256_with(k, oct_repeat(170, 16)), k), oct_repeat(3, 32), oct_repeat(4, 32))
+
+fn handshake_p256(key, fp) =
+    let c0 = cli_test(key, fp) in
+    let s1 = deliver(srv_p256(), c0.outputs) in
+    let c1 = deliver(c0.est, s1.outputs) in
+    let s2 = deliver(s1.est, c1.outputs) in
+    {c1: c1, s2: s2}
+
+fn test_tls_lan_p256() =
+    let d = x509.certificate_p256_with(oct_repeat(5, 32), oct_repeat(170, 16)) in
+    let a = handshake_p256("", crypto.crypto_sha256(d)) in
+    a.c1.est.phase == "pronto" and a.s2.est.phase == "pronto"
+
+fn test_tls_p256_rejected_node_mesh() =
+    let a = handshake_p256((idt(7)).pub_sig, "") in
+    a.c1.est.phase == "erro" and seq_any(a.c1.event_list, fn(e) => e.alert == a_bad_cert()) == 1
+
+# Cliente sem chave esperada e sem fingerprint recusa qualquer certificado.
+fn test_tls_no_verification_rejects() =
+    let c0 = cli_test("", "") in
+    let s1 = deliver(srv_test(), c0.outputs) in
+    let c1 = deliver(c0.est, s1.outputs) in
+    c1.est.phase == "erro" and seq_any(c1.event_list, fn(e) => e.alert == a_bad_cert()) == 1
+
+# Item 96: the ServerHello of the hybrid group gives the ML-KEM ciphertext and the x25519 key; a plain x25519 one
+# (an older server) gives no ciphertext; a hybrid share of the wrong length is refused.
+fn test_tls_hybrid_server_hello() =
+    let rnd = oct_repeat(7, 32) in
+    let h = read_server_hello(oct_drop(server_hello(rnd, "", group_hybrid(), oct_repeat(1, 1088) + oct_repeat(2, 32)), 4), "") in
+    let p = read_server_hello(oct_drop(server_hello(rnd, "", group(), oct_repeat(2, 32)), 4), "") in
+    let bad = read_server_hello(oct_drop(server_hello(rnd, "", group_hybrid(), oct_repeat(1, 100)), 4), "") in
+    h.ok and count(h.ct) == 1088 and h.pub == oct_repeat(2, 32) and p.ok and p.ct == "" and not bad.ok and count(client_hello_kem((tls_est_empty()).cfg, rnd, oct_repeat(2, 32), oct_repeat(3, 1184))) > 1300

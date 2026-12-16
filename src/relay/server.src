@@ -1,0 +1,395 @@
+# servidor.src — o servidor de relay sobre TCP e o STUN em UDP
+#
+# Um laço único com epoll atende todos os clientes; o roteador e as sessões são
+# os de roteador.src. Todos os sockets ficam em modo não bloqueante (netctl do
+# Lume, desde o commit 84d0dde):
+# - leitura com net_recv_some; 0 ou erro derruba a conexão;
+# - escrita com net_send_some; o que não sai fica na fila da conexão e o
+#   interesse passa a incluir epoll_out até a fila esvaziar;
+# - a fila do roteador só é passada para a conexão quando a anterior saiu
+#   inteira, então um cliente que não lê enche a própria fila de 256 frames
+#   (e perde o excesso, como o try_send do Rust) sem segurar os outros;
+# - conexão com mais de 8 MiB parados na saída é derrubada ("cliente_lento").
+#
+#   abrir_cfg(cfg) -> {ok, err, srv}, com cfg = relay_srv_config(id_relay, segredo, ip, porta)
+#        e os campos porta_stun (< 0 desliga o STUN), max_clientes, max_logins,
+#        taxa e rajada (limite por cliente, bytes/s; taxa 0 desliga) e
+#        arquivo_replay ("" = cache de replay só em memória);
+#   abrir(id_relay, segredo, ip, porta, porta_stun, max_clientes): atalho sem limite de taxa
+#        id_relay = {sec, pub} (chave X25519 do relay)
+# Conexões ainda sem login acima de max_logins são fechadas na hora (regras de segurança do CONTRIBUTING.md).
+# O cache de replay é regravado (fs_write_private, só o dono lê) a cada resgate
+# e recarregado ao abrir, então reiniciar o relay não reabre tickets já usados
+# (05 §9.3 item 9).
+#   passo(srv, espera_max_ms) -> srv;  servir_ate(srv, prazo_ms) -> srv;  fechar(srv)
+#
+# STUN: para cada binding request válido, responde XOR-MAPPED-ADDRESS com a
+# origem do datagrama; pedidos inválidos são ignorados.
+
+use seq
+use netctl
+use ../codec/octets
+use ../codec/address
+use ../crypto/crypto
+use ../mesh/stun
+use relay_frame
+use ticketing
+use router
+use ../gateway/web_tls
+use ../codec/test_ports
+use map
+use ../codec/conn_limit
+use ../codec/wire
+use ctl_proxy
+
+fn relay_srv_now_ms() = os_monotonic_ns() / 1000000
+
+priv fn block_read() = 65536
+
+priv fn max_stopped() = 8388608
+
+priv fn size_udp() = 1500
+
+# ---- Contratos
+
+fn relay_srv_wait(max_allowed, deadline, now)
+  requires max_allowed >= 0
+  ensures result >= 0 and result <= max_allowed
+= if deadline - now < 0 then 0 else if deadline - now < max_allowed then deadline - now else max_allowed
+
+law out_limited(n: int) = if n >= 0 and n <= 8388608 then n <= 8388608 else 1 == 1
+
+# ---- Estado
+
+fn relay_srv_config(idr, key_material, ip, port) = {idr: idr, key_material: key_material, ip: ip, port: port, ip_stun: ip, port_stun: port, max_clients: router.max_clients_default(), max_logins: 256, rate: 0, burst: 0, replay_fname: ""}
+
+priv fn srv_empty() = {stats: relay_srv_stats0(), hs_ip: conn_limit.clim_new(), r: router.router_new("", "", "", 0), ep: 0 - 1, lfd: 0 - 1, ufd: 0 - 1, conns: map_new(), pending: map_new(), fd_of: map_new(), dirty: map_new(), next_ticks: 0 - 1, max_logins: 0, replay_fname: "", saved: Nil, evicted: 0, pause_until: 0 - 1, next_save: 0, failures_replay: 0, tlfd: 0 - 1, tls_chain: Nil, tls_p256: "", px: ctl_proxy.cpx_new("")}
+
+priv fn fail(e) = {ok: false, err: e, srv: srv_empty()}
+
+fn load_replay(r, path) =
+    if path == "" or not fs_path_exists(path) then
+        r
+    else
+        let v = r.val in
+        {r with val: ticketing.load_redeemed(v, fs_read_file(path), os_unix_time())}
+
+fn open_cfg(cfg) =
+    let lfd = net_tcp_listen_addr(cfg.ip, cfg.port) in
+    if lfd < 0 then
+        fail("nao_foi_possivel_ouvir")
+    else
+        let nb = net_set_nonblocking(lfd, 1) in
+        let ep = epoll_create_fd() in
+        let a = epoll_add(ep, lfd, lfd, epoll_in()) in
+        let ufd = if cfg.port_stun >= 0 then net_udp_bind_addr(cfg.ip_stun, cfg.port_stun) else 0 - 1 in
+        let b = if ufd >= 0 then epoll_add(ep, ufd, ufd, epoll_in()) else 0 in
+        let r = load_replay(router.with_limit(router.router_new(cfg.idr.sec, cfg.idr.pub, cfg.key_material, cfg.max_clients), cfg.rate, cfg.burst), cfg.replay_fname) in
+        {ok: true, err: "", srv: {stats: relay_srv_stats0(), hs_ip: conn_limit.clim_new(), r: r, ep: ep, lfd: lfd, ufd: ufd, conns: map_new(), pending: map_new(), fd_of: map_new(), dirty: map_new(), next_ticks: 0 - 1, max_logins: cfg.max_logins, replay_fname: cfg.replay_fname, saved: r.val.redeemed_list, evicted: 0, pause_until: 0 - 1, next_save: 0, failures_replay: 0, tlfd: 0 - 1, tls_chain: Nil, tls_p256: "", px: ctl_proxy.cpx_new("")}}
+
+# A second listener for relay over TLS 1.3 (port 443 by convention; the client turns TLS on for :443), so the relay
+# passes networks that only allow HTTPS. The relay protocol inside is unchanged; chain/p256 as the gateway uses.
+fn relay_srv_with_tls(srv, ip, port, chain, p256) =
+    let t = net_tcp_listen_addr(ip, port) in
+    if t < 0 then
+        {ok: false, err: "nao_foi_possivel_ouvir_tls", srv: srv}
+    else
+        let nb = net_set_nonblocking(t, 1) in
+        let a = epoll_add(srv.ep, t, t, epoll_in()) in
+        {ok: true, err: "", srv: {srv with tlfd: t, tls_chain: chain, tls_p256: p256}}
+
+fn relay_srv_open(idr, key_material, ip, port, port_stun, max_clients) =
+    let c = relay_srv_config(idr, key_material, ip, port) in
+    open_cfg({c with port_stun: port_stun, max_clients: max_clients})
+
+# Conexões num mapa por fd, as ainda sem login num mapa à parte e, para as logadas, chave -> fd: antes
+# cada evento varria a lista de conexões três vezes, com procura e troca lineares (O(N²); auditoria de
+# 16/11/2026). Agora cada evento escoa só as conexões com algo a mandar, e os tempos (login, ociosidade,
+# keep-alive) são vistos a cada 100 ms.
+priv fn interval_ticks() = 100
+
+fn logins_pending(srv) = map_size(srv.pending)
+
+# Regrava o cache de replay quando ele mudou. Falha de gravação não derruba o relay.
+# Cache de replay em disco: no máximo uma gravação por segundo (fsync no laço a cada login travaria o
+# relay); se a gravação falha, não marca como salvo, conta a falha e tenta de novo.
+fn save_replay(srv) =
+    if srv.replay_fname == "" or srv.r.val.redeemed_list == srv.saved or relay_srv_now_ms() < srv.next_save then
+        srv
+    else
+        let v = srv.r.val in
+        let z = fs_write_private(srv.replay_fname, ticketing.serialize(v)) in
+        if z == 1 then
+            {srv with saved: v.redeemed_list, next_save: relay_srv_now_ms() + 1000}
+        else
+            {srv with failures_replay: srv.failures_replay + 1, next_save: relay_srv_now_ms() + 1000}
+
+priv fn conn_empty() = {fd: 0 - 1, s: router.session_new("", 0), pend: "", out: false, tls_on: false, tls: web_tls.web_tls_blank(), plain: "", ip: "", port: 0}
+
+priv fn find(srv, fd) =
+    if map_has(srv.conns, fd) == 1 then
+        {found: true, c: map_get_or(srv.conns, fd, conn_empty())}
+    else
+        {found: false, c: conn_empty()}
+
+priv fn swap(srv, c) =
+    let pend = if c.s.phase == 0 then map_put(srv.pending, c.fd, 1) else if map_has(srv.pending, c.fd) == 1 then map_remove(srv.pending, c.fd) else srv.pending in
+    let fds = if c.s.phase == 1 and map_get_or(srv.fd_of, c.s.key, 0 - 1) != c.fd and router.prevailing(srv.r, c.s) then map_put(srv.fd_of, c.s.key, c.fd) else srv.fd_of in
+    {srv with conns: map_put(srv.conns, c.fd, c), pending: pend, fd_of: fds}
+
+priv fn close_conn(srv, c) =
+    let a = epoll_del(srv.ep, c.fd) in
+    let b = net_close(c.fd) in
+    let fds = if c.s.phase == 1 and map_get_or(srv.fd_of, c.s.key, 0 - 1) == c.fd then map_remove(srv.fd_of, c.s.key) else srv.fd_of in
+    {srv with r: router.session_close(srv.r, c.s), conns: map_remove(srv.conns, c.fd), pending: map_remove(srv.pending, c.fd), dirty: map_remove(srv.dirty, c.fd), fd_of: fds}
+
+# ---- Eventos
+
+# Vagas de login cheias: sai a conexão pendente mais antiga, não a nova. Um slowloris precisaria abrir
+# max_logins conexões dentro do tempo de um login legítimo (um RTT) para barrá-lo (auditoria 16/11/2026).
+priv fn more_oldest(srv) = map_fold(srv.pending, {found: false, c: conn_empty()}, fn(acc, fd, u) => let a = find(srv, fd) in if a.found and a.c.s.phase == 0 and (not acc.found or a.c.s.deadline_login < acc.c.s.deadline_login) then {found: true, c: a.c} else acc)
+
+priv fn open_slot(srv) =
+    if logins_pending(srv) < srv.max_logins then
+        srv
+    else
+        let v = more_oldest(srv) in
+        if not v.found then
+            srv
+        else
+            let s1 = close_conn(srv, v.c) in
+            {s1 with evicted: s1.evicted + 1}
+
+# accept falhou com o socket pronto (ex.: sem descritores): pausa 100 ms em vez de girar a 100%.
+fn pause_on_acceptance(srv) =
+    let d = epoll_del(srv.ep, srv.lfd) + (if srv.tlfd >= 0 then epoll_del(srv.ep, srv.tlfd) else 0) in
+    {srv with pause_until: relay_srv_now_ms() + 100}
+
+fn resume_acceptance(srv) =
+    if srv.pause_until < 0 or relay_srv_now_ms() < srv.pause_until then
+        srv
+    else
+        let a = epoll_add(srv.ep, srv.lfd, srv.lfd, epoll_in()) + (if srv.tlfd >= 0 then epoll_add(srv.ep, srv.tlfd, srv.tlfd, epoll_in()) else 0) in
+        {srv with pause_until: 0 - 1}
+
+priv fn accept(srv) = accept_on(srv, false)
+
+priv fn accept_on(srv, tls_on) =
+    let fd = net_tcp_accept(if tls_on then srv.tlfd else srv.lfd) in
+    let peer_ip = net_last_peer_ip() in
+    let peer_port = net_last_peer_port() in
+    if fd < 0 then
+        pause_on_acceptance(srv)
+    else
+        # Request 84: too many connections from one address are closed before the login work.
+        let hs = conn_limit.clim_allow(srv.hs_ip, peer_ip, relay_srv_now_ms()) in
+        if not hs.ok then
+            (let z = net_close(fd) in {srv with hs_ip: hs.m, stats: {srv.stats with limited: srv.stats.limited +% 1}})
+        else
+            let srv = open_slot({srv with hs_ip: hs.m, stats: {srv.stats with accepted: srv.stats.accepted +% 1}}) in
+            let nb = net_set_nonblocking(fd, 1) in
+            let nd = net_tcp_nodelay(fd, 1) in
+            let a = epoll_add(srv.ep, fd, fd, epoll_in()) in
+            let d = crypto.random(if tls_on then 80 else 16) in
+            if not d.ok then
+                (let z = net_close(fd) in srv)
+            else
+                let t = if tls_on then web_tls.web_tls_new(srv.tls_chain, srv.tls_p256, slice(d.data_bytes, 16, 48), slice(d.data_bytes, 48, 80)) else web_tls.web_tls_blank() in
+                mark_dirty(swap(srv, {fd: fd, s: router.open_session(srv.r, slice(d.data_bytes, 0, 16), relay_srv_now_ms()), pend: "", out: false, tls_on: tls_on, tls: t, plain: "", ip: peer_ip, port: peer_port}), fd)
+
+# Coordinator on 443 (ctl_proxy.src): the TLS handshake ended with the control ALPN. The connection leaves the relay
+# (router session closed, maps cleaned, descriptor kept open and still in the epoll) and the proxy takes it over.
+priv fn hand_to_coordinator(srv, c, w) =
+    let fds = if c.s.phase == 1 and map_get_or(srv.fd_of, c.s.key, 0 - 1) == c.fd then map_remove(srv.fd_of, c.s.key) else srv.fd_of in
+    let s1 = {srv with r: router.session_close(srv.r, c.s), conns: map_remove(srv.conns, c.fd), pending: map_remove(srv.pending, c.fd), dirty: map_remove(srv.dirty, c.fd), fd_of: fds} in
+    {s1 with px: ctl_proxy.cpx_adopt(srv.px, srv.ep, c.fd, w.st, c.pend + w.output, w.data_bytes, c.ip, c.port)}
+
+# --control-upstream <ip:port>: where the coordinator of this machine listens (plain TCP, normally 127.0.0.1:8080).
+# Counters for the relay's log (infra review, 10/12/2026): the relay logged only its start. The main program writes a
+# summary line at most once a minute when something changed: no addresses, keys or tickets, so the log stays small
+# and holds no secrets. Counters wrap (+%) and only differences are shown.
+fn relay_srv_stats0() = {accepted: 0, limited: 0, tls_failed: 0}
+
+fn relay_srv_stats_line(st, px) = "connections accepted=" + str(st.accepted) + " refused_by_rate=" + str(st.limited) + " tls_failed=" + str(st.tls_failed) + " to_coordinator=" + str(px.forwarded) + " to_coordinator_failed=" + str(px.forward_failed)
+
+fn relay_srv_with_control_upstream(srv, up) = {srv with px: ctl_proxy.cpx_new(up)}
+
+priv fn parse(srv, c) =
+    let rr = net_recv_some(c.fd, block_read()) in
+    if rr.n > 0 and c.tls_on then
+        (let w = web_tls.web_tls_recv(c.tls, rr.data) in if w.st.phase == "erro" or count(c.pend) + count(w.output) > max_stopped() then (let z = net_send_some(c.fd, w.output) in close_conn({srv with stats: {srv.stats with tls_failed: srv.stats.tls_failed +% 1}}, c)) else if w.st.phase == "app" and w.st.alpn == wire.alpn_control() then hand_to_coordinator(srv, c, w) else let x = if w.data_bytes == "" then {r: srv.r, s: c.s} else router.session_recv(srv.r, c.s, w.data_bytes, relay_srv_now_ms(), os_unix_time()) in swap({srv with r: x.r}, {c with s: x.s, tls: w.st, pend: c.pend + w.output}))
+    else if rr.n > 0 then
+        (let x = router.session_recv(srv.r, c.s, rr.data, relay_srv_now_ms(), os_unix_time()) in swap({srv with r: x.r}, {c with s: x.s}))
+    else if rr.n == 0 - 2 then
+        srv
+    else
+        close_conn(srv, c)
+
+fn mark_dirty(srv, fd) = if map_has(srv.dirty, fd) == 1 then srv else {srv with dirty: map_put(srv.dirty, fd, 1)}
+
+# Leitura (a conexão do evento é escoada depois), escrita liberada (epoll_out) ou erro.
+fn event_conn(srv, fd, evs) =
+    let a = find(srv, fd) in
+    if not a.found then
+        srv
+    else if bit_and(evs, epoll_in()) != 0 then
+        mark_dirty(parse(srv, a.c), fd)
+    else if bit_and(evs, bit_or(epoll_err(), epoll_hup())) != 0 then
+        close_conn(srv, a.c)
+    else if bit_and(evs, epoll_out()) != 0 then
+        mark_dirty(srv, fd)
+    else
+        srv
+
+fn respond_stun(srv) =
+    let d = net_udp_recv_from(srv.ufd, size_udp()) in
+    let ip = net_last_peer_ip() in
+    let port = net_last_peer_port() in
+    let p = stun.stun_read_request(d) in
+    let a = address.read_ip(ip) in
+    let z = if p.ok and a.ok then net_udp_send_to(srv.ufd, ip, port, stun.stun_reply(p.tx, address.address_socket(a.ip, port))) else 0 in
+    srv
+
+# ---- Timers e escoamento
+
+priv fn ticks(srv) =
+    let now = relay_srv_now_ms() in
+    if srv.next_ticks >= 0 and now < srv.next_ticks then
+        srv
+    else
+        let s0 = {srv with next_ticks: now + interval_ticks()} in
+        map_fold(srv.conns, s0, fn(acc, fd0, c0) => let a = find(acc, fd0) in if not a.found then acc else let c = a.c in let x = router.session_tick(acc.r, c.s, now) in let acc2 = swap({acc with r: x.r}, {c with s: x.s}) in if x.s.closed or not router.prevailing(x.r, x.s) then close_conn(acc2, {c with s: x.s}) else acc2)
+
+# With TLS the router's plaintext waits in plain until the handshake ends, then goes out sealed (web_tls).
+fn drain_out_conn(srv, c) =
+    let cs = c.s in
+    let o = if c.pend == "" and c.plain == "" then router.session_out(srv.r, cs) else {bytes: cs.output, r: srv.r, s: {cs with output: ""}} in
+    let sealed = if c.tls_on and c.tls.phase == "app" and c.plain + o.bytes != "" then web_tls.web_tls_send(c.tls, c.plain + o.bytes) else {st: c.tls, output: ""} in
+    let plain = if not c.tls_on or sealed.output != "" then "" else c.plain + o.bytes in
+    let everything = c.pend + (if c.tls_on then sealed.output else o.bytes) in
+    let srv1 = {srv with r: o.r} in
+    let c1 = {c with s: o.s, tls: sealed.st, plain: plain} in
+    if count(plain) > max_stopped() then
+        close_conn(srv1, c1)
+    else if everything == "" then
+        swap(srv1, c1)
+    else
+        let k = net_send_some(c.fd, everything) in
+        if k < 0 then
+            close_conn(srv1, c1)
+        else
+            let resto = oct_drop(everything, k) in
+            if count(resto) > max_stopped() then
+                close_conn(srv1, c1)
+            else
+                let wants = resto != "" in
+                let m = if wants != c.out then epoll_mod(srv.ep, c.fd, c.fd, if wants then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+                swap(srv1, {c1 with pend: resto, out: wants})
+
+# Escoa as conexões sujas: as do evento e as cujas chaves ganharam algo na fila do roteador. A que
+# ainda tiver fila (lote de 1 MiB) volta para as sujas.
+priv fn drain_out(srv) =
+    let t = router.pop_dirty(srv.r) in
+    let s1 = seq_fold(t.ks, {srv with r: t.r}, fn(acc, k) => let fd = map_get_or(acc.fd_of, k, 0 - 1) in if fd >= 0 then mark_dirty(acc, fd) else acc) in
+    let fds = map_keys(s1.dirty) in
+    let s2 = {s1 with dirty: seq_fold(fds, s1.dirty, fn(m, fd) => map_remove(m, fd))} in
+    seq_fold(fds, s2, fn(acc, fd) => let a = find(acc, fd) in if not a.found then acc else let e = drain_out_conn(acc, a.c) in let b = find(e, fd) in if b.found and b.c.s.phase == 1 and b.c.pend == "" and router.has_out(e.r, b.c.s.key) then mark_dirty(e, fd) else e)
+
+priv fn next_deadline(srv, now) =
+    if map_size(srv.dirty) > 0 then
+        now
+    else if map_size(srv.conns) == 0 then
+        now + 1000
+    else if srv.next_ticks < 0 then
+        now
+    else
+        srv.next_ticks
+
+fn relay_srv_step(srv, wait_max) =
+    let now = relay_srv_now_ms() in
+    let w = epoll_wait_ev(srv.ep, relay_srv_wait(wait_max, next_deadline(srv, now), now)) in
+    let srv1 = if w.tag < 0 then srv else if w.tag == srv.lfd then accept(srv) else if srv.tlfd >= 0 and w.tag == srv.tlfd then accept_on(srv, true) else if w.tag == srv.ufd then respond_stun(srv) else if ctl_proxy.cpx_owns(srv.px, w.tag) then {srv with px: ctl_proxy.cpx_event(srv.px, srv.ep, w.tag, w.events)} else event_conn(srv, w.tag, w.events) in
+    save_replay(drain_out(ticks(resume_acceptance(srv1))))
+
+fn relay_srv_serve_until(srv, deadline) =
+    if relay_srv_now_ms() >= deadline then
+        srv
+    else
+        relay_srv_serve_until(relay_srv_step(srv, 50), deadline)
+
+fn relay_srv_shut(srv) =
+    let s2 = map_fold(srv.conns, srv, fn(acc, fd, c) => close_conn(acc, c)) in
+    let p2 = ctl_proxy.cpx_shut_all(srv.px, srv.ep) in
+    let a = net_close(srv.lfd) + (if srv.tlfd >= 0 then net_close(srv.tlfd) else 0) in
+    let b = if srv.ufd >= 0 then net_close(srv.ufd) else 0 in
+    let c = net_close(srv.ep) in
+    0
+
+# ---- Testes que não precisam de rede (os de rede estão em conexao_relay.src)
+
+fn test_srv_wait() = relay_srv_wait(50, 1030, 1000) == 30 and relay_srv_wait(50, 2000, 1000) == 50 and relay_srv_wait(50, 900, 1000) == 0 and relay_srv_wait(0, 2000, 1000) == 0
+
+fn test_srv_port_busy() =
+    let a = relay_srv_open({sec: oct_repeat(9, 32), pub: (crypto.x25519_public(oct_repeat(9, 32))).key}, oct_repeat(7, 32), "127.0.0.1", test_ports.range(14), 0 - 1, 10) in
+    let b = relay_srv_open({sec: oct_repeat(9, 32), pub: (crypto.x25519_public(oct_repeat(9, 32))).key}, oct_repeat(7, 32), "127.0.0.1", test_ports.range(14), 0 - 1, 10) in
+    let z = if a.ok then relay_srv_shut(a.srv) else 0 in
+    a.ok and not b.ok and b.err == "nao_foi_possivel_ouvir"
+
+# Slowloris: com 2 vagas de login e 3 conexões mudas, a terceira entra e a mais antiga sai.
+fn test_srv_vacancies_of_login_evict_a_more_oldest() = let p = test_ports.range(12) in let a = open_cfg({(relay_srv_config({sec: oct_repeat(9, 32), pub: (crypto.x25519_public(oct_repeat(9, 32))).key}, oct_repeat(7, 32), "127.0.0.1", p)) with port_stun: 0 - 1, max_logins: 2}) in if not a.ok then false else let f1 = net_tcp_connect_addr_timeout("127.0.0.1", p, 1000) in let s1 = relay_srv_step(a.srv, 50) in let x1 = os_sleep_ms(20) in let f2 = net_tcp_connect_addr_timeout("127.0.0.1", p, 1000) in let s2 = relay_srv_step(s1, 50) in let x2 = os_sleep_ms(20) in let f3 = net_tcp_connect_addr_timeout("127.0.0.1", p, 1000) in let s3 = relay_srv_step(s2, 50) in let n = map_size(s3.conns) in let d = s3.evicted in let z = relay_srv_shut(s3) + net_close(f1) + net_close(f2) + net_close(f3) in n == 2 and d == 1
+
+# ---- Request 137: the operator's control file, read again while the relay runs (no restart):
+#   rate=<bytes/s>  burst=<bytes>  block=<64 hex key>   (one per line; # starts a comment)
+# rate/burst change only when the line is there; the block list is replaced by the lines present, and the open
+# sessions of a blocked key are closed at once.
+priv fn ctl_value(text, key) = seq_fold(relay_lines(text), "", fn(acc, l) => if count(l) > count(key) and slice(l, 0, count(key) + 1) == key + "=" then slice(l, count(key) + 1, count(l)) else acc)
+
+priv fn relay_lines(text) =
+    let r = seq_fold(seq_range(0, count(text)), {xs: Nil, w: ""}, fn(acc, i) => let c = at(text, i) in if c == "\n" then {xs: seq_concat(acc.xs, [acc.w]), w: ""} else if c == "\r" or c == " " or c == "\t" then acc else {acc with w: acc.w + c}) in
+    seq_filter(seq_concat(r.xs, [r.w]), fn(l) => l != "" and at(l, 0) != "#")
+
+priv fn ctl_number(t) = count(t) > 0 and count(t) <= 12 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1
+
+fn relay_srv_control(srv, text) =
+    let rt = ctl_value(text, "rate") in
+    let bt = ctl_value(text, "burst") in
+    let r1 = router.with_limit(srv.r, if ctl_number(rt) then toint(rt) else srv.r.rate, if ctl_number(bt) then toint(bt) else srv.r.burst) in
+    let blocks = seq_map(seq_filter(relay_lines(text), fn(l) => count(l) == 70 and slice(l, 0, 6) == "block="), fn(l) => strings_lower(slice(l, 6, 70))) in
+    let r2 = router.router_block(r1, blocks) in
+    let s1 = {srv with r: r2} in
+    map_fold(s1.conns, s1, fn(acc, fd, c) => if c.s.phase == 1 and router.router_is_blocked(acc.r, c.s.key) then close_conn(acc, c) else acc)
+
+# The blocked-device list of the coordinator (relay-blocks.txt): whole only with its first line, its last line and as
+# many keys as the last line says. {ok, lines}
+fn relay_srv_blocks_read(text) =
+    let n = count(text) in
+    let ls = seq_filter(seq_map(relay_raw_lines(text), fn(l) => l), fn(l) => l != "") in
+    let k = count(ls) in
+    if k < 2 or at(text, n - 1) != "\n" then {ok: false, lines: ""}
+    else
+        let keys = seq_take(seq_drop(ls, 1), k - 2) in
+        let good = seq_all(keys, fn(l) => count(l) == 70 and slice(l, 0, 6) == "block=" and (let b = oct_of_hex(slice(l, 6, 70)) in b.ok and count(b.v) == 32)) == 1 in
+        if seq_nth(ls, 0) == "# lumedesk-blocks 1" and seq_nth(ls, k - 1) == "# end " + str(k - 2) and good then {ok: true, lines: seq_fold(keys, "", fn(acc, l) => acc + l + "\n")} else {ok: false, lines: ""}
+
+priv fn relay_raw_lines(text) =
+    let r = seq_fold(seq_range(0, count(text)), {xs: Nil, s: 0}, fn(acc, i) => if at(text, i) == "\n" then {xs: Cons(slice(text, acc.s, i), acc.xs), s: i + 1} else acc) in
+    seq_rev(if r.s < count(text) then Cons(slice(text, r.s, count(text)), r.xs) else r.xs)
+
+fn relay_srv_hold(srv, on) = {srv with r: {srv.r with hold: on}}
+
+fn test_relay_srv_blocks_read() =
+    let l = "block=" + oct_to_hex(oct_repeat(9, 32)) + "\n" in
+    let whole = "# lumedesk-blocks 1\n" + l + "# end 1\n" in
+    let r = relay_srv_blocks_read(whole) in
+    r.ok and r.lines == l and (relay_srv_blocks_read("# lumedesk-blocks 1\n# end 0\n")).ok and not (relay_srv_blocks_read("")).ok and not (relay_srv_blocks_read("# lumedesk-blocks 1\n" + l)).ok and not (relay_srv_blocks_read("# lumedesk-blocks 1\n# end 1\n")).ok and not (relay_srv_blocks_read(slice(whole, 0, count(whole) - 1))).ok and not (relay_srv_blocks_read("# lumedesk-blocks 1\nblock=zz\n# end 1\n")).ok and not (relay_srv_blocks_read("trash")).ok
+
+priv fn strings_lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+fn relay_srv_usage(srv) = router.router_usage(srv.r)
+
+fn test_relay_srv_control() =
+    let s = relay_srv_control(srv_empty(), "# limits\nrate=1000\nburst = 5000\nblock=" + oct_to_hex(oct_repeat(9, 32)) + "\nblock=xx\n") in
+    s.r.rate == 1000 and s.r.burst == 5000 and router.router_is_blocked(s.r, oct_repeat(9, 32)) and map_size(s.r.blocked) == 1 and (relay_srv_control(s, "")).r.rate == 1000 and map_size((relay_srv_control(s, "")).r.blocked) == 0
+
+fn test_relay_srv_stats_line() =
+    relay_srv_stats_line({(relay_srv_stats0()) with accepted: 5, tls_failed: 1}, {(ctl_proxy.cpx_new("127.0.0.1:8080")) with forwarded: 3}) == "connections accepted=5 refused_by_rate=0 tls_failed=1 to_coordinator=3 to_coordinator_failed=0"

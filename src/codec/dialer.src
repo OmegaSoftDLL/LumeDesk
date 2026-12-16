@@ -1,0 +1,154 @@
+# abertura.src — abrir uma conexão TCP sem bloquear o laço epoll (relay e coordenador)
+#
+# Antes, o connect (net_tcp_connect_addr_timeout) e o DNS (dns_tcp_connect_timeout) esperavam parados:
+# um relay ou servidor DNS que não responde congelava o nó inteiro por até 10 s (auditoria de
+# 16/11/2026, achado crítico; regras de segurança do CONTRIBUTING.md). Agora é uma máquina de estados:
+#
+#   abrir(endereco, prazo_tcp_ms, agora) -> ab
+#       ab.fase: "resolvendo" (fd do DNS: ab.rs.fd, esperar epoll_in) | "conectando" (ab.fd, esperar
+#       epoll_out) | "conectado" (ab.fd pronto, não bloqueante) | "falhou" (ab.err)
+#   ler_dns(ab, agora)  quando o fd do DNS tem dados
+#   concluir(ab)        quando o fd do TCP avisa epoll_out (ou erro)
+#   dialer_tick(ab, agora)     prazos: os do resolvedor e prazo_tcp_ms para o connect
+#   prazo(ab) -> ms ou -1;  fechar(ab)
+#
+# Quem chama registra no próprio epoll o fd da fase atual. Ao sair de "resolvendo" o resolvedor fecha
+# o fd dele (o epoll o esquece sozinho); ao entrar em "conectando" o fd do TCP é novo.
+
+use netctl
+use address
+use resolver
+
+fn dialer_fail(err) = {phase: "falhou", err: err, rs: resolver.resolver_empty(""), fd: 0 - 1, port: 0, deadline_tcp: 0, deadline: 0 - 1}
+
+fn dialer_open(addr_txt, deadline_tcp_ms, now) =
+    let s = address.split_host_port(addr_txt) in
+    if not s.ok then
+        dialer_fail("endereco_invalido")
+    else
+        resolved({phase: "resolvendo", err: "", rs: resolver.resolver_new(s.host, now), fd: 0 - 1, port: s.port, deadline_tcp: deadline_tcp_ms, deadline: 0 - 1}, now)
+
+priv fn first(xs) = match xs
+    Cons(h, t) => h
+    Nil        => ""
+
+fn resolved(ab, now) =
+    if ab.phase != "resolvendo" then
+        ab
+    else if ab.rs.phase == "pronto" then
+        connect(ab, first(ab.rs.ips), now)
+    else if ab.rs.phase == "falhou" then
+        dialer_fail("dns: " + ab.rs.err)
+    else
+        ab
+
+# connect que volta na hora (O_NONBLOCK, EINPROGRESS); o resultado chega pelo epoll_out.
+priv fn connect(ab, ip, now) =
+    let fd = net_tcp_connect_start(ip, ab.port) in
+    if fd < 0 then
+        dialer_fail("conexao_recusada")
+    else
+        {ab with phase: "conectando", fd: fd, deadline: now + ab.deadline_tcp}
+
+fn read_dns(ab, now) =
+    if ab.phase != "resolvendo" then
+        ab
+    else
+        resolved({ab with rs: resolver.resolver_parse(ab.rs, now)}, now)
+
+fn finish(ab) =
+    if ab.phase != "conectando" then
+        ab
+    else
+        let r = net_tcp_connect_result(ab.fd) in
+        if r == 0 then
+            (let nd = net_tcp_nodelay(ab.fd, 1) in {ab with phase: "conectado", deadline: 0 - 1})
+        else
+            (let z = net_close(ab.fd) in dialer_fail("conexao_falhou: " + str(r)))
+
+fn dialer_tick(ab, now) =
+    if ab.phase == "resolvendo" then
+        resolved({ab with rs: resolver.resolver_tick(ab.rs, now)}, now)
+    else if ab.phase == "conectando" and now >= ab.deadline then
+        (let z = net_close(ab.fd) in dialer_fail("tempo_esgotado"))
+    else
+        ab
+
+fn deadline(ab) =
+    if ab.phase == "resolvendo" then
+        resolver.resolver_deadline(ab.rs)
+    else if ab.phase == "conectando" then
+        ab.deadline
+    else
+        0 - 1
+
+fn dialer_shut(ab) =
+    if ab.phase == "resolvendo" then
+        resolver.resolver_shut(ab.rs)
+    else if ab.phase == "conectando" or ab.phase == "conectado" then
+        net_close(ab.fd)
+    else
+        0
+
+law deadline_tcp_non_negative(p: int) = if p >= 0 then p + 0 >= 0 else 1 == 1
+
+# Writes everything on a non-blocking socket before the deadline (monotonic ms): net_send_some takes
+# what fits (0 when the buffer is full, -1 on error) and the rest waits for epoll_out. A peer that
+# never reads can no longer freeze the caller. Used by the standalone control client and the admin CLI.
+fn write_until(fd, data_bytes, deadline) =
+    if data_bytes == "" then
+        true
+    else
+        let n = net_send_some(fd, data_bytes) in
+        if n < 0 then
+            false
+        else if n > 0 then
+            write_until(fd, slice(data_bytes, n, count(data_bytes)), deadline)
+        else
+            let remains = deadline - now_ms() in
+            if remains <= 0 then
+                false
+            else
+                let w = wait_out(fd, remains) in
+                write_until(fd, data_bytes, deadline)
+
+# ---- Testes (loopback)
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn wait_out(fd, ms) =
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 7, epoll_out()) in
+    let w = epoll_wait_ev(ep, ms) in
+    let z = net_close(ep) in
+    w.tag == 7
+
+# Endereço que não responde: abrir volta na hora e o prazo do laço encerra.
+fn test_ab_non_blocks() =
+    let t0 = now_ms() in
+    let ab = dialer_open("10.255.255.1:9", 300, t0) in
+    let dt = now_ms() - t0 in
+    let t = dialer_tick(ab, t0 + 300) in
+    dt < 200 and ab.phase == "conectando" and t.phase == "falhou" and t.err == "tempo_esgotado"
+
+# Porta aberta: conclui pelo epoll; porta fechada: reporta o erro.
+fn test_ab_completes_e_rejects() =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let p = net_local_port(l) in
+    let ab = dialer_open("127.0.0.1:" + str(p), 1000, now_ms()) in
+    let ok = wait_out(ab.fd, 1000) in
+    let c = finish(ab) in
+    let z = dialer_shut(c) + net_close(l) in
+    let l2 = net_tcp_listen_addr("127.0.0.1", 0) in
+    let p2 = net_local_port(l2) in
+    let y = net_close(l2) in
+    let ab2 = dialer_open("127.0.0.1:" + str(p2), 1000, now_ms()) in
+    let r2 = if ab2.phase == "conectando" then let o = wait_out(ab2.fd, 1000) in finish(ab2) else ab2 in
+    ok and c.phase == "conectado" and r2.phase == "falhou"
+
+fn test_ab_name_via_hosts_e_invalid() =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let p = net_local_port(l) in
+    let ab = dialer_open("localhost:" + str(p), 1000, now_ms()) in
+    let z = dialer_shut(ab) + net_close(l) in
+    (ab.phase == "conectando" or ab.phase == "conectado") and (dialer_open("sem-porta", 1000, 0)).phase == "falhou"

@@ -1,0 +1,179 @@
+# fluxo.src — remontagem por offset e faixas de ACK do QUIC (RFC 9000 §2.2, §4, §13.2, §19.3)
+#
+# Remontagem (dados de CRYPTO e de streams):
+#   rem_nova(limite)                 limite = maior offset aceito (controle de fluxo)
+#   rem_receber(r, off, dados, fin) -> {ok, err, r}
+#        "flow_control_error": passou do limite; "final_size_error": dados além
+#        do tamanho final, ou tamanho final que muda (§4.5)
+#   rem_ler(r) -> {dados, r}         o que já está contíguo desde o último lido
+#   rem_fim(r)                       verdadeiro quando tudo até o FIN foi lido
+# Pedaços repetidos ou sobrepostos são aceitos; vale o que chegou primeiro.
+#
+# Faixas de ACK (números de pacote recebidos), da maior para a menor:
+#   faixas_inserir(fs, pn), faixas_para_ack(fs) -> {maior, primeira, faixas}
+#   faixas_do_ack(maior, primeira, faixas) -> [{lo, hi}]   (§19.3.1)
+# No máximo 32 faixas são guardadas; as mais antigas saem.
+
+use seq
+use ../codec/octets
+use codec
+
+fn max_ranges() = 32
+
+# ---- Contratos
+
+fn fits_limit(off, n, max_allowed)
+  requires off >= 0 and n >= 0 and max_allowed >= 0
+  ensures result == 1 or result == 0
+= if off + n <= max_allowed then 1 else 0
+
+law range_validates(lo: int, hi: int) = if lo >= 0 and hi >= lo then hi - lo >= 0 else 1 == 1
+
+law gap_of_ack(prev_lo: int, hi: int) = if hi >= 0 and prev_lo >= hi + 2 then prev_lo - hi - 2 >= 0 else 1 == 1
+
+# ---- Listas
+
+priv fn snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc(t, v))
+
+priv fn take(xs, n) = if n <= 0 then Nil else match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h, take(t, n - 1))
+
+# ---- Remontagem
+
+fn rem_new(max_allowed) = {read_count: 0, parts: Nil, end: 0 - 1, larger: 0, max_allowed: max_allowed}
+
+fn rem_limit(r, max_allowed) = if max_allowed > r.max_allowed then {r with max_allowed: max_allowed} else r
+
+# Insere {off, d} numa lista ordenada por offset, sem sobrepor o que já existe.
+priv fn insert(parts, off, d) = if count(d) == 0 then parts else match parts
+    Nil        => Cons({off: off, d: d}, Nil)
+    Cons(p, t) => let pend_end = p.off + count(p.d) in
+        if off + count(d) <= p.off then
+            Cons({off: off, d: d}, parts)
+        else if off >= pend_end then
+            Cons(p, insert(t, off, d))
+        else
+            let before = if off < p.off then Cons({off: off, d: oct_take(d, p.off - off)}, Nil) else Nil in
+            let resto_off = pend_end in
+            let resto = if off + count(d) > pend_end then oct_drop(d, pend_end - off) else "" in
+            seq_fold(before, Cons(p, insert(t, resto_off, resto)), fn(acc, x) => Cons(x, acc))
+
+fn rem_recv(r, off, data_bytes, fin) =
+    let end_d = off + count(data_bytes) in
+    if fits_limit(off, count(data_bytes), r.max_allowed) == 0 then
+        {ok: false, err: "flow_control_error", r: r}
+    else if r.end >= 0 and (end_d > r.end or fin and end_d != r.end) then
+        {ok: false, err: "final_size_error", r: r}
+    else if fin and end_d < r.larger then
+        {ok: false, err: "final_size_error", r: r}
+    else
+        let new_end = if fin then end_d else r.end in
+        let cutoff = if off < r.read_count then r.read_count - off else 0 in
+        let d2 = if cutoff >= count(data_bytes) then "" else oct_drop(data_bytes, cutoff) in
+        {ok: true, err: "", r: {r with parts: insert(r.parts, off + cutoff, d2), end: new_end, larger: if end_d > r.larger then end_d else r.larger}}
+
+fn contiguous(parts, pos, acc) = match parts
+    Nil        => {d: acc, pos: pos, resto: Nil}
+    Cons(p, t) => if p.off == pos then contiguous(t, pos + count(p.d), acc + p.d) else {d: acc, pos: pos, resto: parts}
+
+fn rem_read(r) =
+    let c = contiguous(r.parts, r.read_count, "") in
+    {data_bytes: c.d, r: {r with read_count: c.pos, parts: c.resto}}
+
+fn rem_end(r) = r.end >= 0 and r.read_count == r.end
+
+fn rem_pending(r) = seq_fold(r.parts, 0, fn(acc, p) => acc + count(p.d))
+
+# ---- Faixas de ACK
+
+fn ranges_new() = Nil
+
+# Lista de {lo, hi}, da maior para a menor, sem encostar umas nas outras.
+priv fn join(fs) = match fs
+    Nil        => Nil
+    Cons(a, t) => match t
+        Nil         => fs
+        Cons(b, t2) => if b.hi + 1 >= a.lo then
+                join(Cons({lo: if b.lo < a.lo then b.lo else a.lo, hi: if a.hi > b.hi then a.hi else b.hi}, t2))
+            else
+                Cons(a, join(t))
+
+fn ins(fs, pn) = match fs
+    Nil        => Cons({lo: pn, hi: pn}, Nil)
+    Cons(f, t) => if pn > f.hi then Cons({lo: pn, hi: pn}, fs) else if pn >= f.lo then fs else Cons(f, ins(t, pn))
+
+fn ranges_insert(fs, pn) = take(join(ins(fs, pn)), max_ranges())
+
+fn has_pn(fs, pn) = seq_any(fs, fn(f) => pn >= f.lo and pn <= f.hi) == 1
+
+fn ranges_larger(fs) = match fs
+    Nil        => 0 - 1
+    Cons(f, t) => f.hi
+
+fn gaps(prev, fs) = match fs
+    Nil        => Nil
+    Cons(f, t) => Cons({gap: prev.lo - f.hi - 2, len: f.hi - f.lo}, gaps(f, t))
+
+fn ranges_to_ack(fs) = match fs
+    Nil        => {larger: 0 - 1, first_one: 0, ranges: Nil}
+    Cons(f, t) => {larger: f.hi, first_one: f.hi - f.lo, ranges: gaps(f, t)}
+
+# {ok, fs}: falha se alguma faixa ficaria negativa (FRAME_ENCODING_ERROR, §19.3.1).
+priv fn rebuild(smaller, xs, acc) = match xs
+    Nil        => {ok: true, fs: acc}
+    Cons(x, t) => let hi = smaller - x.gap - 2 in
+        let lo = hi - x.len in
+        if hi < 0 or lo < 0 then
+            {ok: false, fs: Nil}
+        else
+            rebuild(lo, t, snoc(acc, {lo: lo, hi: hi}))
+
+fn ranges_of_ack(larger, first_one, ranges) =
+    let lo = larger - first_one in
+    if lo < 0 then
+        {ok: false, fs: Nil}
+    else
+        rebuild(lo, ranges, [{lo: lo, hi: larger}])
+
+# ---- Testes
+
+fn test_flu_order_and_holes() =
+    let r0 = rem_new(1000) in
+    let a = rem_recv(r0, 5, "fghij", false) in
+    let l1 = rem_read(a.r) in
+    let b = rem_recv(l1.r, 0, "abcde", false) in
+    let l2 = rem_read(b.r) in
+    let c = rem_recv(l2.r, 10, "kl", true) in
+    let l3 = rem_read(c.r) in
+    a.ok and l1.data_bytes == "" and l2.data_bytes == "abcdefghij" and l3.data_bytes == "kl" and rem_end(l3.r) and not rem_end(l2.r)
+
+fn test_flu_overlap() =
+    let r0 = rem_new(1000) in
+    let a = rem_recv(r0, 2, "cdef", false) in
+    let b = rem_recv(a.r, 0, "abXXXXgh", false) in
+    let l = rem_read(b.r) in
+    let c = rem_recv(l.r, 3, "zz", false) in
+    l.data_bytes == "abcdefgh" and (rem_read(c.r)).data_bytes == "" and rem_pending(c.r) == 0
+
+fn test_flu_limit_and_final_size() =
+    let r0 = rem_new(10) in
+    (rem_recv(r0, 8, "abc", false)).err == "flow_control_error" and (rem_recv(r0, 7, "abc", false)).ok and (rem_recv((rem_recv(r0, 0, "abc", true)).r, 3, "d", false)).err == "final_size_error" and (rem_recv((rem_recv(r0, 0, "abc", true)).r, 0, "ab", true)).err == "final_size_error" and (rem_recv((rem_recv(r0, 0, "abcde", false)).r, 0, "abc", true)).err == "final_size_error" and (rem_recv((rem_recv(r0, 0, "abc", true)).r, 0, "abc", true)).ok and (rem_limit(r0, 20)).max_allowed == 20 and (rem_limit(r0, 5)).max_allowed == 10
+
+fn test_flu_ranges() =
+    let fs = seq_fold([0, 1, 2, 5, 6, 9, 3], ranges_new(), fn(acc, pn) => ranges_insert(acc, pn)) in
+    fs == [{lo: 9, hi: 9}, {lo: 5, hi: 6}, {lo: 0, hi: 3}] and has_pn(fs, 2) and not has_pn(fs, 4) and ranges_larger(fs) == 9 and ranges_insert(fs, 6) == fs
+
+fn test_flu_ack_round_trip() =
+    let fs = seq_fold([0, 1, 2, 3, 5, 6, 9], ranges_new(), fn(acc, pn) => ranges_insert(acc, pn)) in
+    let a = ranges_to_ack(fs) in
+    let r = ranges_of_ack(a.larger, a.first_one, a.ranges) in
+    a.larger == 9 and a.first_one == 0 and a.ranges == [{gap: 1, len: 1}, {gap: 0, len: 3}] and r.ok and r.fs == fs
+
+fn test_flu_ack_invalid() = not (ranges_of_ack(3, 5, Nil)).ok and not (ranges_of_ack(10, 0, [{gap: 9, len: 0}])).ok and (ranges_of_ack(10, 0, [{gap: 7, len: 0}])).ok
+
+fn test_flu_ranges_limited() =
+    let fs = seq_fold(seq_map(seq_range(0, 40), fn(i) => 2 * i), ranges_new(), fn(acc, pn) => ranges_insert(acc, pn)) in
+    seq_len(fs) == 32 and ranges_larger(fs) == 78 and not has_pn(fs, 0)

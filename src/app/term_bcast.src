@@ -1,0 +1,131 @@
+# term_bcast.src — type in several remote terminals at once (item 45)
+#
+# Ctrl+Shift+B in a terminal window turns "broadcast" on or off. What is typed in a window with broadcast on goes to
+# its own shell and to every other terminal window of the same person with broadcast on, on this computer.
+#
+# The windows are separate programs; they talk over UDP on 127.0.0.1 only. Every datagram is sealed with
+# ChaCha20-Poly1305 under a key of 32 random bytes kept in the person's own folder (term-broadcast.key, a private
+# file), so another account of the computer can neither read the keys typed (they may be passwords) nor type into
+# these terminals. Each datagram carries the sender's port, a counter and the time: a datagram older than
+# tbc_max_age_ms() or with a counter not above the last one of that sender is dropped (no replay). Nothing typed is
+# ever written to disk: the folder term-broadcast holds one file per window with broadcast on, named after its port,
+# holding only the time it was last renewed (every 2 s). It goes away when broadcast is turned off; the file of a
+# window that closed stops being renewed and the next reader removes it after 10 s.
+#
+#   tbc_off() -> b
+#   tbc_toggle(b, dir, key_file) -> b        on: socket, port file, key; off: all closed and removed
+#   tbc_send(b, typed, now_ms) -> b          typed bytes to the other windows
+#   tbc_recv(b, now_ms) -> {b, typed}        bytes the other windows typed, for this window's shell
+
+use sysinfo
+use netctl
+use seq
+use map
+use ../codec/octets
+use ../crypto/crypto
+
+fn tbc_max_age_ms() = 5000
+
+fn tbc_max_typed() = 4096
+
+fn tbc_max_peers() = 64
+
+fn tbc_aad() = "lumedesk-term-broadcast-v1"
+
+law tbc_limits() = tbc_max_typed() <= 4096 and tbc_max_age_ms() > 0 and tbc_max_peers() > 0
+
+fn tbc_off() = {on: false, fd: 0 - 1, port: 0, dir: "", key: "", ctr: 0, seen: map_new(), peers: Nil, peers_at: 0, beat_at: 0}
+
+priv fn key_of(key_file) =
+    let old = if fs_path_exists(key_file) == 1 and fs_size(key_file) == 64 then oct_of_hex(fs_read_file(key_file)) else {ok: false, v: ""} in
+    if old.ok and count(old.v) == 32 then old.v
+    else
+        let r = crypto.random(32) in
+        if r.ok and fs_write_sync(key_file, oct_to_hex(r.data_bytes)) == 1 then r.data_bytes else ""
+
+fn tbc_toggle(b, dir, key_file) =
+    if b.on then
+        let z1 = if b.port > 0 then fs_remove(dir + "/" + str(b.port)) else 0 in
+        let z2 = if b.fd >= 0 then net_close(b.fd) else 0 in
+        tbc_off()
+    else
+        let mk = if fs_path_exists(dir) == 1 then 1 else fs_mkdir_private(dir) in
+        let key = key_of(key_file) in
+        let fd = if key != "" then net_udp_bind_addr("127.0.0.1", 0) else 0 - 1 in
+        let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+        let port = if fd >= 0 then net_local_port(fd) else 0 in
+        if fd < 0 or port <= 0 or fs_write_sync(dir + "/" + str(port), str(wall_ms())) != 1 then
+            (let z = if fd >= 0 then net_close(fd) else 0 in tbc_off())
+        else {(tbc_off()) with on: true, fd: fd, port: port, dir: dir, key: key}
+
+# Wall clock in ms: the port files are compared across programs, so not the monotonic clock.
+priv fn wall_ms() = os_unix_time() * 1000
+
+# The other windows' ports, read again at most once a second.
+priv fn peers(b, now) =
+    if now < b.peers_at then b
+    else
+        let names = seq_fold(seq_range(0, count(fs_read_dir(b.dir))), {xs: Nil, cur: ""}, fn(acc, i) => let ch = at(fs_read_dir(b.dir), i) in if ch == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + ch}) in
+        let wall = wall_ms() in
+        let live = seq_filter(seq_map(names.xs, fn(n) => toint(n)), fn(p) => p > 0 and p < 65536 and p != b.port and fresh(b.dir + "/" + str(p), wall)) in
+        let beat = if now >= b.beat_at then fs_write_sync(b.dir + "/" + str(b.port), str(wall)) else 1 in
+        {b with peers: seq_take(live, tbc_max_peers()), peers_at: now + 1000, beat_at: if now >= b.beat_at then now + 2000 else b.beat_at}
+
+# A port file renewed in the last 10 s; an older one belongs to a window that closed and is removed.
+priv fn fresh(f, wall) =
+    let stamp = if fs_size(f) <= 20 then toint(fs_read_file(f)) else 0 in
+    if wall - stamp <= 10000 then
+        true
+    else
+        let z = fs_remove(f) in
+        false
+
+fn tbc_seal(key, port, ctr, now, typed, nonce) =
+    let body = oct_u32be(port) + oct_u64be(ctr) + oct_u64be(now) + typed in
+    nonce + (crypto.aead_seal(key, nonce, tbc_aad(), body)).data_bytes
+
+fn tbc_open(key, d) =
+    let bad = {ok: false, port: 0, ctr: 0, at: 0, typed: ""} in
+    if count(d) < 12 + 20 + 16 or count(d) > 12 + 20 + tbc_max_typed() + 16 then bad
+    else
+        let o = crypto.aead_open(key, slice(d, 0, 12), tbc_aad(), slice(d, 12, count(d))) in
+        if not o.ok then bad
+        else {ok: true, port: oct_read_be(o.text, 0, 4), ctr: oct_read_be(o.text, 4, 8), at: oct_read_be(o.text, 12, 8), typed: slice(o.text, 20, count(o.text))}
+
+fn tbc_send(b0, typed, now) =
+    if not b0.on or typed == "" then b0
+    else
+        let b = peers(b0, now) in
+        let t = slice(typed, 0, tbc_max_typed()) in
+        let n = crypto.random(12) in
+        if not n.ok then b
+        else
+            let d = tbc_seal(b.key, b.port, b.ctr + 1, now, t, n.data_bytes) in
+            let z = seq_fold(b.peers, 0, fn(acc, p) => acc + net_udp_send_to(b.fd, "127.0.0.1", p, d)) in
+            {b with ctr: b.ctr + 1}
+
+# A datagram is accepted when it opens under the key, is recent, comes from another window and its counter grows.
+fn tbc_accept(b, m, now) = m.ok and m.port != b.port and now - m.at <= tbc_max_age_ms() and m.at - now <= tbc_max_age_ms() and m.ctr > map_get_or(b.seen, str(m.port), 0)
+
+priv fn recv_go(b, now, k, acc) =
+    if k >= 64 then {b: b, typed: acc}
+    else
+        let d = net_udp_recv_from(b.fd, 12 + 20 + tbc_max_typed() + 16) in
+        if d == "" then {b: b, typed: acc}
+        else if net_last_peer_ip() != "127.0.0.1" then recv_go(b, now, k + 1, acc)
+        else
+            let m = tbc_open(b.key, d) in
+            if not tbc_accept(b, m, now) then recv_go(b, now, k + 1, acc)
+            else recv_go({b with seen: map_put(b.seen, str(m.port), m.ctr)}, now, k + 1, acc + m.typed)
+
+fn tbc_recv(b, now) = if not b.on then {b: b, typed: ""} else recv_go(peers(b, now), now, 0, "")
+
+fn test_tbc_seal_and_accept() =
+    let key = oct_repeat(9, 32) in
+    let b = {(tbc_off()) with on: true, port: 5000, key: key} in
+    let d = tbc_seal(key, 6000, 1, 100000, "ls\r", oct_repeat(1, 12)) in
+    let m = tbc_open(key, d) in
+    let wrong = tbc_open(oct_repeat(8, 32), d) in
+    let back = tbc_open(key, tbc_seal(key, 5000, 1, 100000, "x", oct_repeat(2, 12))) in
+    let b2 = {b with seen: map_put(b.seen, "6000", 1)} in
+    m.ok and m.typed == "ls\r" and m.port == 6000 and tbc_accept(b, m, 100500) and not tbc_accept(b, m, 100000 + tbc_max_age_ms() + 1) and not tbc_accept(b2, m, 100500) and not wrong.ok and not tbc_accept(b, back, 100000) and not (tbc_open(key, "short")).ok

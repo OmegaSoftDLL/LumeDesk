@@ -1,0 +1,860 @@
+# cliente.src — cliente do plano de controle, sans-IO
+#
+# Tudo aqui é puro: recebe bytes e o instante atual (ms, relógio monotônico) e
+# devolve o novo estado, os eventos e os bytes a escrever. A parte de rede
+# (TCP, espera com prazo) fica em conexao.src.
+#
+# Fases:
+#   iniciar(id, servidor, cfg)            -> {ok, err, hs, saida}       msg1 do Noise IK
+#   apos_handshake(hs, msg2, cfg)         -> {ok, err, sessao, saida}   + EnrollRequest
+#   ler_inscricao(sessao, buf, agora, ocioso)
+#                                         -> {st, err, code, message, insc, est, eventos}
+#        st: 0 = faltam bytes, 1 = inscrito, 2 = erro (err "rejeitado" traz code e message)
+#   receber(est, bytes, agora) e tick(est, agora) -> {est, eventos, saida}
+#   atualizar_endpoints, enviar_inventario, enviar_resultado, pedir_tickets,
+#   consultar_qs                          -> {ok, err, est, saida}
+#
+# Eventos: registro {tipo, peer, chave, endpoints, grants, tag, tem, motivo,
+# script}, com tipo "upsert", "endpoints", "removido", "script", "tickets",
+# "tickets_expirados", "consulta", "consulta_expirada" ou "desconectado".
+#
+# Supervisão (control_link do Rust): snapshot_* para o resync depois de uma
+# reinscrição e sup_* para o back-off.
+#
+# Correções de defeitos de 06 §9.2 (não mudam o fio):
+# - item 8: a credencial ldk_ também é aparada, como a ldl_;
+# - item 9: o back-off tem jitter (espera entre metade e o valor cheio) e um
+#   erro definitivo (versão, chave ou link recusados) pula direto para 60 s.
+# - pedidos pendentes (tickets e consultas QuickSupport) têm teto de 64, o
+#   tamanho da fila de saída do Rust, em vez de uma fila sem limite.
+
+use seq
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/control
+use ../codec/address
+use ../codec/strings
+use ../codec/wire
+use ../identity/identity
+use ../identity/quicksupport
+use ../noise/noise
+use ../identity/node_key
+use ../coordinator/session_log
+
+# ---- Constantes (06 §5.1)
+
+priv fn interval_keepalive_ms() = 30000
+
+fn deadline_conn_ms() = 15000
+
+fn idleness_ms() = 100000
+
+fn deadline_snapshot_ms() = 10000
+
+priv fn backoff_min_ms() = 1000
+
+priv fn backoff_max_ms() = 60000
+
+priv fn size_key() = 32
+
+priv fn size_ticket() = 120
+
+fn max_pending() = 64
+
+# ---- Contratos e leis
+
+priv fn next_backoff(b)
+  requires b >= 1000 and b <= 60000
+  ensures result >= 1000 and result <= 60000 and result >= b
+= if b > 30000 then 60000 else b * 2
+
+fn delay(b, j)
+  requires b >= 1000 and b <= 60000 and j >= 0 and 2 * j <= b
+  ensures result >= 500 and result <= 60000
+= b - j
+
+fn fits_pending(n)
+  requires n >= 0
+  ensures result == 1 or result == 0
+= if n < 64 then 1 else 0
+
+law backoff_doubles_up_to_cap(b: int) = if b >= 1000 and b <= 30000 then b * 2 <= 60000 and b * 2 >= 2000 else 1 == 1
+
+law jitter_never_zeroes(b: int, j: int) = if b >= 1000 and b <= 60000 and j >= 0 and 2 * j <= b then b - j >= 500 else 1 == 1
+
+law pending_limited(n: int) = if n >= 0 and n < 64 then n + 1 <= 64 else 1 == 1
+
+# ---- Listas
+
+priv fn snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc(t, v))
+
+fn join(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, join(t, b))
+
+fn nbytes(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + nbytes(t)
+
+# ---- Chave do servidor e credencial
+
+# parse_server_key: 128 hex (assinatura || troca), maiúsculo ou minúsculo,
+# espaços nas pontas ignorados. {ok, err, pub}
+fn key_server(t) = identity.read_key_server(t)
+
+# Credencial que começa com ldl_/odl_ (depois de aparar) é link de
+# implantação; o resto vai como chave pré-autorizada, também aparada (§9.2 item 8).
+fn credential(c) =
+    let a = strings.trim(c) in
+    if wire.e_link_deployment(a) then
+        {preauth_key: "", deployment_token: a}
+    else
+        {preauth_key: a, deployment_token: ""}
+
+# cfg = {credencial, hostname, endpoints (sockets), tem_qs, qs}
+# caps and routes go in the vpn/1 extension of the EnrollRequest (15 §5.1); empty for the remote-access nodes.
+# pq_key: this node's ML-KEM-768 encapsulation key for tunnel-pq/1 ("" = none), EnrollRequest field 202.
+fn config(cred, host, eps) = {credential: cred, hostname: host, endpoints: eps, has_qs: false, qs: 0, caps: Nil, routes: Nil, pq_key: ""}
+
+fn request_enroll(cfg) =
+    let k = credential(cfg.credential) in
+    ctl_e_envelope(ctl_enroll_request(), ctl_e_enroll_request({protocol_version: ctl_version_protocol(), preauth_key: k.preauth_key, hostname: cfg.hostname, endpoints: address.sockets_text(cfg.endpoints), quicksupport_id: if cfg.has_qs then quicksupport.digits(cfg.qs) else "", deployment_token: k.deployment_token}) + ctl_vpn_e_enroll({capabilities: cfg.caps, advertised_routes: cfg.routes, pq_key: cfg.pq_key}))
+
+# ---- NodeInfo -> par, RelayInfo -> grant (06 §5.3)
+
+fn peer_empty() = {pub: {sgn: "", exchange: ""}, id: "", tenant: "", hostname: "", fqdn: "", ipv4: address.ip_empty(), ipv6: address.ip_empty(), endpoints: Nil, tags: Nil, ephemeral: false, has_qs: false, qs: 0, user: "", has_session: false, session_grant: ctl_grant_empty(), vpn: ctl_vpn_empty()}
+
+fn fail_peer(e) = {ok: false, err: e, peer: peer_empty()}
+
+fn peer_qs(t) =
+    if t == "" then
+        {ok: true, has: false, v: 0}
+    else
+        let q = quicksupport.quicksupport_parse(t) in
+        {ok: q.ok, has: q.ok, v: q.v}
+
+priv fn peer_of(n) =
+    if count(n.signing_key) != size_key() then
+        fail_peer("signing key length")
+    else if count(n.exchange_key) != size_key() then
+        fail_peer("exchange key length")
+    else
+        let p = identity.public_of_bytes(n.signing_key, n.exchange_key) in
+        if not p.ok then
+            fail_peer("chave_publica_invalida")
+        else
+            let v4 = address.read_ipv4(n.ipv4) in
+            if not v4.ok then
+                fail_peer("ipv4")
+            else
+                let v6 = address.read_ipv6(n.ipv6) in
+                if not v6.ok then
+                    fail_peer("ipv6")
+                else
+                    let q = peer_qs(n.quicksupport_id) in
+                    if not q.ok then
+                        fail_peer("quicksupport id")
+                    else
+                        {ok: true, err: "", peer: {pub: p.pub, id: identity.device_id(p.pub.sgn), tenant: n.tenant, hostname: n.hostname, fqdn: n.fqdn, ipv4: v4.ip, ipv6: v6.ip, endpoints: address.read_sockets(n.endpoints), tags: n.tags, ephemeral: n.ephemeral, has_qs: q.has, qs: q.v, user: n.user, has_session: n.has_session, session_grant: n.session_grant, vpn: n.vpn}}
+
+priv fn ticket_empty() = {bytes: "", id: "", client: "", relay: "", expires: 0, mac: ""}
+
+fn grant_empty() = {host_port: "", exchange_key: "", ticket: ticket_empty(), has_stun: false, stun: ""}
+
+fn fail_grant(e) = {ok: false, err: e, grant: grant_empty()}
+
+# Ticket de 120 bytes (05 §5.8): id[16] cliente[32] relay[32] expira u64 BE[8] mac[32].
+fn ticket_of(b) = {bytes: b, id: oct_slice_part(b, 0, 16), client: oct_slice_part(b, 16, 48), relay: oct_slice_part(b, 48, 80), expires: oct_read_be(b, 80, 8), mac: oct_slice_part(b, 88, 120)}
+
+fn relay_of(r) =
+    if count(r.exchange_key) != size_key() then
+        fail_grant("relay key length")
+    else if count(r.ticket) != size_ticket() then
+        fail_grant("ticket")
+    else
+        {ok: true, err: "", grant: {host_port: r.host_port, exchange_key: r.exchange_key, ticket: ticket_of(r.ticket), has_stun: r.stun_address != "", stun: r.stun_address}}
+
+# Converte todos ou falha no primeiro malformado. {ok, err, v}
+fn peers_of(xs) = match xs
+  Nil => {ok: true, err: "", v: Nil}
+  Cons(h, t) => let p = peer_of(h) in
+      if not p.ok then
+          {ok: false, err: p.err, v: Nil}
+      else
+          let r = peers_of(t) in
+          {ok: r.ok, err: r.err, v: Cons(p.peer, r.v)}
+
+fn relays_of(xs) = match xs
+  Nil => {ok: true, err: "", v: Nil}
+  Cons(h, t) => let p = relay_of(h) in
+      if not p.ok then
+          {ok: false, err: p.err, v: Nil}
+      else
+          let r = relays_of(t) in
+          {ok: r.ok, err: r.err, v: Cons(p.grant, r.v)}
+
+# Só os válidos (RelayTicketResponse).
+fn relays_valid(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => let p = relay_of(h) in if p.ok then Cons(p.grant, relays_valid(t)) else relays_valid(t)
+
+# ---- EnrollResponse
+
+fn enr_empty() = {self: peer_empty(), peers: Nil, relays: Nil, total: 0}
+
+fn is_complete(enr) = nbytes(enr.peers) >= enr.total
+
+fn code_known(c) = if c == 0 or c == 1 or c == 2 or c == 3 or c == 4 or c == 5 or c == 100 then c else 0
+
+fn fail_enr(e) = {ok: false, err: e, code: 0, message: "", enr: enr_empty()}
+
+priv fn larger(a, b) = if a > b then a else b
+
+fn enrollment_of(text) =
+    let e = ctl_d_envelope(text) in
+    if not e.ok then
+        fail_enr("protobuf_invalido")
+    else if e.n == ctl_error() then
+        (let d = ctl_d_error(pb_open(e.msg_body)) in {ok: false, err: "rejeitado", code: code_known(d.code), message: d.message, enr: enr_empty()})
+    else if e.n != ctl_enroll_response() then
+        fail_enr("expected EnrollResponse")
+    else
+        let r = ctl_d_enroll_response(pb_open(e.msg_body)) in
+        if not r.has_self_node then
+            fail_enr("missing self node")
+        else
+            let s = peer_of(r.self_node) in
+            if not s.ok then
+                fail_enr(s.err)
+            else
+                let ps = peers_of(r.peers) in
+                if not ps.ok then
+                    fail_enr(ps.err)
+                else
+                    let rs = relays_of(r.relays) in
+                    if not rs.ok then
+                        fail_enr(rs.err)
+                    else
+                        {ok: true, err: "", code: 0, message: "", enr: {self: s.peer, peers: ps.v, relays: rs.v, total: larger(r.peer_count, nbytes(ps.v))}}
+
+# ---- Eventos
+
+priv fn script_empty() = {run_id: 0, script_id: "", name: "", shell: 0, content: "", timeout_secs: 0}
+
+priv fn update_empty() = {offer: {product: "", platform: "", version: "", size: 0, sha256: "", signature: ""}, chunk: {version: "", offset: 0, data: ""}}
+
+fn ev(type_tag) = {type_tag: type_tag, peer: peer_empty(), key: "", endpoints: Nil, grants: Nil, tag: 0, has: false, cause: "", script: script_empty(), update: update_empty()}
+
+fn ev_peer(p) = let e = ev("upsert") in {e with peer: p}
+
+priv fn ev_endpoints(k, eps) = let e = ev("endpoints") in {e with key: k, endpoints: eps}
+
+fn ev_removed(k) = let e = ev("removido") in {e with key: k}
+
+fn ev_script(d) = let e = ev("script") in {e with script: d}
+
+# 16 §9: an update offer, and one chunk of the release file.
+fn ev_update_offer(o) = let e = ev("update_offer") in {e with update: {(update_empty()) with offer: o}}
+
+fn ev_update_chunk(c) = let e = ev("update_chunk") in {e with update: {(update_empty()) with chunk: c}}
+
+fn ev_tickets(tag, gs) = let e = ev("tickets") in {e with tag: tag, grants: gs}
+
+fn ev_lookup(tag, has, p) = let e = ev("consulta") in {e with tag: tag, has: has, peer: p}
+
+# NodeKeyRotateAck (01 §4.8): tag = sequence, has = accepted, cause = reason (at most 128 bytes).
+fn ev_key_ack(m) =
+    let e = ev("key_ack") in
+    {e with tag: pb_u64(m, 1), has: pb_bool(m, 2), cause: oct_take(pb_str(m, 3), 128)}
+
+# SessionTerminate (16 §5): key = session id, cause = reason.
+fn ev_terminate(id, reason) = let e = ev("session_terminate") in {e with key: id, cause: reason}
+
+# Request 105: a message from the operator for the person at this computer.
+fn ev_message(text) = let e = ev("user_message") in {e with cause: text}
+
+fn ev_tag(type_tag, tag) = let e = ev(type_tag) in {e with tag: tag}
+
+fn disconnected(cause) = let e = ev("desconectado") in {e with cause: cause}
+
+# Um NetmapDelta vira 0 ou 1 evento: par malformado, chave com tamanho
+# diferente de 32 e delta vazio são ignorados (06 §4.10).
+fn event_delta(d) =
+    if d.n == ctl_delta_peer_upserted() then
+        (let p = peer_of(d.peer) in if p.ok then Cons(ev_peer(p.peer), Nil) else Nil)
+    else if d.n == ctl_delta_endpoints_updated() then
+        (if count(d.endpoints.signing_key) == size_key() then Cons(ev_endpoints(d.endpoints.signing_key, address.read_sockets(d.endpoints.endpoints)), Nil) else Nil)
+    else if d.n == ctl_delta_peer_removed() then
+        (if count(d.removed) == size_key() then Cons(ev_removed(d.removed), Nil) else Nil)
+    else
+        Nil
+
+fn events_batch(ds) = match ds
+    Nil        => Nil
+    Cons(h, t) => join(event_delta(h), events_batch(t))
+
+# ---- Frames
+
+# {st: 0 faltam bytes | 1 frame completo | 2 erro, corpo, resto, err}. O
+# tamanho declarado é validado antes de esperar o corpo (regras de segurança do CONTRIBUTING.md).
+fn client_extract(buf) =
+    if count(buf) < 4 then
+        {st: 0, msg_body: "", resto: buf, err: ""}
+    else
+        let c = noise.noise_header(oct_take(buf, 4)) in
+        if not c.ok then
+            {st: 2, msg_body: "", resto: "", err: c.err}
+        else if count(buf) < 4 + c.nbytes then
+            {st: 0, msg_body: "", resto: buf, err: ""}
+        else
+            {st: 1, msg_body: oct_slice_part(buf, 4, 4 + c.nbytes), resto: oct_drop(buf, 4 + c.nbytes), err: ""}
+
+# ---- Handshake e inscrição (06 §4.1, §4.10)
+
+fn client_begin(id, server, cfg) =
+    let a = noise.noise_begin(id, server, wire.prologue_control()) in
+    {ok: a.ok, err: a.err, hs: a.est, output: a.msg1}
+
+priv fn start_having(id, server, cfg, epriv) =
+    let a = noise.start_having(id, server, wire.prologue_control(), epriv) in
+    {ok: a.ok, err: a.err, hs: a.est, output: a.msg1}
+
+fn after_handshake(hs, msg2, cfg) =
+    let c = noise.noise_finish(hs, msg2) in
+    if not c.ok then
+        {ok: false, err: c.err, session: c.session, output: ""}
+    else
+        let w = noise.noise_write(c.session, request_enroll(cfg)) in
+        {ok: w.ok, err: w.err, session: w.session, output: w.frame}
+
+# ---- Item 96: the post-quantum step (noise.noise_pq_*), before the EnrollRequest, with a coordinator that announced
+# it (EnrollResponse field 200, kept in the netmap cache).
+fn client_enroll_pq(raw) = let e = ctl_d_envelope(raw) in e.ok and ctl_d_enroll_pq(pb_open(e.msg_body))
+
+fn client_pq_begin(hs, msg2) =
+    let c = noise.noise_finish(hs, msg2) in
+    let o = if c.ok then noise.noise_pq_offer() else {ok: false, dk: "", text: ""} in
+    let w = if o.ok then noise.noise_write(c.session, o.text) else {ok: false, err: if c.ok then "pq_offer" else c.err, session: c.session, frame: ""} in
+    {ok: c.ok and o.ok and w.ok, err: if w.ok then "" else w.err, session: w.session, output: w.frame, dk: o.dk}
+
+# {st: 0 waiting | 1 done | 2 failed, err, session, output (the EnrollRequest under the new keys), resto}
+fn client_pq_end(session, buf, dk, cfg) =
+    let x = client_extract(buf) in
+    if x.st == 0 then {st: 0, err: "", session: session, output: "", resto: buf}
+    else if x.st == 2 then {st: 2, err: x.err, session: session, output: "", resto: ""}
+    else
+        let l = noise.read_body(session, x.msg_body) in
+        let f = if l.ok then noise.noise_pq_finish(l.session, dk, l.text) else {ok: false, err: l.err, session: session} in
+        let w = if f.ok then noise.noise_write(f.session, request_enroll(cfg)) else {ok: false, err: f.err, session: session, frame: ""} in
+        if not w.ok then {st: 2, err: "post-quantum step: " + w.err, session: session, output: "", resto: ""}
+        else {st: 1, err: "", session: w.session, output: w.frame, resto: x.resto}
+
+fn established(session, now, idle) = {session: session, buf: "", seq: 0, next_ka: now + interval_keepalive_ms(), last_rx: now, idle_ms: idle, tickets: Nil, lookups: Nil, closed: false, cause: ""}
+
+fn est_empty() = established(noise.session_empty(), 0, idleness_ms())
+
+fn ins_fail(e, code, msg) = {st: 2, err: e, code: code, message: msg, enr: enr_empty(), est: est_empty(), event_list: Nil, raw: ""}
+
+# O primeiro frame é a resposta; bytes que já chegaram depois dela (os
+# NetmapBatch do resto do snapshot) ficam no estado e são processados aqui.
+fn read_enrollment(session, buf, now, idle) =
+    let x = client_extract(buf) in
+    if x.st == 0 then
+        {st: 0, err: "", code: 0, message: "", enr: enr_empty(), est: est_empty(), event_list: Nil, raw: ""}
+    else if x.st == 2 then
+        ins_fail(x.err, 0, "")
+    else
+        let l = noise.read_body(session, x.msg_body) in
+        if not l.ok then
+            ins_fail(l.err, 0, "")
+        else
+            let i = enrollment_of(l.text) in
+            if not i.ok then
+                ins_fail(i.err, i.code, i.message)
+            else
+                let e0 = established(l.session, now, idle) in
+                let r = process_input({est: {e0 with buf: x.resto}, event_list: Nil, output: ""}, now) in
+                {st: 1, err: "", code: 0, message: "", enr: i.enr, est: r.est, event_list: r.event_list, raw: l.text}
+
+# ---- Sessão estabelecida
+
+priv fn nothing(est) = {est: est, event_list: Nil, output: ""}
+
+fn close_having(r, cause) =
+    let e = r.est in
+    {est: {e with closed: true, cause: cause, buf: ""}, event_list: snoc(r.event_list, disconnected(cause)), output: r.output}
+
+priv fn with_event(r, e) = {r with event_list: snoc(r.event_list, e)}
+
+fn with_state(r, e) = {r with est: e}
+
+# Tira o primeiro elemento que satisfaz p. {achou, x, resto}
+fn pop(xs, p, empty) = match xs
+    Nil        => {found: false, x: empty, resto: Nil}
+    Cons(h, t) => if p(h) then
+            {found: true, x: h, resto: t}
+        else
+            let r = pop(t, p, empty) in
+            {found: r.found, x: r.x, resto: Cons(h, r.resto)}
+
+fn reply_tickets(r, m) = let e = r.est in match e.tickets
+  Nil => r
+  Cons(h, t) => with_event(with_state(r, {e with tickets: t}), ev_tickets(h.tag, relays_valid((ctl_d_relay_ticket_response(m)).relays)))
+
+fn reply_qs(r, m) =
+    let q = ctl_d_qs_resp(m) in
+    let e = r.est in
+    let w = pop(e.lookups, fn(c) => c.qs == q.quicksupport_id, {tag: 0, qs: "", deadline: 0}) in
+    if not w.found then
+        r
+    else
+        let p = if q.has_node then peer_of(q.node_info) else fail_peer("") in
+        with_event(with_state(r, {e with lookups: w.resto}), ev_lookup(w.x.tag, p.ok, p.peer))
+
+priv fn dispatch(r, text) =
+    let d = ctl_d_envelope(text) in
+    if not d.ok then
+        close_having(r, "protobuf_invalido")
+    else if d.n == ctl_netmap_batch() then
+        {r with event_list: join(r.event_list, events_batch((ctl_d_netmap_batch(pb_open(d.msg_body))).deltas))}
+    else if d.n == ctl_relay_ticket_response() then
+        reply_tickets(r, pb_open(d.msg_body))
+    else if d.n == ctl_qs_lookup_response() then
+        reply_qs(r, pb_open(d.msg_body))
+    else if d.n == ctl_script_dispatch() then
+        with_event(r, ev_script(ctl_d_dispatch(pb_open(d.msg_body))))
+    else if d.n == ctl_update_offer() then
+        with_event(r, ev_update_offer(ctl_d_update_offer(pb_open(d.msg_body))))
+    else if d.n == ctl_update_chunk() then
+        with_event(r, ev_update_chunk(ctl_d_update_chunk(pb_open(d.msg_body))))
+    else if d.n == ctl_node_key_ack() then
+        with_event(r, ev_key_ack(pb_open(d.msg_body)))
+    else if d.n == ctl_user_message() then
+        (let t = ctl_d_text1(pb_open(d.msg_body)) in if count(t) < 1 or count(t) > ctl_message_max() then r else with_event(r, ev_message(t)))
+    else if d.n == ctl_session_terminate() then
+        (let m = pb_open(d.msg_body) in if count(pb_str(m, 1)) < 1 or count(pb_str(m, 1)) > 64 then r else with_event(r, ev_terminate(pb_str(m, 1), oct_take(pb_str(m, 2), 128))))
+    else if d.n == ctl_error() then
+        close_having(r, "coordinator error: " + (ctl_d_error(pb_open(d.msg_body))).message)
+    else
+        r
+
+priv fn process_input(r, now) =
+    let e = r.est in
+    if e.closed then
+        r
+    else
+        let x = client_extract(e.buf) in
+        if x.st == 0 then
+            r
+        else if x.st == 2 then
+            close_having(r, x.err)
+        else
+            let l = noise.read_body(e.session, x.msg_body) in
+            if not l.ok then
+                close_having(r, l.err)
+            else
+                process_input(dispatch(with_state(r, {e with session: l.session, buf: x.resto, last_rx: now}), l.text), now)
+
+fn client_recv(est, data_bytes, now) =
+    if est.closed then
+        nothing(est)
+    else
+        process_input(nothing({est with buf: est.buf + data_bytes}), now)
+
+# Escreve um envelope dentro de um resultado {est, eventos, saida}.
+priv fn do_emit(r, n, msg_body) =
+    let e = r.est in
+    let w = noise.noise_write(e.session, ctl_e_envelope(n, msg_body)) in
+    if w.ok then
+        {est: {e with session: w.session}, event_list: r.event_list, output: r.output + w.frame}
+    else
+        close_having(r, w.err)
+
+priv fn overdue(xs, now) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.deadline <= now then Cons(h.tag, overdue(t, now)) else overdue(t, now)
+
+priv fn alive(xs, now) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.deadline <= now then alive(t, now) else Cons(h, alive(t, now))
+
+fn evs_tag(type_tag, tags) = match tags
+    Nil        => Nil
+    Cons(h, t) => Cons(ev_tag(type_tag, h), evs_tag(type_tag, t))
+
+fn expire(r, now) =
+    let e = r.est in
+    let ev1 = evs_tag("tickets_expirados", overdue(e.tickets, now)) in
+    let ev2 = evs_tag("consulta_expirada", overdue(e.lookups, now)) in
+    {est: {e with tickets: alive(e.tickets, now), lookups: alive(e.lookups, now)}, event_list: join(r.event_list, join(ev1, ev2)), output: r.output}
+
+fn keepalive(r, now) =
+    let e = r.est in
+    let s = e.seq +% 1 in
+    do_emit(with_state(r, {e with seq: s, next_ka: now + interval_keepalive_ms()}), ctl_keepalive(), ctl_e_keepalive({sequence: s}))
+
+# Ociosidade (100 s sem frame), pedidos vencidos e keepalive a cada 30 s.
+fn tick(est, now) =
+    if est.closed then
+        nothing(est)
+    else if now - est.last_rx >= est.idle_ms then
+        close_having(nothing(est), "no control traffic for " + str(est.idle_ms / 1000) + "s")
+    else
+        let r = expire(nothing(est), now) in
+        if now >= est.next_ka then
+            keepalive(r, now)
+        else
+            r
+
+# Próximo instante em que tick tem algo a fazer.
+priv fn smaller(a, b) = if a < b then a else b
+
+fn deadlines(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => deadlines(t, smaller(acc, h.deadline))
+
+fn next_tick(est) = deadlines(est.lookups, deadlines(est.tickets, smaller(est.next_ka, est.last_rx + est.idle_ms)))
+
+# ---- Comandos (ControlHandle)
+
+fn cmd_fail(est, e) = {ok: false, err: e, est: est, output: ""}
+
+priv fn command(est, n, msg_body) =
+    if est.closed then
+        cmd_fail(est, "fechado")
+    else
+        let r = do_emit(nothing(est), n, msg_body) in
+        if r.est.closed then
+            cmd_fail(r.est, r.est.cause)
+        else
+            {ok: true, err: "", est: r.est, output: r.output}
+
+# EndpointUpdate do nó: signing_key vazio, lista completa (06 §5.3).
+fn update_endpoints(est, eps) = command(est, ctl_endpoint_update(), ctl_e_endpoint_update({signing_key: "", endpoints: address.sockets_text(eps)}))
+
+fn send_inventory(est, inv) = command(est, ctl_inventory_report(), ctl_e_inventory(inv))
+
+# Request 5: "ask for help" from the person at this computer.
+fn send_help(est, text) = command(est, ctl_help_request(), ctl_e_text1(text))
+
+# The capability messages (only after enrolling with nodekey/1 or sessions/1 in the capabilities).
+fn send_key_rotation(est, cert) = command(est, ctl_node_key_rotate(), nodekey_e_rotate(cert))
+
+fn send_session_event(est, e) = command(est, ctl_session_event(), slog_e_event(e))
+
+fn send_result_value(est, res) = command(est, ctl_script_result(), ctl_e_script_result(res))
+
+fn send_update_chunk_request(est, version, offset) = command(est, ctl_update_chunk_request(), ctl_e_update_chunk_request({version: version, offset: offset}))
+
+priv fn pending(est) = nbytes(est.tickets) + nbytes(est.lookups)
+
+fn ask_tickets(est, tag, now) =
+    if fits_pending(pending(est)) == 0 then
+        cmd_fail(est, "fila_cheia")
+    else
+        let c = command(est, ctl_relay_ticket_request(), "") in
+        if not c.ok then
+            c
+        else
+            let e = c.est in
+            {c with est: {e with tickets: snoc(e.tickets, {tag: tag, deadline: now + deadline_conn_ms()})}}
+
+# Sempre 9 dígitos sem separador: o coordenador ecoa o texto (06 §4.8).
+fn lookup_qs(est, tag, qs, now) =
+    if fits_pending(pending(est)) == 0 then
+        cmd_fail(est, "fila_cheia")
+    else
+        let d = quicksupport.digits(qs) in
+        let c = command(est, ctl_qs_lookup_request(), ctl_e_qs_req({quicksupport_id: d})) in
+        if not c.ok then
+            c
+        else
+            let e = c.est in
+            {c with est: {e with lookups: snoc(e.lookups, {tag: tag, qs: d, deadline: now + deadline_conn_ms()})}}
+
+# ---- Resync depois de reinscrever (06 §4.11)
+
+fn snapshot_new(enr, now) = {self: enr.self, peers: enr.peers, total: enr.total, deadline: now + deadline_snapshot_ms(), deferred_list: Nil, dropped: false}
+
+fn snapshot_complete(s) = nbytes(s.peers) >= s.total
+
+# Pronto: completo, conexão caiu ou passaram 10 s. Daí em diante os eventos
+# seguem o caminho normal.
+fn snapshot_ready(s, now) = snapshot_complete(s) or s.dropped or now >= s.deadline
+
+fn snapshot_event(s, e) =
+    if e.type_tag == "upsert" and not snapshot_complete(s) and not s.dropped then
+        {s with peers: snoc(s.peers, e.peer)}
+    else if e.type_tag == "desconectado" then
+        {s with dropped: true}
+    else
+        {s with deferred_list: snoc(s.deferred_list, e)}
+
+fn snapshot_events(s, es) = seq_fold(es, s, fn(acc, e) => snapshot_event(acc, e))
+
+# destrutivo: o snapshot completo substitui a netmap (remove quem sumiu); senão
+# só os upserts valem. reconectar: a conexão caiu durante o resync.
+fn snapshot_result_value(s) = {destructive: snapshot_complete(s), self: s.self, peers: s.peers, deferred_list: s.deferred_list, reconnect: s.dropped}
+
+# ---- Back-off da reinscrição (06 §4.11, §9.2 item 9)
+
+fn sup_new(cfg) = {cfg: cfg, backoff: backoff_min_ms()}
+
+fn jitter(b, r) = let m = b / 2 + 1 in let p = if r < 0 then 0 - (r + 1) else r in p % m
+
+# Espera antes da próxima tentativa (entre b/2 e b) e dobra o back-off.
+fn sup_wait(sup, r) =
+    let b = sup.backoff in
+    {delay_ms: delay(b, jitter(b, r)), sup: {sup with backoff: next_backoff(b)}}
+
+fn final(code) = code == ctl_error_unsupported_version() or code == ctl_error_invalid_preauth_key() or code == ctl_error_invalid_deployment_token()
+
+fn sup_rejected(sup, code) = if final(code) then {sup with backoff: backoff_max_ms()} else sup
+
+# Sucesso: back-off volta a 1 s; o host QuickSupport passa a propor o ID que
+# recebeu, para manter o número que o usuário leu em voz alta.
+fn sup_enrolled(sup, enr) =
+    let c = sup.cfg in
+    let c2 = if c.has_qs and enr.self.has_qs then {c with qs: enr.self.qs} else c in
+    {cfg: c2, backoff: backoff_min_ms()}
+
+fn sup_endpoints(sup, eps) = let c = sup.cfg in {sup with cfg: {c with endpoints: eps}}
+
+# ---- Testes: coordenador de mentira, sans-IO
+
+fn client_ide(b) = (identity.of_keys(oct_repeat(b, 32), oct_repeat(b + 1, 32))).id
+
+fn cli_id() = client_ide(1)
+
+fn srv_id() = client_ide(5)
+
+fn eps_test() = address.read_sockets(["192.168.1.10:7070", "[fd00::1]:7070"])
+
+fn cfg_test() = config("ldk_0123456789abcdef_" + oct_to_hex(oct_repeat(170, 24)), "Alice Desk", eps_test())
+
+fn node_of(id, host, idx) =
+    let n = ctl_node_empty() in
+    {n with signing_key: id.pub_sig, exchange_key: id.pub_exchange, tenant: "acme", hostname: host, fqdn: host + ".lume", ipv4: "100.64.0." + str(idx), ipv6: "fd7a:115c:a1e0::" + str(idx), endpoints: ["10.0.0." + str(idx) + ":7070", "lixo"], tags: ["tag:test"], ephemeral: true}
+
+fn key_relay() = oct_repeat(9, 32)
+
+fn ticket_test(k, id) = oct_repeat(k, 16) + id.pub_exchange + key_relay() + oct_u64be(1763000300) + oct_repeat(k + 1, 32)
+
+fn relay_test(k) = {host_port: "relay.test:443", exchange_key: key_relay(), ticket: ticket_test(k, cli_id()), stun_address: "relay.test:3478"}
+
+# Handshake completo: {cli (sessão do nó), srv (sessão do coordenador), pedido (EnrollRequest decodificado)}
+fn conversation() =
+    let c = start_having(cli_id(), identity.public(srv_id()), cfg_test(), oct_repeat(9, 32)) in
+    let s = noise.accept_with(srv_id(), wire.prologue_control(), c.output, oct_repeat(10, 32)) in
+    let a = after_handshake(c.hs, s.msg2, cfg_test()) in
+    let l = noise.noise_parse(s.session, a.output) in
+    let e = ctl_d_envelope(l.text) in
+    {ok: c.ok and s.ok and a.ok and l.ok and e.ok and e.n == ctl_enroll_request(), cli: a.session, srv: l.session, request: ctl_d_enroll_request(pb_open(e.msg_body)), mesh_peer: s.mesh_peer}
+
+# O coordenador escreve um envelope. {srv, frame}
+fn srv_env(srv, n, msg_body) =
+    let w = noise.noise_write(srv, ctl_e_envelope(n, msg_body)) in
+    {srv: w.session, frame: w.frame}
+
+fn client_reply(peers, total) = ctl_e_enroll_response({protocol_version: 1, has_self_node: true, self_node: node_of(cli_id(), "alice-desk", 1), peers: peers, relays: [relay_test(3)], peer_count: total})
+
+fn batch(ds) = ctl_e_netmap_batch({deltas: ds})
+
+# Inscrito, sem pares. {est, srv, insc}
+priv fn enrolled(now) =
+    let k = conversation() in
+    let w = srv_env(k.srv, ctl_enroll_response(), client_reply(Nil, 0)) in
+    let i = read_enrollment(k.cli, w.frame, now, idleness_ms()) in
+    {ok: k.ok and i.st == 1, est: i.est, srv: w.srv, enr: i.enr}
+
+# O coordenador lê o que o nó escreveu: lista de {n, corpo}.
+fn srv_read(srv, bytes) =
+    let x = client_extract(bytes) in
+    if x.st != 1 then
+        {srv: srv, msgs: Nil}
+    else
+        let l = noise.read_body(srv, x.msg_body) in
+        let e = ctl_d_envelope(l.text) in
+        let r = srv_read(l.session, x.resto) in
+        {srv: r.srv, msgs: Cons({n: e.n, msg_body: e.msg_body}, r.msgs)}
+
+fn kinds(es) = match es
+    Nil        => Nil
+    Cons(h, t) => Cons(h.type_tag, kinds(t))
+
+fn test_cli_key_server() =
+    let p = identity.public(srv_id()) in
+    let t = identity.key_server_text(p) in
+    (key_server(t)).pub == p and (key_server("  " + strings.uppercase(t) + "\n")).pub == p and not (key_server(slice(t, 0, 126))).ok and not (key_server(t + "00")).ok and not (key_server("zz" + slice(t, 2, 128))).ok and not (key_server("")).ok
+
+fn test_cli_credential() = credential("ldk_a_b") == {preauth_key: "ldk_a_b", deployment_token: ""} and credential("  ldl_abc_def \n") == {preauth_key: "", deployment_token: "ldl_abc_def"} and credential("odl_x") == {preauth_key: "", deployment_token: "odl_x"} and credential(" ldk_a_b ") == {preauth_key: "ldk_a_b", deployment_token: ""} and credential("") == {preauth_key: "", deployment_token: ""}
+
+fn test_cli_request_enroll() =
+    let k = conversation() in
+    let p = k.request in
+    let c = cfg_test() in
+    let q = ctl_d_enroll_request(pb_open((ctl_d_envelope(request_enroll({c with has_qs: true, qs: 7, credential: " ldl_tok "}))).msg_body)) in
+    k.ok and p.protocol_version == 1 and p.hostname == "Alice Desk" and p.endpoints == ["192.168.1.10:7070", "[fd00::1]:7070"] and p.quicksupport_id == "" and p.deployment_token == "" and count(p.preauth_key) == 69 and q.quicksupport_id == "000000007" and q.preauth_key == "" and q.deployment_token == "ldl_tok" and k.mesh_peer == identity.public(cli_id())
+
+fn test_cli_enrollment() = let x = enrolled(1000) in let s = x.enr.self in let g = x.enr.relays in x.ok and s.fqdn == "alice-desk.lume" and s.hostname == "alice-desk" and address.ip_text(s.ipv4) == "100.64.0.1" and address.ip_text(s.ipv6) == "fd7a:115c:a1e0::1" and address.sockets_text(s.endpoints) == ["10.0.0.1:7070"] and s.id == identity.id_of(cli_id()) and x.enr.peers == Nil and x.enr.total == 0 and is_complete(x.enr) and nbytes(g) == 1 and (match g
+  Cons(r, t) => r.ticket.relay == key_relay() and r.ticket.client == (cli_id()).pub_exchange and r.has_stun and r.stun == "relay.test:3478" and r.ticket.expires == 1763000300 and r.host_port == "relay.test:443"
+  Nil => false)
+
+# Snapshot em blocos: a resposta traz 1 de 3 pares e o NetmapBatch seguinte
+# chega no mesmo buffer; o que sobrou depois da resposta é processado.
+fn test_cli_snapshot_on_blocks() =
+    let k = conversation() in
+    let a = srv_env(k.srv, ctl_enroll_response(), client_reply([node_of(client_ide(11), "bob", 2)], 3)) in
+    let b = srv_env(a.srv, ctl_netmap_batch(), batch([ctl_delta_upsert(node_of(client_ide(13), "carol", 3)), ctl_delta_upsert(node_of(client_ide(15), "dave", 4))])) in
+    let i = read_enrollment(k.cli, a.frame + b.frame, 0, idleness_ms()) in
+    let s = snapshot_events(snapshot_new(i.enr, 0), i.event_list) in
+    let r = snapshot_result_value(s) in
+    i.st == 1 and i.enr.total == 3 and not is_complete(i.enr) and kinds(i.event_list) == ["upsert", "upsert"] and snapshot_ready(s, 0) and r.destructive and nbytes(r.peers) == 3 and not r.reconnect
+
+fn test_cli_snapshot_incomplete() =
+    let k = conversation() in
+    let a = srv_env(k.srv, ctl_enroll_response(), client_reply(Nil, 2)) in
+    let i = read_enrollment(k.cli, a.frame, 0, idleness_ms()) in
+    let s0 = snapshot_new(i.enr, 0) in
+    let s1 = snapshot_events(s0, [ev_peer((peer_of(node_of(client_ide(11), "bob", 2))).peer), ev_removed(oct_repeat(4, 32)), disconnected("eof")]) in
+    not snapshot_ready(s0, 9999) and snapshot_ready(s0, 10000) and not (snapshot_result_value(s1)).destructive and (snapshot_result_value(s1)).reconnect and nbytes((snapshot_result_value(s1)).peers) == 1 and kinds((snapshot_result_value(s1)).deferred_list) == ["removido"]
+
+fn test_cli_deltas() = let x = enrolled(0) in let bad = let n = node_of(client_ide(13), "x", 9) in {n with ipv4: "100.64.0.300"} in let w = srv_env(x.srv, ctl_netmap_batch(), batch([ctl_delta_upsert(node_of(client_ide(11), "bob", 2)), ctl_delta_upsert(bad), ctl_delta_endpoints({signing_key: (client_ide(11)).pub_sig, endpoints: ["1.2.3.4:5", "x"]}), ctl_delta_endpoints({signing_key: "curta", endpoints: Nil}), ctl_delta_removed((client_ide(11)).pub_sig), ctl_delta_removed(oct_repeat(1, 31))])) in let r = client_recv(x.est, w.frame, 5) in x.ok and kinds(r.event_list) == ["upsert", "endpoints", "removido"] and (match r.event_list
+  Cons(a, Cons(b, Cons(c, t))) => a.peer.fqdn == "bob.lume" and a.peer.pub == identity.public(client_ide(11)) and b.key == (client_ide(11)).pub_sig and address.sockets_text(b.endpoints) == ["1.2.3.4:5"] and c.key == (client_ide(11)).pub_sig
+  _ => false) and r.est.last_rx == 5 and not r.est.closed
+
+# Dados em pedaços: um frame partido em três chamadas.
+fn test_cli_frame_on_chunks() =
+    let x = enrolled(0) in
+    let w = srv_env(x.srv, ctl_netmap_batch(), batch([ctl_delta_removed((client_ide(11)).pub_sig)])) in
+    let r1 = client_recv(x.est, oct_take(w.frame, 2), 1) in
+    let r2 = client_recv(r1.est, oct_slice_part(w.frame, 2, 9), 2) in
+    let r3 = client_recv(r2.est, oct_drop(w.frame, 9), 3) in
+    r1.event_list == Nil and r2.event_list == Nil and kinds(r3.event_list) == ["removido"] and r2.est.last_rx == 0 and r3.est.last_rx == 3
+
+fn test_cli_tickets_fifo() = let x = enrolled(0) in let p1 = ask_tickets(x.est, 1, 10) in let p2 = ask_tickets(p1.est, 2, 20) in let read_count = srv_read(x.srv, p1.output + p2.output) in let bad = let r = relay_test(8) in {r with ticket: "curto"} in let a = srv_env(x.srv, ctl_relay_ticket_response(), ctl_e_relay_ticket_response({relays: [relay_test(5), bad]})) in let b = srv_env(a.srv, ctl_relay_ticket_response(), ctl_e_relay_ticket_response({relays: [relay_test(6)]})) in let c = srv_env(b.srv, ctl_relay_ticket_response(), ctl_e_relay_ticket_response({relays: [relay_test(7)]})) in let r = client_recv(p2.est, a.frame + b.frame + c.frame, 30) in p1.ok and p2.ok and (match read_count.msgs
+  Cons(m1, Cons(m2, Nil)) => m1.n == ctl_relay_ticket_request() and m2.n == ctl_relay_ticket_request()
+  _ => false) and kinds(r.event_list) == ["tickets", "tickets"] and (match r.event_list
+  Cons(e1, Cons(e2, Nil)) => e1.tag == 1 and e2.tag == 2 and nbytes(e1.grants) == 1 and (match e1.grants
+    Cons(g, t) => g.ticket.id == oct_repeat(5, 16)
+    Nil => false) and (match e2.grants
+    Cons(g, t) => g.ticket.id == oct_repeat(6, 16)
+    Nil => false)
+  _ => false) and r.est.tickets == Nil
+
+fn test_cli_quicksupport_per_id() = let x = enrolled(0) in let q1 = lookup_qs(x.est, 1, 111222333, 0) in let q2 = lookup_qs(q1.est, 2, 7, 0) in let read_count = srv_read(x.srv, q1.output + q2.output) in let host = let n = node_of(client_ide(11), "suporte", 5) in {n with quicksupport_id: "000000007"} in let a = srv_env(x.srv, ctl_qs_lookup_response(), ctl_e_qs_resp({quicksupport_id: "000000007", has_node: true, node_info: host})) in let b = srv_env(a.srv, ctl_qs_lookup_response(), ctl_e_qs_resp({quicksupport_id: "999999999", has_node: false, node_info: ctl_node_empty()})) in let c = srv_env(b.srv, ctl_qs_lookup_response(), ctl_e_qs_resp({quicksupport_id: "111222333", has_node: false, node_info: ctl_node_empty()})) in let r = client_recv(q2.est, a.frame + b.frame + c.frame, 1) in (match read_count.msgs
+  Cons(m1, Cons(m2, Nil)) => (ctl_d_qs_req(pb_open(m1.msg_body))).quicksupport_id == "111222333" and (ctl_d_qs_req(pb_open(m2.msg_body))).quicksupport_id == "000000007"
+  _ => false) and kinds(r.event_list) == ["consulta", "consulta"] and (match r.event_list
+  Cons(e1, Cons(e2, Nil)) => e1.tag == 2 and e1.has and e1.peer.has_qs and e1.peer.qs == 7 and e1.peer.fqdn == "suporte.lume" and e2.tag == 1 and not e2.has
+  _ => false) and r.est.lookups == Nil
+
+fn test_cli_rejected() =
+    let k = conversation() in
+    let a = srv_env(k.srv, ctl_error(), ctl_e_error({code: 2, message: "pre-auth key has already been used"})) in
+    let i = read_enrollment(k.cli, a.frame, 0, idleness_ms()) in
+    let b = srv_env((conversation()).srv, ctl_error(), ctl_e_error({code: 100, message: "invalid deployment token"})) in
+    let j = read_enrollment((conversation()).cli, b.frame, 0, idleness_ms()) in
+    let c = srv_env((conversation()).srv, ctl_error(), ctl_e_error({code: 77, message: "?"})) in
+    let l = read_enrollment((conversation()).cli, c.frame, 0, idleness_ms()) in
+    i.st == 2 and i.err == "rejeitado" and i.code == 2 and i.message == "pre-auth key has already been used" and j.code == 100 and l.code == 0
+
+fn test_cli_key_server_wrong() =
+    let c = start_having(cli_id(), identity.public(client_ide(20)), cfg_test(), oct_repeat(9, 32)) in
+    let s = noise.accept_with(srv_id(), wire.prologue_control(), c.output, oct_repeat(10, 32)) in
+    let a = after_handshake(c.hs, oct_repeat(7, 176), cfg_test()) in
+    c.ok and not s.ok and not a.ok and a.output == ""
+
+fn test_cli_reply_unexpected() =
+    let k = conversation() in
+    let a = srv_env(k.srv, ctl_keepalive(), ctl_e_keepalive({sequence: 1})) in
+    let semself = srv_env(k.srv, ctl_enroll_response(), ctl_e_enroll_response({protocol_version: 1, has_self_node: false, self_node: ctl_node_empty(), peers: Nil, relays: Nil, peer_count: 0})) in
+    let bad = let n = node_of(client_ide(11), "bob", 2) in {n with exchange_key: "x"} in
+    let pm = srv_env(k.srv, ctl_enroll_response(), client_reply([bad], 1)) in
+    let rm = srv_env(k.srv, ctl_enroll_response(), ctl_e_enroll_response({protocol_version: 1, has_self_node: true, self_node: node_of(cli_id(), "a", 1), peers: Nil, relays: [{host_port: "r", exchange_key: "curta", ticket: "", stun_address: ""}], peer_count: 0})) in
+    (read_enrollment(k.cli, a.frame, 0, 1)).err == "expected EnrollResponse" and (read_enrollment(k.cli, semself.frame, 0, 1)).err == "missing self node" and (read_enrollment(k.cli, pm.frame, 0, 1)).err == "exchange key length" and (read_enrollment(k.cli, rm.frame, 0, 1)).err == "relay key length" and (read_enrollment(k.cli, oct_take(a.frame, 10), 0, 1)).st == 0
+
+fn test_cli_keepalive_e_idleness() = let x = enrolled(1000) in let r1 = tick(x.est, 30999) in let r2 = tick(r1.est, 31000) in let r3 = tick(r2.est, 61000) in let read_count = srv_read(x.srv, r2.output + r3.output) in let r4 = tick(r3.est, 100999) in let r5 = tick(r4.est, 101000) in r1.output == "" and r1.event_list == Nil and r2.output != "" and r2.est.seq == 1 and r3.est.seq == 2 and (match read_count.msgs
+  Cons(m1, Cons(m2, Nil)) => m1.n == ctl_keepalive() and (ctl_d_keepalive(pb_open(m1.msg_body))).sequence == 1 and (ctl_d_keepalive(pb_open(m2.msg_body))).sequence == 2
+  _ => false) and not r4.est.closed and r5.est.closed and kinds(r5.event_list) == ["desconectado"] and (match r5.event_list
+  Cons(e, t) => e.cause == "no control traffic for 100s"
+  Nil => false) and next_tick(x.est) == 31000
+
+# O eco do keepalive conta como tráfego e adia a ociosidade.
+fn test_cli_eco_renews() =
+    let x = enrolled(0) in
+    let w = srv_env(x.srv, ctl_keepalive(), ctl_e_keepalive({sequence: 1})) in
+    let r = client_recv(x.est, w.frame, 90000) in
+    let t = tick(r.est, 150000) in
+    r.event_list == Nil and not t.est.closed and (tick(r.est, 190000)).est.closed
+
+fn test_cli_rmm() = let x = enrolled(0) in let d = srv_env(x.srv, ctl_script_dispatch(), ctl_e_dispatch({run_id: 42, script_id: "limpeza", name: "Limpeza", shell: ctl_shell_sh(), content: "echo ok", timeout_secs: 30})) in let r = client_recv(x.est, d.frame, 1) in let a = update_endpoints(r.est, eps_test()) in let b = send_inventory(a.est, ctl_inventory_ex()) in let c = send_result_value(b.est, ctl_result_ex()) in let read_count = srv_read(x.srv, a.output + b.output + c.output) in kinds(r.event_list) == ["script"] and (match r.event_list
+  Cons(e, t) => e.script.run_id == 42 and e.script.content == "echo ok"
+  Nil => false) and a.ok and b.ok and c.ok and (match read_count.msgs
+  Cons(m1, Cons(m2, Cons(m3, Nil))) => m1.n == ctl_endpoint_update() and (ctl_d_endpoint_update(pb_open(m1.msg_body))).signing_key == "" and (ctl_d_endpoint_update(pb_open(m1.msg_body))).endpoints == ["192.168.1.10:7070", "[fd00::1]:7070"] and m2.n == ctl_inventory_report() and ctl_d_inventory(pb_open(m2.msg_body)) == ctl_inventory_ex() and m3.n == ctl_script_result() and ctl_d_script_result(pb_open(m3.msg_body)) == ctl_result_ex()
+  _ => false)
+
+fn test_cli_error_ends() = let x = enrolled(0) in let w = srv_env(x.srv, ctl_error(), ctl_e_error({code: 4, message: "unknown node"})) in let r = client_recv(x.est, w.frame, 1) in let c = update_endpoints(r.est, Nil) in let t = tick(r.est, 999999) in r.est.closed and kinds(r.event_list) == ["desconectado"] and (match r.event_list
+  Cons(e, t2) => e.cause == "coordinator error: unknown node"
+  Nil => false) and not c.ok and c.err == "fechado" and t.event_list == Nil and (client_recv(r.est, w.frame, 2)).event_list == Nil
+
+# Cabeçalho acima de 1 MiB + 16: recusado sem esperar o corpo.
+fn test_cli_frame_large() = let x = enrolled(0) in let r = client_recv(x.est, oct_u32be(1048593), 1) in let ok = client_recv(x.est, oct_u32be(1048592), 1) in r.est.closed and (match r.event_list
+  Cons(e, t) => e.cause == "frame_grande_demais"
+  Nil => false) and not ok.est.closed and ok.event_list == Nil
+
+fn test_cli_frame_tampered() = let x = enrolled(0) in let w = srv_env(x.srv, ctl_keepalive(), ctl_e_keepalive({sequence: 1})) in let bad = oct_take(w.frame, 6) + oct_one(bit_xor(oct_on(w.frame, 6), 1)) + oct_drop(w.frame, 7) in let r = client_recv(x.est, bad, 1) in r.est.closed and (match r.event_list
+    Cons(e, t) => e.cause == "aead_falhou"
+    Nil        => false)
+
+fn test_cli_pending_expire() = let x = enrolled(0) in let p = ask_tickets(x.est, 9, 100) in let q = lookup_qs(p.est, 8, 5, 200) in let r1 = tick(q.est, 15099) in let r2 = tick(r1.est, 15100) in let r3 = tick(r2.est, 15200) in r1.event_list == Nil and kinds(r2.event_list) == ["tickets_expirados"] and (match r2.event_list
+  Cons(e, t) => e.tag == 9
+  Nil => false) and kinds(r3.event_list) == ["consulta_expirada"] and r3.est.tickets == Nil and r3.est.lookups == Nil and next_tick(q.est) == 15100
+
+priv fn fill(est, n) = if n == 0 then est else fill((ask_tickets(est, n, 0)).est, n - 1)
+
+fn test_cli_queue_full() =
+    let x = enrolled(0) in
+    let e = fill(x.est, 64) in
+    pending(e) == 64 and (ask_tickets(e, 65, 0)).err == "fila_cheia" and (lookup_qs(e, 66, 1, 0)).err == "fila_cheia"
+
+fn test_cli_grant_of_session() = let x = enrolled(0) in let g = ctl_grant_ex() in let n = let b = node_of(client_ide(11), "bob", 2) in {b with has_session: true, session_grant: g} in let w = srv_env(x.srv, ctl_netmap_batch(), batch([ctl_delta_upsert(n)])) in let r = client_recv(x.est, w.frame, 1) in match r.event_list
+  Cons(e, t) => e.peer.has_session and e.peer.session_grant == g
+  Nil => false
+
+fn test_cli_backoff() =
+    let s0 = sup_new(cfg_test()) in
+    let a = sup_wait(s0, 0) in
+    let b = sup_wait(a.sup, 0) in
+    let seq6 = seq_fold([1, 2, 3, 4, 5, 6, 7], {s: s0, bs: Nil}, fn(acc, i) => let e = sup_wait(acc.s, 0) in {s: e.sup, bs: snoc(acc.bs, acc.s.backoff)}) in
+    a.delay_ms == 1000 and b.delay_ms == 2000 and seq6.bs == [1000, 2000, 4000, 8000, 16000, 32000, 60000] and seq6.s.backoff == 60000 and (sup_wait(s0, 500)).delay_ms == 500 and (sup_wait(s0, 501)).delay_ms == 1000 and (sup_wait(s0, 0 - 1)).delay_ms == 1000
+
+fn test_cli_backoff_rejection() =
+    let s0 = sup_new(cfg_test()) in
+    (sup_rejected(s0, 2)).backoff == 60000 and (sup_rejected(s0, 100)).backoff == 60000 and (sup_rejected(s0, 1)).backoff == 60000 and (sup_rejected(s0, 4)).backoff == 1000 and (sup_rejected(s0, 5)).backoff == 1000
+
+fn test_cli_reenrollment_keeps_qs() =
+    let c = cfg_test() in
+    let s0 = {cfg: {c with has_qs: true, qs: 1}, backoff: 32000} in
+    let x = enrolled(0) in
+    let i = x.enr in
+    let me = i.self in
+    let s1 = sup_enrolled(s0, {i with self: {me with has_qs: true, qs: 424242424}}) in
+    let s2 = sup_endpoints(s1, Nil) in
+    s1.backoff == 1000 and s1.cfg.qs == 424242424 and s2.cfg.endpoints == Nil and (sup_enrolled(sup_new(c), i)).cfg.has_qs == false
+
+# Item 96: offer, answer and finish over the real frames; the EnrollRequest after it opens with the new keys.
+fn test_client_pq() =
+    let pi = noise.peer_test() in
+    let a = noise.start_having(pi.ini, identity.public(pi.resp), wire.prologue_control(), oct_repeat(9, 32)) in
+    let b = noise.accept_with(pi.resp, wire.prologue_control(), a.msg1, oct_repeat(10, 32)) in
+    let p = client_pq_begin(a.est, b.msg2) in
+    let x = client_extract(p.output) in
+    let l = noise.read_body(b.session, x.msg_body) in
+    let ans = noise.noise_pq_answer(l.session, l.text) in
+    let e = client_pq_end(p.session, ans.frame, p.dk, cfg_test()) in
+    let y = client_extract(e.output) in
+    let r = noise.read_body(ans.session, y.msg_body) in
+    let old = noise.read_body(l.session, y.msg_body) in
+    p.ok and ans.ok and e.st == 1 and r.ok and (ctl_d_envelope(r.text)).ok and not old.ok and (client_pq_end(p.session, "", p.dk, cfg_test())).st == 0

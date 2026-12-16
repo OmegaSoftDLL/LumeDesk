@@ -1,0 +1,184 @@
+# avc444.src — full-colour (4:4:4) pictures carried as two 4:2:0 H.264 pictures
+#
+# 4:2:0 keeps one colour sample for every 2x2 pixels: coloured text and thin lines come out blurred. Like the AVC444
+# mode of Microsoft's RDP, the agent splits a 4:4:4 picture into two 4:2:0 pictures of the same size, each coded by
+# the H.264 encoder that already exists (software or GPU), and the viewer joins them back:
+#   main: Y, and U / V at the even columns of the even rows (what a 4:2:0 viewer would show);
+#   aux:  luma plane = the odd rows of U (top half) then the odd rows of V (bottom half);
+#         U / V planes = U / V at the odd columns of the even rows.
+# Every sample of U and V is in exactly one place, so join(split(p)) == p. A picture is "4:4:4" when its U and V
+# planes have w x h bytes, "4:2:0" when they have (w / 2) x (h / 2): a444_bgra converts both for the screen.
+#
+#   a444_planes(bgra, stride_px, w, h) -> {ok, err, y, u, v}       BT.601 limited range, full-size U and V
+#   a444_split(y, u, v, w, h) -> {main: {y, u, v}, aux: {y, u, v}}  w and h even
+#   a444_join(main, aux, w, h) -> {y, u, v}
+#   a444_bgra(frame) -> buf (4 x w x h bytes)                        frame = {w, h, y, u, v}, 4:4:4 or 4:2:0
+#   a444_to_i420(frame) -> frame                                     4:4:4 down to 4:2:0 (every 2x2 averaged)
+
+use seq
+use colors
+
+fn a444_max_dim() = 8192
+
+# The plane sizes this module accepts: even, 2..8192 each way.
+fn a444_dims_ok(w: int, h: int) -> bool
+  ensures result == (w >= 2 and h >= 2 and w <= 8192 and h <= 8192 and w % 2 == 0 and h % 2 == 0)
+= w >= 2 and h >= 2 and w <= 8192 and h <= 8192 and w % 2 == 0 and h % 2 == 0
+
+law a444_aux_fits(w: int, h: int) = if a444_dims_ok(w, h) then w >= 2 and h <= 8192 and w % 2 == 0 and (h / 2) * 2 == h else 1 == 1
+
+priv fn none() = {ok: false, err: "invalid_dimensions", y: "", u: "", v: ""}
+
+# ---- BGRA -> full-size Y, U, V
+
+priv fn row444(src, so, y, u, v, d, i, n) =
+    if i >= n then 0
+    else
+        let b = buf_get(src, so + 4 * i) in
+        let g = buf_get(src, so + 4 * i + 1) in
+        let r = buf_get(src, so + 4 * i + 2) in
+        let z1 = buf_set(y, d + i, colors.luma(r, g, b)) in
+        let z2 = buf_set(u, d + i, colors.chroma_u(r, g, b)) in
+        let z3 = buf_set(v, d + i, colors.chroma_v(r, g, b)) in
+        row444(src, so, y, u, v, d, i + 1, n)
+
+fn a444_planes(bgra, stride, w, h) =
+    if not a444_dims_ok(w, h) or stride < w or count(bgra) < 4 * stride * (h - 1) + 4 * w then none()
+    else
+        let src = buf_from_str(bgra) in
+        let n = w * h in
+        let y = buf_new(n) in
+        let u = buf_new(n) in
+        let v = buf_new(n) in
+        let z = seq_loop(0, h, 0, fn(r, acc) => row444(src, 4 * stride * r, y, u, v, w * r, 0, w)) in
+        {ok: true, err: "", y: buf_to_str(y, 0, n), u: buf_to_str(u, 0, n), v: buf_to_str(v, 0, n)}
+
+# ---- Split and join
+
+# dst[i] = src[o + 2 * i] for i < n (every other sample of a row).
+priv fn pick_row(src, o, dst, d, i, n) =
+    if i >= n then
+        0
+    else
+        let z = buf_set(dst, d + i, buf_get(src, o + 2 * i)) in
+        pick_row(src, o, dst, d, i + 1, n)
+
+priv fn put_row(src, s, dst, o, i, n) =
+    if i >= n then
+        0
+    else
+        let z = buf_set(dst, o + 2 * i, buf_get(src, s + i)) in
+        put_row(src, s, dst, o, i + 1, n)
+
+# The quarter plane of the samples at (2i + dx, 2j) of a w x h plane.
+priv fn quarter(p, w, h, dx) =
+    let cw = w / 2 in
+    let ch = h / 2 in
+    let dst = buf_new(cw * ch) in
+    let z = seq_loop(0, ch, 0, fn(j, acc) => pick_row(p, 2 * j * w + dx, dst, j * cw, 0, cw)) in
+    buf_to_str(dst, 0, cw * ch)
+
+# The odd rows of a w x h plane, one after the other (h / 2 rows).
+priv fn odd_rows(p, w, h) =
+    let dst = buf_new(w * (h / 2)) in
+    let z = seq_loop(0, h / 2, 0, fn(j, acc) => let c = buf_copy(dst, j * w, p, (2 * j + 1) * w, w) in 0) in
+    buf_to_str(dst, 0, w * (h / 2))
+
+fn a444_split(y, u, v, w, h) =
+    let bu = buf_from_str(u) in
+    let bv = buf_from_str(v) in
+    {main: {y: y, u: quarter(bu, w, h, 0), v: quarter(bv, w, h, 0)}, aux: {y: odd_rows(bu, w, h) + odd_rows(bv, w, h), u: quarter(bu, w, h, 1), v: quarter(bv, w, h, 1)}}
+
+# One full plane from the even-row samples (even and odd columns) and the odd rows.
+priv fn rebuild(even0, even1, odd, w, h) =
+    let cw = w / 2 in
+    let dst = buf_new(w * h) in
+    let e0 = buf_from_str(even0) in
+    let e1 = buf_from_str(even1) in
+    let z = seq_loop(0, h / 2, 0, fn(j, acc) => let a = put_row(e0, j * cw, dst, 2 * j * w, 0, cw) in let b = put_row(e1, j * cw, dst, 2 * j * w + 1, 0, cw) in let c = buf_copy(dst, (2 * j + 1) * w, odd, j * w, w) in 0) in
+    buf_to_str(dst, 0, w * h)
+
+fn a444_join(main, aux, w, h) =
+    let half = w * (h / 2) in
+    {y: main.y, u: rebuild(main.u, aux.u, slice(aux.y, 0, half), w, h), v: rebuild(main.v, aux.v, slice(aux.y, half, 2 * half), w, h)}
+
+# ---- To the screen
+
+priv fn clamp(x) = if x < 0 then 0 else if x > 255 then 255 else x
+
+# BT.601 limited range back to RGB (the formulas of buf_i420_to_bgra).
+fn a444_rgb(y, u, v) =
+    let c = 298 * (y - 16) in
+    let d = u - 128 in
+    let e = v - 128 in
+    {r: clamp(bit_shr(c + 409 * e + 128, 8)), g: clamp(bit_shr(c - 100 * d - 208 * e + 128, 8)), b: clamp(bit_shr(c + 516 * d + 128, 8))}
+
+priv fn row_bgra(y, u, v, s, img, o, i, n) =
+    if i >= n then
+        0
+    else
+        let p = a444_rgb(buf_get(y, s + i), buf_get(u, s + i), buf_get(v, s + i)) in
+        let z1 = buf_set(img, o + 4 * i, p.b) in
+        let z2 = buf_set(img, o + 4 * i + 1, p.g) in
+        let z3 = buf_set(img, o + 4 * i + 2, p.r) in
+        let z4 = buf_set(img, o + 4 * i + 3, 255) in
+        row_bgra(y, u, v, s, img, o, i + 1, n)
+
+fn a444_bgra(f) =
+    let n = f.w * f.h in
+    let img = buf_new(if n > 0 then 4 * n else 4) in
+    if n <= 0 or count(f.y) < n then img
+    else if count(f.u) == n and count(f.v) == n then
+        (let by = buf_from_str(f.y) in let bu = buf_from_str(f.u) in let bv = buf_from_str(f.v) in let z = seq_loop(0, f.h, 0, fn(r, acc) => row_bgra(by, bu, bv, r * f.w, img, 4 * r * f.w, 0, f.w)) in img)
+    else
+        let src = buf_new(n + 2 * count(f.u)) in
+        let a = buf_copy(src, 0, f.y, 0, n) in
+        let b = buf_copy(src, n, f.u, 0, count(f.u)) in
+        let c = buf_copy(src, n + count(f.u), f.v, 0, count(f.v)) in
+        let k = buf_i420_to_bgra(src, f.w, f.h, img, 4 * f.w) in
+        img
+
+# Every 2x2 block averaged (rounded), for whatever only takes 4:2:0.
+priv fn avg_row(p, w, dst, d, j, i, n) =
+    if i >= n then
+        0
+    else
+        let o = 2 * j * w + 2 * i in
+        let z = buf_set(dst, d + i, (buf_get(p, o) + buf_get(p, o + 1) + buf_get(p, o + w) + buf_get(p, o + w + 1) + 2) / 4) in
+        avg_row(p, w, dst, d, j, i + 1, n)
+
+priv fn avg_plane(p, w, h) =
+    let cw = w / 2 in
+    let dst = buf_new(cw * (h / 2)) in
+    let b = buf_from_str(p) in
+    let z = seq_loop(0, h / 2, 0, fn(j, acc) => avg_row(b, w, dst, j * cw, j, 0, cw)) in
+    buf_to_str(dst, 0, cw * (h / 2))
+
+fn a444_to_i420(f) =
+    if count(f.u) != f.w * f.h then
+        f
+    else
+        {f with u: avg_plane(f.u, f.w, f.h), v: avg_plane(f.v, f.w, f.h)}
+
+# ---- Tests
+
+priv fn img(w, h) = seq_fold(seq_range(0, w * h), "", fn(acc, i) => acc + colors.pixel((i * 37) % 256, (i * 91 + 7) % 256, (i * 13 + 200) % 256))
+
+fn test_a444_split_join() =
+    let p = a444_planes(img(6, 4), 6, 6, 4) in
+    let s = a444_split(p.y, p.u, p.v, 6, 4) in
+    let j = a444_join(s.main, s.aux, 6, 4) in
+    p.ok and j.y == p.y and j.u == p.u and j.v == p.v and count(s.main.u) == 6 and count(s.aux.y) == 24 and count(s.aux.u) == 6 and at(s.main.u, 1) == at(p.u, 2) and at(s.aux.u, 1) == at(p.u, 3) and at(s.aux.y, 0) == at(p.u, 6) and at(s.aux.y, 12) == at(p.v, 6)
+
+fn test_a444_colours() =
+    let p = a444_planes(colors.pixel(255, 0, 0) + colors.pixel(0, 0, 255) + colors.pixel(255, 255, 255) + colors.pixel(0, 0, 0), 2, 2, 2) in
+    let b = a444_bgra({w: 2, h: 2, y: p.y, u: p.u, v: p.v}) in
+    let red = buf_get(b, 2) > 245 and buf_get(b, 1) < 10 and buf_get(b, 0) < 10 in
+    let blue = buf_get(b, 4) > 245 and buf_get(b, 6) < 10 in
+    p.ok and ord(at(p.u, 0)) == 90 and ord(at(p.v, 0)) == 240 and ord(at(p.u, 1)) == 240 and red and blue and buf_get(b, 8) > 250 and buf_get(b, 12) < 5 and buf_get(b, 15) == 255
+
+fn test_a444_i420_and_limits() =
+    let p = a444_planes(img(4, 2), 4, 4, 2) in
+    let q = a444_to_i420({w: 4, h: 2, y: p.y, u: p.u, v: p.v}) in
+    let e = (ord(at(p.u, 0)) + ord(at(p.u, 1)) + ord(at(p.u, 4)) + ord(at(p.u, 5)) + 2) / 4 in
+    count(q.u) == 2 and ord(at(q.u, 0)) == e and not (a444_planes(img(3, 2), 3, 3, 2)).ok and not (a444_planes("", 4, 4, 2)).ok and buf_len(a444_bgra({w: 0, h: 0, y: "", u: "", v: ""})) == 4

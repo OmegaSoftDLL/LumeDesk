@@ -1,0 +1,111 @@
+# agent_update.src — the agent's side of self-update, without I/O
+#
+#   au_new(release_key, version, platform) -> u      release_key = the 32-byte Ed25519 key ("" = updates off)
+#   au_offer(u, offer, now_ms) -> {u, start, request, log}
+#       start = true: the caller empties the download file; request = {has, version, offset}: ask for a chunk
+#   au_chunk(u, chunk, now_ms) -> {u, write, request, done, log}
+#       write = bytes to append to the download file; done = the whole file arrived (the caller hashes it next)
+#   au_finish(u, digest) -> {ok, err, u}              digest = SHA-256 of the file as written
+#   au_tick(u, now_ms) -> {u, request}                asks again for the same offset when no chunk came in time
+#
+# Only an offer for this product and platform, newer than the running version and signed by the release key starts
+# a download (update.manifest_check): the coordinator alone cannot push code. Chunks must arrive in order and never
+# past the announced size (update.download_chunk); a stalled download is asked again after retry_ms(), and after
+# max_retries() silent retries it is dropped. Swapping the binary and restarting are the caller's I/O.
+
+use seq
+use update
+
+priv fn product() = "lumedesk-agent"
+
+priv fn retry_ms() = 30000
+
+priv fn max_retries() = 10
+
+law retries_bounded(n: int) = if n >= 0 and n < 10 then n + 1 <= max_retries() else 1 == 1
+
+priv fn no_request() = {has: false, version: "", offset: 0}
+
+priv fn ask(version, offset) = {has: true, version: version, offset: offset}
+
+priv fn manifest_of(o) = {product: o.product, platform: o.platform, version: o.version, size: o.size, sha256: o.sha256}
+
+fn au_new(key, version, platform) = {key: key, version: version, platform: platform, phase: "idle", m: manifest_of({product: "", platform: "", version: "", size: 0, sha256: ""}), d: update.download_new(manifest_of({product: "", platform: "", version: "", size: 0, sha256: ""})), last: 0, retries: 0}
+
+fn au_offer(u, o, now) =
+    if u.key == "" then
+        {u: u, start: false, request: no_request(), log: Nil}
+    else if o.product != product() or o.platform != u.platform then
+        {u: u, start: false, request: no_request(), log: Nil}
+    else if u.phase == "downloading" and u.m.version == o.version then
+        {u: u, start: false, request: no_request(), log: Nil}
+    else
+        let c = update.manifest_check(manifest_of(o), o.signature, u.key, u.version) in
+        if not c.ok then
+            {u: u, start: false, request: no_request(), log: ["update " + o.version + " refused: " + c.err]}
+        else
+            {u: {u with phase: "downloading", m: manifest_of(o), d: update.download_new(manifest_of(o)), last: now, retries: 0}, start: true, request: ask(o.version, 0), log: ["downloading update " + o.version + " (" + str(o.size) + " bytes)"]}
+
+fn au_chunk(u, c, now) =
+    if u.phase != "downloading" or c.version != u.m.version then
+        {u: u, write: "", request: no_request(), done: false, log: Nil}
+    else
+        let r = update.download_chunk(u.d, c.offset, c.data) in
+        if not r.ok then
+            {u: {u with phase: "idle"}, write: "", request: no_request(), done: false, log: ["update " + u.m.version + " dropped: " + r.err]}
+        else if r.done then
+            {u: {u with d: r.d, phase: "verifying", last: now}, write: c.data, request: no_request(), done: true, log: Nil}
+        else
+            {u: {u with d: r.d, last: now, retries: 0}, write: c.data, request: ask(u.m.version, r.d.received), done: false, log: Nil}
+
+fn au_finish(u, digest) =
+    if u.phase != "verifying" then
+        {ok: false, err: "no finished download", u: u}
+    else
+        let f = update.download_finish(u.d, digest) in
+        if f.ok then {ok: true, err: "", u: {u with phase: "ready"}} else {ok: false, err: f.err, u: {u with phase: "idle"}}
+
+fn au_tick(u, now) =
+    if u.phase != "downloading" or now - u.last < retry_ms() then
+        {u: u, request: no_request()}
+    else if u.retries + 1 >= max_retries() then
+        {u: {u with phase: "idle"}, request: no_request()}
+    else
+        {u: {u with last: now, retries: u.retries + 1}, request: ask(u.m.version, u.d.received)}
+
+# ---- Tests
+
+priv fn seed() = "\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a\x2a"
+
+priv fn offer_of(version, data_bytes) =
+    let m = {product: product(), platform: "linux-x86_64", version: version, size: count(data_bytes), sha256: update.update_digest(data_bytes)} in
+    {product: m.product, platform: m.platform, version: m.version, size: m.size, sha256: m.sha256, signature: update.manifest_sign(m, seed())}
+
+fn test_au_flow() =
+    let key = update.update_public(seed()) in
+    let data_bytes = "new agent binary" in
+    let u0 = au_new(key, "1.0.0", "linux-x86_64") in
+    let o = au_offer(u0, offer_of("1.1.0", data_bytes), 0) in
+    let c1 = au_chunk(o.u, {version: "1.1.0", offset: 0, data: slice(data_bytes, 0, 8)}, 10) in
+    let c2 = au_chunk(c1.u, {version: "1.1.0", offset: 8, data: slice(data_bytes, 8, 16)}, 20) in
+    let f = au_finish(c2.u, update.update_digest(data_bytes)) in
+    o.start and o.request.offset == 0 and c1.request.offset == 8 and c1.write == "new agen" and c2.done and f.ok and f.u.phase == "ready"
+
+fn test_au_refusals() =
+    let key = update.update_public(seed()) in
+    let u0 = au_new(key, "1.1.0", "linux-x86_64") in
+    let old = au_offer(u0, offer_of("1.0.9", "x"), 0) in
+    let other = au_offer(u0, {(offer_of("2.0.0", "x")) with platform: "windows-x86_64"}, 0) in
+    let forged = au_offer(u0, {(offer_of("2.0.0", "x")) with signature: (offer_of("2.0.0", "y")).signature}, 0) in
+    let off = au_offer(au_new("", "1.0.0", "linux-x86_64"), offer_of("2.0.0", "x"), 0) in
+    let o = au_offer(u0, offer_of("2.0.0", "abc"), 0) in
+    let gap = au_chunk(o.u, {version: "2.0.0", offset: 1, data: "b"}, 1) in
+    let bad = au_finish((au_chunk(o.u, {version: "2.0.0", offset: 0, data: "abd"}, 1)).u, update.update_digest("abd")) in
+    not old.start and not other.start and not forged.start and not off.start and gap.u.phase == "idle" and not bad.ok
+
+fn test_au_retry() =
+    let key = update.update_public(seed()) in
+    let o = au_offer(au_new(key, "1.0.0", "linux-x86_64"), offer_of("1.1.0", "abcdef"), 0) in
+    let early = au_tick(o.u, retry_ms() - 1) in
+    let again = au_tick(o.u, retry_ms()) in
+    not early.request.has and again.request.has and again.request.offset == 0 and again.u.retries == 1

@@ -1,0 +1,358 @@
+# entrada.src — partes puras da entrada remota
+#
+# Agente (injetor):
+#   ent_scancode(hid) -> {ok, code, ext}            HID página 0x07 -> Set 1 (Pause e desconhecidos: ok false)
+#   ent_evento_tecla(hid, pressed) -> {ok, vk, scan, flags}   INPUT de teclado (Pause = VK_PAUSE sem scancode)
+#   ent_e_sas(hid, pressed, mods, pressionadas) -> bool       Ctrl+Alt+Del por flag ou por acorde
+#   ent_injetor_novo() / ent_injetor_tecla(inj, hid, pressed, mods) -> {inj, sas, injetar}   SAS sem injetar a tecla
+#   ent_locks(hid, pressed, mods, caps_ligado, num_ligado) -> lista de {hid, pressed} a injetar antes
+#   ent_transicoes(antes, depois) -> lista de {flags, dados}  botões na ordem LEFT, RIGHT, MIDDLE, BACK, FORWARD
+#   ent_posicao(alvo, desk, n, eixo) -> 0..65535    coordenada absoluta no desktop virtual
+# Cliente:
+#   ent_hid_de(keycode) -> hid (0 = ignorado)       KeyCode do winit -> HID
+#   ent_gancho(foco, extra, scan, vk, alt) -> {acao, hid}   classificador do WH_KEYBOARD_LL
+#   ent_altgr_novo() / ent_altgr(f, hid, pressed, agora_ms) -> {f, eventos}
+#   ent_rolagem_nova() / ent_rolagem(r, linhas, dx_mil, dy_mil) -> {r, x, y}   ScrollAccumulator (milésimos)
+#   ent_cliente_novo() / ent_cliente_tecla(c, hid, pressed, locks) -> {c, eventos} / ent_cliente_soltar(c)
+#   ent_mov_novo() / ent_mov(m, x, y, botoes, agora_ms) / ent_mov_tick(m, agora_ms)   agrupa movimentos do mouse
+
+use seq
+
+# ---- Constantes (§3.3, §5.5)
+
+fn inp_shift() = 1
+
+fn inp_ctrl() = 2
+
+fn inp_alt() = 4
+
+fn inp_meta() = 8
+
+fn inp_caps() = 16
+
+fn inp_num() = 32
+
+fn inp_ctrl_alt_del() = 64
+
+fn inp_locks_valid() = 128
+
+fn inp_marker() = 1330464071
+
+fn inp_step_runs() = 120
+
+fn inp_window_altgr() = 50
+
+# ---- HID -> Set 1 (§5.6). "E" = estendido (KEYEVENTF_EXTENDEDKEY). Pause (0x48) não tem scancode: o injetor usa
+# VK_PAUSE e o Windows sintetiza E1 1D 45.
+
+fn inp_letters() = "\x1e\x30\x2e\x20\x12\x21\x22\x23\x17\x24\x25\x26\x32\x31\x18\x19\x10\x13\x1f\x14\x16\x2f\x11\x2d\x15\x2c"
+
+# [hid, scancode, estendido]
+fn inp_table() = [[40, 28, 0], [41, 1, 0], [42, 14, 0], [43, 15, 0], [44, 57, 0], [45, 12, 0], [46, 13, 0], [47, 26, 0], [48, 27, 0], [49, 43, 0], [50, 43, 0], [51, 39, 0], [52, 40, 0], [53, 41, 0], [54, 51, 0], [55, 52, 0], [56, 53, 0], [57, 58, 0], [68, 87, 0], [69, 88, 0], [70, 55, 1], [71, 70, 0], [73, 82, 1], [74, 71, 1], [75, 73, 1], [76, 83, 1], [77, 79, 1], [78, 81, 1], [79, 77, 1], [80, 75, 1], [81, 80, 1], [82, 72, 1], [83, 69, 0], [84, 53, 1], [85, 55, 0], [86, 74, 0], [87, 78, 0], [88, 28, 1], [89, 79, 0], [90, 80, 0], [91, 81, 0], [92, 75, 0], [93, 76, 0], [94, 77, 0], [95, 71, 0], [96, 72, 0], [97, 73, 0], [98, 82, 0], [99, 83, 0], [100, 86, 0], [101, 93, 1], [133, 126, 0], [135, 115, 0], [136, 112, 0], [137, 125, 0], [224, 29, 0], [225, 42, 0], [226, 56, 0], [227, 91, 1], [228, 29, 1], [229, 54, 0], [230, 56, 1], [231, 92, 1]]
+
+fn inp_search(l, hid) = match l
+    Nil        => {ok: false, code: 0, ext: false}
+    Cons(e, r) => if seq_nth(e, 0) == hid then
+            {ok: true, code: seq_nth(e, 1), ext: seq_nth(e, 2) == 1}
+        else
+            inp_search(r, hid)
+
+fn inp_scancode(hid) =
+    if hid >= 4 and hid <= 29 then
+        {ok: true, code: ord(at(inp_letters(), hid - 4)), ext: false}
+    else if hid >= 30 and hid <= 39 then
+        {ok: true, code: hid - 30 + 2, ext: false}
+    else if hid >= 58 and hid <= 67 then
+        {ok: true, code: hid - 58 + 59, ext: false}
+    else
+        inp_search(inp_table(), hid)
+
+# ---- Injetor: um INPUT de teclado (§4.16). flags: KEYEVENTF_EXTENDEDKEY 1, KEYUP 2, SCANCODE 8.
+
+fn inp_event_keypress(hid, pressed) =
+    let loose = if pressed then 0 else 2 in
+    if hid == 72 then
+        {ok: true, vk: 19, scan: 0, flags: loose}
+    else
+        let s = inp_scancode(hid) in
+        if not s.ok then {ok: false, vk: 0, scan: 0, flags: 0} else {ok: true, vk: 0, scan: s.code, flags: 8 + (if s.ext then 1 else 0) + loose}
+
+fn inp_has(l, v) = seq_any(l, fn(x) => x == v)
+
+fn inp_has_ctrl(mods, l) = bit_and(mods, inp_ctrl()) != 0 or inp_has(l, 224) or inp_has(l, 228)
+
+fn inp_has_alt(mods, l) = bit_and(mods, inp_alt()) != 0 or inp_has(l, 226) or inp_has(l, 230)
+
+# SAS: só em press; flag CTRL_ALT_DEL ou Delete (0x4C) com Ctrl e Alt (teclas pressionadas ou bits).
+fn inp_e_sas(hid, pressed, mods, held_keys) = pressed and (bit_and(mods, inp_ctrl_alt_del()) != 0 or hid == 76 and inp_has_ctrl(mods, held_keys) and inp_has_alt(mods, held_keys))
+
+# Decisão do dono do projeto: a SAS aciona só o SendSAS e não injeta a tecla.
+# O injetor lembra o press consumido e engole também o release dele (senão o host veria um release solto).
+# pressionadas = teclas injetadas e ainda não soltas (o que release_all solta no fim da sessão).
+fn inp_injector_new() = {held_keys: [], swallowed: []}
+
+fn inp_injector_keypress(inj, hid, pressed, mods) =
+    if inp_e_sas(hid, pressed, mods, inj.held_keys) then
+        {inj: {inj with swallowed: seq_concat(inp_no(inj.swallowed, hid), [hid])}, sas: true, inject: false}
+    else if not pressed and inp_has(inj.swallowed, hid) then
+        {inj: {inj with swallowed: inp_no(inj.swallowed, hid)}, sas: false, inject: false}
+    else
+        let ps = if pressed then (if inp_has(inj.held_keys, hid) then inj.held_keys else seq_concat(inj.held_keys, [hid])) else inp_no(inj.held_keys, hid) in
+        {inj: {inj with held_keys: ps}, sas: false, inject: true}
+
+# Sincronia de CapsLock/NumLock antes do evento: só em press com LOCK_STATE_VALID; a própria tecla de lock não se
+# sincroniza; estado diferente do desejado = press + release da tecla de lock antes do evento.
+fn inp_locks(hid, pressed, mods, caps_on, num_enabled) =
+    if not pressed or bit_and(mods, inp_locks_valid()) == 0 then
+        []
+    else
+        let c = if hid != 57 and (bit_and(mods, inp_caps()) != 0) != caps_on then [{hid: 57, pressed: true}, {hid: 57, pressed: false}] else [] in
+        let n = if hid != 83 and (bit_and(mods, inp_num()) != 0) != num_enabled then [{hid: 83, pressed: true}, {hid: 83, pressed: false}] else [] in
+        seq_concat(c, n)
+
+# Botões (§4.16 passo 2): flags MOUSEEVENTF_ LEFTDOWN 2/UP 4, RIGHTDOWN 8/UP 16, MIDDLEDOWN 32/UP 64, XDOWN 128/UP
+# 256 com mouseData XBUTTON1 = 1 (BACK) e XBUTTON2 = 2 (FORWARD).
+fn inp_button(bit, lowers) =
+    if bit == 1 then
+        {flags: if lowers then 2 else 4, data_bytes: 0}
+    else if bit == 2 then
+        {flags: if lowers then 8 else 16, data_bytes: 0}
+    else if bit == 4 then
+        {flags: if lowers then 32 else 64, data_bytes: 0}
+    else
+        {flags: if lowers then 128 else 256, data_bytes: if bit == 8 then 1 else 2}
+
+fn inp_transitions(before, after) = seq_map(seq_filter([1, 2, 4, 8, 16], fn(b) => bit_and(bit_xor(before, after), b) != 0), fn(b) => inp_button(b, bit_and(after, b) != 0))
+
+# Posição absoluta (§4.16): alvo = {x, y, w, h} do monitor capturado; desk = {x, y, w, h} do desktop virtual
+# (largura/altura no mínimo 1); eixo 0 = x, 1 = y; n em 0..65535.
+fn inp_lim(v, lo, hi) = if v < lo then lo else if v > hi then hi else v
+
+fn inp_position(goal, desk, n, axis) =
+    let to = if axis == 0 then goal.x else goal.y in
+    let ae = if axis == 0 then goal.w else goal.h in
+    let dorig = if axis == 0 then desk.x else desk.y in
+    let from = inp_lim(if axis == 0 then desk.w else desk.h, 1, 2147483647) in
+    let px = to + inp_lim(n, 0, 65535) * ae / 65536 in
+    let rel = inp_lim(px - dorig, 0, from - 1) in
+    inp_lim((rel * 65535 + 32767) / (if from - 1 > 1 then from - 1 else 1), 0, 65535)
+
+# ---- Cliente: KeyCode do winit -> HID (§5.6). Diferente da referência (§9 item 21), Pause gera 0x48, que o agente
+# injeta por VK_PAUSE.
+
+fn inp_names() = [["Enter", 40], ["Escape", 41], ["Backspace", 42], ["Tab", 43], ["Space", 44], ["Minus", 45], ["Equal", 46], ["BracketLeft", 47], ["BracketRight", 48], ["Backslash", 49], ["Semicolon", 51], ["Quote", 52], ["Backquote", 53], ["Comma", 54], ["Period", 55], ["Slash", 56], ["CapsLock", 57], ["F11", 68], ["F12", 69], ["PrintScreen", 70], ["ScrollLock", 71], ["Pause", 72], ["Insert", 73], ["Home", 74], ["PageUp", 75], ["Delete", 76], ["End", 77], ["PageDown", 78], ["ArrowRight", 79], ["ArrowLeft", 80], ["ArrowDown", 81], ["ArrowUp", 82], ["NumLock", 83], ["NumpadDivide", 84], ["NumpadMultiply", 85], ["NumpadSubtract", 86], ["NumpadAdd", 87], ["NumpadEnter", 88], ["Numpad0", 98], ["NumpadDecimal", 99], ["IntlBackslash", 100], ["ContextMenu", 101], ["NumpadComma", 133], ["IntlRo", 135], ["KanaMode", 136], ["IntlYen", 137], ["ControlLeft", 224], ["ShiftLeft", 225], ["AltLeft", 226], ["SuperLeft", 227], ["ControlRight", 228], ["ShiftRight", 229], ["AltRight", 230], ["SuperRight", 231]]
+
+fn inp_name_search(l, k) = match l
+    Nil        => 0
+    Cons(e, r) => if seq_nth(e, 0) == k then seq_nth(e, 1) else inp_name_search(r, k)
+
+fn inp_suffix(k, p) = if count(k) > count(p) and slice(k, 0, count(p)) == p then slice(k, count(p), count(k)) else ""
+
+fn inp_hid_of(k) =
+    let letter = inp_suffix(k, "Key") in
+    let dig = inp_suffix(k, "Digit") in
+    let num = inp_suffix(k, "Numpad") in
+    let f = inp_suffix(k, "F") in
+    if count(letter) == 1 and ord(letter) >= 65 and ord(letter) <= 90 then
+        ord(letter) - 65 + 4
+    else if count(dig) == 1 and ord(dig) >= 49 and ord(dig) <= 57 then
+        ord(dig) - 49 + 30
+    else if dig == "0" then
+        39
+    else if count(num) == 1 and ord(num) >= 49 and ord(num) <= 57 then
+        ord(num) - 49 + 89
+    else if count(f) == 1 and ord(f) >= 49 and ord(f) <= 57 or f == "10" then
+        (if f == "10" then 67 else ord(f) - 49 + 58)
+    else
+        inp_name_search(inp_names(), k)
+
+# ---- Gancho WH_KEYBOARD_LL (§4.17): acao "passa", "engole" ou "encaminha" (com o HID).
+
+fn inp_hook(focus, extra, scan, vk, alt) =
+    if not focus or extra == inp_marker() then
+        {action: "passa", hid: 0}
+    else if scan == 541 then
+        {action: "engole", hid: 0}
+    else if vk == 91 then
+        {action: "encaminha", hid: 227}
+    else if vk == 92 then
+        {action: "encaminha", hid: 231}
+    else if vk == 9 and alt then
+        {action: "encaminha", hid: 43}
+    else if vk == 27 and alt then
+        {action: "encaminha", hid: 41}
+    else
+        {action: "passa", hid: 0}
+
+# ---- AltGrFilter (§4.17): o Windows manda um LCtrl falso logo antes do AltRight nos layouts com AltGr. LCtrl seguido
+# de AltRight em até 50 ms vira AltGr sozinho: sai um release do LCtrl (cancela) e o AltRight; LCtrl repetido e o
+# release dele são engolidos até soltar. Outra tecla depois do LCtrl prova que o Ctrl é real.
+
+fn inp_altgr_new() = {state: "livre", t0: 0}
+
+fn inp_ev(hid, pressed) = {hid: hid, pressed: pressed}
+
+fn inp_altgr(f, hid, pressed, now) =
+    if f.state == "suprimindo" then
+        (if hid == 224 then {f: if pressed then f else inp_altgr_new(), event_list: []} else {f: f, event_list: [inp_ev(hid, pressed)]})
+    else if f.state == "lctrl" then
+        (if hid == 230 and pressed and now - f.t0 <= inp_window_altgr() then {f: {state: "suprimindo", t0: f.t0}, event_list: [inp_ev(224, false), inp_ev(230, true)]} else if hid == 224 and pressed then {f: f, event_list: [inp_ev(hid, pressed)]} else {f: inp_altgr_new(), event_list: [inp_ev(hid, pressed)]})
+    else if hid == 224 and pressed then
+        {f: {state: "lctrl", t0: now}, event_list: [inp_ev(hid, pressed)]}
+    else
+        {f: f, event_list: [inp_ev(hid, pressed)]}
+
+# ---- ScrollAccumulator (§4.17), em milésimos (o Lume não tem ponto flutuante): linhas -> (-x * 120, y * 120);
+# pixels -> (-x, y). Emite a parte inteira truncada para zero e guarda o resto. O horizontal é negado: no winit,
+# positivo é para a esquerda; no HWHEEL do Win32, para a direita.
+
+fn inp_scroll_new() = {x: 0, y: 0}
+
+fn inp_trunc(v) = if v < 0 then 0 - (0 - v) / 1000 else v / 1000
+
+fn inp_scroll(r, lines, dx, dy) =
+    let mx = if lines then 0 - dx * 120 else 0 - dx in
+    let my = if lines then dy * 120 else dy in
+    let ax = r.x + mx in
+    let ay = r.y + my in
+    let ex = inp_trunc(ax) in
+    let ey = inp_trunc(ay) in
+    {r: {x: ax - 1000 * ex, y: ay - 1000 * ey}, x: ex, y: ey}
+
+# ---- Estado de teclado do cliente (§4.17): pressionadas, modificadores derivados delas mais os bits de lock, SAS e
+# soltar tudo na perda de foco. Correções sobre a referência:
+#   - §9 item 10: Ctrl+Alt+End vira Delete no press e também no release (a substituição fica lembrada), senão o
+#     host ficaria com Delete preso;
+#   - §9 item 20: as teclas encaminhadas pelo gancho passam por aqui também, então entram em pressionadas e saem no
+#     soltar tudo (Win preso no host ao perder o foco).
+
+fn inp_client_new() = {held_keys: [], swapped_list: []}
+
+fn inp_no(l, v) = seq_filter(l, fn(x) => x != v)
+
+fn inp_mods(l, locks) = locks + (if inp_has(l, 225) or inp_has(l, 229) then 1 else 0) + (if inp_has(l, 224) or inp_has(l, 228) then 2 else 0) + (if inp_has(l, 226) or inp_has(l, 230) then 4 else 0) + (if inp_has(l, 227) or inp_has(l, 231) then 8 else 0)
+
+fn inp_client_keypress(c, hid, pressed, locks) =
+    let ps = if pressed then (if inp_has(c.held_keys, hid) then c.held_keys else seq_concat(c.held_keys, [hid])) else inp_no(c.held_keys, hid) in
+    let mods = inp_mods(ps, locks) in
+    let sas = pressed and (hid == 77 or hid == 76) and bit_and(mods, 2) != 0 and bit_and(mods, 4) != 0 in
+    let swapped = not pressed and inp_has(c.swapped_list, hid) in
+    let sends = if sas or swapped then 76 else hid in
+    let swapped_list = if sas then seq_concat(inp_no(c.swapped_list, hid), [hid]) else if swapped then inp_no(c.swapped_list, hid) else c.swapped_list in
+    {c: {held_keys: ps, swapped_list: swapped_list}, event_list: [{hid: sends, pressed: pressed, mods: if sas then bit_or(mods, inp_ctrl_alt_del()) else mods}]}
+
+# Perda de foco: solta tudo o que estiver pressionado, com modificadores 0 (a tecla trocada sai como Delete).
+fn inp_client_unpress(c) = {c: inp_client_new(), event_list: seq_map(c.held_keys, fn(h) => {hid: if inp_has(c.swapped_list, h) then 76 else h, pressed: false, mods: 0})}
+
+# ---- Movimento do mouse (§9 item 24): a referência manda um PointerEvent por movimento, o que inunda o canal com
+# mouse de 1000 Hz. Aqui um movimento só sai se passaram 4 ms do último envio (até 250 por segundo); senão fica
+# guardado e sai no tick. Mudança de botões sai na hora, levando a posição mais recente.
+
+fn inp_interval_mov() = 4
+
+fn inp_mov_new() = {latest: 0 - 1000, button_list: 0, pending: false, x: 0, y: 0}
+
+fn inp_mov(m, x, y, button_list, now) =
+    if button_list != m.button_list or now - m.latest >= inp_interval_mov() then
+        {m: {latest: now, button_list: button_list, pending: false, x: x, y: y}, send: true, x: x, y: y, button_list: button_list}
+    else
+        {m: {m with pending: true, x: x, y: y}, send: false, x: x, y: y, button_list: button_list}
+
+fn inp_mov_tick(m, now) =
+    if m.pending and now - m.latest >= inp_interval_mov() then
+        {m: {m with latest: now, pending: false}, send: true, x: m.x, y: m.y, button_list: m.button_list}
+    else
+        {m: m, send: false, x: m.x, y: m.y, button_list: m.button_list}
+
+law inp_lim_range(v: int, lo: int, hi: int) = if lo <= hi then inp_lim(v, lo, hi) >= lo and inp_lim(v, lo, hi) <= hi else 1 == 1
+
+# ---- Testes (critérios da §8 e correções da §9; valores da tabela §5.6 e das regras da §4.16/§4.17)
+
+fn sc(h) = let s = inp_scancode(h) in if s.ok then (if s.ext then 57344 + s.code else s.code) else 0 - 1
+
+fn test_inp_table() = sc(4) == 30 and sc(29) == 44 and sc(30) == 2 and sc(39) == 11 and sc(58) == 59 and sc(67) == 68 and sc(69) == 88 and sc(82) == 57344 + 72 and sc(230) == 57344 + 56 and sc(135) == 115 and sc(133) == 126 and sc(100) == 86 and sc(72) == 0 - 1 and sc(65535) == 0 - 1 and sc(49) == 43 and sc(50) == 43
+
+# Pause: VK_PAUSE (0x13) sem scancode; letra solta: scancode com SCANCODE | KEYUP; estendida: + EXTENDEDKEY.
+fn test_inp_key_event() =
+    let p = inp_event_keypress(72, true) in
+    let a = inp_event_keypress(4, false) in
+    let s = inp_event_keypress(82, true) in
+    p.ok and p.vk == 19 and p.scan == 0 and p.flags == 0 and (inp_event_keypress(72, false)).flags == 2 and a.vk == 0 and a.scan == 30 and a.flags == 10 and s.flags == 9 and s.scan == 72 and not (inp_event_keypress(65535, true)).ok
+
+fn test_inp_sas() = inp_e_sas(4, true, inp_ctrl_alt_del(), []) and inp_e_sas(76, true, 0, [224, 226]) and inp_e_sas(76, true, inp_ctrl() + inp_alt(), []) and inp_e_sas(76, true, 0, [228, 230]) and not inp_e_sas(76, false, inp_ctrl_alt_del(), []) and not inp_e_sas(76, true, inp_ctrl(), [224]) and not inp_e_sas(77, true, 0, [224, 226])
+
+# Toda tecla que o cliente mapeia pode ser injetada (Pause pelo VK, as outras por scancode).
+fn names_client() = seq_concat(seq_concat(seq_map(seq_range(0, 26), fn(i) => "Key" + chr(65 + i)), seq_map(seq_range(0, 10), fn(i) => "Digit" + str(i))), seq_concat(seq_concat(seq_map(seq_range(1, 13), fn(i) => "F" + str(i)), seq_map(seq_range(0, 10), fn(i) => "Numpad" + str(i))), seq_map(inp_names(), fn(e) => seq_nth(e, 0))))
+
+fn test_inp_all_injectable() = seq_all(names_client(), fn(k) => inp_hid_of(k) > 0 and (inp_event_keypress(inp_hid_of(k), true)).ok) and inp_hid_of("KeyA") == 4 and inp_hid_of("Digit0") == 39 and inp_hid_of("F10") == 67 and inp_hid_of("Numpad0") == 98 and inp_hid_of("Numpad7") == 95 and inp_hid_of("Pause") == 72 and inp_hid_of("Fn") == 0 and inp_hid_of("Key") == 0
+
+fn test_inp_hook() = (inp_hook(false, 0, 30, 65, false)).action == "passa" and (inp_hook(true, inp_marker(), 91, 91, false)).action == "passa" and (inp_hook(true, 0, 541, 162, false)).action == "engole" and inp_hook(true, 0, 91, 91, false) == {action: "encaminha", hid: 227} and (inp_hook(true, 0, 92, 92, false)).hid == 231 and (inp_hook(true, 0, 15, 9, true)).hid == 43 and (inp_hook(true, 0, 1, 27, true)).hid == 41 and (inp_hook(true, 0, 15, 9, false)).action == "passa"
+
+# Roda: PixelDelta(-45, 60) -> (45, 60); 0,4 pixel três vezes -> 0, 0, 1 (resto 0,2 guardado); linha -1 -> 120.
+fn test_inp_scroll() =
+    let a = inp_scroll(inp_scroll_new(), false, 0 - 45000, 60000) in
+    let b1 = inp_scroll(inp_scroll_new(), false, 0, 400) in
+    let b2 = inp_scroll(b1.r, false, 0, 400) in
+    let b3 = inp_scroll(b2.r, false, 0, 400) in
+    let c = inp_scroll(inp_scroll_new(), true, 0 - 1000, 0 - 1000) in
+    a.x == 45 and a.y == 60 and b1.y == 0 and b2.y == 0 and b3.y == 1 and b3.r.y == 200 and c.x == 120 and c.y == 0 - 120
+
+# AltGr: LCtrl e AltRight em 5 ms -> release do LCtrl + AltRight; o release do LCtrl depois é engolido; com 60 ms
+# entre eles, os dois passam como vieram.
+fn test_inp_altgr() =
+    let a = inp_altgr(inp_altgr_new(), 224, true, 0) in
+    let b = inp_altgr(a.f, 230, true, 5) in
+    let c = inp_altgr(b.f, 224, true, 8) in
+    let d = inp_altgr(c.f, 224, false, 30) in
+    let e = inp_altgr(d.f, 4, true, 40) in
+    let x = inp_altgr(inp_altgr_new(), 224, true, 0) in
+    let y = inp_altgr(x.f, 230, true, 60) in
+    a.event_list == [inp_ev(224, true)] and b.event_list == [inp_ev(224, false), inp_ev(230, true)] and c.event_list == [] and d.event_list == [] and e.event_list == [inp_ev(4, true)] and y.event_list == [inp_ev(230, true)] and y.f.state == "livre"
+
+fn test_inp_locks() =
+    let m = inp_locks_valid() + inp_caps() in
+    inp_locks(4, true, m, false, false) == [{hid: 57, pressed: true}, {hid: 57, pressed: false}] and inp_locks(57, true, m, false, false) == [] and inp_locks(4, true, inp_caps(), false, false) == [] and inp_locks(4, false, m, false, false) == [] and inp_locks(4, true, inp_locks_valid(), false, true) == [{hid: 83, pressed: true}, {hid: 83, pressed: false}]
+
+fn test_inp_buttons() = inp_transitions(0, 9) == [{flags: 2, data_bytes: 0}, {flags: 128, data_bytes: 1}] and inp_transitions(9, 16) == [{flags: 4, data_bytes: 0}, {flags: 256, data_bytes: 1}, {flags: 128, data_bytes: 2}] and inp_transitions(5, 5) == []
+
+# Monitor da direita (1920, 0, 1920x1080) num desktop 3840x1080: n = 0 -> (1920 * 65535 + 32767) / 3839 = 32784;
+# n = 65535 -> 3839 -> 65543 presos em 65535; y = 32768 -> 540 -> (540 * 65535 + 32767) / 1079 = 32828. Desktop de
+# extensão 0 conta 1: relativo 0 -> (0 + 32767) / 1 = 32767.
+fn test_inp_position() =
+    let goal = {x: 1920, y: 0, w: 1920, h: 1080} in
+    let desk = {x: 0, y: 0, w: 3840, h: 1080} in
+    inp_position(goal, desk, 0, 0) == 32784 and inp_position(goal, desk, 65535, 0) == 65535 and inp_position(goal, desk, 32768, 1) == 32828 and inp_position(goal, desk, 999999, 0) == 65535 and inp_position(goal, {x: 0, y: 0, w: 0, h: 0}, 100, 0) == 32767
+
+# Ctrl+Alt+End: press e release saem como Delete (§9 item 10), o press com CTRL_ALT_DEL; perda de foco solta o que
+# sobrou com modificadores 0, inclusive a tecla do gancho (Win, §9 item 20).
+fn test_inp_client() =
+    let a = inp_client_keypress(inp_client_new(), 224, true, 0) in
+    let b = inp_client_keypress(a.c, 226, true, 0) in
+    let c = inp_client_keypress(b.c, 77, true, 0) in
+    let d = inp_client_keypress(c.c, 77, false, 0) in
+    let e = inp_client_keypress(d.c, 227, true, inp_locks_valid()) in
+    let s = inp_client_unpress(e.c) in
+    c.event_list == [{hid: 76, pressed: true, mods: 2 + 4 + 64}] and d.event_list == [{hid: 76, pressed: false, mods: 6}] and (seq_nth(e.event_list, 0)).mods == inp_locks_valid() + 2 + 4 + 8 and s.event_list == [{hid: 224, pressed: false, mods: 0}, {hid: 226, pressed: false, mods: 0}, {hid: 227, pressed: false, mods: 0}] and s.c.held_keys == []
+
+# Movimento: o primeiro sai; outro 1 ms depois fica guardado; o tick aos 3 ms não manda, aos 4 manda o último;
+# mudança de botão sai na hora.
+fn test_inp_motion() =
+    let a = inp_mov(inp_mov_new(), 10, 10, 0, 0) in
+    let b = inp_mov(a.m, 11, 12, 0, 1) in
+    let c = inp_mov_tick(b.m, 3) in
+    let d = inp_mov_tick(c.m, 4) in
+    let e = inp_mov(d.m, 13, 13, 1, 5) in
+    a.send and not b.send and not c.send and d.send and d.x == 11 and d.y == 12 and e.send and e.button_list == 1 and not (inp_mov_tick(e.m, 100)).send
+
+# SAS só pelo SendSAS (§9 item 11, decisão do dono): Ctrl e Alt injetados, Delete vira SAS e não é injetado, e o
+# release do Delete também é engolido; um Delete comum depois volta a ser injetado.
+fn test_inp_sas_injector() =
+    let a = inp_injector_keypress(inp_injector_new(), 224, true, 0) in
+    let b = inp_injector_keypress(a.inj, 226, true, 0) in
+    let c = inp_injector_keypress(b.inj, 76, true, 0) in
+    let d = inp_injector_keypress(c.inj, 76, false, 0) in
+    let e = inp_injector_keypress(d.inj, 224, false, 0) in
+    let f = inp_injector_keypress(e.inj, 226, false, 0) in
+    let g = inp_injector_keypress(f.inj, 76, true, 0) in
+    let h = inp_injector_keypress(inp_injector_new(), 4, true, inp_ctrl_alt_del()) in
+    a.inject and b.inject and c.sas and not c.inject and not d.inject and not d.sas and e.inject and f.inject and g.inject and not g.sas and g.inj.held_keys == [76] and h.sas and not h.inject and c.inj.held_keys == [224, 226]

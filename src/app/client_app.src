@@ -1,0 +1,1080 @@
+# lumedesk-client — the remote desktop client
+#
+#   LAN:  lumedesk-client <ip:port> --fingerprint <sha256> --password <password>
+#   Mesh: lumedesk-client <name | mesh address | QuickSupport ID> --server <host:port> --server-key <128 hex>
+#         --preauth-key <ldk_...> --password <password>
+#
+# One window shows the agent's screen and forwards keyboard and mouse (not with --view-only). Ctrl+Alt+Shift with
+# 1..9 / N / P picks the remote monitor; Ctrl+Alt+End sends Ctrl+Alt+Del. The other shortcuts (app/shortcuts.src:
+# Ctrl+Alt+F full screen, Ctrl+Alt+Plus/Minus zoom, Ctrl+Alt+M mini map, Ctrl+Alt+0 fit, Ctrl+Alt+R real size,
+# Ctrl+Alt+F5 refresh, Ctrl+Alt+K release keys, Ctrl+Alt+F4 disconnect, Ctrl+Alt+F1 the list) can be changed in
+# shortcuts.txt in the person's LumeDesk folder. Closing the window ends the session
+# with code 0 ("done"); a session that ends with an error exits with code 1, bad arguments with code 2.
+# The client is single-threaded: one loop turns the network, decodes and pumps the window.
+
+use seq
+use utf8
+use process
+use sysinfo
+use winsys
+use ../codec/strings
+use text
+use ../crypto/crypto
+use ../codec/address
+use ../identity/identity
+use ../identity/storage
+use ../control/client
+use ../mesh/node
+use ../quic/x509
+use ../session/client_args
+use ../session/viewer
+use ../session/viewer_io
+use ../session/loop
+use ../codec/session
+use ../codec/protobuf
+use ../session/clipboard
+use ../session/transfer_io
+use ../session/known_agents
+use ../session/book
+use ../codec/wire
+use ../identity/quicksupport
+use ../media/viewer_window
+use lang
+use ui_model
+use ui_render
+use session_bar
+use term_bcast
+use tab_strip
+use tab_ipc
+use ../session/audio_link
+use ../session/seckey
+use shortcuts
+use installer
+use ../service/selfexe
+use term_screen
+use term_window
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn clock_us() = fn() => os_monotonic_ns() / 1000
+
+priv fn log(level, msg) = emit(level + " lumedesk_client: " + msg + chr(10))
+
+# Item 30: how the other computer reaches this one: its nine-digit ID, else its name in the network, from the status
+# the service writes ("me|name|ip|id"); "" when this computer is not in a network.
+fn client_own_target_of(t) =
+    let k = str_find(t, chr(10), 0) in
+    let first = if k < 0 then t else slice(t, 0, k) in
+    let f = seq_fold(seq_range(0, count(first)), {xs: Nil, cur: ""}, fn(acc, i) => if at(first, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(first, i)}) in
+    let xs = seq_concat(f.xs, [f.cur]) in
+    if count(xs) < 2 or seq_nth(xs, 0) != "me" then "" else if count(xs) >= 4 and seq_nth(xs, 3) != "" then seq_nth(xs, 3) else seq_nth(xs, 1)
+
+fn client_own_target() =
+    let p = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDeskStatus\\status.txt" in
+    if fs_path_exists(p) == 1 and fs_size(p) <= 1048576 then
+        client_own_target_of(fs_read_file(p))
+    else
+        ""
+
+fn test_client_own_target_of() = client_own_target_of("me|pc.lume|100.64.0.1|123456789\npeer|x") == "123456789" and client_own_target_of("me|pc.lume|100.64.0.1|\n") == "pc.lume" and client_own_target_of("") == ""
+
+# One line typed on the console. os_fd_read_some never blocks (-2 = nothing yet), so it waits 20 ms between tries;
+# the prompt happens before the session starts, so nothing else needs the loop meanwhile.
+fn read_line(acc) =
+    let r = os_fd_read_some(0, 1) in
+    if r.n == 0 - 2 then
+        let z = os_sleep_ms(20) in
+        read_line(acc)
+    else if r.n <= 0 or r.data == chr(10) then
+        acc
+    else
+        read_line(if r.data == chr(13) then acc else acc + r.data)
+
+priv fn status_line(st) = if st.status == "" then "connecting" else st.status
+
+# The title of a session (the owner, 11/12/2026): only the name, the ID and the IP of the computer it shows. Nothing in
+# it changes during the session: no monitor, rate, latency, warning or note.
+fn client_title(name, ident) = if name == "" then "LumeDesk" else if ident == "" then name else name + " — " + ident
+
+# "537 476 692 — 198.19.0.2" of the computer found on the mesh.
+fn client_ident(has_id, id, ip) =
+    let d = quicksupport.digits(id) in
+    if has_id then slice(d, 0, 3) + " " + slice(d, 3, 6) + " " + slice(d, 6, 9) + " — " + ip else ip
+
+fn test_client_title() = client_title("DELL-G3", client_ident(true, 537476692, "198.19.0.2")) == "DELL-G3 — 537 476 692 — 198.19.0.2" and client_title("pc", client_ident(false, 0, "198.19.0.7")) == "pc — 198.19.0.7" and client_title("pc", "") == "pc" and client_title("", "x") == "LumeDesk" and client_ident(true, 7, "a") == "000 000 007 — a"
+
+# What the window shows while there is no picture yet: what is happening, instead of a black window.
+priv fn waiting(win, title, detail) = show_page(win, uim_waiting(title, detail))
+
+# A page in the middle of the window; only what is around it is painted first, so it never blinks.
+priv fn show_page(win, page) =
+    let size = win_window_client_size(win.hwnd) in
+    if size.width <= 0 or size.height <= 0 then
+        0
+    else
+        let scr = lang.lng_screen(page) in
+        let s = uir_fit(scr, 100, size.width, size.height) in
+        let r = uir_draw(scr, uir_new(), s, fn(text, font, pt, color) => win_text_render(text, font, pt * s / 100, color)) in
+        let b = uir_canvas(2, 2, uir_bg()) in
+        let at_px = {x: (size.width - r.w) / 2, y: (size.height - r.h) / 2, w: r.w, h: r.h} in
+        let z = seq_fold(viewer_window.vw_margins(at_px, win.top, size.width, size.height), 0, fn(acc, m) => acc + win_window_draw_rect(win.hwnd, b.buf, 2, 2, 8, m.x, m.y, m.w, m.h)) in
+        win_window_draw_rect(win.hwnd, r.buf, r.w, r.h, 4 * r.w, (size.width - r.w) / 2, (size.height - r.h) / 2, r.w, r.h)
+
+fn client_wait_text(ms) =
+    if ms < 6000 then
+        "Waiting for the picture of its screen..."
+    else
+        "It has not sent its screen yet: it may be locked, or its display may be off."
+
+fn test_client_wait_text() = client_wait_text(0) != client_wait_text(6000) and client_wait_text(5999) == client_wait_text(0)
+
+# ---- The bar over the picture (session_bar.src). bar = {st, drawn: what its pictures show, scale, maxed}.
+
+priv fn bar_new(now) = {st: session_bar.sbar_new(now), drawn: "", scale: bar_scale(), maxed: false}
+
+priv fn bar_scale() =
+    let ds = win_displays() in
+    seq_fold(ds, if ds == Nil then 100 else (seq_nth(ds, 0)).scale, fn(acc, d) => if d.primary == 1 then d.scale else acc)
+
+priv fn bar_info(st) = {name: st.s.vw.peer, displays: st.s.vw.cl.mon.displays, active: st.s.vw.cl.mon.active, mode: st.win.mode, maxed: st.bar.maxed, zoom: st.win.zoom, keys: st.win.keys, minimap: st.win.minimap, sound: st.snd.on, mute_remote: st.snd.mute}
+
+# The picture again, with the panels of now; without a picture yet, the panels over the message.
+priv fn replace_picture(st) =
+    if st.w == 0 then
+        (let z = viewer_window.vw_panels(st.win) in st)
+    else
+        {st with win: viewer_window.vw_redraw(st.win, st.w, st.h)}
+
+# New pictures of the panels when what they show changed.
+priv fn bar_draw(st) =
+    let size = win_window_client_size(st.win.hwnd) in
+    let key = if st.status == "" or size.width <= 0 then "" else session_bar.sbar_key(st.bar.st, bar_info(st), size.width) in
+    if key == st.bar.drawn then
+        st
+    else if key == "" then
+        replace_picture({st with win: {st.win with panels: Nil}, bar: {st.bar with drawn: ""}})
+    else
+        let s = st.bar.scale in
+        let d = session_bar.sbar_draw(st.bar.st, session_bar.sbar_panels(st.bar.st, bar_info(st), size.width, s), s, fn(text, font, pt, color) => win_text_render(text, font, pt, color)) in
+        replace_picture({st with win: {st.win with panels: seq_map(d.pics, fn(p) => {p with y: p.y + st.win.top})}, bar: {st.bar with st: d.st, drawn: key}})
+
+priv fn bar_act(st, ops, act) =
+    let send = fn(r) => {st with s: viewer_io.io_input(st.s, ops, r)} in
+    if act == "share_view" or act == "share_control" then
+        send(viewer.viewer_share(st.s.vw, act == "share_control", 900))
+    else
+        if count(act) > 3 and count(act) < 16 and slice(act, 0, 3) == "mon" then
+            send(viewer.viewer_select(st.s.vw, toint(slice(act, 3, count(act)))))
+        else if act == "fit" or act == "fill" or act == "real" then
+            replace_picture({st with win: {st.win with mode: act}})
+        else if act == "sas" then
+            send(viewer.viewer_sas(st.s.vw))
+        else if act == "speed" then
+            (let s1 = {st with spd: {step: 1, t0: now_ms(), rtt: 0, up: 0}, status: lang.lng_t("Measuring the speed...")} in {s1 with s: viewer_io.io_input(s1.s, ops, viewer.viewer_speed(s1.s.vw, 1, 0, 0))})
+        else if act == "sound" or act == "mute_remote" then
+            (let snd = if act == "sound" then {st.snd with on: not st.snd.on} else {st.snd with mute: not st.snd.mute} in let s1 = {st with snd: snd, au: if snd.on then st.au else audio_link.alk_viewer_close(st.au)} in {s1 with s: viewer_io.io_input(s1.s, ops, viewer.viewer_audio(s1.s.vw, snd.on, snd.ch, snd.mute))})
+        else if count(act) > 5 and slice(act, 0, 5) == "tool:" then
+            (let t = seq_filter(viewer.viewer_tools(), fn(x) => x.id == slice(act, 5, count(act))) in if t == Nil then st else send(viewer.viewer_combo(st.s.vw, (seq_nth(t, 0)).mods, (seq_nth(t, 0)).key)))
+        else if act == "keys" then
+            send(viewer.viewer_focus_lost(st.s.vw))
+        else if count(act) > 4 and slice(act, 0, 4) == "res:" then
+            send(viewer.viewer_resolution(st.s.vw, slice(act, 4, count(act))))
+        else if act == "prof:text" or act == "prof:motion" or act == "prof:saver" or act == "prof:auto" then
+            send(viewer.viewer_profile(st.s.vw, if act == "prof:text" then session.ses_profile_text() else if act == "prof:motion" then session.ses_profile_motion() else if act == "prof:saver" then session.ses_profile_saver() else session.ses_profile_auto()))
+        else if act == "switch" then
+            send(viewer.viewer_switch_sides(st.s.vw, client_own_target()))
+        else if act == "login_save" then
+            client_login_save(st)
+        else if act == "login_type" then
+            client_login_type(st, ops)
+        else if act == "type_clip" then
+            send(viewer.viewer_type_text(st.s.vw, clipboard_get_text()))
+        else if act == "refresh" then
+            send(viewer.viewer_refresh(st.s.vw))
+        else if act == "zoom_in" or act == "zoom_out" then
+            replace_picture({st with win: {st.win with mode: "zoom", zoom: viewer_window.vw_zoom_step(if st.win.mode == "zoom" then st.win.zoom else 100, if act == "zoom_in" then 1 else 0 - 1)}})
+        else if act == "draw" then
+            {st with win: viewer_window.vw_drawing(st.win, not st.win.draw)}
+        else if act == "relmouse" then
+            {st with win: viewer_window.vw_relative(st.win, not st.win.rel)}
+        else if act == "minimap" then
+            replace_picture({st with win: {st.win with minimap: not st.win.minimap}})
+        else if act == "keys_always" or act == "keys_full" or act == "keys_off" then
+            {st with win: viewer_window.vw_capture(st.win, slice(act, 5, count(act)), st.bar.maxed)}
+        else if act == "max" or act == "full" then
+            # Full screen = the window enlarged to the whole screen with the bar folded away (the Lume has no
+            # borderless window yet); the Windows keys follow the "only in full screen" choice.
+            let full = not st.bar.maxed in
+            let z = win_show(st.win.hwnd, if full then 3 else 9) in
+            let b = if act == "full" and full then {st.bar with maxed: true, st: {st.bar.st with open: false, pin: false, menu: ""}} else {st.bar with maxed: full} in
+            {st with bar: b, win: viewer_window.vw_capture(st.win, st.win.keys, full)}
+        else if act == "close" then
+            {st with ended: true, closed_by_user: true}
+        else
+            st
+
+# Moving the mouse over a picture larger than the window also moves the picture.
+priv fn bar_turn(st, ops, evs, now) =
+    if st.status == "" then
+        st
+    else
+        let size = win_window_client_size(st.win.hwnd) in
+        let s1 = seq_fold(seq_filter(evs, fn(e) => e.y >= st.win.top), st, fn(acc, e0) => let e = {e0 with y: e0.y - acc.win.top} in let r = session_bar.sbar_event(acc.bar.st, bar_info(acc), size.width, acc.bar.scale, e, now) in let n = {acc with bar: {acc.bar with st: r.st}} in if r.act == "" then n else bar_act(n, ops, r.act)) in
+        let s2 = {s1 with bar: {s1.bar with st: session_bar.sbar_tick(s1.bar.st, now)}} in
+        bar_draw(if (s2.win.mode == "real" or s2.win.mode == "zoom" or s2.win.minimap) and evs != Nil then replace_picture(s2) else s2)
+
+# Every 500 ms: the message while there is no picture, and the last picture again when nothing changed.
+priv fn keep_shown(st, now) =
+    if st.w == 0 then
+        let z = waiting(st.win, if st.status == "" then "Opening the session..." else "Connected to " + st.s.vw.peer, if st.status == "" then "" else client_wait_text(now - st.began)) in
+        replace_picture(st)
+    else if st.frames == 0 then
+        replace_picture({st with win: {st.win with shown: ""}})
+    else
+        st
+
+priv fn retitle(st0, now) =
+    if now < st0.next_title then
+        st0
+    else
+        let st = if st0.only != "" and st0.status != "" then st0 else keep_shown(st0, now) in
+        let fps = st.frames * 1000 / 500 in
+        let s1 = {st with fps: fps, frames: 0, next_title: now + 500, rtt_us: st.s.vw.cl.rtt_us} in
+        {s1 with win: viewer_window.vw_title(s1.win, if s1.status == "" then "LumeDesk — " + status_line(s1) else client_title(s1.s.vw.peer, s1.ident))}
+
+# Item 47 (external programs with the connection data): --on-connect PROGRAM runs PROGRAM TARGET PEER once the session
+# is open (a ticket system, a timer, a log of who was helped). It is started detached; its output goes nowhere and
+# a failure only writes a warning. Never the password.
+fn client_on_connect(prog, target, peer) =
+    if prog == "" then 0
+    else (let p = os_spawn_capture(prog, [target, peer], "", "") in if p < 0 then log("WARN", "--on-connect: could not start the program") else 0)
+
+# Item 83: three steps in the session: round trip (empty), 1 MiB up, 1 MiB down; the answer goes to the status line.
+fn client_mbps(bytes, ms) = let t = bytes * 80 / (if ms <= 0 then 1 else ms) / 1000 in str(t / 10) + "." + str(t % 10)
+
+fn test_client_mbps() = client_mbps(1048576, 1000) == "8.3" and client_mbps(1048576, 0) == "8388.6"
+
+priv fn speed_step(st, d, ops) =
+    let el = now_ms() - st.spd.t0 in
+    let m = session.ses_speed_max() in
+    if st.spd.step == 0 or d.seq != st.spd.step then st
+    else if d.seq == 1 then
+        (let s1 = {st with spd: {st.spd with step: 2, t0: now_ms(), rtt: el}} in {s1 with s: viewer_io.io_input(s1.s, ops, viewer.viewer_speed(s1.s.vw, 2, m, 0))})
+    else if d.seq == 2 then
+        (let s1 = {st with spd: {st.spd with step: 3, t0: now_ms(), up: el}} in {s1 with s: viewer_io.io_input(s1.s, ops, viewer.viewer_speed(s1.s.vw, 3, 0, m))})
+    else
+        let t = lang.lng_t("Speed") + ": " + lang.lng_t("round trip") + " " + str(st.spd.rtt) + " ms, " + lang.lng_t("upload") + " " + client_mbps(m, st.spd.up) + " Mbit/s, " + lang.lng_t("download") + " " + client_mbps(count(d.data), el) + " Mbit/s" in
+        let z = log("INFO", t) in
+        {st with spd: {st.spd with step: 0}, status: t}
+
+priv fn on_event(st, e, ops) =
+    if e.type_tag == "connected" then
+        let z = log("INFO", "connected to \"" + e.text + "\"") in
+        let hk = client_on_connect(st.on_connect, st.target, e.text) in
+        let s0 = if st.snd.on or st.snd.mute then viewer_io.io_input(st.s, ops, viewer.viewer_audio(st.s.vw, st.snd.on, st.snd.ch, st.snd.mute)) else st.s in
+        let s1 = if st.sk.on then viewer_io.io_input(s0, ops, viewer.viewer_seckey(s0.vw, seckey.skey_offer_msg())) else s0 in
+        {st with s: s1, status: "connected to " + e.text, began: now_ms()}
+    else if e.type_tag == "seckey" then
+        let r = session.ses_d_seckey(protobuf.pb_open(e.text)) in
+        if not session.ses_seckey_ok(r) then st else let q = seckey.skey_client_request(st.sk, st.target, r, installer.ins_user_dir(), now_ms()) in sk_send({st with sk: q.c}, ops, q.out)
+    else if e.type_tag == "speed" then
+        speed_step(st, session.ses_d_speed(protobuf.pb_open(e.text)), ops)
+    else if e.type_tag == "audio" then
+        (if st.snd.on then {st with au: audio_link.alk_viewer_frame(st.au, e.text)} else st)
+    else if e.type_tag == "mfa" then
+        let p = emit_err("the agent requires a one-time code (" + str(e.n) + " attempts left). TOTP code: ") in
+        let code = read_line("") in
+        {st with s: viewer_io.io_input(st.s, ops, viewer.viewer_mfa(st.s.vw, code))}
+    else if e.type_tag == "picture" and st.only != "" then
+        st
+    else if e.type_tag == "picture" and st.win.hwnd == 0 then
+        # Items 16 and 56: a tab without the window (hidden, or a preview the tab host draws).
+        {st with w: e.frame.w, h: e.frame.h, frames: st.frames + 1, pic: e.frame, pic_new: true}
+    else if e.type_tag == "picture" then
+        {st with win: viewer_window.vw_draw(st.win, e.frame), w: e.frame.w, h: e.frame.h, frames: st.frames + 1}
+    else if e.type_tag == "log" then
+        let z = log("INFO", e.text) in
+        let left = client_paste_left(st.paste, e.text) in
+        let st1 = {st with told: Cons(e.text, st.told), paint_at: 0, paste: left} in
+        # The last pasted file arrived: the other computer has them on its clipboard, so Ctrl+V pastes them there.
+        if st.paste != Nil and left == Nil then {st1 with s: viewer_io.io_input(st1.s, ops, viewer.viewer_combo(st1.s.vw, [224], 25))} else st1
+    else if e.type_tag == "share" then
+        # Request 121: the guest invitation goes to the clipboard.
+        let inv = client_share_text(st.s.vw.peer, e.text) in
+        let z = emit("SHARE give this to the guest: " + inv + " (valid until unix " + str(e.n) + ")" + chr(10)) in
+        let c = clipboard_set_text(inv) in
+        st
+    else if e.type_tag == "chat" and st.only == "chat" then
+        {st with told: Cons(st.s.vw.peer + ": " + e.text, st.told), paint_at: 0}
+    else if e.type_tag == "chat" then
+        let z = emit("CHAT " + e.text + chr(10)) in st
+    else if e.type_tag == "terminal" and st.only == "terminal" then
+        (if e.n == st.tid or e.n == 0 then {st with tw: twin_feed(st.tw, e.text), heard: true} else {st with tabs: seq_map(st.tabs, fn(t) => if t.id == e.n then {t with tw: twin_feed(t.tw, e.text)} else t), heard: true})
+    else if e.type_tag == "terminal" then
+        let z = emit(e.text) in st
+    else if e.type_tag == "clipboard" then
+        let z = clipboard_set_text(e.text) in st
+    else if e.type_tag == "clipboard_image" then
+        let z = clipboard_set_image(buf_from_str(e.text)) in st
+    else if e.type_tag == "ended" then
+        {st with win: if st.win.rel then viewer_window.vw_relative(st.win, false) else st.win, au: audio_link.alk_viewer_close(st.au), status: if e.n == 1 then "error: " + e.text else "disconnected", ended: true, failed: e.n == 1, reason: e.text}
+    else
+        st
+
+# Errors and the TOTP prompt go to stderr (11 §4.5 steps 8 and 10), so the stdout stays clean for scripts.
+priv fn emit_err(t) = os_fd_write(2, t)
+
+# Chat from the console (16 §3): whatever is typed during the session is read without blocking and every complete
+# line goes to the agent as a chat message (at most loop.max_chat() bytes per line; the rest of a longer line is cut).
+# End of input (stdin closed or redirected from an empty file) stops reading.
+# "/share" asks the agent for a view-only guest code, "/share-control" for one that may also control (14 §3.9);
+# "/terminal" opens a shell on the agent (16 §3; the grant needs TERMINAL) and from then on every line goes to it
+# (with the Enter a terminal expects, CR); "/chat" goes back to chat. Any other line is chat.
+fn client_term_cols() = 120
+
+fn client_term_rows() = 30
+
+priv fn console_line(st, line) =
+    let t = strings.trim(line) in
+    let vw = st.s.vw in
+    if t == "/share" then {st: st, r: viewer.viewer_share(vw, false, 900)}
+    else if t == "/share-control" then {st: st, r: viewer.viewer_share(vw, true, 900)}
+    else if t == "/terminal" then {st: {st with term: 1}, r: viewer.viewer_terminal_open(vw, 1, client_term_cols(), client_term_rows())}
+    else if t == "/chat" then {st: {st with term: 0}, r: viewer.viewer_terminal_input(vw, 1, "")}
+    else if st.term > 0 then {st: st, r: viewer.viewer_terminal_input(vw, st.term, line + chr(13))}
+    else {st: st, r: viewer.viewer_chat(vw, line, now_ms())}
+
+priv fn typed_line(acc, ops) = let c = console_line(acc, acc.typed) in {c.st with typed: "", s: viewer_io.io_input(c.st.s, ops, c.r)}
+
+priv fn chat_lines(st, ops, data) =
+    seq_fold(seq_range(0, count(data)), st, fn(acc, i) => let ch = at(data, i) in if ch == chr(10) then typed_line(acc, ops) else if ch == chr(13) or count(acc.typed) >= loop.max_chat() then acc else {acc with typed: acc.typed + ch})
+
+priv fn chat_turn(st, ops) =
+    if not st.stdin_on then
+        st
+    else
+        let r = os_fd_read_some(0, 4096) in
+        if r.n == 0 - 2 then st else if r.n <= 0 then {st with stdin_on: false} else chat_lines(st, ops, r.data)
+
+# Clipboard pump (04 §4.4): every clipboard.clipboard_poll_ms() the local text goes through the sync state, which sends
+# only new content and never echoes what came from the agent. Off with --no-clipboard and in view-only sessions.
+priv fn clip_turn(st, ops, now) =
+    if not st.s.vw.cfg.clipboard or now < st.clip_at then
+        st
+    else if not clipboard.clipboard_should_read(st.clip_seq, clipboard_sequence()) then
+        {st with clip_at: now + clipboard.clipboard_poll_ms()}
+    else
+        let sq = clipboard_sequence() in
+        let s1 = viewer_io.io_input(st.s, ops, viewer.viewer_clipboard_local(st.s.vw, clipboard_get_text())) in
+        # Request 41: images too (the agent checks the DIB again before it touches its clipboard).
+        {st with clip_at: now + clipboard.clipboard_poll_ms(), clip_seq: sq, s: viewer_io.io_input(s1, ops, viewer.viewer_clipboard_image(s1.vw, client_image()))}
+
+# Files dropped on the window go to the agent (04 §4.5.4), one after another; folders are skipped (only files travel).
+priv fn drops(st, paths) =
+    seq_fold(paths, st, fn(acc, p) => if fs_is_dir(p) == 1 then (let z = log("WARN", "not sent (folders are not transferred): " + p) in acc) else (let z = log("INFO", "sending " + p) in {acc with s: viewer_io.io_send_file(acc.s, p)}))
+
+# ---- A window that is only a terminal, or only the files page (--terminal, --files): no picture, and the keys and the
+# mouse of the window never reach the other computer's screen.
+
+priv fn shift_down() = (win_key_state(16)).down == 1
+
+priv fn only_turn(st, ops, now) =
+    let evs = win_window_events(st.win.hwnd) in
+    if win_window_alive(st.win.hwnd) == 0 or seq_any(evs, fn(e) => e.kind == "quit") == 1 then
+        {st with ended: true, closed_by_user: true}
+    else if st.status == "" then
+        st
+    else if st.only == "files" then
+        files_turn(st, evs, now)
+    else if st.only == "chat" then
+        chat_win_turn(st, ops, evs, now)
+    else
+        term_turn(st, ops, evs, now)
+
+# Request 40: the chat window. Typed characters build the line, Backspace takes the last character back, Ctrl+V pastes
+# the first line of the clipboard, Enter sends it (at most loop.max_chat() bytes). Files dropped on it are sent.
+priv fn chat_fit(t) = if count(t) > loop.max_chat() then slice(t, 0, loop.max_chat()) else t
+
+# The text without its last character (a UTF-8 sequence counts as one).
+fn client_chat_back(t) =
+    let n = count(t) in
+    if n == 0 then
+        ""
+    else
+        let k = seq_fold(seq_range(0, n), 0, fn(acc, i) => let b = ord(at(t, i)) in if b < 128 or b >= 192 then i else acc) in
+        slice(t, 0, k)
+
+priv fn first_line(t) = seq_fold(seq_range(0, count(t)), {s: "", stop: false}, fn(acc, i) => if acc.stop or at(t, i) == chr(10) or at(t, i) == chr(13) then {acc with stop: true} else {acc with s: acc.s + at(t, i)})
+
+fn client_chat_key(acc, e) =
+    if e.kind != "char" then acc
+    else if e.key == 13 then {acc with enter: true}
+    else if e.key == 8 then {acc with typed: client_chat_back(acc.typed)}
+    else if e.key == 22 then {acc with typed: chat_fit(acc.typed + (first_line(clipboard_get_text())).s)}
+    else if e.key >= 32 and (e.key < 55296 or e.key > 57343) then {acc with typed: chat_fit(acc.typed + utf8_encode_cp(e.key))}
+    else acc
+
+priv fn chat_win_turn(st, ops, evs, now) =
+    let ps = seq_fold(evs, Nil, fn(acc, e) => if e.kind == "other" and e.msg == viewer_window.vw_msg_dropfiles() then seq_concat(acc, viewer_window.vw_dropped(e.wparam)) else acc) in
+    let s0 = drops(st, ps) in
+    let sent = seq_fold(ps, s0.told, fn(acc, p) => Cons(lang.lng_t(if fs_is_dir(p) == 1 then "Folders are not sent" else "Sending") + ": " + p, acc)) in
+    let k = seq_fold(evs, {typed: s0.typed, enter: false}, fn(acc, e) => client_chat_key(acc, e)) in
+    let line = strings.trim(k.typed) in
+    let s1 = if k.enter and line != "" then {s0 with typed: "", told: Cons(lang.lng_t("Me") + ": " + line, sent), paint_at: 0, s: viewer_io.io_input(s0.s, ops, viewer.viewer_chat(s0.s.vw, line, now))} else {s0 with typed: if k.enter then "" else k.typed, told: sent, paint_at: if k.typed != s0.typed or ps != Nil then 0 else s0.paint_at} in
+    if now < s1.paint_at then
+        s1
+    else
+        let z = show_page(s1.win, uim_chat(s1.s.vw.peer, true, s1.told, s1.typed)) in
+        {s1 with paint_at: now + 1000}
+
+fn test_client_chat_keys() =
+    let ch = fn(k) => {kind: "char", key: k} in
+    let a = seq_fold([ch(111), ch(105), ch(233), ch(8), ch(33)], {typed: "", enter: false}, fn(acc, e) => client_chat_key(acc, e)) in
+    let b = client_chat_key(a, ch(13)) in
+    a.typed == "oi!" and b.enter and client_chat_back("") == "" and client_chat_back("ab") == "a" and client_chat_back("a" + utf8_encode_cp(233)) == "a" and (client_chat_key(a, ch(55357))).typed == "oi!" and (client_chat_key(a, {kind: "key_down", key: 65})).typed == "oi!"
+
+priv fn files_turn(st, evs, now) =
+    let ps = seq_fold(evs, Nil, fn(acc, e) => if e.kind == "other" and e.msg == viewer_window.vw_msg_dropfiles() then seq_concat(acc, viewer_window.vw_dropped(e.wparam)) else acc) in
+    let s = drops(st, ps) in
+    let s1 = if ps == Nil then s else {s with told: seq_fold(ps, s.told, fn(acc, p) => Cons(lang.lng_t(if fs_is_dir(p) == 1 then "Folders are not sent" else "Sending") + ": " + p, acc)), paint_at: 0} in
+    if now < s1.paint_at then
+        s1
+    else
+        let z = show_page(s1.win, uim_files(s1.s.vw.peer, true, s1.told)) in
+        {s1 with paint_at: now + 1000}
+
+# The first size opens the shell; another size of the window, kept for 300 ms, becomes the shell's. The screen is drawn
+# when something changed, and every second in case another window was over it.
+# Item 35 (tabs): Ctrl+Shift+T opens another shell on the same session, Ctrl+Tab goes to the next one and Ctrl+Shift+W
+# ends the one shown (it gets "exit"); each tab has its own screen, and the title says which tab is shown.
+# The agent keeps at most trm_max_terms() = 4 shells per session.
+fn client_tabs_max() = 4
+
+priv fn tab_title(st) =
+    if st.tabs == Nil then
+        client_title(st.s.vw.peer, st.ident)
+    else
+        "LumeDesk — " + st.s.vw.peer + " — terminal " + str(1 + count(seq_filter(st.tabs, fn(t) => t.id < st.tid))) + " / " + str(1 + count(st.tabs))
+
+priv fn tab_show(st, id) =
+    let pick = seq_filter(st.tabs, fn(t) => t.id == id) in
+    if pick == Nil then st
+    else
+        let rest = seq_concat(seq_filter(st.tabs, fn(t) => t.id != id), [{id: st.tid, tw: st.tw}]) in
+        let s1 = {st with tid: id, tw: {(seq_nth(pick, 0)).tw with dirty: true}, tabs: rest, sent: "", sent_at: 0, paint_at: 0} in
+        {s1 with win: viewer_window.vw_title(s1.win, tab_title(s1))}
+
+priv fn tab_next(st) =
+    let ids = seq_map(st.tabs, fn(t) => t.id) in
+    let after = seq_filter(ids, fn(i) => i > st.tid) in
+    if ids == Nil then
+        st
+    else
+        tab_show(st, if after != Nil then seq_fold(after, seq_nth(after, 0), fn(a, i) => if i < a then i else a) else seq_fold(ids, seq_nth(ids, 0), fn(a, i) => if i < a then i else a))
+
+priv fn tab_keys(st, ops, evs, ctl, sh) =
+    let dn = fn(k) => seq_any(evs, fn(e) => e.kind == "key_down" and e.key == k) == 1 in
+    if ctl and sh and dn(84) and count(st.tabs) + 1 < client_tabs_max() then
+        let s1 = {st with tabs: seq_concat(st.tabs, [{id: st.tid, tw: st.tw}]), tid: st.next_tid, next_tid: st.next_tid + 1, tw: twin_new(), sent: "", sent_at: 0, paint_at: 0} in
+        {s1 with win: viewer_window.vw_title(s1.win, tab_title(s1))}
+    else if ctl and sh and dn(87) and st.tabs != Nil then
+        let gone = st.tid in
+        let s1 = {st with s: viewer_io.io_input(st.s, ops, viewer.viewer_terminal_input(st.s.vw, gone, "exit" + chr(13)))} in
+        let s2 = tab_next(s1) in
+        let s3 = {s2 with tabs: seq_filter(s2.tabs, fn(t) => t.id != gone)} in
+        {s3 with win: viewer_window.vw_title(s3.win, tab_title(s3))}
+    else if ctl and dn(9) then tab_next(st)
+    else st
+
+priv fn tab_key_ev(e, ctl, sh) = ctl and sh and (e.key == 84 or e.key == 87) and e.kind == "key_down" or ctl and e.kind == "key_down" and e.key == 9 or ctl and sh and e.kind == "char" and (e.key == 20 or e.key == 23) or ctl and e.kind == "char" and e.key == 9
+
+priv fn term_turn(st0, ops, evs0, now) =
+    let ctl0 = (win_key_state(17)).down == 1 in
+    let sh0 = shift_down() in
+    let st = tab_keys(st0, ops, evs0, ctl0, sh0) in
+    let evs = seq_filter(evs0, fn(e) => not tab_key_ev(e, ctl0, sh0)) in
+    let size = win_window_client_size(st.win.hwnd) in
+    let fit = twin_size(st.tw, size.width, size.height) in
+    let key = str(fit.cols) + "x" + str(fit.rows) in
+    let sized = size.width > 0 and key != st.sent and now >= st.sent_at + 300 in
+    let s1 = if sized then {st with tw: twin_resize(st.tw, fit.cols, fit.rows), sent: key, sent_at: now, s: viewer_io.io_input(st.s, ops, viewer.viewer_terminal_open(st.s.vw, st.tid, fit.cols, fit.rows))} else st in
+    let sh = shift_down() in
+    let ctl = (win_key_state(17)).down == 1 in
+    let flip = seq_any(evs, fn(e) => e.kind == "key_down" and e.key == 66 and sh and ctl) == 1 in
+    let keys = seq_filter(evs, fn(e) => not (ctl and sh and (e.key == 66 or (e.kind == "char" and e.key == 2)))) in
+    let bc0 = if flip then term_bcast.tbc_toggle(s1.bc, installer.ins_user_path("term-broadcast"), installer.ins_user_path("term-broadcast.key")) else s1.bc in
+    let tl = if flip then viewer_window.vw_title(s1.win, if bc0.on then "LumeDesk — terminal [typing in every terminal with broadcast on]" else client_title(s1.s.vw.peer, s1.ident)) else s1.win in
+    let r = seq_fold(keys, {w: s1.tw, send: ""}, fn(acc, e) => let k = twin_event(acc.w, e, sh, fn() => clipboard_get_text()) in {w: k.w, send: acc.send + k.send}) in
+    let bc1 = term_bcast.tbc_send(bc0, r.send, now) in
+    let others = term_bcast.tbc_recv(bc1, now) in
+    let send = r.w.t.out + r.send + others.typed in
+    let w = {r.w with t: tsc_took(r.w.t)} in
+    let s2 = if send == "" then {s1 with tw: w, bc: others.b, win: tl} else {s1 with tw: w, bc: others.b, win: tl, s: viewer_io.io_input(s1.s, ops, viewer.viewer_terminal_input(s1.s.vw, s1.tid, send))} in
+    if not s2.heard and now >= s2.began + 6000 then
+        (if now < s2.paint_at then s2 else (let z = waiting(s2.win, "The other computer did not open the terminal.", "On that computer: somebody logged in, and the remote terminal allowed in Settings.") in {s2 with paint_at: now + 1000}))
+    else if w.dirty and now >= s2.paint_at - 970 or now >= s2.paint_at then
+        {s2 with tw: twin_draw(w, s2.win.hwnd), paint_at: now + 1000}
+    else
+        s2
+
+# Request 7: a keyboard shortcut does what the same row of the bar does; "help" shows the list in a window of its own
+# (a child of this program, so the session never waits for the person to close it).
+# The shortcuts of shortcuts.txt (or the defaults) as the function the window asks.
+# Ctrl+V on the session with files copied on this computer (the owner, 11/12/2026, as RustDesk): the key is held back,
+# the files go to the other computer, which puts them on its clipboard as they arrive, and then Ctrl+V is sent.
+priv fn client_sc(text) =
+    let ks = shortcuts.sck_load(text) in
+    fn(c, a, s, v) => if c and not a and not s and v == 86 then
+            client_paste_key(ks)
+        else
+            shortcuts.sck_match(ks, c, a, s, v)
+
+# Only the newest of the pictures decoded in one turn is drawn: the others would be covered at once (11/12/2026).
+fn client_last_picture(evs) =
+    let n = seq_len(seq_filter(evs, fn(e) => e.type_tag == "picture")) in
+    if n <= 1 then evs else seq_rev((seq_fold(evs, {k: 0, xs: Nil}, fn(acc, e) => if e.type_tag != "picture" then {acc with xs: Cons(e, acc.xs)} else if acc.k == n - 1 then {k: acc.k + 1, xs: Cons(e, acc.xs)} else {acc with k: acc.k + 1})).xs)
+
+fn test_client_last_picture() =
+    let p = fn(n) => {type_tag: "picture", text: "", n: n} in
+    let l = {type_tag: "log", text: "a", n: 0} in
+    client_last_picture([p(1), l, p(2), p(3)]) == [l, p(3)] and client_last_picture([l, p(1)]) == [l, p(1)] and client_last_picture(Nil) == Nil
+
+# Request 120: the Windows password of the other computer kept in this computer's credential store (DPAPI), typed on
+# its login screen without ever being shown. It is saved from the clipboard, which is emptied at once; at most
+# client_login_max() bytes. The name is the computer's name as its agent reports it.
+fn client_login_max() = 256
+
+fn client_login_name(peer) = "LumeDesk/login/" + strings.lowercase(strings.trim(peer))
+
+fn test_client_login_name() = client_login_name(" DELL-G3 ") == "LumeDesk/login/dell-g3"
+
+priv fn client_login_save(st) =
+    let t = (first_line(clipboard_get_text())).s in
+    if count(t) == 0 or count(t) > client_login_max() or st.s.vw.peer == "" then
+        let z = log("WARN", "login: copy the password first (1 to " + str(client_login_max()) + " bytes, one line)") in
+        st
+    else
+        let r = os_keychain_put(client_login_name(st.s.vw.peer), t) in
+        let c = clipboard_set_text("") in
+        let z = log("INFO", if r == 1 then "login: password of " + st.s.vw.peer + " saved" else "login: the credential store refused it") in
+        st
+
+priv fn client_login_type(st, ops) =
+    let r = if st.s.vw.peer == "" then "" else os_keychain_get(client_login_name(st.s.vw.peer)) in
+    if count(r) < 2 or at(r, 0) != "+" then
+        (let z = log("WARN", "login: no password saved for " + st.s.vw.peer) in st)
+    else
+        # The text, then Enter (HID 40): the password itself never reaches the log, the title or the screen here.
+        let s1 = viewer_io.io_input(st.s, ops, viewer.viewer_type_text(st.s.vw, slice(r, 1, count(r)))) in
+        let z = log("INFO", "login: saved password typed on " + st.s.vw.peer) in
+        {st with s: viewer_io.io_input(s1, ops, viewer.viewer_combo(s1.vw, Nil, 40))}
+
+priv fn client_paste_key(ks) =
+    let n = count(client_clip_files()) in
+    let z = log("INFO", "paste: Ctrl+V with " + str(n) + " file(s) on the clipboard") in
+    if n > 0 then "paste_files" else shortcuts.sck_match(ks, true, false, false, 86)
+
+# The files on this computer's clipboard that can be sent (folders are left out), at most client_paste_max().
+fn client_paste_max() = 100
+
+priv fn client_clip_files() = seq_take(seq_filter(clipboard_get_files(), fn(p) => fs_is_dir(p) != 1 and fs_path_exists(p) == 1), client_paste_max())
+
+# "C:\a\b.txt" -> "b.txt"
+fn client_base_name(p) =
+    let k = seq_fold(seq_range(0, count(p)), 0 - 1, fn(acc, i) => if at(p, i) == "\\" or at(p, i) == "/" then i else acc) in
+    slice(p, k + 1, count(p))
+
+# A log line of the transfer that ends one of the pasted files: "sent b.txt (...)" or a failure naming it.
+fn client_paste_left(left, line) = seq_filter(left, fn(n) => not (slice(line, 0, count(n) + 6) == "sent " + n + " " or (slice(line, 0, 5) != "sent " and seq_any(seq_range(0, count(line)), fn(i) => slice(line, i, i + count(n)) == n) == 1)))
+
+fn test_client_paste() = client_base_name("C:\\x\\Relatório.pdf") == "Relatório.pdf" and client_base_name("a") == "a" and client_paste_left(["a.txt", "b.txt"], "sent a.txt (10 bytes)") == ["b.txt"] and client_paste_left(["a.txt"], "failed to send a.txt: x") == Nil and client_paste_left(["a.txt"], "sent a.txt.bak (1 bytes)") == ["a.txt"]
+
+priv fn sc_act(st, ops, a) =
+    if a == "paste_files" and st.paste != Nil and now_ms() - st.paste_at < 120000 then
+        # A paste still on its way: another Ctrl+V does not send the same files again (11/12/2026: sent 4 times).
+        (let z = log("INFO", "paste: still sending, Ctrl+V ignored") in st)
+    else if a == "paste_files" then
+        (let fs = client_clip_files() in let z = log("INFO", "paste: sending " + str(count(fs)) + " file(s)") in let s = seq_fold(fs, st.s, fn(acc, p) => viewer_io.io_send_file(acc, p)) in {st with s: s, paste_at: now_ms(), paste: seq_concat(st.paste, seq_map(fs, fn(p) => client_base_name(p)))})
+    else if a == "help" then
+        (let k = os_spawn_pipes(selfexe.sxe_path(), [client_help_arg()], true) in let z = if k.ok == 1 or k.ok == true then os_fd_close(k.out_fd) + os_fd_close(k.err_fd) else 0 in st)
+    else
+        bar_act(st, ops, a)
+
+fn client_help_arg() = "__shortcuts-help"
+
+# The child started by sc_act: the list of shortcuts in a message box.
+fn client_shortcuts_help_main() =
+    let ks = shortcuts.sck_load(installer.ins_user_read(shortcuts.sck_file())) in
+    let z = win_message_box(0, lang.lng_t("Keyboard shortcuts"), shortcuts.sck_help(ks, fn(t) => lang.lng_t(t)), 64) in
+    0
+
+# One turn of the connection: what arrived, decoded, and the clipboard and chat.
+priv fn pump(st, ops, wait) =
+    let t = viewer_io.io_turn(st.s, ops, wait, now_ms(), clock_us()) in
+    sk_turn(clip_turn(chat_turn(seq_fold(client_last_picture(t.ev), {st with s: t.s}, fn(acc, e) => on_event(acc, e, ops)), ops), ops, now_ms()), ops)
+
+# Item 99: the security key's helper process; its answer goes to the agent.
+priv fn sk_send(st, ops, msgs) = seq_fold(msgs, st, fn(acc, m) => {acc with s: viewer_io.io_input(acc.s, ops, viewer.viewer_seckey(acc.s.vw, m))})
+
+priv fn sk_turn(st, ops) =
+    if not st.sk.on then
+        st
+    else
+        let q = seckey.skey_client_step(st.sk, st.target, installer.ins_user_dir(), now_ms()) in
+        sk_send({st with sk: q.c}, ops, q.out)
+
+# One turn of the window: keys, mouse, dropped files and shortcuts. bar: the mouse over the bar (and the tab strip).
+priv fn window_input(s1, ops) =
+    let w = viewer_window.vw_events(s1.win, s1.s.vw, now_ms()) in
+    let s2a = drops({s1 with win: w.win, s: viewer_io.io_input(s1.s, ops, {st: w.st, send: w.send})}, w.drops) in
+    {st: seq_fold(w.acts, s2a, fn(acc, a) => sc_act(acc, ops, a)), bar: w.bar, closed: w.closed}
+
+priv fn session_loop(st, ops) =
+    if st.ended then
+        st
+    else
+        let s1 = pump(st, ops, 5) in
+        if s1.only != "" then
+            session_loop(retitle(only_turn(s1, ops, now_ms()), now_ms()), ops)
+        else
+            let w = window_input(s1, ops) in
+            if w.closed then
+                {w.st with ended: true, closed_by_user: true}
+            else
+                session_loop(retitle(bar_turn(w.st, ops, w.bar, now_ms()), now_ms()), ops)
+
+priv fn finish(st, ops) =
+    let z = if not st.s.done then viewer_io.io_close(st.s, ops) else (ops.shut)(st.s.t) in
+    let c = viewer_window.vw_close(st.win) in
+    if st.failed then
+        (let e = emit_err("Error: error: " + st.reason + chr(10)) in 1)
+    else
+        (let l = log("INFO", "connection closed: " + (if st.closed_by_user then "done" else st.reason)) in 0)
+
+# Incoming files go to --receive-dir (default Downloads/LumeDesk), created now; if it cannot be created, receiving is
+# off and the session goes on.
+priv fn receive_dir(d) =
+    if transfer_io.xfer_ensure_dir(d) then
+        d
+    else
+        (let w = log("WARN", "cannot create " + d + "; incoming files are refused") in "")
+
+# The state of one session just opened (s from viewer_io.io_start) in the window win.
+priv fn new_state(s, win, c) = {sk: if c.security_key then seckey.skey_client_on() else seckey.skey_client_none(), s: viewer_io.io_files(s, receive_dir(c.receive_dir), c.send_files), win: if c.only == "" then {win with sc: client_sc(installer.ins_user_read(shortcuts.sck_file()))} else viewer_window.vw_unhook(win), status: "", ended: false, failed: false, reason: "", closed_by_user: false, w: 0, h: 0, fps: 0, frames: 0, next_title: 0, rtt_us: 0 - 1, typed: "", stdin_on: true, clip_at: 0, clip_seq: 0 - 1, term: 0, began: now_ms(), on_connect: c.on_connect, target: c.target, bar: {(bar_new(now_ms())) with st: session_bar.sbar_with_env((bar_new(now_ms())).st, installer.ins_user_read(session_bar.sbar_colors_file()), c.target)}, only: c.only, tw: twin_new(), tid: 1, tabs: Nil, next_tid: 2, bc: term_bcast.tbc_off(), told: Nil, sent: "", sent_at: 0, heard: false, paint_at: 0, ident: c.ident, paste: Nil, paste_at: 0, au: audio_link.alk_viewer_new(), snd: {on: c.audio and c.only == "", ch: c.audio_channels, mute: c.mute_remote}, spd: {step: 0, t0: 0, rtt: 0, up: 0}, pic: {w: 0, h: 0, y: "", u: "", v: ""}, pic_new: false, budget: {bps: 0 - 1, fps: 0 - 1}}
+
+priv fn start_viewer(o_t, ops, cfg, c) = viewer_io.io_start(o_t, ops, viewer.viewer_with_444(viewer.viewer_new(cfg, now_ms()), c.color444))
+
+priv fn run_session(o_t, ops, cfg, win, c, reopen) =
+    let s = start_viewer(o_t, ops, cfg, c) in
+    if not s.ok then
+        (let e = emit_err("Error: " + s.err + chr(10)) in let c = viewer_window.vw_close(win) in 1)
+    else
+        after_session(ops, cfg, c, reopen, session_loop(new_state(s.s, win, c), ops))
+
+# ---- Request 22: automatic reconnection. When the connection falls during a session (viewer_lost_reason(), never an
+# orderly close, a refusal or the window closed), the window shows "Reconnecting" and opens the connection again with
+# the same credentials: client_reconnect_tries() attempts, waiting 1, 2, 4... up to 8 s between them (about a minute
+# in all). Closing the window stops it. The agent releases every key the old session left pressed (injector).
+fn client_reconnect_tries() = 10
+
+fn client_reconnect_wait_ms(n) = if n <= 1 then 1000 else if n == 2 then 2000 else if n == 3 then 4000 else 8000
+
+fn client_should_reconnect(by_user, failed, reason, only) = not by_user and not failed and only == "" and reason == viewer.viewer_lost_reason()
+
+priv fn after_session(ops, cfg, c, reopen, st) =
+    if client_should_reconnect(st.closed_by_user, st.failed, st.reason, st.only) then
+        let z = if not st.s.done then viewer_io.io_close(st.s, ops) else (ops.shut)(st.s.t) in
+        let l = log("WARN", "connection lost; reconnecting to " + c.target) in
+        reconnect(ops, cfg, st.win, c, reopen, 1)
+    else
+        finish(st, ops)
+
+# Waits ms while keeping the window alive; true when the person closed it.
+priv fn wait_open(win, until) =
+    if win_window_alive(win.hwnd) == 0 then
+        true
+    else if now_ms() >= until then
+        false
+    else
+        let evs = win_window_events(win.hwnd) in
+        if seq_any(evs, fn(e) => e.kind == "quit") == 1 then true else (let z = os_sleep_ms(50) in wait_open(win, until))
+
+priv fn reconnect(ops, cfg, win, c, reopen, n) =
+    if n > client_reconnect_tries() then
+        (let e = emit_err("Error: the connection was lost and could not be opened again" + chr(10)) in let z = viewer_window.vw_close(win) in 1)
+    else
+        let sh = waiting(win, "Reconnecting to " + c.target, "The connection was lost. Attempt " + str(n) + " of " + str(client_reconnect_tries()) + ".") in
+        if wait_open(win, now_ms() + client_reconnect_wait_ms(n)) then
+            (let z = viewer_window.vw_close(win) in let l = log("INFO", "reconnection stopped: the window was closed") in 0)
+        else
+            let o = reopen(n) in
+            if o.ok then
+                (let l = log("INFO", "reconnected to " + c.target + " (attempt " + str(n) + ")") in run_session(o.t, ops, cfg, win, c, reopen))
+            else
+                reconnect(ops, cfg, win, c, reopen, n + 1)
+
+fn test_client_reconnect() = client_should_reconnect(false, false, viewer.viewer_lost_reason(), "") and not client_should_reconnect(true, false, viewer.viewer_lost_reason(), "") and not client_should_reconnect(false, false, "the agent closed the session", "") and not client_should_reconnect(false, false, viewer.viewer_lost_reason(), "files") and client_reconnect_wait_ms(1) == 1000 and client_reconnect_wait_ms(9) == 8000
+
+# 32 fresh bytes for the SRP exchange (protocol v2); without randomness the exchange cannot start and v2 fails closed.
+priv fn srp_rnd() = let r = crypto.random(32) in if r.ok then r.data_bytes else ""
+
+# The agent speaks protocol v2 when its netmap entry carries the "session/2" capability (16 §1).
+priv fn peer_srp(t, fqdn) = seq_any(t.node.ms.mesh_peers, fn(p) => p.fqdn == fqdn and seq_any(p.vpn.capabilities, fn(x) => x == "session/2") == 1) == 1
+
+priv fn view_cfg(c, id, srp) = {password: c.password, totp: strings.trim(c.totp), view_only: c.view_only, clipboard: not c.no_clipboard and not c.view_only, device_key: id.pub_sig, device_name: "lumedesk-client", posture: client_args.posture_of(if os_platform() == "windows" then "windows" else "linux", os_uname_field(2)), max_w: 16384, max_h: 16384, srp: srp, srp_rnd: srp_rnd(), share: c.share}
+
+# Trust on first use (04 §4.9): the agents this client already trusts, one "<host:port> <64 hex>" per line, in the
+# client's config folder; written owner-only.
+priv fn known_path() =
+    let b = storage.base_config() in
+    storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "known_agents.txt")
+
+priv fn known_load() =
+    if fs_path_exists(known_path()) == 1 then
+        known_agents.known_parse(fs_read_file(known_path()))
+    else
+        known_agents.known_parse("")
+
+# After the handshake and before any credential: pinned goes on, a different certificate is refused, and a new agent
+# is shown with its fingerprint (to compare with the one its console prints) and trusted only on "y".
+priv fn trust_agent(c, t) =
+    let fp = viewer_io.io_peer_fp(t) in
+    let m = known_load() in
+    let k = if count(fp) != 32 then "conflict" else known_agents.known_check(m, c.target, fp) in
+    if k == "pinned" then
+        true
+    else if k == "conflict" then
+        (let e = emit_err("Error: the agent at " + c.target + " presented a different certificate (" + known_agents.known_fp_text(fp) + ") than the one trusted before. This can be an attack; if the agent was reinstalled, remove its line from " + known_path() + chr(10)) in false)
+    else
+        let text = lang.lng_t("New agent at " + c.target + ".") + chr(10) + lang.lng_t("Certificate fingerprint: " + known_agents.known_fp_text(fp)) + chr(10) + lang.lng_t("Compare it with the fingerprint the agent shows. Trust this agent?") in
+        # --gui (the LumeDesk window started this client): a Yes/No box (MB_YESNO + MB_ICONWARNING; IDYES = 6).
+        let yes = if c.gui then win_message_box(0, "LumeDesk", text, 52) == 6 else (let q = emit_err(text + " [y/N] ") in let a = strings.trim(read_line("")) in a == "y" or a == "Y" or a == "yes") in
+        if yes then
+            (let mk = fs_mkdir_private(storage.join_path((storage.base_config()).base, wire.dir_config())) in let w = fs_write_private(known_path(), known_agents.known_text(known_agents.known_pin(m, c.target, fp))) in true)
+        else
+            false
+
+# k(o_t, ops, cfg, win, c, reopen): what follows an open connection (run_session, or a tab of the tab host);
+# kf(code): what follows a failure (the exit code, or nothing for the tab host).
+priv fn client_app_lan(c, id, win, k, kf) =
+    let d = address.read_socket(c.target) in
+    let fp = if c.fingerprint == "" then {ok: true, fp: ""} else x509.read_fingerprint(c.fingerprint) in
+    if not fp.ok then
+        (let e = emit_err("Error: invalid --fingerprint: expected the 64 hex digits the agent printed" + chr(10)) in kf(2))
+    else
+        let w = viewer_window.vw_title(win, viewer.title("connecting to " + c.target + "…", {displays: Nil, active: 0}, "")) in
+        let sh = waiting(w, "Connecting to " + c.target, "This takes a few seconds.") in
+        let o = viewer_io.io_open_lan(d.sock, fp.fp, now_ms()) in
+        if not o.ok then
+            (let e = emit_err("Error: " + o.err + chr(10)) in kf(1))
+        else if fp.fp == "" and not trust_agent(c, o.t) then
+            (let z = ((viewer_io.io_ops_lan()).shut)(o.t) in kf(1))
+        else
+            (let pinned = if fp.fp != "" then fp.fp else viewer_io.io_peer_fp(o.t) in k(o.t, viewer_io.io_ops_lan(), view_cfg(c, id, c.srp), w, {c with ident: address.ip_text(d.sock.ip)}, fn(n) => viewer_io.io_open_lan(d.sock, pinned, now_ms())))
+
+priv fn mesh(c, id, win, k0, kf) =
+    let k = client.key_server(c.server_key) in
+    let tg = viewer_io.mesh_target(c.target) in
+    if not k.ok then
+        (let e = emit_err("Error: invalid --server-key: expected 128 hex digits" + chr(10)) in kf(2))
+    else if not tg.ok then
+        (let e = emit_err("Error: " + tg.err + chr(10)) in kf(2))
+    else
+        let w = viewer_window.vw_title(win, viewer.title("joining the mesh…", {displays: Nil, active: 0}, "")) in
+        let cfg = {server_pub: k.pub, server: c.server, preauth: c.preauth, hostname: client_args.enroll_hostname(fn(n) => os_getenv(n)), bind: node_sk("0.0.0.0:0"), relay_only: c.relay_only, target: c.target} in
+        let sh = waiting(w, "Connecting to " + c.target, "This takes a few seconds.") in
+        let o = viewer_io.io_open_mesh(cfg, tg, id, now_ms()) in
+        if not o.ok then
+            (let e = emit_err("Error: " + o.err + chr(10)) in kf(1))
+        else
+            let l = log("INFO", "mesh peer: " + o.fqdn) in
+            let ident = seq_fold(o.t.node.ms.mesh_peers, "", fn(acc, p) => if p.fqdn == o.fqdn then client_ident(tg.qs or p.has_qs, if tg.qs then tg.id else p.qs, address.ip_text(p.ipv4)) else acc) in
+            k0(o.t, viewer_io.io_ops_mesh(), view_cfg(c, id, c.srp or peer_srp(o.t, o.fqdn)), w, {c with ident: ident}, fn(n) => viewer_io.io_open_mesh(cfg, tg, id, now_ms()))
+
+# ---- Address book (session/book.src): "<config>/address-book.txt", owner-only; `connect @query` and `book ...`.
+
+priv fn book_path() =
+    let b = storage.base_config() in
+    storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "address-book.txt")
+
+priv fn book_load() = if fs_path_exists(book_path()) == 1 then book.book_parse(fs_read_file(book_path())) else Nil
+
+priv fn book_save(es) =
+    let mk = fs_mkdir_private(storage.join_path((storage.base_config()).base, wire.dir_config())) in
+    fs_write_private(book_path(), book.book_text(es))
+
+# "@query" words become the target they name; anything else is passed on unchanged.
+priv fn resolve_words(xs) =
+    seq_fold(xs, {ok: true, err: "", xs: Nil, prev: ""}, fn(acc, x) => if not acc.ok then acc else if count(x) > 1 and slice(x, 0, 1) == "@" and not client_args.client_args_takes_value(acc.prev) then (let r = book.book_resolve(book_load(), slice(x, 1, count(x))) in if r.ok then {acc with xs: seq_concat(acc.xs, [r.target]), prev: x} else {ok: false, err: r.err, xs: Nil, prev: x}) else {acc with xs: seq_concat(acc.xs, [x]), prev: x})
+
+priv fn book_usage() = "usage: lumedesk book list [query] | add <name> <target> [--tag <tag>]... | remove <name>"
+
+fn client_book_main(xs) =
+    let sub = if xs == Nil then "list" else seq_nth(xs, 0) in
+    let es = book_load() in
+    if sub == "list" then
+        (let found = book.book_find(es, seq_fold(seq_drop(xs, 1), "", fn(acc, w) => if acc == "" then w else acc + " " + w)) in let o = emit(seq_fold(found, "", fn(acc, e) => acc + e.display_name + "  " + e.host + (if e.tags == Nil then "" else "  #" + seq_fold(e.tags, "", fn(a2, t) => if a2 == "" then t else a2 + " #" + t)) + chr(10))) in 0)
+    else if sub == "add" and count(xs) >= 3 then
+        (let tags = seq_fold(seq_range(3, count(xs)), {prev: "", ts: Nil}, fn(acc, i) => let w = seq_nth(xs, i) in if acc.prev == "--tag" then {prev: "", ts: seq_concat(acc.ts, [w])} else {prev: w, ts: acc.ts}) in let r = book.book_add(es, seq_nth(xs, 1), seq_nth(xs, 2), tags.ts) in if not r.ok then (let e = emit_err("error: " + r.err + chr(10)) in 2) else if book_save(r.entries) != 1 then (let e = emit_err("error: cannot write " + book_path() + chr(10)) in 1) else 0)
+    else if sub == "remove" and count(xs) == 2 then
+        (let r = book.book_remove(es, seq_nth(xs, 1)) in if not r.ok then (let e = emit_err("error: " + r.err + chr(10)) in 2) else if book_save(r.entries) != 1 then (let e = emit_err("error: cannot write " + book_path() + chr(10)) in 1) else 0)
+    else
+        (let e = emit_err(book_usage() + chr(10)) in 2)
+
+# ---- Items 16 and 56: the tab host (--tabs)
+#
+# The first `connect --tabs` keeps running as the tab host; every later one hands its arguments over (tab_ipc.src)
+# and its session opens as a tab here. Each window has a strip of tabs above the picture: a click shows a tab, its "x"
+# closes that session, "#" shows every tab of the window as a preview (a click on a preview shows that tab), and a tab
+# dragged onto another window's strip moves there, or out of every window gets a window of its own. The video of a
+# hidden tab is paused and the previews share 20 Mbit/s (VideoBudget, deskhub.src). Sessions without a window of
+# their own (--only) and the automatic reconnection stay with the single-window client.
+
+priv fn host_new(id, hk) = {m: tst_new(), wins: Nil, sess: Nil, next: 1, id: id, hk: hk, drag: tst_drag_none(), ipc: tip_off(), front: 0 - 1, s: bar_scale(), ui: uir_new()}
+
+priv fn host_win(h, wid) = seq_fold(h.wins, {wid: 0, win: {hwnd: 0}, strip: "", strip_at: 0, hover: 0 - 1, grid: ""}, fn(acc, w) => if w.wid == wid then w else acc)
+
+priv fn host_put_win(h, hw) = {h with wins: seq_map(h.wins, fn(w) => if w.wid == hw.wid then hw else w)}
+
+priv fn host_sess(h, sid) = seq_filter(h.sess, fn(e) => e.sid == sid)
+
+priv fn host_put_sess(h, e) = {h with sess: seq_map(h.sess, fn(x) => if x.sid == e.sid then e else x)}
+
+# A new window of the host, with room for the strip above the picture.
+priv fn host_window(h) =
+    let o = viewer_window.vw_open_shared("LumeDesk", 1280, 720 + tst_height(h.s)) in
+    if not o.ok then
+        {h: h, wid: 0}
+    else
+        let n = tst_window(h.m) in
+        let win = {o.win with top: tst_height(h.s), sc: client_sc(installer.ins_user_read(shortcuts.sck_file()))} in
+        {h: {h with m: n.m, wins: seq_concat(h.wins, [{wid: n.wid, win: win, strip: "", strip_at: 0, hover: 0 - 1, grid: ""}])}, wid: n.wid}
+
+# The window as a session that is not shown must see it: no handle, so it draws nothing (its pictures are kept).
+priv fn host_no_window(win) = {win with hwnd: 0, hook: 0, capture: false}
+
+priv fn host_tab_name(e) = if e.st.s.vw.peer != "" then e.st.s.vw.peer else e.c.target
+
+# Opens a connection as a new tab of window wid (the window shows "Connecting" while it opens).
+priv fn host_connect(h, c, wid) =
+    let hw = host_win(h, wid) in
+    if hw.wid == 0 or tst_count(h.m) >= tst_max_tabs() then
+        (let e = emit_err("Error: no room for another tab (at most " + str(tst_max_tabs()) + ")" + chr(10)) in h)
+    else
+        let k = fn(o_t, ops, cfg, w, c2, reopen) => let s = start_viewer(o_t, ops, cfg, c2) in if not s.ok then (let e = emit_err("Error: " + s.err + chr(10)) in Nil) else [{sid: 0, st: new_state(s.s, host_no_window(w), c2), ops: ops, cfg: cfg, c: c2, role: "hidden"}] in
+        let kf = fn(code) => Nil in
+        let r = if c.mesh then mesh(c, h.id, hw.win, k, kf) else client_app_lan(c, h.id, hw.win, k, kf) in
+        let h1 = host_put_win(h, {hw with strip: "", grid: "", win: {hw.win with shown: ""}}) in
+        if r == Nil then h1
+        else
+            let e = seq_nth(r, 0) in
+            {h1 with sess: seq_concat(h1.sess, [{e with sid: h1.next}]), next: h1.next + 1, m: tst_add(h1.m, wid, h1.next)}
+
+# The arguments another `connect --tabs` handed over: a session in the window in front (or the first one).
+priv fn host_request(h, args) =
+    let a = client_args.read_client_args(args, fn(n) => os_getenv(n)) in
+    if not a.ok or a.c.help or a.c.only != "" then
+        (let e = emit_err("error: a tab could not be opened: " + (if a.ok then "not a remote desktop session" else a.err) + chr(10)) in h)
+    else
+        let wid = if (host_win(h, h.front)).wid != 0 then h.front else (if h.wins == Nil then 0 else (seq_nth(h.wins, 0)).wid) in
+        let n = if wid == 0 then host_window(h) else {h: h, wid: wid} in
+        host_connect(n.h, a.c, n.wid)
+
+# A session that ended or whose tab was closed: its connection closed and its tab gone.
+priv fn host_end(h, e) =
+    let z = if not e.st.s.done then viewer_io.io_close(e.st.s, e.ops) else (e.ops.shut)(e.st.s.t) in
+    let l = if e.st.failed then emit_err("Error: " + e.c.target + ": " + e.st.reason + chr(10)) else log("INFO", "tab closed: " + e.c.target) in
+    {h with sess: seq_filter(h.sess, fn(x) => x.sid != e.sid), m: tst_remove(h.m, e.sid)}
+
+priv fn host_close_window(h, wid) =
+    let hw = host_win(h, wid) in
+    let h1 = seq_fold((tst_get(h.m, wid)).tabs, h, fn(acc, sid) => seq_fold(host_sess(acc, sid), acc, fn(a2, e) => host_end(a2, e))) in
+    let z = viewer_window.vw_close(host_no_window(hw.win)) + (if hw.win.hwnd != 0 then win_window_destroy(hw.win.hwnd) else 0) in
+    {h1 with wins: seq_filter(h1.wins, fn(w) => w.wid != wid), m: tst_close_window(h1.m, wid)}
+
+# Roles and budgets: a tab that is shown again gets the window, its last picture and a fresh keyframe; every change
+# of ceiling goes to the agent as a VideoBudget (sent again until the session is active).
+priv fn host_roles(h) =
+    let bs = tst_budgets(h.m, tst_total_bps()) in
+    seq_fold(h.sess, h, fn(acc, e) => host_role_one(acc, e, seq_fold(bs, {sid: 0, bps: 0, fps: 0}, fn(b0, b) => if b.sid == e.sid then b else b0)))
+
+# e.role remembers the role and the window ("focused@2"): a tab moved to another window is placed again.
+priv fn host_role_one(h, e, b) =
+    let r = tst_role(h.m, e.sid) in
+    let hw = host_win(h, tst_window_of(h.m, e.sid)) in
+    let shown = r == "focused" and (tst_get(h.m, hw.wid)).view == "tabs" and hw.wid != 0 in
+    let role = r + "@" + str(hw.wid) + (if shown then "" else "g") in
+    let became = role != e.role in
+    let w0 = if shown then {hw.win with shown: "", panels: Nil} else host_no_window(hw.win) in
+    let win = if became and shown and e.st.pic.w > 0 then viewer_window.vw_draw(w0, e.st.pic) else w0 in
+    let st0 = if became then {e.st with win: win, bar: {e.st.bar with drawn: ""}, next_title: 0, pic_new: if shown then false else e.st.pic_new} else e.st in
+    let h0 = if became and shown then host_put_win(h, {hw with win: {win with hook: 0, capture: false}, strip: ""}) else h in
+    let st2 = if became and r != "hidden" then {st0 with s: viewer_io.io_input(st0.s, e.ops, viewer.viewer_refresh(st0.s.vw))} else st0 in
+    let want = {bps: b.bps, fps: b.fps} in
+    let st3 = if want != st2.budget and st2.status != "" then {st2 with s: viewer_io.io_input(st2.s, e.ops, viewer.viewer_budget(st2.s.vw, b.bps, b.fps)), budget: want} else st2 in
+    host_put_sess(h0, {e with st: st3, role: role})
+
+# ---- One turn
+
+priv fn host_front(h) =
+    let f = seq_fold(h.wins, 0 - 1, fn(acc, w) => if viewer_window.vw_front(w.win.hwnd) then w.wid else acc) in
+    if f < 0 or f == h.front then h
+    else (let z = viewer_window.vw_swallow_for(h.hk, (host_win(h, f)).win.hwnd) in {h with front: f})
+
+priv fn host_pump(h) =
+    let wait = if count(h.sess) <= 1 then 5 else 1 in
+    seq_fold(h.sess, h, fn(acc, e) => host_put_sess(acc, {e with st: pump(e.st, e.ops, wait)}))
+
+# The window of a shown tab: input to that session, the strip's events back, the bar and the title.
+priv fn host_shown(h, hw, e) =
+    let lent = {e.st with win: viewer_window.vw_lend(hw.win, h.hk, h.front == hw.wid)} in
+    let w = window_input(lent, e.ops) in
+    let strip = seq_filter(w.bar, fn(ev) => ev.y < hw.win.top) in
+    let st1 = if w.closed then w.st else retitle(bar_turn(w.st, e.ops, w.bar, now_ms()), now_ms()) in
+    let back = {st1.win with hook: 0, capture: false} in
+    {h: host_put_win(host_put_sess(h, {e with st: {st1 with win: back}}), {hw with win: back}), strip: strip, closed: w.closed}
+
+# A window in grid view: the previews drawn, a click on one shows it; keys stay on this computer.
+priv fn host_grid(h, hw, wt) =
+    let evs = win_window_events(hw.win.hwnd) in
+    let k = if h.front == hw.wid and h.hk != 0 then win_kbhook_events() else Nil in
+    let size = win_window_client_size(hw.win.hwnd) in
+    let tiles = tst_tiles(count(wt.tabs), size.width, size.height, hw.win.top) in
+    let key = str(size.width) + "x" + str(size.height) + ":" + str(count(wt.tabs)) in
+    let fresh = key != hw.grid in
+    let z = if fresh then viewer_window.vw_black(hw.win, 0, hw.win.top, size.width, size.height - hw.win.top) else 0 in
+    let h1 = seq_fold(seq_range(0, count(wt.tabs)), h, fn(acc, i) => seq_fold(host_sess(acc, seq_nth(wt.tabs, i)), acc, fn(a2, e) => if (e.st.pic_new or fresh) and e.st.pic.w > 0 then (let t = seq_nth(tiles, i) in let d = viewer_window.vw_draw_tile(hw.win, e.st.pic, t.x, t.y, t.w, t.h) in host_put_sess(a2, {e with st: {e.st with pic_new: false}})) else a2)) in
+    let click = seq_fold(evs, 0 - 1, fn(acc, ev) => if acc < 0 and ev.kind == "button_down" and ev.button == 1 and ev.y >= hw.win.top then tst_tile_at(tiles, ev.x, ev.y) else acc) in
+    let ti = win_window_set_title(hw.win.hwnd, "LumeDesk — " + str(count(wt.tabs)) + " " + lang.lng_t("computers")) in
+    let h2 = host_put_win(h1, {hw with grid: key}) in
+    let h3 = if click >= 0 then {h2 with m: tst_grid_toggle(tst_activate(h2.m, seq_nth(wt.tabs, click)), hw.wid)} else h2 in
+    {h: h3, strip: seq_filter(evs, fn(ev) => (ev.kind == "button_down" or ev.kind == "button_up" or ev.kind == "mouse_move") and ev.y < hw.win.top), closed: seq_any(evs, fn(ev) => ev.kind == "quit") == 1 or win_window_alive(hw.win.hwnd) == 0}
+
+priv fn host_window_turn(h, wid) =
+    let hw = host_win(h, wid) in
+    let wt = tst_get(h.m, wid) in
+    if hw.wid == 0 or wt.wid == 0 then h
+    else
+        let r = if wt.view == "grid" then host_grid(h, hw, wt) else (let es = host_sess(h, wt.active) in if es == Nil then {h: h, strip: Nil, closed: win_window_alive(hw.win.hwnd) == 0} else host_shown(h, hw, seq_nth(es, 0))) in
+        if r.closed then host_close_window(r.h, wid)
+        else host_strip(seq_fold(r.strip, r.h, fn(acc, ev) => host_strip_event(acc, wid, ev)), wid)
+
+# ---- The strip
+
+priv fn host_strip_event(h, wid, ev) =
+    let hw = host_win(h, wid) in
+    let wt = tst_get(h.m, wid) in
+    let size = win_window_client_size(hw.win.hwnd) in
+    let hit = tst_hit(count(wt.tabs), size.width, h.s, ev.x, ev.y) in
+    let hover = if hit.grid then 0 - 2 else hit.index in
+    let h1 = if hover != hw.hover then host_put_win(h, {hw with hover: hover}) else h in
+    if ev.kind == "button_down" and ev.button == 1 and hit.grid then
+        {h1 with m: tst_grid_toggle(h1.m, wid)}
+    else if ev.kind == "button_down" and ev.button == 1 and hit.index >= 0 and hit.close then
+        seq_fold(host_sess(h1, seq_nth(wt.tabs, hit.index)), h1, fn(acc, e) => host_end(acc, e))
+    else if ev.kind == "button_down" and ev.button == 1 and hit.index >= 0 then
+        (let c = viewer_window.vw_cursor() in {h1 with drag: tst_press(seq_nth(wt.tabs, hit.index), c.x, c.y)})
+    else
+        h1
+
+priv fn host_strip(h, wid) =
+    let hw = host_win(h, wid) in
+    let wt = tst_get(h.m, wid) in
+    let size = win_window_client_size(hw.win.hwnd) in
+    let names = seq_map(wt.tabs, fn(sid) => seq_fold(host_sess(h, sid), "…", fn(acc, e) => host_tab_name(e))) in
+    let active = seq_fold(seq_range(0, count(wt.tabs)), 0 - 1, fn(acc, i) => if seq_nth(wt.tabs, i) == wt.active then i else acc) in
+    let key = seq_fold(names, str(size.width) + ":" + str(active) + ":" + str(hw.hover) + ":" + wt.view, fn(acc, n) => acc + "|" + n) in
+    let now = now_ms() in
+    if size.width <= 0 or (key == hw.strip and now < hw.strip_at) then h
+    else
+        let d = tst_draw(h.ui, names, active, hw.hover, wt.view == "grid", size.width, h.s, fn(text, font, pt, color) => win_text_render(text, font, pt * h.s / 100, color)) in
+        let z = viewer_window.vw_blit(hw.win, d.pic, 0, 0) in
+        host_put_win({h with ui: d.ui}, {hw with strip: key, strip_at: now + 500})
+
+# The drag of a tab follows the mouse on the screen; when the button goes up it lands on a strip, on a window, or
+# outside every window (a window of its own, where the mouse is).
+priv fn host_drag(h) =
+    if not h.drag.on then h
+    else
+        let c = viewer_window.vw_cursor() in
+        let d = tst_motion(h.drag, c.x, c.y, h.s) in
+        if viewer_window.vw_left_held() then {h with drag: d}
+        else
+            let over = seq_fold(h.wins, {kind: "out"}, fn(acc, w) => if acc.kind != "out" then acc else (let p = viewer_window.vw_to_client(w.win.hwnd, c.x, c.y) in let size = win_window_client_size(w.win.hwnd) in if p.ok and p.x >= 0 and p.y >= 0 and p.x < size.width and p.y < size.height then {kind: "strip", wid: w.wid, index: if p.y < w.win.top then tst_insert_at(count((tst_get(h.m, w.wid)).tabs), size.width, h.s, p.x) else count((tst_get(h.m, w.wid)).tabs)} else acc)) in
+            let r = tst_drop(h.m, d, over) in
+            let h1 = {h with m: r.m, drag: tst_drag_none()} in
+            if r.act != "detach" then h1
+            else
+                let n = host_window(h1) in
+                if n.wid == 0 then n.h
+                else (let z = viewer_window.vw_place((host_win(n.h, n.wid)).win.hwnd, c.x - 120, c.y - 15) in {n.h with m: tst_move(n.h.m, r.sid, n.wid, 0)})
+
+priv fn host_sweep(h) =
+    let h1 = seq_fold(seq_filter(h.sess, fn(e) => e.st.ended), h, fn(acc, e) => host_end(acc, e)) in
+    seq_fold(tst_empty(h1.m), h1, fn(acc, wid) => host_close_window(acc, wid))
+
+priv fn host_loop(h) =
+    if h.wins == Nil then
+        (let z = tab_ipc.tip_host_close(h.ipc) + viewer_window.vw_hook_end(h.hk) in 0)
+    else
+        let r = tip_host_turn(h.ipc, os_unix_time() * 1000) in
+        let h1 = seq_fold(r.reqs, {h with ipc: r.h}, fn(acc, args) => host_request(acc, args)) in
+        let h2 = host_roles(host_front(h1)) in
+        let h3 = host_pump(h2) in
+        let h4 = seq_fold(seq_map(h3.wins, fn(w) => w.wid), h3, fn(acc, wid) => host_window_turn(acc, wid)) in
+        host_loop(host_sweep(host_drag(h4)))
+
+priv fn tab_host(c, id) =
+    let h0 = host_new(id, viewer_window.vw_hook_new()) in
+    let n = host_window({h0 with ipc: tip_host_open(installer.ins_user_dir(), os_unix_time() * 1000)}) in
+    if n.wid == 0 then
+        (let e = emit_err("Error: failed to create the viewer window" + chr(10)) in let z = viewer_window.vw_hook_end(h0.hk) in 1)
+    else
+        let l = if n.h.ipc.on then log("INFO", "tab host ready: later `connect --tabs` open here") else log("WARN", "tab host without hand-over: later connections open their own window") in
+        let h1 = host_connect(n.h, c, n.wid) in
+        if h1.sess == Nil then
+            (let z = host_close_window(h1, n.wid) in let y = tab_ipc.tip_host_close(h1.ipc) + viewer_window.vw_hook_end(h1.hk) in 1)
+        else
+            host_loop(h1)
+
+priv fn single_window(c, id) =
+    let w = viewer_window.vw_open("LumeDesk — connecting", 1280, 720) in
+    if not w.ok then
+        (let e = emit_err("Error: " + w.err + chr(10)) in 1)
+    else
+        let k = fn(o_t, ops, cfg, win, c2, reopen) => run_session(o_t, ops, cfg, win, c2, reopen) in
+        let kf = fn(code) => let z = viewer_window.vw_close(w.win) in code in
+        if c.mesh then mesh(c, id, w.win, k, kf) else client_app_lan(c, id, w.win, k, kf)
+
+fn client_app_main(xs0) =
+    let w = resolve_words(xs0) in
+    let xs = w.xs in
+    let a = if w.ok then client_args.read_client_args(xs, fn(n) => os_getenv(n)) else {ok: false, err: w.err, c: (client_args.read_client_args(Nil, fn(n) => "")).c} in
+    if not a.ok then
+        (let e = emit_err("error: " + a.err + chr(10)) in 2)
+    else if a.c.help then
+        (let p = emit(client_args.client_help() + chr(10)) in 0)
+    else if a.c.tabs and a.c.only == "" and tip_send(installer.ins_user_dir(), xs, os_unix_time() * 1000) then
+        (let l = log("INFO", "opened as a tab of the LumeDesk window already open") in 0)
+    else
+        let r = storage.resolve_store("client", a.c.key_file) in
+        let i = if r.ok then storage.load_or_create(r) else {ok: false, err: r.err, id: (identity.fail("")).id} in
+        if not i.ok then
+            (let e = emit_err("Error: failed to open the device key store: " + i.err + chr(10)) in 1)
+        else
+            let l = log("INFO", "device ID: " + identity.id_text(identity.id_of(i.id))) in
+            if a.c.tabs and a.c.only == "" then
+                tab_host(a.c, i.id)
+            else
+                single_window(a.c, i.id)
+
+# The title's latency block is refreshed every 500 ms (11 §4.5, TITLE_PERIOD).
+law title_period(x: int) = 500 > 0
+
+# Request 121: what the guest runs (or pastes in the Connect page): the computer and the guest code.
+fn client_share_text(peer, code) = "lumedesk connect " + (if peer != "" then peer else "<this computer>") + " --share " + code
+
+fn test_client_share_text() = client_share_text("acer.lume", "a1:K7") == "lumedesk connect acer.lume --share a1:K7" and client_share_text("", "x") == "lumedesk connect <this computer> --share x"
+
+# Request 41: the image on this computer's clipboard as bytes ("" when there is none).
+priv fn client_image() = let b = clipboard_get_image() in buf_to_str(b, 0, buf_len(b))

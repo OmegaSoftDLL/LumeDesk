@@ -1,0 +1,98 @@
+# blake2b.src — BLAKE2b (RFC 7693), the hash inside Argon2id (RFC 9106)
+#
+#   blake2b_hash(data, out_len) -> out_len bytes (1..64), unkeyed
+#   blake2b_long(data, out_len) -> H' of RFC 9106 §3.3 (any length, used by Argon2)
+#
+# Words are 64-bit little-endian; additions wrap (+%), rotations use the logical shift oct_lsr. The message is
+# processed in 128-byte blocks with the counter t (at most 2^63 bytes here, far above any use in LumeDesk).
+
+use seq
+use ../codec/octets
+
+fn block_size() = 128
+
+law block_128(x: int) = block_size() == 128
+
+priv fn iv() = [7640891576956012808, 0 - 4942790177534073029, 4354685564936845355, 0 - 6534734903238641935, 5840696475078001361, 0 - 7276294671716946913, 2270897969802886507, 6620516959819538809]
+
+priv fn sigma() = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3], [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4], [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8], [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13], [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9], [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11], [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10], [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5], [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]]
+
+fn rotr(x, n) = bit_or(oct_lsr(x, n), bit_shl(x, 64 - n))
+
+priv fn word(b, i) = oct_read_le(b, 8 * i, 8)
+
+# The working vector v is a list of 16 words. BLAKE2b runs only a few times per Argon2id hash (H0, the first blocks
+# and the tag), so the hot path is argon2.src, which works on buffers.
+priv fn get(v, i) = seq_nth(v, i)
+
+priv fn put(v, i, x) = seq_map(seq_range(0, 16), fn(k) => if k == i then x else seq_nth(v, k))
+
+priv fn g(v, a, b, c, d, x, y) =
+    let va = get(v, a) +% get(v, b) +% x in
+    let vd = rotr(bit_xor(get(v, d), va), 32) in
+    let vc = get(v, c) +% vd in
+    let vb = rotr(bit_xor(get(v, b), vc), 24) in
+    let va2 = va +% vb +% y in
+    let vd2 = rotr(bit_xor(vd, va2), 16) in
+    let vc2 = vc +% vd2 in
+    let vb2 = rotr(bit_xor(vb, vc2), 63) in
+    put(put(put(put(v, a, va2), b, vb2), c, vc2), d, vd2)
+
+priv fn mx(m, s, k) = seq_nth(m, seq_nth(s, k))
+
+priv fn round(v0, m, s) =
+    let v1 = g(v0, 0, 4, 8, 12, mx(m, s, 0), mx(m, s, 1)) in
+    let v2 = g(v1, 1, 5, 9, 13, mx(m, s, 2), mx(m, s, 3)) in
+    let v3 = g(v2, 2, 6, 10, 14, mx(m, s, 4), mx(m, s, 5)) in
+    let v4 = g(v3, 3, 7, 11, 15, mx(m, s, 6), mx(m, s, 7)) in
+    let v5 = g(v4, 0, 5, 10, 15, mx(m, s, 8), mx(m, s, 9)) in
+    let v6 = g(v5, 1, 6, 11, 12, mx(m, s, 10), mx(m, s, 11)) in
+    let v7 = g(v6, 2, 7, 8, 13, mx(m, s, 12), mx(m, s, 13)) in
+    g(v7, 3, 4, 9, 14, mx(m, s, 14), mx(m, s, 15))
+
+# F(h, m, t, last) of RFC 7693 §3.2; h is a list of 8 words.
+priv fn compress(h, blk, t, last) =
+    let m = seq_map(seq_range(0, 16), fn(i) => word(blk, i)) in
+    let v0 = seq_concat(h, iv()) in
+    let v1 = put(v0, 12, bit_xor(get(v0, 12), t)) in
+    let v2 = if last then put(v1, 14, bit_xor(get(v1, 14), 0 - 1)) else v1 in
+    let v = seq_fold(seq_range(0, 12), v2, fn(acc, r) => round(acc, m, seq_nth(sigma(), r % 10))) in
+    seq_map(seq_range(0, 8), fn(i) => bit_xor(bit_xor(seq_nth(h, i), get(v, i)), get(v, i + 8)))
+
+priv fn blocks(h, data, off, n) =
+    if n - off <= block_size() then
+        let rest = slice(data, off, n) in
+        compress(h, rest + oct_repeat(0, block_size() - count(rest)), n, true)
+    else
+        blocks(compress(h, slice(data, off, off + block_size()), off + block_size(), false), data, off + block_size(), n)
+
+# out_len outside 1..64 answers "" (fail closed; certify cannot prove a requires on a byte result).
+fn blake2b_hash(data, out_len) =
+    if out_len < 1 or out_len > 64 then "" else
+    let h0 = seq_map(seq_range(0, 8), fn(i) => if i == 0 then bit_xor(seq_nth(iv(), 0), 16842752 + out_len) else seq_nth(iv(), i)) in
+    let h = blocks(h0, data, 0, count(data)) in
+    slice(oct_unite(seq_map(h, fn(w) => oct_u64le(w))), 0, out_len)
+
+# H'(T, X) of RFC 9106 §3.3: up to 64 bytes directly, else 32-byte steps of 64-byte BLAKE2b and a final tail.
+fn blake2b_long(data, out_len) =
+    if out_len < 1 then "" else
+    let x = oct_u32le(out_len) + data in
+    if out_len <= 64 then
+        blake2b_hash(x, out_len)
+    else
+        let r = (out_len + 31) / 32 - 2 in
+        let vs = seq_fold(seq_range(1, r), [blake2b_hash(x, 64)], fn(acc, i) => seq_concat(acc, [blake2b_hash(seq_nth(acc, count(acc) - 1), 64)])) in
+        let tail = out_len - 32 * r in
+        let last = blake2b_hash(seq_nth(vs, count(vs) - 1), if tail < 1 then 1 else if tail > 64 then 64 else tail) in
+        oct_unite(seq_map(vs, fn(v) => slice(v, 0, 32))) + last
+
+# ---- Tests: RFC 7693 Appendix A ("abc") and the empty message (the reference implementation's KAT)
+
+fn test_b2b_abc() = oct_to_hex(blake2b_hash("abc", 64)) == "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+
+fn test_b2b_empty_and_lengths() = oct_to_hex(blake2b_hash("", 64)) == "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce" and count(blake2b_hash("x", 32)) == 32 and oct_to_hex(blake2b_hash("", 32)) == "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"
+
+# A message of two blocks exercises the counter and the chaining.
+fn test_b2b_two_blocks() = count(blake2b_hash(oct_repeat(97, 200), 64)) == 64 and blake2b_hash(oct_repeat(97, 200), 64) != blake2b_hash(oct_repeat(97, 201), 64) and count(blake2b_long("x", 1024)) == 1024
+
+fn test_b2b_bad_length() = blake2b_hash("abc", 0) == "" and blake2b_hash("abc", 65) == "" and blake2b_long("abc", 0) == ""

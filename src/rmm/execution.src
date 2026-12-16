@@ -1,0 +1,197 @@
+# execucao.src — execução de scripts do agente, sem bloquear
+#
+#   iniciar(d, padrao_s, pasta, aleatorio8, agora_ms, agora_s, windows, path) -> {rodando, job, res}
+#       procura cada intérprete candidato no PATH; grava o arquivo (0600) na pasta privada; os_spawn_pipes com grupo
+#       de processos novo; se nenhum candidato serve, res = failed_to_start com "<programa>: <motivo>"
+#   passo(job, agora_ms) -> {fim, job, res}        lê o que houver (sem bloquear), cuida do prazo e do dreno
+#   fds(job) -> [out_fd, err_fd]                    para o epoll do agente
+#   codigo_saida(status) ; procurar(prog, path, windows)
+#
+# Melhorias sobre o Rust:
+#   - se um neto segura o pipe depois que o script saiu, o Rust esperava para sempre; aqui há 3 s de dreno e depois a
+#     árvore é morta e a saída marcada como truncada.
+#   - o intérprete é procurado no PATH antes (um programa ausente não vira "exit 127" de script).
+#   - arquivo do script com 0600 numa pasta privada; apagado ao terminar.
+
+use seq
+use process
+use ../codec/octets
+use agent
+
+priv fn drain_ms() = 3000
+
+# O dreno sempre termina depois de começar: nenhum neto prende o agente para sempre.
+law drain_terminates(now: int) = if now >= 0 and now <= 4611686018427387903 then now + 3000 > now else 1 == 1
+
+fn block() = 65536
+
+fn reading_max_per_step() = 1048576
+
+# ---- PATH
+
+priv fn parts(t, c) = parts_go(t, c, 0, 0, Nil)
+
+priv fn parts_go(t, c, ini, i, acc) =
+    if i >= count(t) then
+        seq_rev(Cons(slice(t, ini, count(t)), acc))
+    else if at(t, i) == c then
+        parts_go(t, c, i + 1, i + 1, Cons(slice(t, ini, i), acc))
+    else
+        parts_go(t, c, ini, i + 1, acc)
+
+fn has_slash(p) = seq_any(seq_range(0, count(p)), fn(i) => at(p, i) == "/" or at(p, i) == "\\") == 1
+
+fn with_exe(p, windows) =
+    if windows and not(count(p) > 4 and (slice(p, count(p) - 4, count(p)) == ".exe" or slice(p, count(p) - 4, count(p)) == ".EXE")) then
+        p + ".exe"
+    else
+        p
+
+# Caminho absoluto do programa, ou "" se não está no PATH. Diretórios vazios (".") do PATH são ignorados.
+priv fn find(prog0, path, windows) =
+    let prog = with_exe(prog0, windows) in
+    if has_slash(prog) then
+        (if fs_path_exists(prog) == 1 then prog else "")
+    else
+        let ds = seq_filter(parts(path, if windows then ";" else ":"), fn(d) => d != "" and d != ".") in
+        seq_fold(ds, "", fn(acc, d) => if acc != "" then acc else let c = d + (if windows then "\\" else "/") + prog in if fs_path_exists(c) == 1 then c else "")
+
+# ---- Início
+
+priv fn exit_status(status) = if bit_and(status, 127) == 0 then bit_and(bit_shr(status, 8), 255) else 0 - 1
+
+fn job_empty() = {d: {run_id: 0, script_id: "", timeout_secs: 0}, pid: 0 - 1, out_fd: 0 - 1, err_fd: 0 - 1, out: "", err: "", out_trunc: false, err_trunc: false, out_end: true, err_end: true, deadline: 0, timeout_s: 0, start_ms: 0, start_s: 0, file: "", exited: false, status: 0, dead: false, timed_out: false, end_drain: 0 - 1}
+
+fn try_once(d, cs, contents_of, dir, random8, path, windows, last_error) = match cs
+    Nil        => {ok: false, error_info: last_error, pid: 0, out_fd: 0, err_fd: 0, file: ""}
+    Cons(c, t) => try_once_one(d, c, t, contents_of, dir, random8, path, windows)
+
+fn try_once_one(d, c, resto, contents_of, dir, random8, path, windows) =
+    let prog = find(c.program, path, windows) in
+    if prog == "" then
+        try_once(d, resto, contents_of, dir, random8, path, windows, c.program + ": not found in PATH")
+    else
+        let afile = agent.script_name_file(dir, d.run_id, random8, c.ext) in
+        if fs_write_private(afile, agent.contents(c, d.content)) != 1 then
+            try_once(d, resto, contents_of, dir, random8, path, windows, c.program + ": could not write the script file")
+        else
+            let s = os_spawn_pipes(prog, seq_concat(c.args, [afile]), true) in
+            if s.ok != 1 then
+                (let z = fs_remove(afile) in try_once(d, resto, contents_of, dir, random8, path, windows, c.program + ": could not start"))
+            else
+                {ok: true, error_info: "", pid: s.pid, out_fd: s.out_fd, err_fd: s.err_fd, file: afile}
+
+fn execution_begin(d, default, dir, random8, now_ms, now_s, windows, path) =
+    let cs = agent.interpreters(if d.shell >= 1 and d.shell <= 4 then d.shell else 0, windows) in
+    let t = agent.timeout_of(d, default) in
+    if cs == Nil then
+        {running: false, job: job_empty(), res: agent.fail_start(d, "no interpreter for the requested shell", now_s)}
+    else if count(random8) != 8 then
+        {running: false, job: job_empty(), res: agent.fail_start(d, "no randomness for the script file name", now_s)}
+    else
+        let r = try_once(d, cs, 0, dir, random8, path, windows, "") in
+        if not r.ok then
+            {running: false, job: job_empty(), res: agent.fail_start(d, r.error_info, now_s)}
+        else
+            {running: true, job: {(job_empty()) with d: d, pid: r.pid, out_fd: r.out_fd, err_fd: r.err_fd, out_end: false, err_end: false, deadline: now_ms + t * 1000, timeout_s: t, start_ms: now_ms, start_s: now_s, file: r.file}, res: agent.res_empty()}
+
+# ---- Passo
+
+# Junta o lido até 64 KiB; o resto é descartado (drenado) e marca truncado.
+priv fn join(buf, trunc, data_bytes) =
+    let missing = agent.max_out() - count(buf) in
+    if count(data_bytes) <= missing then {buf: buf + data_bytes, trunc: trunc} else {buf: buf + slice(data_bytes, 0, if missing < 0 then 0 else missing), trunc: true}
+
+fn read_fd(fd, buf, trunc, end, read_done) =
+    if end or read_done >= reading_max_per_step() then
+        {buf: buf, trunc: trunc, end: end}
+    else
+        let r = os_fd_read_some(fd, block()) in
+        if r.n > 0 then
+            let j = join(buf, trunc, r.data) in
+            read_fd(fd, j.buf, j.trunc, false, read_done + r.n)
+        else if r.n == 0 - 2 then
+            {buf: buf, trunc: trunc, end: false}
+        else
+            {buf: buf, trunc: trunc, end: true}
+
+fn fds(j) = seq_filter([if j.out_end then 0 - 1 else j.out_fd, if j.err_end then 0 - 1 else j.err_fd], fn(f) => f >= 0)
+
+priv fn finish(j, now_ms) =
+    let a = os_fd_close(j.out_fd) + os_fd_close(j.err_fd) in
+    let b = if j.file != "" then fs_remove(j.file) else 0 in
+    let incomplete = not j.out_end or not j.err_end in
+    let r = agent.agent_result_value(j.d, exit_status(j.status), {data_bytes: j.out, truncated: j.out_trunc or incomplete and not j.out_end}, {data_bytes: j.err, truncated: j.err_trunc or incomplete and not j.err_end}, j.timed_out, j.start_s, now_ms - j.start_ms, if j.timed_out then agent.error_timeout(j.timeout_s) else "") in
+    {end: true, job: j, res: if j.exited or j.timed_out then r else {r with exit_code: 0 - 1}}
+
+fn execution_step(j0, now_ms) =
+    let o = read_fd(j0.out_fd, j0.out, j0.out_trunc, j0.out_end, 0) in
+    let e = read_fd(j0.err_fd, j0.err, j0.err_trunc, j0.err_end, 0) in
+    let w = if j0.exited then {done: 1, status: j0.status} else os_wait_nohang(j0.pid) in
+    let j1 = {j0 with out: o.buf, out_trunc: o.trunc, out_end: o.end, err: e.buf, err_trunc: e.trunc, err_end: e.end, exited: w.done == 1, status: if w.done == 1 and not j0.exited then w.status else j0.status} in
+    let overdue = not j1.timed_out and now_ms >= j1.deadline and not j1.exited in
+    let j2 = if overdue then (let k = os_kill_tree(j1.pid) in {j1 with timed_out: true, dead: true, end_drain: now_ms + drain_ms()}) else j1 in
+    let j3 = if j2.exited and j2.end_drain < 0 and not (j2.out_end and j2.err_end) then {j2 with end_drain: now_ms + drain_ms()} else j2 in
+    let pipes_ok = j3.out_end and j3.err_end in
+    if j3.exited and pipes_ok then
+        finish(j3, now_ms)
+    else if j3.end_drain >= 0 and now_ms >= j3.end_drain then
+        (let k = if j3.dead then 0 else os_kill_tree(j3.pid) in let w2 = if j3.exited then {done: 1, status: j3.status} else os_wait_nohang(j3.pid) in finish({j3 with exited: w2.done == 1 or j3.exited, status: if w2.done == 1 and not j3.exited then w2.status else j3.status}, now_ms))
+    else
+        {end: false, job: j3, res: agent.res_empty()}
+
+# ---- Testes (critérios 6, 7, 8; Linux)
+
+fn until_end(j, n) =
+    let p = execution_step(j, os_monotonic_ns() / 1000000) in
+    if p.end or n <= 0 then
+        p
+    else
+        let z = os_sleep_ms(20) in
+        until_end(p.job, n - 1)
+
+priv fn dir_test() = let d = ".tmp/t_execucao_" + str(os_getpid()) in let x = fs_mkdir_private(d) in d
+
+fn disp(run, shell, text, t) = {run_id: run, script_id: "s" + str(run), name: "n", shell: shell, content: text, timeout_secs: t}
+
+priv fn launch(d) = run_having(d, os_getenv("PATH"))
+
+fn run_having(d, path) =
+    let i = execution_begin(d, 300, dir_test(), "\x01\x02\x03\x04\x05\x06\x07" + chr(d.run_id), os_monotonic_ns() / 1000000, os_unix_time(), false, path) in
+    if not i.running then {end: true, job: i.job, res: i.res} else until_end(i.job, 750)
+
+# 6: stdout, stderr e exit 3 capturados; arquivo do script apagado.
+fn test_exe_output_and_code() =
+    let p = launch(disp(1, 3, "echo saida; echo erro 1>&2; exit 3", 10)) in
+    p.res.exit_code == 3 and p.res.stdout == "saida\n" and p.res.stderr == "erro\n" and p.res.started_at_unix_secs > 0 and not p.res.timed_out and not p.res.failed_to_start and fs_path_exists(p.job.file) == 0
+
+# 7: script de 30 s com timeout de 1 s: timed_out, exit -1, "killed after 1s", sem a linha do fim, em menos de 10 s;
+# o neto também morre (a árvore).
+fn test_exe_timeout_kills_tree() =
+    let m = ".tmp/t_execucao_marcador_" + str(os_getpid()) in
+    let z = fs_write_sync(m, "") in
+    let t0 = os_monotonic_ns() / 1000000 in
+    let p = launch(disp(2, 3, "(sleep 2; echo vivo > " + m + ") & echo inicio; sleep 30; echo never", 1)) in
+    let t1 = os_monotonic_ns() / 1000000 in
+    let w = os_sleep_ms(2500) in
+    p.res.timed_out and p.res.exit_code == 0 - 1 and p.res.error == "killed after 1s" and p.res.stdout == "inicio\n" and t1 - t0 < 10000 and fs_read_file(m) == ""
+
+# 8: shell sem intérprete ou programa fora do PATH -> failed_to_start com o programa no erro.
+fn test_exe_fail_to_start() =
+    let no = launch(disp(3, 0, "x", 0)) in
+    let cmd = run_having(disp(4, 4, "echo a", 0), "/bin:/usr/bin") in
+    no.res.failed_to_start and no.res.error == "no interpreter for the requested shell" and cmd.res.failed_to_start and cmd.res.error == "cmd.exe: not found in PATH" and cmd.res.exit_code == 0 - 1
+
+# Saída grande: 64 KiB guardados, o resto drenado (o filho não trava) e "[output truncated]".
+fn test_exe_large_output() =
+    let p = launch(disp(5, 3, "head -c 300000 /dev/zero | tr '\\0' 'x'; echo fim 1>&2", 10)) in
+    p.res.exit_code == 0 and count(p.res.stdout) == 65536 + 19 and slice(p.res.stdout, 65536, count(p.res.stdout)) == "\n[output truncated]" and p.res.stderr == "fim\n"
+
+# Melhoria: um neto que segura o pipe depois que o script saiu não prende o agente (3 s de dreno).
+fn test_exe_grandchild_holds_pipe() =
+    let t0 = os_monotonic_ns() / 1000000 in
+    let p = launch(disp(6, 3, "sleep 20 & echo pronto; exit 0", 30)) in
+    let t1 = os_monotonic_ns() / 1000000 in
+    p.res.exit_code == 0 and p.res.stdout == "pronto\n\n[output truncated]" and t1 - t0 < 6000 and not p.res.timed_out
+
+fn test_exe_find_and_code() = find("sh", "/nao:/bin:/usr/bin", false) != "" and find("nao-existe-xyz", "/bin", false) == "" and find("/bin/sh", "", false) == "/bin/sh" and with_exe("pwsh", true) == "pwsh.exe" and with_exe("cmd.exe", true) == "cmd.exe" and exit_status(768) == 3 and exit_status(9) == 0 - 1 and exit_status(0) == 0

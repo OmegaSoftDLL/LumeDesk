@@ -1,0 +1,1852 @@
+# h264.src — codificador H.264 Constrained Baseline em Lume (ITU-T H.264 §7.3, anexo A, anexo E)
+#
+#   novo(w, h, fps) -> {ok, err, st}            dimensões descem para par; 2..8192, senão "invalid_dimensions"
+#   codificar(st, bgra, stride_px, w, h) -> {ok, err, st, dados, chave}
+#   codificar_planos(st, y, u, v) -> idem, com planos I420 já no tamanho w x h
+#   codificar_em / codificar_planos_em(..., agora_us)  idem, com o relógio monotônico (controle de taxa)
+#   pedir_idr(st) -> st                          o próximo quadro sai IDR (request_keyframe)
+#   com_bitrate(st, bps) -> st                   controle de taxa ligado (padrão 8 Mbit/s; set_bitrate sem recriar)
+#   com_qp(st, q) -> st                          QP fixo (0 = sem perdas), controle de taxa desligado
+# `dados` é Annex B; vazio quando nada mudou desde o quadro anterior (equivale ao FrameType::Skip do OpenH264).
+#
+# Com perdas (padrão): cada macrobloco mudado vai no melhor entre P_L0_16x16, 16x8, 8x16 e P_8x8 (busca voltada a tela: candidatos
+# vizinhos e do quadro anterior, linhas de rolagem vertical +-48 e horizontal +-32, refino inteiro e depois meia e
+# quarta amostra pelo buf_h264_luma_mc; partições menores só com movimento não uniforme; resíduo com dizimação), Intra4x4 e Intra16x16 (SATD + lambda), ou em I_PCM quando sairia maior; mudado sem resíduo com o vetor
+# do P_Skip vai em P_Skip. O que não mudou vai em P_Skip quando o vetor previsto é zero, senão em P_L0_16x16 de vetor
+# zero sem resíduo (o conteúdo parado nunca se move). A referência é a reconstrução, com as funções
+# normativas de h264_residuo. Com perdas, o filtro de desbloqueio (h264_filtro, §8.7) roda na figura inteira depois
+# dos macroblocos, e a figura filtrada é a referência. Sem perdas (QP 0): I_PCM e P_Skip, desbloqueio desligado
+# (disable_deblocking_filter_idc = 1). Amostras PCM nunca valem 0 (BT.601 limitado: Y >= 16, U/V >= 16).
+# Fluxo: perfil 66 com constraint_set0 e constraint_set1, POC tipo 2, 1 quadro de referência, frame_num de 4 bits,
+# VUI com BT.601 faixa limitada (video_full_range_flag 0, primárias/transferência/matriz 6) e
+# bitstream_restriction (max_num_reorder_frames 0, max_dec_frame_buffering 1): o decodificador não segura quadros.
+# Nível: o menor da tabela A-1 que comporta tamanho, dimensões e macroblocos por segundo (no máximo 6.2).
+
+use std/h264
+use colors
+use bits
+use seq
+use h264_residual
+use h264_filter
+use h264_inter
+use par
+
+fn mbs(n) = (n + 15) / 16
+
+# Tabela A-1: (level_idc, MaxMBPS, MaxFS). O nível 1b fica de fora.
+fn levels() = [{n: 10, mbps: 1485, fs: 99}, {n: 11, mbps: 3000, fs: 396}, {n: 12, mbps: 6000, fs: 396}, {n: 13, mbps: 11880, fs: 396}, {n: 20, mbps: 11880, fs: 396}, {n: 21, mbps: 19800, fs: 792}, {n: 22, mbps: 20250, fs: 1620}, {n: 30, mbps: 40500, fs: 1620}, {n: 31, mbps: 108000, fs: 3600}, {n: 32, mbps: 216000, fs: 5120}, {n: 40, mbps: 245760, fs: 8192}, {n: 41, mbps: 245760, fs: 8192}, {n: 42, mbps: 522240, fs: 8704}, {n: 50, mbps: 589824, fs: 22080}, {n: 51, mbps: 983040, fs: 36864}, {n: 52, mbps: 2073600, fs: 36864}, {n: 60, mbps: 4177920, fs: 139264}, {n: 61, mbps: 8355840, fs: 139264}, {n: 62, mbps: 16711680, fs: 139264}]
+
+# Cada dimensão em macroblocos cabe em sqrt(8 * MaxFS) (A.3.1 f/g): d * d <= 8 * fs.
+priv fn fits(l, mbw, mbh, fps) = mbw * mbh <= l.fs and mbw * mbw <= 8 * l.fs and mbh * mbh <= 8 * l.fs and mbw * mbh * fps <= l.mbps
+
+fn level(mbw, mbh, fps) =
+    let ok = seq_filter(levels(), fn(l) => fits(l, mbw, mbh, fps)) in
+    match ok
+        Nil => 62
+        Cons(l, _) => l.n
+
+fn limit_fps(f) = if f < 1 then 1 else if f > 240 then 240 else f
+
+fn new(w0, h0, fps) =
+    let w = even(w0) in
+    let h = even(h0) in
+    if w < 2 or h < 2 or w > max_dim() or h > max_dim() then
+        {ok: false, err: "invalid_dimensions", st: {w: 0, h: 0, mbw: 0, mbh: 0, level: 0, frame_num: 0, idr_id: 0, idr: true, qp: qp_default(), rate: rate_new(bps_default(), 1), vec_prev: [], ref_y: "", ref_u: "", ref_v: "", par: no_par(), quick: false}}
+    else
+        {ok: true, err: "", st: {w: w, h: h, mbw: mbs(w), mbh: mbs(h), level: level(mbs(w), mbs(h), limit_fps(fps)), frame_num: 0, idr_id: 0, idr: true, qp: qp_default(), rate: rate_new(bps_default(), limit_fps(fps)), vec_prev: [], tab: h264_residual.tables(), ref_y: "", ref_u: "", ref_v: "", src_y: "", src_u: "", src_v: "", par: no_par(), quick: false}}
+
+fn ask_idr(st) = {st with idr: true}
+
+# QP inicial: 0 = sem perdas (I_PCM e P_Skip), 1..51 = intra com perdas.
+fn qp_default() = 26
+
+# QP fixo; desliga o controle de taxa.
+fn with_qp(st, q) =
+    let t = st.rate in
+    {st with qp: (if q < 0 then 0 else if q > 51 then 51 else q), rate: {t with active: false}}
+
+# ---- Controle de taxa (§4.13: o codificador mira em bitrate_bps; no Rust isso é interno ao MF/OpenH264)
+# Um passo só, com modelo, porque recodificar um quadro grande custa caro:
+#   - balde: `nivel` sobe com os bits enviados e drena bps por segundo de tempo real (o tempo vem de fora, porque a
+#     captura só entrega quadro quando a tela muda; sem tempo, conta 1/fps por chamada);
+#   - alvo do quadro: o maior entre bps/fps e o que cabe em 100 ms de dados menos o que ainda está no balde;
+#   - QP: bits por macrobloco do último quadro x macroblocos a codificar, com +1 de QP ~ x0,8909 (2^(-1/6),
+#     +6 = metade), dentro de [qp_min_taxa, 51].
+# O QP mínimo 16 evita gastar banda com qualidade invisível; o máximo de cada macrobloco continua sendo o PCM.
+fn qp_min_rate() = 16
+
+fn bps_default() = 8000000
+
+# bitrate vem do QoS/rede: limitado antes de entrar em qualquer conta (u32 como no EncoderSettings).
+fn limit_bps(b) = if b < 100000 then 100000 else if b > 4294967295 then 4294967295 else b
+
+fn rate_new(bps, fps) = {active: true, bps: limit_bps(bps), fps: fps, level: 0, latest: 0 - 1, bpm: 0, qp_bpm: qp_default()}
+
+# set_bitrate: aplicado sem recriar o codificador (devolve o estado; o equivalente a `true`).
+fn with_bitrate(st, bps) =
+    let t = st.rate in
+    {st with rate: {t with active: true, bps: limit_bps(bps)}, qp: (if st.qp == 0 then qp_default() else st.qp)}
+
+fn limit_qp_rate(q)
+  ensures result >= 16 and result <= 51
+= if q < 16 then 16 else if q > 51 then 51 else q
+
+# Intervalo desde o último quadro, em [0, 10 s] (relógio que volta ou pausa longa não estouram a conta).
+priv fn period(latest, now)
+  ensures result >= 0 and result <= 10000000
+= if latest < 0 or now <= latest then 0 else if now - latest > 10000000 then 10000000 else now - latest
+
+priv fn drain(t, now) =
+    let spent = t.bps * period(t.latest, now) / 1000000 in
+    {t with level: (if t.level > spent then t.level - spent else 0), latest: now}
+
+fn h264_goal(t) = let b = t.bps / t.fps in let slack = t.bps / 10 - t.level in if slack > b then slack else b
+
+fn raises_qp(est, meta, qp) = if est <= meta or qp >= 51 then qp else raises_qp(est * 8909 / 10000, meta, qp + 1)
+
+fn lowers_qp(est, meta, qp) =
+    if qp <= qp_min_rate() or est * 11225 / 10000 > meta then
+        qp
+    else
+        lowers_qp(est * 11225 / 10000, meta, qp - 1)
+
+# QP do próximo quadro com n macroblocos a codificar. Sem modelo ainda (primeiro quadro), o QP do modelo (26).
+# The QP goes down at most qp_drop() per frame: after a well predicted P frame (a scroll, few bits per macroblock)
+# the model would drop it to the minimum at once, and the next frame then refines the whole picture at that QP,
+# many times the frame budget (217 KB against 16.6 KB at 8 Mbit/s, 60 fps). Going up stays free, against spikes.
+fn qp_drop() = 2
+
+fn qp_to(t, n) =
+    let q0 = limit_qp_rate(t.qp_bpm) in
+    if t.bpm <= 0 or n <= 0 then
+        q0
+    else
+        let est = t.bpm * n in
+        let q = if est > h264_goal(t) then raises_qp(est, h264_goal(t), q0) else lowers_qp(est, h264_goal(t), q0) in
+        limit_qp_rate(if q < q0 - qp_drop() then q0 - qp_drop() else q)
+
+# Depois do quadro: bits no balde (limitado a 4 s de dados) e modelo atualizado.
+priv fn register(t, bits, n, qp) =
+    let ceiling = 4 * t.bps in
+    {t with level: (if t.level + bits > ceiling then ceiling else t.level + bits), bpm: (if n > 0 then bits / n else t.bpm), qp_bpm: (if n > 0 then qp else t.qp_bpm)}
+
+# Escolhe o QP (se o controle está ligado), codifica e registra.
+fn with_rate(st, pl, n, f) =
+    let t = st.rate in
+    let st2 = if t.active then {st with qp: qp_to(t, n)} else st in
+    let r = f(st2, pl) in
+    let s = r.st in
+    {r with st: {s with rate: register(s.rate, 8 * count(r.data_bytes), n, s.qp)}}
+
+# slice_qp_delta: o PPS diz 26; com perdas o QP do quadro vai inteiro no cabeçalho e mb_qp_delta fica 0.
+fn delta_qp(st) = if st.qp == 0 then 0 else st.qp - 26
+
+# ---- Conjuntos de parâmetros (§7.3.2.1, §7.3.2.2, anexo E)
+
+fn vui(b, p0) =
+    let p1 = bits.write(b, p0, 1, 1) in
+    let p2 = bits.write(b, p1, 1, 8) in
+    let p3 = bits.write(b, p2, 0, 1) in
+    let p4 = bits.write(b, p3, 1, 1) in
+    let p5 = bits.write(b, p4, 5, 3) in
+    let p6 = bits.write(b, p5, 0, 1) in
+    let p7 = bits.write(b, p6, 1, 1) in
+    let p8 = bits.write(b, p7, 6, 8) in
+    let p9 = bits.write(b, p8, 6, 8) in
+    let p10 = bits.write(b, p9, 6, 8) in
+    let p11 = bits.write(b, p10, 0, 1) in
+    let p12 = bits.write(b, p11, 0, 1) in
+    let p13 = bits.write(b, p12, 0, 2) in
+    let p14 = bits.write(b, p13, 0, 1) in
+    let p15 = bits.write(b, p14, 1, 1) in
+    let p16 = bits.write(b, p15, 1, 1) in
+    let p17 = bits.ue(b, p16, 0) in
+    let p18 = bits.ue(b, p17, 0) in
+    let p19 = bits.ue(b, p18, 15) in
+    let p20 = bits.ue(b, p19, 15) in
+    let p21 = bits.ue(b, p20, 0) in
+    bits.ue(b, p21, 1)
+
+fn sps(st) =
+    let b = buf_new(64) in
+    let p1 = bits.write(b, 0, 66, 8) in
+    let p2 = bits.write(b, p1, 192, 8) in
+    let p3 = bits.write(b, p2, st.level, 8) in
+    let p4 = bits.ue(b, p3, 0) in
+    let p5 = bits.ue(b, p4, 0) in
+    let p6 = bits.ue(b, p5, 2) in
+    let p7 = bits.ue(b, p6, 1) in
+    let p8 = bits.write(b, p7, 0, 1) in
+    let p9 = bits.ue(b, p8, st.mbw - 1) in
+    let p10 = bits.ue(b, p9, st.mbh - 1) in
+    let p11 = bits.write(b, p10, 3, 2) in
+    let cuts = st.w != 16 * st.mbw or st.h != 16 * st.mbh in
+    let p12 = bits.write(b, p11, if cuts then 1 else 0, 1) in
+    let p13 = if cuts then bits.ue(b, bits.ue(b, bits.ue(b, bits.ue(b, p12, 0), (16 * st.mbw - st.w) / 2), 0), (16 * st.mbh - st.h) / 2) else p12 in
+    let p14 = bits.write(b, p13, 1, 1) in
+    bits.bytes_of(b, bits.halted(b, vui(b, p14)))
+
+fn pps() =
+    let b = buf_new(8) in
+    let p1 = bits.ue(b, bits.ue(b, 0, 0), 0) in
+    let p2 = bits.write(b, p1, 0, 2) in
+    let p3 = bits.ue(b, bits.ue(b, bits.ue(b, p2, 0), 0), 0) in
+    let p4 = bits.write(b, p3, 0, 3) in
+    let p5 = bits.when(b, bits.when(b, bits.when(b, p4, 0), 0), 0) in
+    let p6 = bits.write(b, p5, 4, 3) in
+    bits.bytes_of(b, bits.halted(b, p6))
+
+# ---- Fatia (§7.3.3, §7.3.4, §7.3.5)
+
+fn header_idr(b, st) = header_idr_at(b, st, 0, deblock_idc(st, true))
+
+fn header_p(b, st) = header_p_at(b, st, 0, deblock_idc(st, false))
+
+# first: first_mb_in_slice (the first macroblock of the slice, raster order); idc: disable_deblocking_filter_idc.
+fn header_idr_at(b, st, first, idc) =
+    let p1 = bits.ue(b, bits.ue(b, 0, first), 7) in
+    let p2 = bits.write(b, bits.ue(b, p1, 0), 0, 4) in
+    let p3 = bits.ue(b, p2, st.idr_id) in
+    let p4 = bits.write(b, p3, 0, 2) in
+    deblocking(b, bits.when(b, p4, delta_qp(st)), idc)
+
+fn header_p_at(b, st, first, idc) =
+    let p1 = bits.ue(b, bits.ue(b, 0, first), 5) in
+    let p2 = bits.write(b, bits.ue(b, p1, 0), st.frame_num, 4) in
+    let p3 = bits.write(b, p2, 0, 3) in
+    deblocking(b, bits.when(b, p3, delta_qp(st)), idc)
+
+# Filtro de desbloqueio só no IDR com perdas (disable_deblocking_filter_idc 0, deslocamentos alfa/beta 0). Nos quadros
+# P fica desligado (idc 1): o macrobloco parado vai em P_Skip e nunca é recodificado (a mudança é detectada contra a
+# origem), então filtrar de novo a borda dele a cada quadro em que o vizinho muda borraria aos poucos o conteúdo parado
+# ao lado de uma região viva; recodificar os tocados espalharia a mudança pela tela. Sem perdas, idc 1 sempre (PCM e
+# P_Skip já são exatos; com QP 0 no PCM o alfa daria 0 de qualquer jeito).
+fn filters(st, key) = key and st.qp != 0
+
+# idc 1 when the frame is not filtered; with parallel slices idc 2 (no filtering across slice edges), so each worker
+# filters its own slice; otherwise idc 0.
+fn deblock_idc(st, key) = if not filters(st, key) then 1 else if st.par.k > 1 then 2 else 0
+
+fn deblocking(b, p, idc) =
+    if idc == 1 then
+        bits.ue(b, p, 1)
+    else
+        bits.when(b, bits.when(b, bits.ue(b, p, idc), 0), 0)
+
+priv fn lines(b, p, src, o, step, wid, n) =
+    if n <= 0 then
+        p
+    else
+        lines(b, bits.copy_to(b, p, src, o, wid), src, o + step, step, wid, n - 1)
+
+# Macrobloco I_PCM (mb_type 25 na fatia I, 30 na P): alinhamento, 256 amostras Y, 64 Cb, 64 Cr.
+priv fn pcm(b, p, type_tag, pl, mbx, mby) =
+    let pw = pl.pw in
+    let cw = pw / 2 in
+    let p1 = bits.align(bits.ue(b, p, type_tag)) in
+    let p2 = lines(b, p1, pl.y, 16 * mby * pw + 16 * mbx, pw, 16, 16) in
+    let p3 = lines(b, p2, pl.u, 8 * mby * cw + 8 * mbx, cw, 8, 8) in
+    lines(b, p3, pl.v, 8 * mby * cw + 8 * mbx, cw, 8, 8)
+
+# Cada macrobloco ocupa no máximo o tamanho do PCM (o intra maior que o PCM vira PCM), mais folga para o único
+# macrobloco intra que passa do limite antes de ser trocado (< 2 KB no pior caso do CAVLC).
+fn size_slice_part(st) = st.mbw * st.mbh * 392 + 64 + 2048
+
+fn mbs_idr(b, p, pl, i, n, mbw) =
+    if i >= n then
+        p
+    else
+        mbs_idr(b, pcm(b, p, 25, pl, i % mbw, i / mbw), pl, i + 1, n, mbw)
+
+# Macrobloco mudou: alguma das 16 linhas de Y ou 8 de U/V difere da referência.
+fn lines_equal(a, r, o, step, wid, n) =
+    if n <= 0 then
+        true
+    else if slice(a, o, o + wid) != slice(r, o, o + wid) then
+        false
+    else
+        lines_equal(a, r, o + step, step, wid, n - 1)
+
+fn changed(pl, rf, mbx, mby) =
+    let pw = pl.pw in
+    let cw = pw / 2 in
+    not(lines_equal(pl.ys, rf.y, 16 * mby * pw + 16 * mbx, pw, 16, 16) and lines_equal(pl.us, rf.u, 8 * mby * cw + 8 * mbx, cw, 8, 8) and lines_equal(pl.vs, rf.v, 8 * mby * cw + 8 * mbx, cw, 8, 8))
+
+# Linha inteira de macroblocos igual (caminho rápido para tela parada).
+fn range_equal(pl, rf, mby) =
+    let pw = pl.pw in
+    let cw = pw / 2 in
+    slice(pl.ys, 16 * mby * pw, 16 * (mby + 1) * pw) == slice(rf.y, 16 * mby * pw, 16 * (mby + 1) * pw) and slice(pl.us, 8 * mby * cw, 8 * (mby + 1) * cw) == slice(rf.u, 8 * mby * cw, 8 * (mby + 1) * cw) and slice(pl.vs, 8 * mby * cw, 8 * (mby + 1) * cw) == slice(rf.v, 8 * mby * cw, 8 * (mby + 1) * cw)
+
+# Lista dos índices de macroblocos que mudaram, em ordem.
+fn changed_line(pl, rf, mby, mbx, mbw, acc) =
+    if mbx < 0 then
+        acc
+    else
+        changed_line(pl, rf, mby, mbx - 1, mbw, if changed(pl, rf, mbx, mby) then Cons(mby * mbw + mbx, acc) else acc)
+
+fn modified(pl, rf, mby, mbw, acc) =
+    if mby < 0 then
+        acc
+    else
+        modified(pl, rf, mby - 1, mbw, if range_equal(pl, rf, mby) then acc else changed_line(pl, rf, mby, mbw - 1, mbw, acc))
+
+# Fatia P: mb_skip_run antes de cada macrobloco codificado e no fim, se sobrar.
+fn mbs_p(b, p, pl, l, next, n, mbw) = match l
+    Nil => if next < n then bits.ue(b, p, n - next) else p
+    Cons(i, r) => mbs_p(b, pcm(b, bits.ue(b, p, i - next), 30, pl, i % mbw, i / mbw), pl, r, i + 1, n, mbw)
+
+# ---- Planos com bordas até múltiplo de 16 (replicando a última coluna e a última linha)
+
+fn edge_line(b, o, wid, total) =
+    if wid >= total then
+        b
+    else
+        let q = buf_set(b, o + wid, buf_get(b, o + wid - 1)) in
+        edge_line(b, o, wid + 1, total)
+
+fn copy_lines(b, src, w, pw, yy, h, ph) =
+    if yy >= ph then
+        b
+    else
+        let q = if yy < h then buf_copy(b, yy * pw, src, yy * w, w) else buf_copy(b, yy * pw, b, (h - 1) * pw, pw) in
+        let q2 = if yy < h then edge_line(b, yy * pw, w, pw) else b in
+        copy_lines(b, src, w, pw, yy + 1, h, ph)
+
+fn plane(s, w, h, pw, ph) =
+    if w == pw and h == ph then
+        buf_from_str(s)
+    else
+        copy_lines(buf_new(pw * ph), buf_from_str(s), w, pw, 0, h, ph)
+
+fn planes(st, y, u, v) =
+    let pw = 16 * st.mbw in
+    let ph = 16 * st.mbh in
+    let by = plane(y, st.w, st.h, pw, ph) in
+    let bu = plane(u, st.w / 2, st.h / 2, pw / 2, ph / 2) in
+    let bv = plane(v, st.w / 2, st.h / 2, pw / 2, ph / 2) in
+    {pw: pw, y: by, u: bu, v: bv, ys: buf_to_str(by, 0, pw * ph), us: buf_to_str(bu, 0, pw * ph / 4), vs: buf_to_str(bv, 0, pw * ph / 4)}
+
+# ---- Codificação
+
+# ref_* = reconstrução (o que o decodificador tem); src_* = origem do quadro (para detectar o que mudou).
+priv fn output(st, pl, rec, data_bytes, key) = {ok: true, err: "", st: {st with ref_y: rec.y, ref_u: rec.u, ref_v: rec.v, src_y: pl.ys, src_u: pl.us, src_v: pl.vs, idr: false, frame_num: (if key then 1 else (st.frame_num + 1) % 16), idr_id: (if key then 1 - st.idr_id else st.idr_id)}, data_bytes: data_bytes, key: key}
+
+# A fatia não coube no buffer (bits devolveu -1). Não deve acontecer: tam_fatia é o pior caso; falha fechada.
+fn overflow(st) = {ok: false, err: "slice_overflow", st: st, data_bytes: "", key: false}
+
+fn relay_frame_idr(st, pl) =
+    let b = buf_new(size_slice_part(st)) in
+    let p = bits.halted(b, mbs_idr(b, header_idr(b, st), pl, 0, st.mbw * st.mbh, st.mbw)) in
+    if p < 0 then overflow(st) else output(st, pl, {y: pl.ys, u: pl.us, v: pl.vs}, bits.nal(7, 3, sps(st)) + bits.nal(8, 3, pps()) + bits.nal(5, 3, bits.bytes_of(b, p)), true)
+
+fn relay_frame_p(st, pl, l) =
+    let b = buf_new(size_slice_part(st)) in
+    let p = bits.halted(b, mbs_p(b, header_p(b, st), pl, l, 0, st.mbw * st.mbh, st.mbw)) in
+    if p < 0 then overflow(st) else output(st, pl, {y: pl.ys, u: pl.us, v: pl.vs}, bits.nal(1, 2, bits.bytes_of(b, p)), false)
+
+# ---- Codificação intra com perdas (Intra4x4 / Intra16x16, CAVLC; §7.3.5, §8.3, §8.5)
+#
+# A reconstrução usa as funções normativas de h264_residuo, as mesmas do decodificador: a referência do
+# codificador é bit a bit a imagem que o decodificador vai mostrar. Decisão: Intra4x4 contra Intra16x16 por
+# SATD + lambda * bits de modo; croma por SAD. Macrobloco intra maior que o PCM vira PCM (tamanho limitado).
+
+fn picture_code(st, key) =
+    let n = st.mbw * st.mbh in
+    let a = 256 * n in
+    let qpf = h264_residual.fills(buf_new(n), 0, n, st.qp) in
+    let fpar = buf_new(h264_filter.fpar_size() * n) in
+    let q = h264_filter.params({fpar: fpar}, 0, n, if filters(st, key) then 0 else 1, 0, 0, 0) in
+    {mbw: st.mbw, mbh: st.mbh, y: if key then buf_new(a) else buf_from_str(st.ref_y), u: if key then buf_new(a / 4) else buf_from_str(st.ref_u), v: if key then buf_new(a / 4) else buf_from_str(st.ref_v), nz: buf_new(24 * n), type_tag: buf_new(n), m4: buf_new(16 * n), qpf: qpf, fpar: fpar, mv: buf_new(64 * n)}
+
+fn h264_large() = 1000000000
+
+# Distorção pelos builtins buf_sad*/buf_satd* do Lume (SSE2; mesma convenção de h264_residuo.sad/satd4, conferida
+# bloco a bloco). Eles devolvem -1 para argumento fora do buffer: aí o modo nunca vence (falha fechada), em vez de
+# parecer custo zero.
+fn distortion(v) = if v < 0 then h264_large() else v
+
+fn best16(pl, fig, pw, x0, y0, disp, lam, mode, best) =
+    if mode > 3 then
+        best
+    else if not h264_residual.mode16_valid(mode, disp) then
+        best16(pl, fig, pw, x0, y0, disp, lam, mode + 1, best)
+    else
+        let pred = h264_residual.pred16(fig.y, pw, x0, y0, mode, disp) in
+        let c = distortion(buf_satd16x16(pl.y, y0 * pw + x0, pw, pred, 0, 16)) + lam * (if mode == 2 then 1 else 3) in
+        best16(pl, fig, pw, x0, y0, disp, lam, mode + 1, if c < best.cost then {mode: mode, cost: c} else best)
+
+fn best4(pl, fy, pw, x, y, d, pm, lam, mode, best) =
+    if mode > 8 then
+        best
+    else if not h264_residual.mode4_valid(mode, d) then
+        best4(pl, fy, pw, x, y, d, pm, lam, mode + 1, best)
+    else
+        let pred = h264_residual.pred4_buf(fy, pw, x, y, mode, d) in
+        let c = distortion(buf_satd4x4(pl.y, y * pw + x, pw, pred, 0, 4)) + lam * (if mode == pm then 1 else 4) in
+        best4(pl, fy, pw, x, y, d, pm, lam, mode + 1, if c < best.cost then {mode: mode, cost: c} else best)
+
+# Intra4x4 em teste: escolhe o modo de cada bloco, quantiza e já reconstrói (o bloco seguinte prevê do anterior).
+# Corte antecipado exato: o custo só cresce (SATD e lambda >= 0), então, quando custo + 6 * lam alcança `limite`
+# (o custo do melhor Intra16x16), o 4x4 já perdeu e a tentativa para. A decisão é a mesma da busca completa. Os
+# modos 4x4 parciais gravados em fig.m4 não são lidos, porque o macrobloco fica com tipo 1 (modo_previsto só lê
+# m4 de vizinho com tipo 3), e a reconstrução de luma é refeita pelo Intra16x16.
+# Intra4x4 by the Lume builtin buf_h264_mb_i4: the same decision rule (SATD + lambda x (1 for the predicted mode,
+# else 4)), transform, quantization and reconstruction as tries_i4_ref below, for the whole macroblock in one call.
+# cfg (592 bytes, int32 little endian): rs, qp, lambda, neighbours (1 left, 2 top, 4 top-right, 8 top-left), the
+# neighbour modes (16..19: right column of the left macroblock; 20..23: bottom row of the top one; 255 = none, 2 for a
+# neighbour that is not Intra4x4, as 8.3.1.1); out: modes (32..47, luma4x4BlkIdx order) and zigzag levels (64 + 32 x
+# block). The decision against Intra16x16 is the same as the early cut of tries_i4_ref (cost + 6 x lambda).
+fn put32(b, o, v) =
+    let a = buf_set(b, o, bit_and(v, 255)) in
+    let c = buf_set(b, o + 1, bit_and(bit_shr(v, 8), 255)) in
+    let d = buf_set(b, o + 2, bit_and(bit_shr(v, 16), 255)) in
+    buf_set(b, o + 3, bit_and(bit_shr(v, 24), 255))
+
+fn get16(b, o) = let v = buf_get(b, o) + 256 * buf_get(b, o + 1) in if v >= 32768 then v - 65536 else v
+
+fn neighbour_mode(fc, addr, k) = if buf_get(fc.fig.type_tag, addr) == 3 then buf_get(fc.fig.m4, k) else 2
+
+fn i4_cfg(st, fc, mb, lam) =
+    let fig = fc.fig in
+    let w = fig.mbw in
+    let mbx = mb % w in
+    let mby = mb / w in
+    let left = mbx > 0 and h264_residual.intra_disp(fc, mb - 1) in
+    let top = mby > 0 and h264_residual.intra_disp(fc, mb - w) in
+    let tr = mby > 0 and mbx < w - 1 and h264_residual.intra_disp(fc, mb - w + 1) in
+    let tl = mbx > 0 and mby > 0 and h264_residual.intra_disp(fc, mb - w - 1) in
+    let c = buf_new(592) in
+    let a = put32(c, 0, 16 * w) in
+    let q = put32(c, 4, st.qp) in
+    let l = put32(c, 8, lam) in
+    let n = put32(c, 12, (if left then 1 else 0) + (if top then 2 else 0) + (if tr then 4 else 0) + (if tl then 8 else 0) + (if st.quick then 65536 else 0)) in
+    let ml = seq_fold(seq_range(0, 4), 0, fn(acc, r) => let z = buf_set(c, 16 + r, if left then neighbour_mode(fc, mb - 1, 16 * (mb - 1) + 4 * r + 3) else 255) in acc) in
+    let mt = seq_fold(seq_range(0, 4), 0, fn(acc, k) => let z = buf_set(c, 20 + k, if top then neighbour_mode(fc, mb - w, 16 * (mb - w) + 12 + k) else 255) in acc) in
+    c
+
+fn levels_of(c, blk) = seq_map(seq_range(0, 16), fn(k) => get16(c, 64 + 32 * blk + 2 * k))
+
+fn tries_i4(st, fc, pl, mb, x0, y0, lam, max_allowed, blk, cost, acc) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let c = i4_cfg(st, fc, mb, lam) in
+    let r = buf_h264_mb_i4(pl.y, y0 * pw + x0, pw, fig.y, y0 * pw + x0, c) in
+    if r < 0 or r + 6 * lam >= max_allowed then
+        {cost: max_allowed, blocks: [], cfg: c}
+    else
+        let z = seq_fold(seq_range(0, 16), 0, fn(acc2, k) => let w = buf_set(fig.m4, 16 * mb + 4 * (h264_residual.blk_y(k) / 4) + h264_residual.blk_x(k) / 4, buf_get(c, 32 + k)) in acc2) in
+        {cost: r + 6 * lam, blocks: Nil, cfg: c}
+
+fn tries_i4_ref(st, fc, pl, mb, x0, y0, lam, max_allowed, blk, cost, acc) =
+    if cost + 6 * lam >= max_allowed then
+        {cost: max_allowed, blocks: []}
+    else if blk >= 16 then
+        {cost: cost + 6 * lam, blocks: acc}
+    else
+        let fig = fc.fig in
+        let pw = 16 * fig.mbw in
+        let bx = h264_residual.blk_x(blk) / 4 in
+        let by = h264_residual.blk_y(blk) / 4 in
+        let x = x0 + 4 * bx in
+        let y = y0 + 4 * by in
+        let d = h264_residual.disp_block4(fc, mb, bx, by) in
+        let pm = h264_residual.mode_predicted(fc, mb, bx, by) in
+        let m = best4(pl, fig.y, pw, x, y, d, pm, lam, 0, {mode: 2, cost: h264_large()}) in
+        let pred = h264_residual.pred4_buf(fig.y, pw, x, y, m.mode, d) in
+        let c16 = h264_residual.quant_4x4(h264_residual.direct(h264_residual.residual_of(pl.y, pw, x, y, pred, 4, 0, 0)), st.qp) in
+        let q1 = h264_residual.rebuilds_4x4(fig.y, pw, x, y, pred, c16, st.qp) in
+        let q2 = buf_set(fig.m4, 16 * mb + 4 * by + bx, m.mode) in
+        tries_i4_ref(st, fc, pl, mb, x0, y0, lam, max_allowed, blk + 1, cost + m.cost, seq_concat(acc, [c16]))
+
+fn raster_of(blk) = h264_residual.blk_y(blk) / 4 * 4 + h264_residual.blk_x(blk) / 4
+
+fn transforms16(pl, pw, x0, y0, pred, r, acc) =
+    if r >= 16 then
+        acc
+    else
+        transforms16(pl, pw, x0, y0, pred, r + 1, seq_concat(acc, [h264_residual.direct(h264_residual.residual_of(pl.y, pw, x0 + 4 * (r % 4), y0 + 4 * (r / 4), pred, 16, 4 * (r % 4), 4 * (r / 4)))]))
+
+# Intra16x16: DC pela Hadamard, AC por bloco na ordem de blk; reconstrói.
+fn coefs_i16(st, pl, fig, pw, x0, y0, mode, disp) =
+    let pred = h264_residual.pred16(fig.y, pw, x0, y0, mode, disp) in
+    let ws = transforms16(pl, pw, x0, y0, pred, 0, []) in
+    let dc = h264_residual.quant_dc_luma(h264_residual.of_raster(seq_map(ws, fn(w) => w.a00)), st.qp) in
+    let acs = seq_map(seq_range(0, 16), fn(blk) => h264_residual.quant_ac(seq_nth(ws, raster_of(blk)), st.qp)) in
+    let q = h264_residual.rebuilds_luma(fig.y, pw, x0, y0, pred, dc, acs, st.qp) in
+    {dc: dc, acs: acs, cbpl: seq_any(acs, h264_residual.any_nonzero)}
+
+fn best_chroma(pl, fig, cw, x0, y0, disp, mode, best) =
+    if mode > 3 then
+        best.mode
+    else if not h264_residual.mode_chroma_valid(mode, disp) then
+        best_chroma(pl, fig, cw, x0, y0, disp, mode + 1, best)
+    else
+        let o = y0 * cw + x0 in
+        let c = distortion(buf_sad8x8(pl.u, o, cw, h264_residual.pred_chroma(fig.u, cw, x0, y0, mode, disp), 0, 8)) + distortion(buf_sad8x8(pl.v, o, cw, h264_residual.pred_chroma(fig.v, cw, x0, y0, mode, disp), 0, 8)) in
+        best_chroma(pl, fig, cw, x0, y0, disp, mode + 1, if c < best.cost then {mode: mode, cost: c} else best)
+
+fn coefs_chroma(src, rec, cw, x0, y0, mode, disp, qpc) =
+    let pred = h264_residual.pred_chroma(rec, cw, x0, y0, mode, disp) in
+    let ws = seq_map(seq_range(0, 4), fn(k) => h264_residual.direct(h264_residual.residual_of(src, cw, x0 + 4 * (k % 2), y0 + 4 * (k / 2), pred, 8, 4 * (k % 2), 4 * (k / 2)))) in
+    let w0 = seq_nth(ws, 0) in
+    let w1 = seq_nth(ws, 1) in
+    let w2 = seq_nth(ws, 2) in
+    let w3 = seq_nth(ws, 3) in
+    {pred: pred, dc: h264_residual.quant_dc_chroma(w0.a00, w1.a00, w2.a00, w3.a00, qpc), acs: seq_map(ws, fn(w) => h264_residual.quant_ac(w, qpc))}
+
+priv fn index(l, v, i) = match l
+    Nil        => 0 - 1
+    Cons(h, r) => if h == v then i else index(r, v, i + 1)
+
+fn code_cbp_intra(cbp) = index([47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41], cbp, 0)
+
+fn cbp_luma4(blocks, i8) =
+    if i8 >= 4 then
+        0
+    else
+        (if seq_any(seq_take(seq_drop(blocks, 4 * i8), 4), h264_residual.any_nonzero) then pow2i(i8) else 0) + cbp_luma4(blocks, i8 + 1)
+
+fn pow2i(n) = if n <= 0 then 1 else if n < 63 then bit_shl(1, n) else 2 * pow2i(n - 1)
+
+fn modes4(fc, b, p, mb, blk) =
+    if blk >= 16 then
+        p
+    else
+        let bx = h264_residual.blk_x(blk) / 4 in
+        let by = h264_residual.blk_y(blk) / 4 in
+        let m = buf_get(fc.fig.m4, 16 * mb + 4 * by + bx) in
+        let pm = h264_residual.mode_predicted(fc, mb, bx, by) in
+        modes4(fc, b, if m == pm then bits.write(b, p, 1, 1) else bits.write(b, bits.write(b, p, 0, 1), if m < pm then m else m - 1, 3), mb, blk + 1)
+
+fn luma4(st, fc, b, p, mb, blocks, cbpl, blk) = match blocks
+    Nil => p
+    Cons(c16, resto) =>
+        let bx = h264_residual.blk_x(blk) / 4 in
+        let by = h264_residual.blk_y(blk) / 4 in
+        if bit_and(bit_shr(cbpl, blk / 4), 1) == 0 then
+            (let q = buf_set(fc.fig.nz, 24 * mb + 4 * by + bx, 0) in luma4(st, fc, b, p, mb, resto, cbpl, blk + 1))
+        else
+            let e = h264_residual.write_block(st.tab, b, p, c16, 16, h264_residual.nc_of(fc, mb, 0, bx, by)) in
+            let q = buf_set(fc.fig.nz, 24 * mb + 4 * by + bx, e.tc) in
+            luma4(st, fc, b, e.p, mb, resto, cbpl, blk + 1)
+
+fn ac16(st, fc, b, p, mb, acs, blk) = match acs
+    Nil => p
+    Cons(ac, resto) =>
+        let bx = h264_residual.blk_x(blk) / 4 in
+        let by = h264_residual.blk_y(blk) / 4 in
+        let e = h264_residual.write_block(st.tab, b, p, ac, 15, h264_residual.nc_of(fc, mb, 0, bx, by)) in
+        let q = buf_set(fc.fig.nz, 24 * mb + 4 * by + bx, e.tc) in
+        ac16(st, fc, b, e.p, mb, resto, blk + 1)
+
+fn ac_chroma(st, fc, b, p, mb, comp, acs, k) = match acs
+    Nil => p
+    Cons(ac, resto) =>
+        let e = h264_residual.write_block(st.tab, b, p, ac, 15, h264_residual.nc_of(fc, mb, comp, k % 2, k / 2)) in
+        let q = buf_set(fc.fig.nz, 24 * mb + 12 + 4 * comp + k, e.tc) in
+        ac_chroma(st, fc, b, e.p, mb, comp, resto, k + 1)
+
+fn writes_chroma(st, fc, b, p, mb, cb, cr, cbpc) =
+    let p1 = if cbpc > 0 then (h264_residual.write_block(st.tab, b, (h264_residual.write_block(st.tab, b, p, cb.dc, 4, 0 - 1)).p, cr.dc, 4, 0 - 1)).p else p in
+    if cbpc == 2 then ac_chroma(st, fc, b, ac_chroma(st, fc, b, p1, mb, 1, cb.acs, 0), mb, 2, cr.acs, 0) else p1
+
+# Intra16x16 and intra chroma by the Lume builtins buf_h264_mb_i16 and buf_h264_mb_ic. The builtins pick the mode
+# of least SATD (the reference functions best16 / best_chroma above add the mode bits); the mode cost added here
+# for the comparison with Intra4x4 is the same as before (lambda x 1 for DC, x 3 otherwise). The full calls
+# transform, quantize and write the normative reconstruction into rec.
+fn neighbours_mask(disp) = (if disp.a then 1 else 0) + (if disp.b then 2 else 0) + (if disp.d then 8 else 0)
+
+fn i16_cfg(st, pw, disp, flags) =
+    let c = buf_new(896) in
+    let a = put32(c, 0, pw) in
+    let q = put32(c, 4, st.qp) in
+    let f = put32(c, 8, flags) in
+    let n = put32(c, 12, neighbours_mask(disp)) in
+    c
+
+fn get32(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1) + 65536 * buf_get(b, o + 2) + 16777216 * buf_get(b, o + 3)
+
+fn i16_decide(st, pl, fig, pw, x0, y0, disp, lam) =
+    let c = i16_cfg(st, pw, disp, 1) in
+    let r = buf_h264_mb_i16(pl.y, y0 * pw + x0, pw, fig.y, y0 * pw + x0, c) in
+    let m = get32(c, 16) in
+    if r < 0 then
+        {mode: 2, cost: h264_large()}
+    else
+        {mode: m, cost: r + lam * (if m == 2 then 1 else 3)}
+
+fn ac15_of(c, o) = seq_map(seq_range(0, 15), fn(k) => get16(c, o + 2 + 2 * k))
+
+fn i16_code(st, pl, fig, pw, x0, y0, disp) =
+    let c = i16_cfg(st, pw, disp, 0) in
+    let r = buf_h264_mb_i16(pl.y, y0 * pw + x0, pw, fig.y, y0 * pw + x0, c) in
+    {mode: get32(c, 16), ok: r >= 0, cfg: c, cbpl: get32(c, 608) == 15}
+
+fn ic_code(st, pl, fig, cw, x0, y0, disp) =
+    let c = buf_new(1344) in
+    let o = y0 * cw + x0 in
+    let a = put32(c, 0, cw) in
+    let b = put32(c, 4, cw) in
+    let q = put32(c, 8, st.qp) in
+    let off = put32(c, 12, 0) in
+    let s = put32(c, 16, o) in
+    let ri = put32(c, 20, o) in
+    let n = put32(c, 24, neighbours_mask(disp)) in
+    let f = put32(c, 28, 0) in
+    let r = buf_h264_mb_ic(pl.u, pl.v, fig.u, fig.v, c) in
+    let plane = fn(base) => {cbp: get32(c, base + 200)} in
+    let cb = plane(512) in
+    let cr = plane(1024) in
+    {ok: r >= 0, mode: get32(c, 32), cfg: c, cbpc: if cb.cbp > cr.cbp then cb.cbp else cr.cbp}
+
+# inter = {ok, custo, mx, my, mvp}: a melhor opção P_L0_16x16 (ok false fora dos quadros P). O Intra4x4 para assim que
+# passa do melhor entre Intra16x16 e inter; o inter vence empates.
+fn mb_intra_code(st, fc, pl, b, p0, mb, on_p, inter) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let cw = pw / 2 in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let lam = h264_residual.lambda(st.qp) in
+    let disp = h264_residual.disp_intra(fc, mb) in
+    let m16 = i16_decide(st, pl, fig, pw, x0, y0, disp, lam) in
+    let lim = if inter.ok and inter.cost < m16.cost then inter.cost else m16.cost in
+    let t4 = tries_i4(st, fc, pl, mb, x0, y0, lam, lim, 0, 0, []) in
+    if inter.ok and inter.cost <= m16.cost and inter.cost <= t4.cost then
+        inter_code(st, fc, pl, b, p0, mb, inter)
+    else
+        intra_writes(st, fc, pl, b, p0, mb, on_p, m16, t4)
+
+fn intra_writes(st, fc, pl, b, p0, mb, on_p, m16, t4) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let cw = pw / 2 in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let disp = h264_residual.disp_intra(fc, mb) in
+    let uses4 = t4.cost < m16.cost in
+    let l16 = if uses4 then {mode: 0, ok: true, cfg: buf_new(0), cbpl: false} else i16_code(st, pl, fig, pw, x0, y0, disp) in
+    let ic = ic_code(st, pl, fig, cw, x0 / 2, y0 / 2, disp) in
+    let cm = ic.mode in
+    let cbpc = ic.cbpc in
+    let q3 = buf_set(fig.type_tag, mb, if uses4 then 3 else 1) in
+    let base = if on_p then 5 else 0 in
+    let p1 = if uses4 then writes_i4_mb(st, fc, b, p0, mb, t4.cfg, cm, cbpc, base) else writes_i16_mb(st, fc, b, p0, mb, l16, cm, cbpc, base) in
+    if not (l16.ok and ic.ok) then 0 - 1 else chroma_mb(fc, b, p1, mb, ic.cfg, cbpc)
+
+# Residual of a whole macroblock by buf_h264_cavlc_luma / buf_h264_cavlc_chroma (std/h264), straight from the level
+# buffers the macroblock builtins leave. nC comes from fig.nz (TotalCoeff per block, 9.2.1): luma raster at 0..15 of
+# each macroblock, Cb at 16..19, Cr at 20..23; a neighbour outside the slice is 255 (not available). The TotalCoeff
+# the builtins answer go back into fig.nz for the next macroblocks.
+fn nz_at(fc, ok, addr, k) = if ok then buf_get(fc.fig.nz, 24 * addr + k) else 255
+
+fn edge_ctx(fc, mb, ctx) =
+    let fig = fc.fig in
+    let w = fig.mbw in
+    let ta = mb % w > 0 and h264_residual.on_slice_part(fc, mb - 1) in
+    let tb = mb / w > 0 and h264_residual.on_slice_part(fc, mb - w) in
+    {ta: ta, tb: tb, l: mb - 1, t: mb - w}
+
+fn luma_ctx(fc, mb, mode, cbpl, off0, offdc) =
+    let e = edge_ctx(fc, mb, 0) in
+    let c = buf_new(64) in
+    let a = put32(c, 0, mode) in
+    let q = put32(c, 4, cbpl) in
+    let o = put32(c, 8, off0) in
+    let d = put32(c, 12, offdc) in
+    let z = seq_fold(seq_range(0, 4), 0, fn(acc, r) => let x = buf_set(c, 16 + r, nz_at(fc, e.ta, e.l, 4 * r + 3)) in let y = buf_set(c, 20 + r, nz_at(fc, e.tb, e.t, 12 + r)) in acc) in
+    c
+
+fn store_luma_nz(fc, mb, ctx) = seq_fold(seq_range(0, 16), 0, fn(acc, k) => let z = buf_set(fc.fig.nz, 24 * mb + 4 * (h264_residual.blk_y(k) / 4) + h264_residual.blk_x(k) / 4, buf_get(ctx, 32 + k)) in acc)
+
+fn luma_mb(fc, b, p, mb, lev, mode, cbpl, off0, offdc) =
+    if p < 0 then
+        p
+    else
+        let ctx = luma_ctx(fc, mb, mode, cbpl, off0, offdc) in
+        let p1 = buf_h264_cavlc_luma(lev, ctx, b, p) in
+        let z = store_luma_nz(fc, mb, ctx) in
+        p1
+
+fn chroma_mb(fc, b, p, mb, lev, cbpc) =
+    if p < 0 then
+        p
+    else
+        let e = edge_ctx(fc, mb, 0) in
+        let c = buf_new(64) in
+        let a = put32(c, 0, cbpc) in
+        let u = put32(c, 4, 512) in
+        let v = put32(c, 8, 1024) in
+        let l = seq_fold(seq_range(0, 2), 0, fn(acc, r) => let x = buf_set(c, 16 + r, nz_at(fc, e.ta, e.l, 16 + 2 * r + 1)) in let y = buf_set(c, 18 + r, nz_at(fc, e.ta, e.l, 20 + 2 * r + 1)) in let s = buf_set(c, 20 + r, nz_at(fc, e.tb, e.t, 18 + r)) in let t = buf_set(c, 22 + r, nz_at(fc, e.tb, e.t, 22 + r)) in acc) in
+        let p1 = buf_h264_cavlc_chroma(lev, c, b, p) in
+        let z = seq_fold(seq_range(0, 8), 0, fn(acc, k) => let x = buf_set(fc.fig.nz, 24 * mb + 16 + k, if cbpc == 2 then buf_get(c, 32 + k) else 0) in acc) in
+        p1
+
+fn cbp_from_counts(c, o) = seq_fold(seq_range(0, 4), 0, fn(acc, i8) => if buf_get(c, o + 4 * i8) + buf_get(c, o + 4 * i8 + 1) + buf_get(c, o + 4 * i8 + 2) + buf_get(c, o + 4 * i8 + 3) > 0 then acc + pow2i(i8) else acc)
+
+fn writes_i4_mb(st, fc, b, p0, mb, c4, cm, cbpc, base) =
+    let cbpl = cbp_from_counts(c4, 48) in
+    let cbp = cbpl + 16 * cbpc in
+    let p1 = modes4(fc, b, bits.ue(b, p0, base), mb, 0) in
+    let p2 = bits.ue(b, bits.ue(b, p1, cm), code_cbp_intra(cbp)) in
+    let p3 = if cbp > 0 then bits.when(b, p2, 0) else p2 in
+    if cbp > 0 then luma_mb(fc, b, p3, mb, c4, 0, cbpl, 64, 0) else (let q = h264_residual.fills(fc.fig.nz, 24 * mb, 16, 0) in p3)
+
+fn writes_i16_mb(st, fc, b, p0, mb, l16, cm, cbpc, base) =
+    let cbpl = if l16.cbpl then 15 else 0 in
+    let p1 = bits.when(b, bits.ue(b, bits.ue(b, p0, base + 1 + l16.mode + 4 * cbpc + (if l16.cbpl then 12 else 0)), cm), 0) in
+    luma_mb(fc, b, p1, mb, l16.cfg, 1, cbpl, 96, 24)
+
+fn writes_i4(st, fc, b, p0, mb, blocks, cm, cbpc, base) =
+    let cbpl = cbp_luma4(blocks, 0) in
+    let cbp = cbpl + 16 * cbpc in
+    let p1 = modes4(fc, b, bits.ue(b, p0, base), mb, 0) in
+    let p2 = bits.ue(b, bits.ue(b, p1, cm), code_cbp_intra(cbp)) in
+    let p3 = if cbp > 0 then bits.when(b, p2, 0) else p2 in
+    luma4(st, fc, b, p3, mb, blocks, cbpl, 0)
+
+fn writes_i16(st, fc, b, p0, mb, mode, l16, cm, cbpc, base) =
+    let p1 = bits.when(b, bits.ue(b, bits.ue(b, p0, base + 1 + mode + 4 * cbpc + (if l16.cbpl then 12 else 0)), cm), 0) in
+    let e = h264_residual.write_block(st.tab, b, p1, l16.dc, 16, h264_residual.nc_of(fc, mb, 0, 0, 0)) in
+    if l16.cbpl then ac16(st, fc, b, e.p, mb, l16.acs, 0) else (let q = h264_residual.fills(fc.fig.nz, 24 * mb, 16, 0) in e.p)
+
+# Zera os bits [p0, p1) do buffer (para trocar um macrobloco já escrito).
+priv fn erase(b, p0, p1) =
+    let i0 = bit_shr(p0, 3) in
+    let q = buf_set(b, i0, bit_and(buf_get(b, i0), 256 - pow2i(8 - p0 % 8))) in
+    h264_residual.fills(b, i0 + 1, bit_shr(p1 + 7, 3) - i0 - 1, 0)
+
+# I_PCM no lugar do intra: a reconstrução passa a ser a própria origem.
+fn pcm_code(fc, pl, b, p0, mb, on_p) =
+    let fig = fc.fig in
+    let pw = pl.pw in
+    let cw = pw / 2 in
+    let mbx = mb % fig.mbw in
+    let mby = mb / fig.mbw in
+    let p = pcm(b, p0, if on_p then 30 else 25, pl, mbx, mby) in
+    let q1 = writes_block(fig.y, pl.y, 16 * mby * pw + 16 * mbx, pw, 16, 16) in
+    let q2 = writes_block(fig.u, pl.u, 8 * mby * cw + 8 * mbx, cw, 8, 8) in
+    let q3 = writes_block(fig.v, pl.v, 8 * mby * cw + 8 * mbx, cw, 8, 8) in
+    let q4 = h264_residual.fills(fig.nz, 24 * mb, 24, 16) in
+    let q5 = buf_set(fig.type_tag, mb, 1) in
+    let q6 = buf_set(fig.qpf, mb, 0) in
+    p
+
+fn writes_block(dst, src, o, step, wid, n) =
+    if n <= 0 then
+        dst
+    else
+        let q = buf_copy(dst, o, src, o, wid) in
+        writes_block(dst, src, o + step, step, wid, n - 1)
+
+fn no_inter() = {ok: false, cost: h264_large(), type_tag: 0, parts: [], mx: 0, my: 0, mvp: {mx: 0, my: 0}, py: buf_new(1)}
+
+fn mb_code(st, fc, pl, b, p0, mb, on_p, inter) =
+    let p = mb_intra_code(st, fc, pl, b, p0, mb, on_p, inter) in
+    let max_allowed = bits.align(p0 + 9) + 8 * 384 in
+    if p > max_allowed then (let q = erase(b, p0, p) in pcm_code(fc, pl, b, p0, mb, on_p)) else p
+
+fn rec_of(fig) = {y: buf_to_str(fig.y, 0, buf_len(fig.y)), u: buf_to_str(fig.u, 0, buf_len(fig.u)), v: buf_to_str(fig.v, 0, buf_len(fig.v))}
+
+fn mbs_intra(st, fc, pl, b, p, i, n) =
+    if i >= n then
+        p
+    else
+        mbs_intra(st, fc, pl, b, mb_code(st, fc, pl, b, p, i, false, no_inter()), i + 1, n)
+
+fn relay_frame_idr_intra(st, pl) =
+    let fc = {fig: picture_code(st, true), first: 0, restricted: 0} in
+    let b = buf_new(size_slice_part(st)) in
+    let p = bits.halted(b, mbs_intra(st, fc, pl, b, header_idr(b, st), 0, st.mbw * st.mbh)) in
+    if p < 0 then overflow(st) else output(st, pl, rec_of(h264_filter.filter_by(fc.fig)), bits.nal(7, 3, sps(st)) + bits.nal(8, 3, pps()) + bits.nal(5, 3, bits.bytes_of(b, p)), true)
+
+# ---- Inter P_L0_16x16 (§7.3.5.1, §8.4): vetor inteiro escolhido por busca voltada a tela, resíduo como o Intra4x4
+# (16 coeficientes por bloco 4x4) com arredondamento inter, croma pela predição de h264_inter.
+
+fn code_cbp_inter(cbp) = index([0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41], cbp, 0)
+
+# Bits de se(v): ue(k) com k = 2|v| - (v > 0) ocupa 2 * largura(k + 1) - 1 bits.
+fn bits_when(v) =
+    let k = if v > 0 then 2 * v - 1 else 0 - 2 * v in
+    2 * bits.width(k + 1) - 1
+
+fn bits_mvd(mx, my, mvp) = bits_when(mx - mvp.mx) + bits_when(my - mvp.my)
+
+# Custo de busca de um deslocamento inteiro (dx, dy): SAD 16x16 contra a referência + lambda * bits do mvd. Fora dos
+# planos (que já têm a borda até o múltiplo de 16) não vale: a busca só olha blocos inteiros dentro da referência.
+fn cost_shift(c, dx, dy) =
+    let x = c.x0 + dx in
+    let y = c.y0 + dy in
+    if x < 0 or y < 0 or x > c.r.pw - c.w or y > c.r.ph - c.h then
+        h264_large()
+    else
+        sad_region(c, y * c.r.pw + x) + c.lam * bits_mvd(4 * dx, 4 * dy, c.mvp)
+
+# SAD da partição c.w x c.h (16x16 de uma vez; 16x8, 8x16 e 8x8 por blocos 8x8) contra a referência em ro.
+fn sad_region(c, ro) =
+    if c.w == 16 and c.h == 16 then
+        distortion(buf_sad16x16(c.src, c.y0 * c.r.pw + c.x0, c.r.pw, c.r.y, ro, c.r.pw))
+    else
+        sad8s(c, ro, 0, c.w / 8 * (c.h / 8), 0)
+
+fn sad8s(c, ro, k, n, acc) =
+    if k >= n then
+        acc
+    else
+        let d = 8 * (k / (c.w / 8)) * c.r.pw + 8 * (k % (c.w / 8)) in
+        sad8s(c, ro, k + 1, n, acc + distortion(buf_sad8x8(c.src, c.y0 * c.r.pw + c.x0 + d, c.r.pw, c.r.y, ro + d, c.r.pw)))
+
+# SATD da partição contra a predição py (stride 16, partição na origem): 16x16 de uma vez, senão por blocos 4x4.
+fn satd_region(c, py) =
+    if c.w == 16 and c.h == 16 then
+        distortion(buf_satd16x16(c.src, c.y0 * c.r.pw + c.x0, c.r.pw, py, 0, 16))
+    else
+        satd4s(c, py, 0, c.w / 4 * (c.h / 4), 0)
+
+fn satd4s(c, py, k, n, acc) =
+    if k >= n then
+        acc
+    else
+        let bx = 4 * (k % (c.w / 4)) in
+        let by = 4 * (k / (c.w / 4)) in
+        satd4s(c, py, k + 1, n, acc + distortion(buf_satd4x4(c.src, (c.y0 + by) * c.r.pw + c.x0 + bx, c.r.pw, py, 16 * by + bx, 16)))
+
+fn tries_shift(c, best, dx, dy) = let v = cost_shift(c, dx, dy) in if v < best.c then {dx: dx, dy: dy, c: v} else best
+
+fn tries_list(c, best, l) = match l
+    Nil        => best
+    Cons(v, r) => tries_list(c, tries_shift(c, best, v.dx, v.dy), r)
+
+# Linha vertical (rolagem) e horizontal a partir de (0, 0).
+fn line_v(c, best, dy, end) = if dy > end then best else line_v(c, tries_shift(c, best, 0, dy), dy + 1, end)
+
+fn line_h(c, best, dx, end) = if dx > end then best else line_h(c, tries_shift(c, best, dx, 0), dx + 1, end)
+
+# Refino: os 8 vizinhos do melhor, até não melhorar (no máximo k voltas).
+fn refines(c, best, k) =
+    if k <= 0 then
+        best
+    else
+        let x = best.dx in
+        let y = best.dy in
+        let n = tries_list(c, best, [{dx: x - 1, dy: y}, {dx: x + 1, dy: y}, {dx: x, dy: y - 1}, {dx: x, dy: y + 1}, {dx: x - 1, dy: y - 1}, {dx: x + 1, dy: y - 1}, {dx: x - 1, dy: y + 1}, {dx: x + 1, dy: y + 1}]) in
+        if n.dx == x and n.dy == y then best else refines(c, n, k - 1)
+
+priv fn whole(v) = {dx: bit_shr(v.mx, 2), dy: bit_shr(v.my, 2)}
+
+fn range_v() = 48
+
+fn range_h() = 32
+
+# ---- Subpixel (meia amostra e quarto) em volta do melhor vetor inteiro.
+# Cada candidato é a predição da partição no vetor 4 * (dx, dy) + (ox, oy) em quartos, pelo buf_h264_luma_mc (use
+# std/h264; 6 taps, Clip1 e coordenadas presas, conferido contra h264_inter.amostra_luma em test_inter_builtins).
+
+fn sp_pred(c, mx, my) =
+    let r = c.r in
+    let py = buf_new(256) in
+    let q = buf_h264_luma_mc(r.y, 0, r.pw, r.pw, r.ph, c.x0, c.y0, mx, my, c.w, c.h, py, 0, 16) in
+    py
+
+fn sp_cost(c, dx, dy, ox, oy) =
+    let py = sp_pred(c, 4 * dx + ox, 4 * dy + oy) in
+    {ox: ox, oy: oy, py: py, c: satd_region(c, py) + c.lam * bits_mvd(4 * dx + ox, 4 * dy + oy, c.mvp)}
+
+fn sp_list(c, dx, dy, best, l) = match l
+    Nil        => best
+    Cons(o, r) => let ox = best.ox0 + o.x in
+        let oy = best.oy0 + o.y in
+        let v = sp_cost(c, dx, dy, ox, oy) in
+        sp_list(c, dx, dy, if v.c < best.c then {ox: ox, oy: oy, py: v.py, c: v.c, ox0: best.ox0, oy0: best.oy0} else best, r)
+
+priv fn eight(d) = [{x: 0 - d, y: 0 - d}, {x: 0, y: 0 - d}, {x: d, y: 0 - d}, {x: 0 - d, y: 0}, {x: d, y: 0}, {x: 0 - d, y: d}, {x: 0, y: d}, {x: d, y: d}]
+
+# Meia amostra em volta do inteiro e quarto em volta da melhor meia (custo SATD + lambda * bits do mvd).
+fn subpixel(c, dx, dy) =
+    let s0 = sp_cost(c, dx, dy, 0, 0) in
+    let m = sp_list(c, dx, dy, {ox: 0, oy: 0, py: s0.py, c: s0.c, ox0: 0, oy0: 0}, eight(2)) in
+    sp_list(c, dx, dy, {ox: m.ox, oy: m.oy, py: m.py, c: m.c, ox0: m.ox, oy0: m.oy}, eight(1))
+
+fn copy_block(r, x, y, w, h) = writes_block_of(buf_new(256), 0, 16, r.y, y * r.pw + x, r.pw, w, h)
+
+# Busca de uma partição p = {x, y, w, h} com vetor previsto mvp: candidatos inteiros (os de `base` e o previsto),
+# refino inteiro curto e subpixel. Devolve o vetor em quartos, o custo (SATD + lambda * bits do mvd) e a predição da
+# partição em py (stride 16, na origem).
+fn search_part(st, fc, pl, mb, p, mvp, base, lines) =
+    let fig = fc.fig in
+    let lam = h264_residual.lambda(st.qp) in
+    let c = {src: pl.y, r: fc.ref, x0: 16 * (mb % fig.mbw) + p.x, y0: 16 * (mb / fig.mbw) + p.y, w: p.w, h: p.h, lam: lam, mvp: mvp} in
+    let b0 = tries_list(c, {dx: 0, dy: 0, c: cost_shift(c, 0, 0)}, seq_concat([whole(mvp)], base)) in
+    let b1 = if lines then line_h(c, line_v(c, b0, 0 - range_v(), range_v()), 0 - range_h(), range_h()) else b0 in
+    let b2 = refines(c, b1, if lines then 4 else 2) in
+    let r = fc.ref in
+    if sad_region(c, (c.y0 + b2.dy) * r.pw + c.x0 + b2.dx) == 0 then
+        {mx: 4 * b2.dx, my: 4 * b2.dy, py: copy_block(r, c.x0 + b2.dx, c.y0 + b2.dy, p.w, p.h), c: lam * bits_mvd(4 * b2.dx, 4 * b2.dy, mvp), d: 0}
+    else
+        let s = subpixel(c, b2.dx, b2.dy) in
+        {mx: 4 * b2.dx + s.ox, my: 4 * b2.dy + s.oy, py: s.py, c: s.c, d: s.c - lam * bits_mvd(4 * b2.dx + s.ox, 4 * b2.dy + s.oy, mvp)}
+
+# Partições em ordem: cada uma prevê o vetor depois de a anterior gravar o seu (como o decodificador), e a predição
+# vai para o buffer 16x16 do modo. bits_tipo = bits de mb_type (e sub_mb_type) deste modo.
+fn mode_parts(st, fc, pl, mb, parts, base, py, cost, acc) = match parts
+    Nil => {cost: cost, parts: acc, py: py}
+    Cons(p, resto) =>
+        let mvp = h264_inter.mv_predicted(fc, mb, p.x, p.y, p.w, p.h) in
+        let s = search_part(st, fc, pl, mb, p, mvp, base, false) in
+        let q1 = h264_inter.mv_writes(fc.fig, mb, p.x, p.y, p.w, p.h, s.mx, s.my) in
+        let q2 = writes_block_of(py, 16 * p.y + p.x, 16, s.py, 0, 16, p.w, p.h) in
+        mode_parts(st, fc, pl, mb, resto, base, py, cost + s.c, seq_concat(acc, [{x: p.x, y: p.y, w: p.w, h: p.h, mx: s.mx, my: s.my, mvp: mvp}]))
+
+fn bits_ue(k) = 2 * bits.width(k + 1) - 1
+
+fn parts_16x8() = [{x: 0, y: 0, w: 16, h: 8}, {x: 0, y: 8, w: 16, h: 8}]
+
+fn parts_8x16() = [{x: 0, y: 0, w: 8, h: 16}, {x: 8, y: 0, w: 8, h: 16}]
+
+fn parts_8x8() = [{x: 0, y: 0, w: 8, h: 8}, {x: 8, y: 0, w: 8, h: 8}, {x: 0, y: 8, w: 8, h: 8}, {x: 8, y: 8, w: 8, h: 8}]
+
+fn mode(st, fc, pl, mb, type_tag, parts, base) =
+    let lam = h264_residual.lambda(st.qp) in
+    let m = mode_parts(st, fc, pl, mb, parts, base, buf_new(256), 0, []) in
+    let tb = bits_ue(type_tag) + (if type_tag == 3 then 4 * bits_ue(0) else 0) in
+    {type_tag: type_tag, parts: m.parts, py: m.py, cost: m.cost + lam * tb}
+
+priv fn smaller(a, b) = if b.cost < a.cost then b else a
+
+# Partições menores só quando o movimento dentro do macrobloco não é uniforme: algum quadrante 8x8 prefere (0, 0) ou o
+# vetor previsto ao vetor do 16x16 (custo SAD + lambda * bits). Os candidatos de cada partição são exatamente esses,
+# então, se nenhum quadrante prefere outro, as partições não teriam o que ganhar e só custariam tempo. É o caso da
+# borda de janela: uma parte anda, a outra fica.
+fn quadrant_prefers(st, fc, pl, mb, k, v16, mvp) =
+    let fig = fc.fig in
+    let c = {src: pl.y, r: fc.ref, x0: 16 * (mb % fig.mbw) + 8 * (k % 2), y0: 16 * (mb / fig.mbw) + 8 * (k / 2), w: 8, h: 8, lam: h264_residual.lambda(st.qp), mvp: mvp} in
+    let base = cost_shift(c, v16.dx, v16.dy) in
+    cost_shift(c, 0, 0) < base or cost_shift(c, bit_shr(mvp.mx, 2), bit_shr(mvp.my, 2)) < base
+
+fn non_uniform(st, fc, pl, mb, v16, mvp) = quadrant_prefers(st, fc, pl, mb, 0, v16, mvp) or quadrant_prefers(st, fc, pl, mb, 1, v16, mvp) or quadrant_prefers(st, fc, pl, mb, 2, v16, mvp) or quadrant_prefers(st, fc, pl, mb, 3, v16, mvp)
+
+# Inter 16x16 by the Lume builtins (std/h264): buf_h264_me16 searches around the predicted vector (diamond on
+# SAD + lambda x vector bits, then half and quarter samples on SATD); the candidates the reference search also seeds
+# with (the P_Skip vector, the neighbours and the scroll vectors of the previous frame) are scored the same way
+# (SATD of the quarter-sample prediction + lambda x vector bits) and the cheapest wins. The candidates and the
+# predicted vector go first: when the best of them leaves at most line_skip() of SATD, or is the nonzero predicted
+# vector itself (the neighbours agree on the motion), buf_h264_me16 (about 28 us
+# per macroblock with range 48) is not run (the scroll of screen content). buf_h264_mb_p codes the luma
+# residual and buf_h264_mb_pc each chroma plane, writing the reconstruction; the residual goes out through the
+# macroblock CAVLC. best_inter_ref / inter_code_ref below (partitions 16x8, 8x16, 8x8 and coefficient decimation)
+# stay as the reference.
+fn me_range() = 48
+
+fn me_level() = 2
+
+# The full line search is skipped when the best vector so far is the nonzero predicted one (the neighbours already
+# found the scroll) or its SATD is at most 1 per sample of the macroblock.
+fn line_skip() = 256
+
+fn cand_cost(st, fc, pl, mb, qx, qy, mvp, lam) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let p = buf_new(256) in
+    let r = buf_h264_luma_mc(fc.ref.y, 0, fc.ref.pw, fc.ref.pw, fc.ref.ph, x0, y0, qx, qy, 16, 16, p, 0, 16) in
+    if r < 0 then
+        h264_large()
+    else
+        distortion(buf_satd16x16(pl.y, y0 * pw + x0, pw, p, 0, 16)) + lam * bits_mvd(qx, qy, mvp)
+
+fn me_search(st, fc, pl, mb, mvp, lam) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let c = buf_new(1088) in
+    let a = put32(c, 0, fc.ref.pw) in
+    let b = put32(c, 4, fc.ref.pw) in
+    let d = put32(c, 8, fc.ref.ph) in
+    let e = put32(c, 12, x0) in
+    let f = put32(c, 16, y0) in
+    let g = put32(c, 20, mvp.mx) in
+    let h = put32(c, 24, mvp.my) in
+    let i = put32(c, 28, me_range()) in
+    let j = put32(c, 32, lam) in
+    let k = put32(c, 36, me_level()) in
+    let r = buf_h264_me16(pl.y, y0 * pw + x0, pw, fc.ref.y, c) in
+    if r < 0 then
+        {mx: mvp.mx, my: mvp.my, c: h264_large()}
+    else
+        {mx: s32_of(get32(c, 40)), my: s32_of(get32(c, 44)), c: s32_of(get32(c, 48))}
+
+fn s32_of(u) = if u >= 2147483648 then u - 4294967296 else u
+
+# Whole-sample search of the reference (seeds, full horizontal and vertical lines within the range, then the
+# refinement): finds scrolls the small diamond of buf_h264_me16 misses. Answers a quarter-sample vector.
+fn whole_search(st, fc, pl, mb, mvp, base) =
+    let fig = fc.fig in
+    let c = {src: pl.y, r: fc.ref, x0: 16 * (mb % fig.mbw), y0: 16 * (mb / fig.mbw), w: 16, h: 16, lam: h264_residual.lambda(st.qp), mvp: mvp} in
+    let b0 = tries_list(c, {dx: 0, dy: 0, c: cost_shift(c, 0, 0)}, seq_concat([whole(mvp)], base)) in
+    let b2 = refines(c, line_h(c, line_v(c, b0, 0 - range_v(), range_v()), 0 - range_h(), range_h()), 4) in
+    {mx: 4 * b2.dx, my: 4 * b2.dy}
+
+fn best_inter(st, fc, pl, mb) =
+    let lam = h264_residual.lambda(st.qp) in
+    let mvp = h264_inter.mv_predicted(fc, mb, 0, 0, 16, 16) in
+    let vs = h264_inter.mv_skipped(fc, mb) in
+    let base = seq_concat([whole(h264_inter.viz(fc, mb, 0 - 1, 0, 0)), whole(h264_inter.viz(fc, mb, 0, 0 - 1, 0)), whole(h264_inter.viz(fc, mb, 16, 0 - 1, 0))], st.vec_prev) in
+    let ns = seq_map(base, fn(v) => {mx: 4 * v.dx, my: 4 * v.dy}) in
+    let pick = fn(best, v) => if v.mx == best.mx and v.my == best.my then
+            best
+        else
+            let k = cand_cost(st, fc, pl, mb, v.mx, v.my, mvp, lam) in
+            if k < best.c then
+                {mx: v.mx, my: v.my, c: k}
+            else
+                best in
+    let enough = fn(s) => s.c - lam * bits_mvd(s.mx, s.my, mvp) <= line_skip() in
+    let sc = seq_fold(Cons(vs, ns), {mx: mvp.mx, my: mvp.my, c: cand_cost(st, fc, pl, mb, mvp.mx, mvp.my, mvp, lam)}, pick) in
+    let settled = enough(sc) or (sc.mx == mvp.mx and sc.my == mvp.my and (mvp.mx != 0 or mvp.my != 0)) in
+    let s1 = if settled then sc else (let s0 = me_search(st, fc, pl, mb, mvp, lam) in if s0.c < sc.c then s0 else sc) in
+    let coherent = s1.mx == mvp.mx and s1.my == mvp.my and (mvp.mx != 0 or mvp.my != 0) in
+    let s = if coherent or enough(s1) then s1 else pick(s1, whole_search(st, fc, pl, mb, mvp, base)) in
+    if s.c > 0 and non_uniform(st, fc, pl, mb, whole(s), mvp) then
+        best_inter_ref(st, fc, pl, mb)
+    else
+        {ok: true, type_tag: 0, parts: [{x: 0, y: 0, w: 16, h: 16, mx: s.mx, my: s.my, mvp: mvp}], py: buf_new(1), cost: s.c + lam * bits_ue(0), mx: s.mx, my: s.my, mvp: mvp}
+
+# Codes the luma and both chroma planes of an inter 16x16 macroblock with vector (mx, my), writing the
+# reconstruction; answers the level buffers and the coded_block_pattern parts.
+fn inter_residual(st, fc, pl, mb, mx, my) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let cw = pw / 2 in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let lp = buf_new(896) in
+    let a = put32(lp, 0, pw) in
+    let q = put32(lp, 4, st.qp) in
+    let w = put32(lp, 8, fc.ref.pw) in
+    let h = put32(lp, 12, fc.ref.ph) in
+    let e = put32(lp, 16, x0) in
+    let f = put32(lp, 20, y0) in
+    let g = put32(lp, 24, mx) in
+    let k = put32(lp, 28, my) in
+    let rl = buf_h264_mb_p(pl.y, y0 * pw + x0, pw, fc.ref.y, fig.y, lp) in
+    let dl = if rl > 0 then decimate_luma_buf(fig, lp, pw, x0, y0) else lp in
+    let qpc = h264_residual.qp_chroma(st.qp, 0) in
+    let chroma = fn(src, ref, rec) => let c = buf_new(512) in
+        let a1 = put32(c, 0, cw) in
+        let a2 = put32(c, 4, st.qp) in
+        let a3 = put32(c, 8, 0) in
+        let a4 = put32(c, 12, cw) in
+        let a5 = put32(c, 16, fc.ref.ph / 2) in
+        let a6 = put32(c, 20, x0 / 2) in
+        let a7 = put32(c, 24, y0 / 2) in
+        let a8 = put32(c, 28, mx) in
+        let a9 = put32(c, 32, my) in
+        let r = buf_h264_mb_pc(src, (y0 / 2) * cw + x0 / 2, cw, ref, rec, c) in
+        let d = if r >= 0 then decimate_chroma_buf(rec, c, cw, x0 / 2, y0 / 2, qpc) else c in
+        {ok: r >= 0, c: c, cbp: get32(c, 200)} in
+    let cb = chroma(pl.u, fc.ref.u, fig.u) in
+    let cr = chroma(pl.v, fc.ref.v, fig.v) in
+    let both = buf_new(1536) in
+    let z1 = buf_copy(both, 512, cb.c, 0, 512) in
+    let z2 = buf_copy(both, 1024, cr.c, 0, 512) in
+    {ok: rl >= 0 and cb.ok and cr.ok, nonzero: rl, lp: lp, cbpl: get32(lp, 576), lev_c: both, cbpc: if cb.cbp > cr.cbp then cb.cbp else cr.cbp}
+
+# Coefficient decimation on the builtin level buffers, same rules as decimate_luma / decimate_chroma (score of
+# each block from score_of: 9 when a level is beyond +-1, else ds4 of the zero runs). A dropped luma block gets
+# level 0, TotalCoeff 0 and the prediction (cfg 640..895, rows 16 apart) back as its reconstruction; dropped chroma
+# AC leave the DC, and the plane is rebuilt from the prediction (cfg 256..319) and the DC alone.
+fn lev_list(c, o, n) = seq_map(seq_range(0, n), fn(k) => get16(c, o + 2 * k))
+
+# The same score read straight from the level buffer (int16 at o + 2k), from the last level to the first, without
+# building a list: blk_score_ref is the list form it is tested against.
+fn blk_score(c, o, n) = sb_of(c, o, n - 1, 0)
+
+fn blk_score_ref(c, o, n) = score(lev_list(c, o, n))
+
+fn sb_of(c, o, k, acc) =
+    if k < 0 then
+        acc
+    else
+        let v = get16(c, o + 2 * k) in
+        if v == 0 then
+            sb_of(c, o, k - 1, acc)
+        else if v > 1 or v < 0 - 1 then
+            9
+        else
+            sb_run(c, o, k - 1, 0, acc)
+
+fn sb_run(c, o, k, run, acc) =
+    if k < 0 then
+        acc + ds4(run)
+    else if get16(c, o + 2 * k) == 0 then
+        sb_run(c, o, k - 1, run + 1, acc)
+    else
+        sb_of(c, o, k, acc + ds4(run))
+
+fn drop_luma(fig, lp, pw, x0, y0, blk) =
+    let bx = h264_residual.blk_x(blk) in
+    let by = h264_residual.blk_y(blk) in
+    let z = h264_residual.fills(lp, 64 + 32 * blk, 32, 0) in
+    let n = buf_set(lp, 32 + blk, 0) in
+    writes_block_of(fig.y, (y0 + by) * pw + x0 + bx, pw, lp, 640 + 16 * by + bx, 16, 4, 4)
+
+fn decimate_luma_buf(fig, lp, pw, x0, y0) =
+    let s = seq_map(seq_range(0, 4), fn(i8) => seq_fold(seq_range(4 * i8, 4 * i8 + 4), 0, fn(acc, blk) => acc + blk_score(lp, 64 + 32 * blk, 16))) in
+    let all = seq_nth(s, 0) + seq_nth(s, 1) + seq_nth(s, 2) + seq_nth(s, 3) < 6 in
+    let z = seq_fold(seq_range(0, 16), 0, fn(acc, blk) => if (all or seq_nth(s, blk / 4) < 4) and buf_get(lp, 32 + blk) > 0 then (let q = drop_luma(fig, lp, pw, x0, y0, blk) in acc) else acc) in
+    let q = put32(lp, 576, cbp_from_counts(lp, 32)) in
+    lp
+
+fn decimate_chroma_buf(rec, c, cw, x0, y0, qpc) =
+    if get32(c, 200) < 2 or blk_score(c, 66, 15) + blk_score(c, 98, 15) + blk_score(c, 130, 15) + blk_score(c, 162, 15) >= 7 then
+        c
+    else
+        let z = seq_fold(seq_range(0, 4), 0, fn(acc, blk) => let q = h264_residual.fills(c, 64 + 32 * blk + 2, 30, 0) in let n = buf_set(c, 40 + blk, 0) in acc) in
+        let r = dc_only_chroma(rec, cw, x0, y0, c, h264_residual.dc_chroma(lev_list(c, 48, 4), qpc), 0) in
+        let q = put32(c, 200, if buf_get(c, 44) > 0 then 1 else 0) in
+        c
+
+# The chroma 8x8 rebuilt from the prediction (cfg 256..319, rows 8 apart) and the dequantized DC of each 4x4 block
+# alone: with only the DC coefficient d, the inverse transform (8.5.12.2) gives (d + 32) >> 6 at every sample.
+# Same samples as h264_residual.rebuilds_chroma with every AC level 0 (test_h264_dc_only_chroma).
+fn dc_only_chroma(rec, cw, x0, y0, c, dcs, k) =
+    if k >= 4 then
+        rec
+    else
+        let bx = 4 * (k % 2) in
+        let by = 4 * (k / 2) in
+        let r = bit_shr(head(dcs) + 32, 6) in
+        let q = dc_rows(rec, (y0 + by) * cw + x0 + bx, cw, c, 256 + 8 * by + bx, r, 0) in
+        dc_only_chroma(rec, cw, x0, y0, c, tail(dcs), k + 1)
+
+fn dc_rows(rec, o, cw, c, po, r, i) =
+    if i >= 16 then
+        rec
+    else
+        let v = buf_get(c, po + 8 * (i / 4) + i % 4) + r in
+        let q = buf_set(rec, o + cw * (i / 4) + i % 4, if v < 0 then 0 else if v > 255 then 255 else v) in
+        dc_rows(rec, o, cw, c, po, r, i + 1)
+
+fn inter_code(st, fc, pl, b, p0, mb, inter) =
+    if buf_len(inter.py) > 1 then
+        inter_code_ref(st, fc, pl, b, p0, mb, inter)
+    else
+        inter_code_mb(st, fc, pl, b, p0, mb, inter)
+
+fn inter_code_mb(st, fc, pl, b, p0, mb, inter) =
+    let fig = fc.fig in
+    let r = inter_residual(st, fc, pl, mb, inter.mx, inter.my) in
+    let cbp = r.cbpl + 16 * r.cbpc in
+    let q0 = buf_set(fig.type_tag, mb, 2) in
+    let q1 = writes_vectors(fig, mb, inter.parts) in
+    let q2 = buf_set(fig.qpf, mb, st.qp) in
+    let p1 = writes_mvds(b, writes_kind(b, p0, 0), inter.parts) in
+    let p2 = bits.ue(b, p1, code_cbp_inter(cbp)) in
+    let p3 = if cbp > 0 then bits.when(b, p2, 0) else p2 in
+    let p4 = if r.cbpl > 0 then luma_mb(fc, b, p3, mb, r.lp, 0, r.cbpl, 64, 0) else (let q = h264_residual.fills(fig.nz, 24 * mb, 16, 0) in p3) in
+    if not r.ok then 0 - 1 else chroma_mb(fc, b, p4, mb, r.lev_c, r.cbpc)
+
+fn best_inter_ref(st, fc, pl, mb) =
+    let lam = h264_residual.lambda(st.qp) in
+    let mvp = h264_inter.mv_predicted(fc, mb, 0, 0, 16, 16) in
+    let a = h264_inter.viz(fc, mb, 0 - 1, 0, 0) in
+    let bb = h264_inter.viz(fc, mb, 0, 0 - 1, 0) in
+    let cc = h264_inter.viz(fc, mb, 16, 0 - 1, 0) in
+    let s = search_part(st, fc, pl, mb, {x: 0, y: 0, w: 16, h: 16}, mvp, seq_concat([whole(a), whole(bb), whole(cc)], st.vec_prev), true) in
+    let m16 = {type_tag: 0, parts: [{x: 0, y: 0, w: 16, h: 16, mx: s.mx, my: s.my, mvp: mvp}], py: s.py, cost: s.c + lam * bits_ue(0)} in
+    let v16 = {dx: bit_shr(s.mx, 2), dy: bit_shr(s.my, 2)} in
+    let better = if s.d == 0 or not non_uniform(st, fc, pl, mb, v16, mvp) then m16 else (let base = [v16] in smaller(smaller(smaller(m16, mode(st, fc, pl, mb, 1, parts_16x8(), base)), mode(st, fc, pl, mb, 2, parts_8x16(), base)), mode(st, fc, pl, mb, 3, parts_8x8(), base))) in
+    {ok: true, type_tag: better.type_tag, parts: better.parts, py: better.py, cost: better.cost, mx: s.mx, my: s.my, mvp: mvp}
+
+fn coefs_inter_chroma(src, pred, cw, x0, y0, qpc) =
+    let ws = seq_map(seq_range(0, 4), fn(k) => h264_residual.direct(h264_residual.residual_of(src, cw, x0 + 4 * (k % 2), y0 + 4 * (k / 2), pred, 8, 4 * (k % 2), 4 * (k / 2)))) in
+    let w0 = seq_nth(ws, 0) in
+    let w1 = seq_nth(ws, 1) in
+    let w2 = seq_nth(ws, 2) in
+    let w3 = seq_nth(ws, 3) in
+    {dc: h264_residual.quant_dc_chroma_inter(w0.a00, w1.a00, w2.a00, w3.a00, qpc), acs: seq_map(ws, fn(w) => h264_residual.quant_ac_inter(w, qpc))}
+
+fn blocks_inter(pl, pred, pw, x0, y0, qp, blk, acc) =
+    if blk >= 16 then
+        acc
+    else
+        let bx = h264_residual.blk_x(blk) in
+        let by = h264_residual.blk_y(blk) in
+        let c16 = h264_residual.quant_4x4_inter(h264_residual.direct(h264_residual.residual_of(pl.y, pw, x0 + bx, y0 + by, pred.y, 16, bx, by)), qp) in
+        blocks_inter(pl, pred, pw, x0, y0, qp, blk + 1, seq_concat(acc, [c16]))
+
+# Dizimação de resíduo inter (a do x264; escolha do codificador, não normativa): um bloco só com níveis +-1 esparsos
+# custa bits e quase não muda a imagem. Escore de um bloco em varredura: 9 se algum |nível| > 1; senão, para cada
+# nível +-1, a tabela {3, 2, 2, 1, 1, 1, 0...} pela corrida de zeros antes dele (contada do fim para o começo).
+# Luma: 8x8 com escore < 4 vira zero; macrobloco com escore < 6 fica sem resíduo de luma. Croma: AC com escore < 7.
+fn ds4(run) = if run == 0 then 3 else if run <= 2 then 2 else if run <= 5 then 1 else 0
+
+priv fn rev(l, acc) = match l
+    Nil        => acc
+    Cons(h, r) => rev(r, Cons(h, acc))
+
+# l já invertida (do último coeficiente para o primeiro).
+fn score_of(l, acc) = match l
+    Nil        => acc
+    Cons(v, r) => if v == 0 then score_of(r, acc) else if v > 1 or v < 0 - 1 then 9 else score_run(r, 0, acc)
+
+fn score_run(l, run, acc) = match l
+    Nil        => acc + ds4(run)
+    Cons(v, r) => if v == 0 then score_run(r, run + 1, acc) else score_of(l, acc + ds4(run))
+
+fn score(c) = score_of(rev(c, []), 0)
+
+fn sum_scores(l) = match l
+    Nil        => 0
+    Cons(c, r) => score(c) + sum_scores(r)
+
+fn zeroes(c) = seq_map(c, fn(v) => 0)
+
+fn decimate_luma(blocks) =
+    let s = seq_map(seq_range(0, 4), fn(i8) => sum_scores(seq_take(seq_drop(blocks, 4 * i8), 4))) in
+    if seq_nth(s, 0) + seq_nth(s, 1) + seq_nth(s, 2) + seq_nth(s, 3) < 6 then
+        seq_map(blocks, zeroes)
+    else
+        seq_map(seq_range(0, 16), fn(blk) => if seq_nth(s, blk / 4) < 4 then zeroes(seq_nth(blocks, blk)) else seq_nth(blocks, blk))
+
+fn decimate_chroma(c) = if sum_scores(c.acs) < 7 then {dc: c.dc, acs: seq_map(c.acs, zeroes)} else c
+
+fn writes_block_of(dst, o, step, src, host_os, sstep, wid, n) =
+    if n <= 0 then
+        dst
+    else
+        let q = buf_copy(dst, o, src, host_os, wid) in
+        writes_block_of(dst, o + step, step, src, host_os + sstep, sstep, wid, n - 1)
+
+# Reconstrução de luma inter, igual à do leitor: bloco com coeficiente soma o resíduo, senão copia a predição.
+fn rec_inter(fig, pred, pw, x0, y0, blocks, blk, qp) = match blocks
+    Nil => true
+    Cons(c16, resto) =>
+        let bx = h264_residual.blk_x(blk) in
+        let by = h264_residual.blk_y(blk) in
+        let q = if h264_residual.any_nonzero(c16) then h264_residual.writes_4x4(fig.y, pw, x0 + bx, y0 + by, pred.y, 16, bx, by, h264_residual.residual_4x4_full(c16, qp)) else writes_block_of(fig.y, (y0 + by) * pw + x0 + bx, pw, pred.y, 16 * by + bx, 16, 4, 4) in
+        rec_inter(fig, pred, pw, x0, y0, resto, blk + 1, qp)
+
+# Croma de cada partição com o vetor dela; vetores gravados nos blocos 4x4; mb_type (P_8x8 com quatro sub_mb_type
+# 8x8 = ue(0)) e os mvd na ordem das partições (§7.3.5.1, §7.3.5.2; sem ref_idx com uma só referência).
+fn chroma_parts(r, pred, x0, y0, parts) = match parts
+    Nil => pred
+    Cons(p, resto) => let q = h264_inter.compensate_chroma(r, pred, x0, y0, p.x, p.y, p.w, p.h, p.mx, p.my) in
+        chroma_parts(r, pred, x0, y0, resto)
+
+fn writes_vectors(fig, mb, parts) = match parts
+    Nil => fig
+    Cons(p, resto) => let q = h264_inter.mv_writes(fig, mb, p.x, p.y, p.w, p.h, p.mx, p.my) in
+        writes_vectors(fig, mb, resto)
+
+fn writes_kind(b, p0, type_tag) =
+    if type_tag == 3 then
+        bits.ue(b, bits.ue(b, bits.ue(b, bits.ue(b, bits.ue(b, p0, 3), 0), 0), 0), 0)
+    else
+        bits.ue(b, p0, type_tag)
+
+fn writes_mvds(b, p, parts) = match parts
+    Nil => p
+    Cons(q, resto) => writes_mvds(b, bits.when(b, bits.when(b, p, q.mx - q.mvp.mx), q.my - q.mvp.my), resto)
+
+fn inter_code_ref(st, fc, pl, b, p0, mb, inter) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let cw = pw / 2 in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let qpc = h264_residual.qp_chroma(st.qp, 0) in
+    let pred = chroma_parts(fc.ref, {y: inter.py, u: buf_new(64), v: buf_new(64)}, x0, y0, inter.parts) in
+    let blocks = decimate_luma(blocks_inter(pl, pred, pw, x0, y0, st.qp, 0, [])) in
+    let cbpl = cbp_luma4(blocks, 0) in
+    let cb = decimate_chroma(coefs_inter_chroma(pl.u, pred.u, cw, x0 / 2, y0 / 2, qpc)) in
+    let cr = decimate_chroma(coefs_inter_chroma(pl.v, pred.v, cw, x0 / 2, y0 / 2, qpc)) in
+    let cbpc = if seq_any(cb.acs, h264_residual.any_nonzero) or seq_any(cr.acs, h264_residual.any_nonzero) then 2 else if h264_residual.any_nonzero(cb.dc) or h264_residual.any_nonzero(cr.dc) then 1 else 0 in
+    let cbp = cbpl + 16 * cbpc in
+    let q0 = buf_set(fig.type_tag, mb, 2) in
+    let q1 = writes_vectors(fig, mb, inter.parts) in
+    let q2 = buf_set(fig.qpf, mb, st.qp) in
+    let q3 = rec_inter(fig, pred, pw, x0, y0, blocks, 0, st.qp) in
+    let q4 = h264_residual.rebuilds_chroma(fig.u, cw, x0 / 2, y0 / 2, pred.u, cb.dc, cb.acs, qpc) in
+    let q5 = h264_residual.rebuilds_chroma(fig.v, cw, x0 / 2, y0 / 2, pred.v, cr.dc, cr.acs, qpc) in
+    let p1 = writes_mvds(b, writes_kind(b, p0, inter.type_tag), inter.parts) in
+    let p2 = bits.ue(b, p1, code_cbp_inter(cbp)) in
+    let p3 = if cbp > 0 then bits.when(b, p2, 0) else p2 in
+    writes_chroma(st, fc, b, luma4(st, fc, b, p3, mb, blocks, cbpl, 0), mb, cb, cr, cbpc)
+
+# ---- Quadro P com perdas: percorre todos os macroblocos.
+#   - parado e com vetor de P_Skip (0, 0): P_Skip (a figura já é a referência ali);
+#   - parado mas com vetor de P_Skip diferente de zero (vizinho inter): P_L0_16x16 de vetor zero e sem resíduo, para o
+#     conteúdo parado não se mover;
+#   - mudado: o melhor entre inter, Intra16x16 e Intra4x4 (ou PCM, se sairia maior).
+
+fn stopped_vector(st, fc, b, p0, mb, v) =
+    let fig = fc.fig in
+    let q0 = buf_set(fig.type_tag, mb, 2) in
+    let q1 = h264_inter.mv_writes(fig, mb, 0, 0, 16, 16, 0, 0) in
+    let q2 = buf_set(fig.qpf, mb, st.qp) in
+    bits.ue(b, bits.when(b, bits.when(b, bits.ue(b, p0, 0), 0 - v.mx), 0 - v.my), 0)
+
+fn skipped_code(st, fc, mb) = let q0 = buf_set(fc.fig.type_tag, mb, 2) in buf_set(fc.fig.qpf, mb, st.qp)
+
+# Skip antecipado: macrobloco mudado cujo melhor vetor é o do P_Skip e cujo resíduo (já dizimado) é todo zero vai em
+# P_Skip, com a predição copiada para a figura (o decodificador faz a mesma compensação).
+fn no_residual(st, fc, pl, mb, pred) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let cw = pw / 2 in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let qpc = h264_residual.qp_chroma(st.qp, 0) in
+    let lz = seq_all(decimate_luma(blocks_inter(pl, pred, pw, x0, y0, st.qp, 0, [])), fn(c) => not h264_residual.any_nonzero(c)) in
+    lz and chroma_zero(decimate_chroma(coefs_inter_chroma(pl.u, pred.u, cw, x0 / 2, y0 / 2, qpc))) and chroma_zero(decimate_chroma(coefs_inter_chroma(pl.v, pred.v, cw, x0 / 2, y0 / 2, qpc)))
+
+fn chroma_zero(c) = not h264_residual.any_nonzero(c.dc) and not seq_any(c.acs, h264_residual.any_nonzero)
+
+fn skipped_moved(st, fc, mb, v, pred) =
+    let fig = fc.fig in
+    let pw = 16 * fig.mbw in
+    let cw = pw / 2 in
+    let x0 = 16 * (mb % fig.mbw) in
+    let y0 = 16 * (mb / fig.mbw) in
+    let q0 = skipped_code(st, fc, mb) in
+    let q1 = h264_inter.mv_writes(fig, mb, 0, 0, 16, 16, v.mx, v.my) in
+    let q2 = writes_block_of(fig.y, y0 * pw + x0, pw, pred.y, 0, 16, 16, 16) in
+    let q3 = writes_block_of(fig.u, y0 / 2 * cw + x0 / 2, cw, pred.u, 0, 8, 8, 8) in
+    writes_block_of(fig.v, y0 / 2 * cw + x0 / 2, cw, pred.v, 0, 8, 8, 8)
+
+fn changed_code(st, fc, pl, b, p, mb, run) =
+    let inter = best_inter(st, fc, pl, mb) in
+    let v = h264_inter.mv_skipped(fc, mb) in
+    let fig = fc.fig in
+    let skip_vec = inter.mx == v.mx and inter.my == v.my in
+    let r = if skip_vec then inter_residual(st, fc, pl, mb, v.mx, v.my) else {ok: false, nonzero: 1, lp: buf_new(0), cbpl: 1, lev_c: buf_new(0), cbpc: 1} in
+    if skip_vec and r.ok and r.cbpl == 0 and r.cbpc == 0 then
+        (let q0 = skipped_code(st, fc, mb) in let q = h264_inter.mv_writes(fig, mb, 0, 0, 16, 16, v.mx, v.my) in {p: p, run: run + 1})
+    else
+        {p: mb_code(st, fc, pl, b, bits.ue(b, p, run), mb, true, inter), run: 0}
+
+fn mbs_p_code(st, fc, pl, b, p, mb, n, run, changed) =
+    if mb >= n then
+        (if run > 0 then bits.ue(b, p, run) else p)
+    else if buf_get(changed, mb) == 0 then
+        let v = h264_inter.mv_skipped(fc, mb) in
+        if v.mx == 0 and v.my == 0 then
+            (let q = skipped_code(st, fc, mb) in mbs_p_code(st, fc, pl, b, p, mb + 1, n, run + 1, changed))
+        else
+            mbs_p_code(st, fc, pl, b, stopped_vector(st, fc, b, bits.ue(b, p, run), mb, v), mb + 1, n, 0, changed)
+    else
+        let r = changed_code(st, fc, pl, b, p, mb, run) in
+        mbs_p_code(st, fc, pl, b, r.p, mb + 1, n, r.run, changed)
+
+fn mark_changed(m, l) = match l
+    Nil        => m
+    Cons(i, r) => let q = buf_set(m, i, 1) in mark_changed(m, r)
+
+# Até 4 vetores distintos e não nulos usados no quadro (ordem raster): candidatos do quadro seguinte (rolagem).
+fn vectors_used(fig, mb, n, acc) =
+    if mb >= n or count(acc) >= 4 then
+        acc
+    else
+        let v = {dx: bit_shr(h264_inter.mv_comp(fig, mb, 0, 0), 2), dy: bit_shr(h264_inter.mv_comp(fig, mb, 0, 1), 2)} in
+        let new = buf_get(fig.type_tag, mb) == 2 and (v.dx != 0 or v.dy != 0) and not seq_any(acc, fn(w) => w == v) in
+        vectors_used(fig, mb + 1, n, if new then seq_concat(acc, [v]) else acc)
+
+fn relay_frame_p_intra(st, pl, l) =
+    let n = st.mbw * st.mbh in
+    let r = {y: buf_from_str(st.ref_y), u: buf_from_str(st.ref_u), v: buf_from_str(st.ref_v), pw: 16 * st.mbw, ph: 16 * st.mbh} in
+    let fc = {fig: picture_code(st, false), ref: r, first: 0, restricted: 0} in
+    let b = buf_new(size_slice_part(st)) in
+    let p = bits.halted(b, mbs_p_code(st, fc, pl, b, header_p(b, st), 0, n, 0, mark_changed(buf_new(n), l))) in
+    if p < 0 then overflow(st) else
+    let s = output(st, pl, rec_of(fc.fig), bits.nal(1, 2, bits.bytes_of(b, p)), false) in
+    let s2 = s.st in
+    {s with st: {s2 with vec_prev: vectors_used(fc.fig, 0, n, [])}}
+
+# ---- Parallel slices (use par)
+# with_threads(st, k) cuts each lossy frame into k slices of whole macroblock rows (slice j covers rows
+# par_slice(j, k, mbh) .. par_slice(j + 1, k, mbh) - 1; first_mb_in_slice is its first macroblock) coded at the same
+# time by a pool of k worker processes. Intra prediction, nC and vector prediction stop at the slice edge
+# (on_slice_part); the deblocking filter (idc 0) runs afterwards on the whole picture in this process, so it filters
+# across slice edges as 8.7 asks. Everything a worker reads or writes per frame lives in buf_shared buffers made once
+# here: the source planes, the reference, the reconstruction and the per-macroblock state, the changed map, the
+# frame parameters and one bit buffer per slice. The lossless path (QP 0) stays serial. close_threads stops the pool.
+fn no_par() = {k: 1, s: 1, pool: {n: 0, fds: buf_new(0)}, q: buf_new(8), sh: shared_new(fn(m) => buf_new(m), 0, [], 0, buf_new(0), buf_new(0))}
+
+fn max_threads() = 16
+
+# Slices per worker: the workers take slices from a queue (par_queue) as they get free, so the faster cores code
+# more of them and all finish together; each slice costs its header and the prediction it loses at its top edge.
+fn slices_per_worker() = 1
+
+fn slice_count(k, mbh) = if k * slices_per_worker() > mbh then mbh else k * slices_per_worker()
+
+fn slice_size(rows, mbw) = rows * mbw * 392 + 2112
+
+# prm (int32): 0 kind (1 IDR, 2 P), 4 qp, 8 idr_id, 12 frame_num, 16 vector count, 20 + 8i / 24 + 8i vector i
+# (dx, dy, at most 4), 48 reference held (1 once a frame was coded here, so fy/fu/fv hold the reference and
+# sy/su/sv its source), 56 idc, 60 slice count, 64 + 4j bit length of slice j (-1: overflow).
+# bgra / i420: the BGRA frame (rows of 4 x w bytes) and its I420 conversion (w x h, layout of buf_bgra_to_i420).
+fn shared_new(mk, n, outs, slices, bgra, i420) =
+    let a = 256 * n in
+    {y: mk(a), u: mk(a / 4), v: mk(a / 4), sy: mk(a), su: mk(a / 4), sv: mk(a / 4), ry: mk(a), ru: mk(a / 4), rv: mk(a / 4), fy: mk(a), fu: mk(a / 4), fv: mk(a / 4), nz: mk(24 * n), type_tag: mk(n), m4: mk(16 * n), qpf: mk(n), fpar: mk(h264_filter.fpar_size() * n), mv: mk(64 * n), changed: mk(n), prm: mk(64 + 4 * slices), out: outs, bgra: bgra, i420: i420, zeros: buf_new(slice_size(n, 1))}
+
+fn shared_fig(st, sh) = {mbw: st.mbw, mbh: st.mbh, y: sh.fy, u: sh.fu, v: sh.fv, nz: sh.nz, type_tag: sh.type_tag, m4: sh.m4, qpf: sh.qpf, fpar: sh.fpar, mv: sh.mv}
+
+fn slice_rows(j, s, mbh) = par_slice(j + 1, s, mbh) - par_slice(j, s, mbh)
+
+fn with_threads(st, k0) =
+    let k = if k0 > st.mbh then st.mbh else if k0 > max_threads() then max_threads() else k0 in
+    let z = close_threads(st) in
+    if k <= 1 then
+        {st with par: no_par(), quick: false}
+    else
+        let n = st.mbw * st.mbh in
+        let s = slice_count(k, st.mbh) in
+        let outs = seq_map(seq_range(0, s), fn(j) => buf_shared(slice_size(slice_rows(j, s, st.mbh), st.mbw))) in
+        let bgra = buf_shared(4 * st.w * st.h) in
+        let i420 = buf_shared(st.w * st.h * 3 / 2) in
+        let sh = shared_new(fn(m) => buf_shared(m), n, outs, s, bgra, i420) in
+        let q = par_queue() in
+        let st0 = {st with par: no_par(), quick: true} in
+        let pool = par_pool(k, fn(w, job) => if job >= 3 then front_jobs(st0, sh, q, s, job, 0) else slice_jobs(st0, sh, q, s, 0)) in
+        {st with par: {k: k, s: s, pool: pool, q: q, sh: sh}, quick: true}
+
+fn close_threads(st) = if st.par.k > 1 then par_close(st.par.pool) else 0
+
+# The reconstruction of the last coded frame (I420 strings of the padded planes): in the parallel path it stays in
+# the shared buffers, the serial path keeps it in st.
+fn reconstruction(st) =
+    if st.par.k > 1 and st.ref_y == "" then
+        rec_of(shared_fig(st, st.par.sh))
+    else
+        {y: st.ref_y, u: st.ref_u, v: st.ref_v}
+
+# ---- Front job (job 3: from the BGRA rows of each slice; job 4: the padded planes are already in y/u/v), one slice
+# at a time from the queue: the I420 conversion and the edge padding of its rows, the changed map of its macroblocks
+# against the previous source, then its rows of the source into sy/su/sv and of the reference fy/fu/fv into
+# ry/ru/rv (the P frame reads ry/ru/rv, and fy/fu/fv start as the reference, which a P_Skip keeps). Answers the
+# number of changed macroblocks.
+fn front_jobs(st0, sh, q, s, job, acc) =
+    let i = par_take(q) in
+    if i >= s then
+        acc
+    else
+        front_jobs(st0, sh, q, s, job, acc + front_job(st0, sh, i, s, job))
+
+fn front_job(st, sh, j, s, job) =
+    let r0 = par_slice(j, s, st.mbh) in
+    let r1 = par_slice(j + 1, s, st.mbh) in
+    let pw = 16 * st.mbw in
+    let cw = pw / 2 in
+    let c = if job == 3 then convert_rows(st, sh, j, r0, r1) else 0 in
+    let n = changes(st, sh, r0 * st.mbw, r1 * st.mbw, 0) in
+    let a1 = buf_copy(sh.sy, 16 * r0 * pw, sh.y, 16 * r0 * pw, 16 * (r1 - r0) * pw) in
+    let a2 = buf_copy(sh.su, 8 * r0 * cw, sh.u, 8 * r0 * cw, 8 * (r1 - r0) * cw) in
+    let a3 = buf_copy(sh.sv, 8 * r0 * cw, sh.v, 8 * r0 * cw, 8 * (r1 - r0) * cw) in
+    let b1 = buf_copy(sh.ry, 16 * r0 * pw, sh.fy, 16 * r0 * pw, 16 * (r1 - r0) * pw) in
+    let b2 = buf_copy(sh.ru, 8 * r0 * cw, sh.fu, 8 * r0 * cw, 8 * (r1 - r0) * cw) in
+    let b3 = buf_copy(sh.rv, 8 * r0 * cw, sh.fv, 8 * r0 * cw, 8 * (r1 - r0) * cw) in
+    n
+
+# The BGRA rows of slice j (16 r0 .. the picture height, an even band) to I420 by buf_bgra_to_i420_rows, which writes
+# them into the layout of the whole frame (the bands together give the bytes of buf_bgra_to_i420), then into the
+# padded planes: the last column repeats up to the macroblock width and the last row down to the macroblock height.
+fn convert_rows(st, sh, j, r0, r1) =
+    let pw = 16 * st.mbw in
+    let y0 = 16 * r0 in
+    let y1 = if 16 * r1 > st.h then st.h else 16 * r1 in
+    let n = st.w * st.h in
+    let d = sh.i420 in
+    let r = buf_bgra_to_i420_rows(sh.bgra, 4 * st.w, st.w, st.h, d, y0, y1) in
+    let a = rows_to(sh.y, d, y0 * st.w, st.w, pw, y0, 16 * r1, st.h) in
+    let b = rows_to(sh.u, d, n + y0 / 2 * (st.w / 2), st.w / 2, pw / 2, 8 * r0, 8 * r1, st.h / 2) in
+    let c = rows_to(sh.v, d, n + n / 4 + y0 / 2 * (st.w / 2), st.w / 2, pw / 2, 8 * r0, 8 * r1, st.h / 2) in
+    r
+
+# Rows y0 .. y1 - 1 of a padded plane of width pw from the rows of width sw at src[so..] (the first is row y0); rows
+# from lim on repeat row lim - 1.
+fn rows_to(dst, src, so, sw, pw, y0, y1, lim) =
+    if y0 >= y1 then
+        dst
+    else if y0 >= lim then
+        let q = buf_copy(dst, y0 * pw, dst, (lim - 1) * pw, pw) in
+        rows_to(dst, src, so, sw, pw, y0 + 1, y1, lim)
+    else
+        let q = buf_copy(dst, y0 * pw, src, so, sw) in
+        let e = edge_line(dst, y0 * pw, sw, pw) in
+        rows_to(dst, src, so + sw, sw, pw, y0 + 1, y1, lim)
+
+# changed[mb] = 1 when the macroblock differs from the previous source (SAD 0 means equal samples).
+fn changes(st, sh, mb, mb1, acc) =
+    if mb >= mb1 then
+        acc
+    else
+        let pw = 16 * st.mbw in
+        let cw = pw / 2 in
+        let x0 = 16 * (mb % st.mbw) in
+        let y0 = 16 * (mb / st.mbw) in
+        let c = y0 / 2 * cw + x0 / 2 in
+        let d = buf_sad16x16(sh.y, y0 * pw + x0, pw, sh.sy, y0 * pw + x0, pw) + buf_sad8x8(sh.u, c, cw, sh.su, c, cw) + buf_sad8x8(sh.v, c, cw, sh.sv, c, cw) in
+        let w = buf_set(sh.changed, mb, if d != 0 then 1 else 0) in
+        changes(st, sh, mb + 1, mb1, if d != 0 then acc + 1 else acc)
+
+# ---- Slice job (job 1 IDR, 2 P): takes slice numbers from the queue until none is left; answers how many of its
+# slices overflowed.
+fn slice_jobs(st0, sh, q, s, acc) =
+    let i = par_take(q) in
+    if i >= s then
+        acc
+    else
+        slice_jobs(st0, sh, q, s, acc + slice_job(st0, sh, i))
+
+# Codes slice j of the frame described in prm into its bit buffer (its macroblock state cleared first, the filter
+# parameters of its macroblocks set), then filters it; answers 1 on overflow, else 0.
+fn slice_job(st0, sh, j) =
+    let prm = sh.prm in
+    let kk = get32(prm, 60) in
+    let nv = get32(prm, 16) in
+    let idc = get32(prm, 56) in
+    let vecs = seq_map(seq_range(0, nv), fn(i) => {dx: s32_of(get32(prm, 20 + 8 * i)), dy: s32_of(get32(prm, 24 + 8 * i))}) in
+    let st = {st0 with qp: get32(prm, 4), idr_id: get32(prm, 8), frame_num: get32(prm, 12), vec_prev: vecs} in
+    let first = st.mbw * par_slice(j, kk, st.mbh) in
+    let last = st.mbw * par_slice(j + 1, kk, st.mbh) in
+    let m = last - first in
+    let z1 = buf_copy(sh.nz, 24 * first, sh.zeros, 0, 24 * m) in
+    let z2 = buf_copy(sh.type_tag, first, sh.zeros, 0, m) in
+    let z3 = buf_copy(sh.m4, 16 * first, sh.zeros, 0, 16 * m) in
+    let z4 = buf_copy(sh.mv, 64 * first, sh.zeros, 0, 64 * m) in
+    let q1 = h264_residual.fills(sh.qpf, first, m, st.qp) in
+    let q2 = h264_filter.params({fpar: sh.fpar}, first, last, idc, 0, 0, 0) in
+    let fig = shared_fig(st, sh) in
+    let pl = {pw: 16 * st.mbw, y: sh.y, u: sh.u, v: sh.v, ys: "", us: "", vs: ""} in
+    let b = seq_nth(sh.out, j) in
+    let z = buf_copy(b, 0, sh.zeros, 0, buf_len(b)) in
+    let p = if get32(prm, 0) == 1 then bits.halted(b, mbs_intra(st, {fig: fig, first: first, restricted: 0}, pl, b, header_idr_at(b, st, first, idc), first, last)) else bits.halted(b, mbs_p_code(st, {fig: fig, ref: {y: sh.ry, u: sh.ru, v: sh.rv, pw: 16 * st.mbw, ph: 16 * st.mbh}, first: first, restricted: 0}, pl, b, header_p_at(b, st, first, idc), first, last, 0, sh.changed)) in
+    let df = if p >= 0 and idc != 1 then h264_filter.filter_range(fig, first, last) else fig in
+    let w = put32(prm, 64 + 4 * j, if p < 0 then 0 - 1 else p) in
+    if p < 0 then 1 else 0
+
+fn planes_to(dy, du, dv, sy, su, sv, a) =
+    let c1 = buf_copy(dy, 0, sy, 0, a) in
+    let c2 = buf_copy(du, 0, su, 0, a / 4) in
+    buf_copy(dv, 0, sv, 0, a / 4)
+
+fn slices_nals(sh, kk, j, nal_type, ref_idc, acc) =
+    if j >= kk then
+        acc
+    else
+        slices_nals(sh, kk, j + 1, nal_type, ref_idc, acc + bits.nal(nal_type, ref_idc, bits.bytes_of(seq_nth(sh.out, j), s32_of(get32(sh.prm, 64 + 4 * j)))))
+
+# ---- The parallel frame, in this process: the BGRA string straight into the shared buffer (buf_copy takes a string
+# source: no new 8 MB buffer per 1080p frame), rows of 4 x w bytes; then the front job, then IDR (first frame,
+# ask_idr, or nothing held), nothing (no macroblock changed) or P, under the rate control.
+fn fill_bgra(st, sh, bgra, stride) =
+    if stride == st.w then
+        buf_copy(sh.bgra, 0, bgra, 0, 4 * st.w * st.h)
+    else
+        bgra_rows(sh.bgra, bgra, 4 * stride, 4 * st.w, 0, st.h, 0)
+
+fn bgra_rows(dst, src, ss, ds, y, y1, o) =
+    if y >= y1 then
+        dst
+    else
+        let q = buf_copy(dst, o, src, y * ss, ds) in
+        bgra_rows(dst, src, ss, ds, y + 1, y1, o + ds)
+
+fn front(st, job, now_us) =
+    let sh = st.par.sh in
+    let p0 = put32(sh.prm, 60, st.par.s) in
+    let r = par_reset(st.par.q) in
+    let changed = par_run(st.par.pool, job) in
+    let s1 = {st with rate: drain(st.rate, now_us)} in
+    if s1.idr or get32(sh.prm, 48) == 0 then
+        with_rate(s1, 0, s1.mbw * s1.mbh, fn(s, p) => code_par(s, true))
+    else if changed == 0 then
+        {ok: true, err: "", st: s1, data_bytes: "", key: false}
+    else
+        with_rate(s1, 0, changed, fn(s, p) => code_par(s, false))
+
+fn code_par(st, key) =
+    let sh = st.par.sh in
+    let n = st.mbw * st.mbh in
+    let vs = seq_take(st.vec_prev, 4) in
+    let p0 = put32(sh.prm, 0, if key then 1 else 2) in
+    let p1 = put32(sh.prm, 4, st.qp) in
+    let p2 = put32(sh.prm, 8, st.idr_id) in
+    let p3 = put32(sh.prm, 12, st.frame_num) in
+    let p4 = put32(sh.prm, 16, count(vs)) in
+    let p5 = seq_fold(seq_range(0, count(vs)), 0, fn(acc, i) => let v = seq_nth(vs, i) in let x = put32(sh.prm, 20 + 8 * i, v.dx) in let y = put32(sh.prm, 24 + 8 * i, v.dy) in acc) in
+    let p6 = put32(sh.prm, 56, deblock_idc(st, key)) in
+    let r = par_reset(st.par.q) in
+    if par_run(st.par.pool, if key then 1 else 2) > 0 then
+        (let h = put32(sh.prm, 48, 0) in overflow(st))
+    else
+        let h = put32(sh.prm, 48, 1) in
+        let data = if key then bits.nal(7, 3, sps(st)) + bits.nal(8, 3, pps()) + slices_nals(sh, st.par.s, 0, 5, 3, "") else slices_nals(sh, st.par.s, 0, 1, 2, "") in
+        let vp = if key then st.vec_prev else vectors_used(shared_fig(st, sh), 0, n, []) in
+        {ok: true, err: "", st: {st with ref_y: "", ref_u: "", ref_v: "", src_y: "", src_u: "", src_v: "", idr: false, frame_num: (if key then 1 else (st.frame_num + 1) % 16), idr_id: (if key then 1 - st.idr_id else st.idr_id), vec_prev: vp}, data_bytes: data, key: key}
+
+# The parallel path codes lossy frames; lossless (QP 0) runs serial, and then the shared reference no longer holds.
+fn parallel(st) = st.par.k > 1 and st.qp != 0
+
+fn serial_from(st) = if st.par.k > 1 then let h = put32(st.par.sh.prm, 48, 0) in st else st
+
+# Sem relógio: conta 1/fps desde o quadro anterior.
+fn now_implicit(st) = if st.rate.latest < 0 then 0 else st.rate.latest + 1000000 / st.rate.fps
+
+fn encode_planes(st, y, u, v) = encode_planes_at(st, y, u, v, now_implicit(st))
+
+# agora_us: relógio monotônico local em microssegundos (alimenta o balde do controle de taxa).
+fn encode_planes_at(st, y, u, v, now_us) =
+    if st.w < 2 then
+        {ok: false, err: "invalid_dimensions", st: st, data_bytes: "", key: false}
+    else if count(y) != st.w * st.h or count(u) != st.w * st.h / 4 or count(v) != st.w * st.h / 4 then
+        {ok: false, err: "buffer_size", st: st, data_bytes: "", key: false}
+    else if parallel(st) then
+        let pl = planes(st, y, u, v) in
+        let c = planes_to(st.par.sh.y, st.par.sh.u, st.par.sh.v, pl.y, pl.u, pl.v, 256 * st.mbw * st.mbh) in
+        front(st, 4, now_us)
+    else
+        encode_serial(serial_from(st), planes(st, y, u, v), now_us)
+
+fn encode_serial(st, pl, now_us) =
+    let s1 = {st with rate: drain(st.rate, now_us)} in
+    if s1.idr or s1.ref_y == "" then
+        with_rate(s1, pl, s1.mbw * s1.mbh, fn(s, p) => if s.qp == 0 then relay_frame_idr(s, p) else relay_frame_idr_intra(s, p))
+    else
+        let l = modified(pl, {y: s1.src_y, u: s1.src_u, v: s1.src_v}, s1.mbh - 1, s1.mbw, []) in
+        match l
+            Nil => {ok: true, err: "", st: s1, data_bytes: "", key: false}
+            Cons(_, _) => with_rate(s1, pl, count(l), fn(s, p) => if s.qp == 0 then relay_frame_p(s, p, l) else relay_frame_p_intra(s, p, l))
+
+priv fn encode(st, bgra, stride, w, h) = encode_at(st, bgra, stride, w, h, now_implicit(st))
+
+fn encode_at(st, bgra, stride, w, h, now_us) =
+    if even(w) != st.w or even(h) != st.h then
+        {ok: false, err: "invalid_dimensions", st: st, data_bytes: "", key: false}
+    else if parallel(st) then
+        let c = colors.cross_check(bgra, stride, w, h) in
+        if not c.ok then {ok: false, err: c.err, st: st, data_bytes: "", key: false} else (let f = fill_bgra(st, st.par.sh, bgra, stride) in front(st, 3, now_us))
+    else
+        let c = colors.to_i420(bgra, stride, w, h) in
+        if not c.ok then {ok: false, err: c.err, st: st, data_bytes: "", key: false} else encode_planes_at(st, c.y, c.u, c.v, now_us)
+
+law slice_part_fits(mbw: int, mbh: int) = if mbw >= 1 and mbh >= 1 then mbw * mbh * 392 + 64 > 0 else 1 == 1
+
+# ---- Testes: bits derivados à mão do §7.3.2 e do anexo E do H.264
+
+# SPS de 1920x1080 a 60 fps: nível 4.2 (489 600 MB/s > 245 760 do 4.1), 120 x 68 macroblocos,
+# corte inferior de 4 (unidades de 2 linhas), VUI BT.601 limitado.
+fn sps_1080p_bits() = "01000010" + "11000000" + "00101010" + "1" + "1" + "011" + "010" + "0" + "0000001111000" + "0000001000100" + "1" + "1" + "1" + "1" + "1" + "1" + "00101" + "1" + "1" + "00000001" + "0" + "1" + "101" + "0" + "1" + "00000110" + "00000110" + "00000110" + "0" + "0" + "0" + "0" + "0" + "1" + "1" + "1" + "1" + "000010000" + "000010000" + "1" + "010" + "1"
+
+fn test_h264_sps_1080p() =
+    let r = new(1920, 1080, 60) in
+    r.ok and r.st.level == 42 and sps(r.st) == bits.of_bits(sps_1080p_bits())
+
+# PPS: CAVLC, 1 grupo de fatias, QP 26, controle de desbloqueio presente = 11001110 00111100 1 -> CE 3C 80.
+fn test_h264_pps() = pps() == "\xce\x3c\x80"
+
+# Níveis da tabela A-1: 640x480@30 = 1200 MB, 36 000 MB/s -> 3.0; 1080p30 -> 4.0; 4K@30 -> 5.1; 8192x8192 -> 6.2; 1080p com fps acima de 240 conta 240 (1 958 400 MB/s) -> 5.2.
+fn test_h264_levels() = (new(640, 480, 30)).st.level == 30 and (new(1920, 1080, 30)).st.level == 40 and (new(3840, 2160, 30)).st.level == 51 and (new(8192, 8192, 60)).st.level == 62 and (new(16, 16, 1)).st.level == 10 and (new(1920, 1080, 500)).st.level == 52
+
+fn test_h264_rejections() =
+    let st = (new(32, 16, 30)).st in
+    (new(1, 100, 30)).err == "invalid_dimensions" and (new(8194, 2, 30)).err == "invalid_dimensions" and (encode(st, "", 32, 34, 16)).err == "invalid_dimensions" and (encode(st, "", 32, 32, 16)).err == "buffer_size" and (encode_planes(st, "a", "", "")).err == "buffer_size"
+
+# Quadro 16x16 cinza (Y 100, U 110, V 120): SPS + PPS + IDR com um I_PCM.
+# Cabeçalho da fatia IDR: first_mb 1, slice_type 7 = 0001000, pps 1, frame_num 0000, idr_pic_id 1,
+# dec_ref_pic_marking 00, slice_qp_delta 1, disable_deblocking 1 = 010; mb_type 25 = 000011010; alinha.
+fn test_h264_idr_16x16() =
+    let st = with_qp((new(16, 16, 30)).st, 0) in
+    let r = encode_planes(st, repeats(chr(100), 256), repeats(chr(110), 64), repeats(chr(120), 64)) in
+    let head = bits.of_bits("1" + "0001000" + "1" + "0000" + "1" + "00" + "1" + "010" + "000011010") in
+    let slice_part = head + repeats(chr(100), 256) + repeats(chr(110), 64) + repeats(chr(120), 64) + "\x80" in
+    r.ok and r.key and r.data_bytes == bits.nal(7, 3, sps(st)) + "\0\0\0\x01\x68\xce\x3c\x80" + "\0\0\0\x01\x65" + slice_part and r.st.frame_num == 1 and r.st.idr_id == 1
+
+fn uniform(st, yv, uv, vv) = {y: repeats(chr(yv), st.w * st.h), u: repeats(chr(uv), st.w * st.h / 4), v: repeats(chr(vv), st.w * st.h / 4)}
+
+# Quadro P: igual -> nada; um macrobloco (o segundo de três) mudou -> skip_run 1, I_PCM (mb_type 30), skip_run 1.
+# Cabeçalho P: first_mb 1, slice_type 5 = 00110, pps 1, frame_num 0001, override 0, reordenação 0, marcação 0,
+# slice_qp_delta 1, disable_deblocking 010; skip_run 1 = 010; mb_type 30 = 000011111; alinha.
+fn test_h264_p_skip() =
+    let st = with_qp((new(48, 16, 30)).st, 0) in
+    let a = uniform(st, 50, 128, 128) in
+    let r1 = encode_planes(st, a.y, a.u, a.v) in
+    let r2 = encode_planes(r1.st, a.y, a.u, a.v) in
+    let lin = repeats(chr(50), 16) + repeats(chr(200), 16) + repeats(chr(50), 16) in
+    let y2 = repeats(lin, 16) in
+    let r3 = encode_planes(r2.st, y2, a.u, a.v) in
+    let head = bits.of_bits("1" + "00110" + "1" + "0001" + "0" + "0" + "0" + "1" + "010" + "010" + "000011111") in
+    let pc = repeats(chr(200), 256) + repeats(chr(128), 128) in
+    let resto = bits.of_bits("010" + "1") in
+    r2.ok and r2.data_bytes == "" and not r2.key and r3.ok and not r3.key and r3.data_bytes == "\0\0\0\x01\x41" + bits.with_prevention(head + pc + resto) and r3.st.frame_num == 2
+
+# Corte: 18x18 vira 2x2 macroblocos com corte direito e inferior de 7 (unidades de 2) e bordas replicadas.
+fn test_h264_crop() =
+    let st = (new(18, 18, 30)).st in
+    let s = sps(st) in
+    let b = buf_from_str(s) in
+    let total = 8 * count(s) in
+    let r = bits.read_ue(b, total, 24 + 1 + 1 + 3 + 3 + 1) in
+    let r2 = bits.read_ue(b, total, r.p) in
+    let r3 = bits.bits_parse(b, total, r2.p, 3) in
+    let c1 = bits.read_ue(b, total, r3.p) in
+    let c2 = bits.read_ue(b, total, c1.p) in
+    let c3 = bits.read_ue(b, total, c2.p) in
+    let c4 = bits.read_ue(b, total, c3.p) in
+    let pl = planes(st, repeats(chr(30), 324), repeats(chr(40), 81), repeats(chr(50), 81)) in
+    st.mbw == 2 and st.mbh == 2 and r.v == 1 and r2.v == 1 and r3.v == 7 and c1.v == 0 and c2.v == 7 and c3.v == 0 and c4.v == 7 and pl.ys == repeats(chr(30), 1024) and pl.us == repeats(chr(40), 256)
+
+# Pedido de IDR e alternância do idr_pic_id entre IDRs seguidos; codificar converte BGRA.
+fn test_h264_request_idr() =
+    let st = (new(16, 16, 30)).st in
+    let a = uniform(st, 16, 128, 128) in
+    let r1 = encode_planes(st, a.y, a.u, a.v) in
+    let r2 = encode_planes(ask_idr(r1.st), a.y, a.u, a.v) in
+    let r3 = encode(r2.st, repeats("\0\0\0\xff", 256), 16, 16, 16) in
+    r1.key and r2.key and r1.st.idr_id == 1 and r2.st.idr_id == 0 and r3.ok and r3.data_bytes == ""
+
+# Controle de taxa: sem modelo começa em 26; quadro caro empurra o QP até 51; quadro barato com banda folgada desce
+# no máximo qp_drop() (2) por quadro, até o mínimo 16; o balde drena bps por segundo e ignora relógio que volta;
+# bitrate da rede é limitado.
+fn test_h264_rate_model() =
+    let t0 = rate_new(8000000, 60) in
+    let t1 = register(t0, 8000000, 8160, 26) in
+    let t2 = {t1 with latest: 0} in
+    let t3 = register(t0, 800, 10, 30) in
+    qp_to(t0, 100) == 26 and t1.level == 8000000 and t1.bpm == 980 and qp_to(t1, 8160) == 51 and (drain(t1, 5000000)).level == 8000000 and (drain(t2, 1000000)).level == 0 and (drain(t2, 500000)).level == 4000000 and (drain(t2, 0 - 5)).level == 8000000 and (drain(t2, 99000000)).level == 0 and qp_to(t3, 10) == 28 and qp_to(register(t0, 800, 10, 17), 10) == 16 and (register(t0, 999999999, 1, 30)).level == 32000000 and limit_bps(0) == 100000 and limit_bps(10000000000) == 4294967295
+
+priv fn lcg_test(s) = (s *% 1664525 +% 1013904223) % 4294967296
+
+fn noise_val_test(n, s, acc) =
+    if n <= 0 then
+        acc
+    else
+        let t = lcg_test(s) in
+        noise_val_test(n - 1, t, acc + chr(16 + t / 65536 % 220))
+
+fn frames_rate(st, k, total, now, qps) =
+    if k >= total then
+        {st: st, qps: qps}
+    else
+        let r = encode_planes_at(st, noise_val_test(3072, 11 * k + 1, ""), noise_val_test(768, 11 * k + 2, ""), noise_val_test(768, 11 * k + 3, ""), now) in
+        if not r.ok or r.data_bytes == "" then {st: st, qps: []} else frames_rate(r.st, k + 1, total, now + 33333, seq_concat(qps, [r.st.qp]))
+
+fn non_decreases(l) = match l
+    Nil        => true
+    Cons(a, r) => match r
+        Nil        => true
+        Cons(b, _) => a <= b and non_decreases(r)
+
+# Ponta a ponta com ruído 64x48 a 30 fps: a 100 kbit/s o QP sobe e não volta; a 1 Gbit/s desce 2 por quadro (26, 24,
+# 22); com_qp desliga o controle e com_bitrate religa (QP 0 vira 26).
+fn test_h264_frame_rate() =
+    let base = (new(64, 48, 30)).st in
+    let slow = frames_rate(with_bitrate(base, 100000), 0, 4, 0, []) in
+    let fast = frames_rate(with_bitrate(base, 1000000000), 0, 3, 0, []) in
+    let fixed = frames_rate(with_qp(base, 30), 0, 2, 0, []) in
+    count(slow.qps) == 4 and seq_nth(slow.qps, 0) == 26 and non_decreases(slow.qps) and seq_nth(slow.qps, 3) > 26 and seq_nth(fast.qps, 0) == 26 and seq_nth(fast.qps, 1) == 24 and seq_nth(fast.qps, 2) == 22 and fixed.qps == [30, 30] and not (with_qp(base, 30)).rate.active and (with_bitrate(with_qp(base, 0), 5000000)).qp == 26 and (with_bitrate(base, 5000000)).rate.bps == 5000000
+
+# Dizimação: [1, 0...] = ds4(0) = 3; [0, 0, 1, 0...] = ds4(2) = 2; [1, 1, 0...] = 3 + 3 = 6; qualquer |nível| > 1 = 9.
+# Um só bloco com escore 3 no macrobloco (< 6) zera tudo; um 8x8 com dois blocos de 3 (6 >= 4) fica quando o total
+# passa de 6 com outro 8x8 de escore 9, e o 8x8 de escore 2 (< 4) é zerado.
+fn one_on(i) = seq_map(seq_range(0, 16), fn(k) => if k == i then 1 else 0)
+
+fn test_h264_decimation() =
+    let z = seq_map(seq_range(0, 16), fn(k) => 0) in
+    let two = seq_map(seq_range(0, 16), fn(k) => if k == 5 then 2 else 0) in
+    let alone = decimate_luma(seq_concat([one_on(0)], seq_map(seq_range(0, 15), fn(k) => z))) in
+    let mixed = seq_concat(seq_concat([one_on(0), one_on(0), z, z], [two, z, z, z]), seq_concat([one_on(2), z, z, z], [z, z, z, z])) in
+    let d = decimate_luma(mixed) in
+    score(one_on(0)) == 3 and score(one_on(2)) == 2 and score(seq_concat([1, 1], seq_map(seq_range(0, 14), fn(k) => 0))) == 6 and score(two) == 9 and score(z) == 0 and seq_all(alone, fn(c) => c == z) and seq_nth(d, 0) == one_on(0) and seq_nth(d, 1) == one_on(0) and seq_nth(d, 4) == two and seq_nth(d, 8) == z
+
+# A predição dos candidatos de subpixel (sp_pred, pelo builtin) é a da norma (h264_inter.amostra_luma) nos 49
+# deslocamentos de -3 a +3 quartos, no interior e nos dois cantos (onde as coordenadas são presas à figura).
+fn sp_matches(r, py, x, y, mx, my, i) =
+    if i >= 256 then
+        true
+    else
+        h264_inter.sample_luma(r, x + i % 16 + bit_shr(mx, 2), y + i / 16 + bit_shr(my, 2), bit_and(mx, 3), bit_and(my, 3)) == buf_get(py, i) and sp_matches(r, py, x, y, mx, my, i + 1)
+
+fn sp_checks(r, x, y, k) =
+    if k >= 49 then
+        true
+    else
+        let ox = k % 7 - 3 in
+        let oy = k / 7 - 3 in
+        let c = {r: r, x0: x, y0: y, w: 16, h: 16} in
+        sp_matches(r, sp_pred(c, ox, oy), x, y, ox, oy, 0) and sp_checks(r, x, y, k + 1)
+
+fn test_h264_subpixel() =
+    let r = {y: buf_from_str(noise_val_test(2304, 5, "")), u: buf_from_str(noise_val_test(576, 6, "")), v: buf_from_str(noise_val_test(576, 7, "")), pw: 48, ph: 48} in
+    sp_checks(r, 16, 16, 0) and sp_checks(r, 0, 0, 0) and sp_checks(r, 32, 32, 0)
+
+# with_threads: k <= 1 stays serial; k is cut to the macroblock rows (one row -> serial, no pool) and to
+# max_threads(); close_threads on a serial encoder does nothing.
+fn test_h264_threads_limits() =
+    let st = (new(32, 16, 30)).st in
+    (with_threads(st, 0)).par.k == 1 and (with_threads(st, 1)).par.k == 1 and (with_threads(st, 8)).par.k == 1 and close_threads(st) == 0 and st.par.k == 1 and slice_size(68, 120) == 68 * 120 * 392 + 2112
+
+# blk_score (buffer scan) = blk_score_ref (list form) on random blocks of 16 and 15 levels: mostly zeros, some +-1,
+# a few larger levels, at offsets 0 and 2.
+fn sb_lcg(s) = (s *% 1664525 +% 1013904223) % 4294967296
+
+fn sb_fill(c, k, s) =
+    if k >= 16 then
+        s
+    else
+        let r = bit_shr(s, 16) % 20 in
+        let v = if r < 12 then 0 else if r < 15 then 1 else if r < 18 then 0 - 1 else if r == 18 then 2 else 0 - 3 in
+        let u = if v < 0 then v + 65536 else v in
+        let a = buf_set(c, 2 * k, bit_and(u, 255)) in
+        let b = buf_set(c, 2 * k + 1, bit_shr(u, 8)) in
+        sb_fill(c, k + 1, sb_lcg(s))
+
+fn sb_cases(n, s) =
+    if n <= 0 then
+        true
+    else
+        let c = buf_new(34) in
+        let s1 = sb_fill(c, 0, s) in
+        blk_score(c, 0, 16) == blk_score_ref(c, 0, 16) and blk_score(c, 2, 15) == blk_score_ref(c, 2, 15) and sb_cases(n - 1, s1)
+
+fn test_h264_score_buffer() = sb_cases(400, 777)
+
+# dc_only_chroma = h264_residual.rebuilds_chroma with all AC levels 0, for random predictions, DC levels (-40..40)
+# and chroma QPs (0..39), on an 8x8 block inside a 16-wide plane.
+fn dco_case(s) =
+    let c = buf_new(320) in
+    let s1 = seq_fold(seq_range(0, 64), s, fn(t, i) => let q = buf_set(c, 256 + i, bit_shr(t, 16) % 256) in sb_lcg(t)) in
+    let dc = [bit_shr(s1, 8) % 81 - 40, bit_shr(s1, 12) % 81 - 40, bit_shr(s1, 16) % 81 - 40, bit_shr(s1, 20) % 81 - 40] in
+    let qpc = bit_shr(s1, 24) % 40 in
+    let a = buf_new(256) in
+    let b = buf_new(256) in
+    let pred = buf_new(64) in
+    let p = buf_copy(pred, 0, c, 256, 64) in
+    let ra = h264_residual.rebuilds_chroma(a, 16, 4, 6, pred, dc, seq_map(seq_range(0, 4), fn(k) => seq_map(seq_range(0, 15), fn(i) => 0)), qpc) in
+    let rb = dc_only_chroma(b, 16, 4, 6, c, h264_residual.dc_chroma(dc, qpc), 0) in
+    {ok: buf_to_str(a, 0, 256) == buf_to_str(b, 0, 256), s: sb_lcg(s1)}
+
+fn dco_cases(n, s) = if n <= 0 then true else let r = dco_case(s) in r.ok and dco_cases(n - 1, r.s)
+
+fn test_h264_dc_only_chroma() = dco_cases(200, 4321)
+
+# Parallel path from BGRA (job 3): the same 64x48 frame given with stride 64 and with stride 70 (rows padded with
+# other bytes) codes to the same stream and the same reconstruction.
+fn bgra_test(w, h, stride) = seq_fold(seq_range(0, h), "", fn(acc, y) => acc + seq_fold(seq_range(0, stride), "", fn(r, x) => r + (if x < w then chr(bit_and(3 * x + 5 * y, 255)) + chr(bit_and(x * y, 255)) + chr(bit_and(200 - y, 255)) + chr(255) else "\x11\x22\x33\x44")))
+
+fn test_h264_parallel_stride() =
+    let st = with_qp((new(64, 48, 30)).st, 28) in
+    let p2 = with_threads(st, 2) in
+    let a = encode_at(p2, bgra_test(64, 48, 64), 64, 64, 48, 1000) in
+    let ra = reconstruction(a.st) in
+    let c1 = close_threads(p2) in
+    let p3 = with_threads(st, 2) in
+    let b = encode_at(p3, bgra_test(64, 48, 70), 70, 64, 48, 1000) in
+    let rb = reconstruction(b.st) in
+    let c2 = close_threads(p3) in
+    a.ok and b.ok and a.key and a.data_bytes == b.data_bytes and count(a.data_bytes) > 0 and c1 == 2 and c2 == 2 and ra == rb and count(ra.y) == 64 * 48

@@ -1,0 +1,721 @@
+# json.src — JSON (RFC 8259) com a semântica do serde_json 1.0.154
+#
+# Última chave duplicada vence; iteração de chaves em ordem de bytes; as_u64
+# rejeita float/negativo. Usado pelo HuJSON (hujson.src), pela auditoria e pelos
+# metadados do .ldrec.
+#
+# Leitura (jsn_ler):
+# - valor = Jv; objeto com as chaves em ordem de bytes, sem duplicatas (a
+#   última ocorrência vence), como o Value do serde_json sem preserve_order;
+# - números: JNum(classe, valor, texto). Classe "u" (inteiro >= 0 que cabe em
+#   u64; valor = padrão de bits), "i" (negativo que cabe em i64), "f" (com
+#   fração ou expoente, "-0", ou inteiro fora de u64/i64). Floats guardam o texto
+#   original; o Lume não reformata f64 (o serde reescreveria 1E2 como 100.0).
+#   Magnitude acima de f64::MAX dá "number out of range", como no serde;
+# - profundidade máxima de 127 níveis de [ e { ("recursion limit exceeded");
+# - mensagens e posições de erro idênticas às do serde_json:
+#   "<msg> at line L column C", com coluna em bytes;
+# - entrada que não é UTF-8 válido é recusada antes (o Rust recebe &str).
+#
+# Escrita (jsn_texto): compacta, sem espaços; strings escapadas como o serde
+# (\" \\ \b \f \n \r \t, demais < 0x20 como \u00xx minúsculo, resto literal).
+#
+# Prefixo dos nomes: jsn_.
+
+use protobuf
+use seq
+
+type Jv = JNull | JBool(bool) | JNum(str, int, str) | JText(str) | JList(List[Jv]) | JObj(List[Jpair])
+
+type Jpair = enum Jp(str, Jv)
+
+fn jsn_prof_max() = 128
+
+# ---- Construtores e acessores
+
+fn jsn_u(v) = JNum("u", v, jsn_u64_text(v))
+
+fn jsn_i(v) = if v >= 0 then jsn_u(v) else JNum("i", v, str(v))
+
+fn jsn_kind(v) = match v
+    JNull         => "null"
+    JBool(b)      => "bool"
+    JNum(c, x, t) => "num"
+    JText(s)      => "str"
+    JList(xs)     => "arr"
+    JObj(ps)      => "obj"
+
+fn jsn_pair_key(p) = match p
+    Jp(k, v) => k
+
+fn jsn_pair_value(p) = match p
+    Jp(k, v) => v
+
+fn jsn_pairs(v) = match v
+    JObj(ps)      => ps
+    JNull         => Nil
+    JBool(b)      => Nil
+    JNum(c, x, t) => Nil
+    JText(s)      => Nil
+    JList(xs)     => Nil
+
+fn jsn_items(v) = match v
+    JList(xs)     => xs
+    JNull         => Nil
+    JBool(b)      => Nil
+    JNum(c, x, t) => Nil
+    JText(s)      => Nil
+    JObj(ps)      => Nil
+
+# Campo de objeto: {achou, v}.
+fn jsn_search(ps, k) = match ps
+    Nil        => {found: false, v: JNull}
+    Cons(p, t) => if jsn_pair_key(p) == k then {found: true, v: jsn_pair_value(p)} else jsn_search(t, k)
+
+fn jsn_field(v, k) = jsn_search(jsn_pairs(v), k)
+
+# as_u64 do serde: só inteiros não negativos ("u"); float e negativo recusados.
+fn jsn_into_u64(v) = match v
+    JNum(c, x, t) => {ok: c == "u", v: if c == "u" then x else 0}
+    JNull         => {ok: false, v: 0}
+    JBool(b)      => {ok: false, v: 0}
+    JText(s)      => {ok: false, v: 0}
+    JList(xs)     => {ok: false, v: 0}
+    JObj(ps)      => {ok: false, v: 0}
+
+fn jsn_into_text(v) = match v
+    JText(s)      => {ok: true, v: s}
+    JNull         => {ok: false, v: ""}
+    JBool(b)      => {ok: false, v: ""}
+    JNum(c, x, t) => {ok: false, v: ""}
+    JList(xs)     => {ok: false, v: ""}
+    JObj(ps)      => {ok: false, v: ""}
+
+# ---- Objetos: ordem de bytes e última chave vence (BTreeMap do serde_json)
+
+# a < b comparando bytes sem sinal; prefixo vem antes.
+fn jsn_smaller(a, b) = jsn_smaller_i(a, b, 0, count(a), count(b))
+
+fn jsn_smaller_i(a, b, i, on, nb) =
+    if i >= nb then
+        false
+    else if i >= on then
+        true
+    else
+        let x = ord(at(a, i)) in
+        let y = ord(at(b, i)) in
+        if x != y then
+            x < y
+        else
+            jsn_smaller_i(a, b, i + 1, on, nb)
+
+# Ordenação por intercalação, estável: entre chaves iguais, a ordem de entrada
+# se mantém, e a deduplicação fica com a última.
+fn jsn_split(xs, a, b) = match xs
+    Nil        => {a: a, b: b}
+    Cons(h, t) => jsn_split(t, b, Cons(h, a))
+
+fn jsn_rev_on(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => jsn_rev_on(t, Cons(h, acc))
+
+fn jsn_rev(xs) = jsn_rev_on(xs, Nil)
+
+# A divisão inverte a ordem relativa; numerar as posições garante a estabilidade.
+fn jsn_sort(ps) = jsn_pop_idx(jsn_ord_idx(jsn_having_idx(ps, 0, Nil)))
+
+fn jsn_having_idx(ps, i, acc) = match ps
+    Nil        => jsn_rev(acc)
+    Cons(p, t) => jsn_having_idx(t, i + 1, Cons({p: p, i: i}, acc))
+
+fn jsn_pop_idx(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h.p, jsn_pop_idx(t))
+
+fn jsn_before(x, y) =
+    let kx = jsn_pair_key(x.p) in
+    let ky = jsn_pair_key(y.p) in
+    if kx == ky then
+        x.i < y.i
+    else
+        jsn_smaller(kx, ky)
+
+fn jsn_ord_idx(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => match t
+        Nil          => xs
+        Cons(h2, t2) => let d = jsn_split(xs, Nil, Nil) in jsn_merge_idx(jsn_ord_idx(d.a), jsn_ord_idx(d.b), Nil)
+
+fn jsn_merge_idx(xs, ys, acc) = match xs
+    Nil         => jsn_rev_on(acc, ys)
+    Cons(x, xt) => match ys
+        Nil         => jsn_rev_on(acc, xs)
+        Cons(y, yt) => if jsn_before(y, x) then
+                jsn_merge_idx(xs, yt, Cons(y, acc))
+            else
+                jsn_merge_idx(xt, ys, Cons(x, acc))
+
+# Lista ordenada: mantém só a última de cada sequência de chaves iguais.
+fn jsn_dedup(ps) = match ps
+    Nil        => Nil
+    Cons(p, t) => match t
+        Nil        => ps
+        Cons(q, u) => if jsn_pair_key(p) == jsn_pair_key(q) then jsn_dedup(t) else Cons(p, jsn_dedup(t))
+
+# Objeto normalizado (ordem de bytes, última vence).
+fn jsn_obj(ps) = JObj(jsn_dedup(jsn_sort(ps)))
+
+# Objeto na ordem dada (ex.: linha de auditoria, 07 §5.6).
+fn jsn_obj_order(ps) = JObj(ps)
+
+# ---- Erros e posições (como o serde_json)
+
+fn jsn_line_col(s, ei) = jsn_lc(s, 0, ei, 1, 0)
+
+fn jsn_lc(s, i, ei, line, ini) =
+    if i >= ei then
+        {line: line, col: ei - ini}
+    else if ord(at(s, i)) == 10 then
+        jsn_lc(s, i + 1, ei, line + 1, i + 1)
+    else
+        jsn_lc(s, i + 1, ei, line, ini)
+
+fn jsn_msg_error(s, msg, ei) = let p = jsn_line_col(s, ei) in msg + " at line " + str(p.line) + " column " + str(p.col)
+
+# Resultado interno: {ok, v, pos, e (mensagem), ei (índice do erro)}.
+fn jsn_r(v, pos) = {ok: true, v: v, pos: pos, e: "", ei: 0}
+
+fn jsn_f(e, ei) = {ok: false, v: JNull, pos: 0, e: e, ei: ei}
+
+fn jsn_b(s, i) = if i < count(s) then ord(at(s, i)) else 0 - 1
+
+fn jsn_esp(b) = b == 32 or b == 9 or b == 10 or b == 13
+
+fn jsn_skip(s, i) = if jsn_esp(jsn_b(s, i)) then jsn_skip(s, i + 1) else i
+
+fn jsn_digit(b) = b >= 48 and b <= 57
+
+# ---- Leitura
+
+# {ok, v, err}
+fn jsn_read(s) =
+    if not pb_utf8_ok(s) then
+        {ok: false, v: JNull, err: "stream did not contain valid UTF-8"}
+    else
+        let r = jsn_value(s, jsn_skip(s, 0), jsn_prof_max()) in
+        if not r.ok then
+            {ok: false, v: JNull, err: jsn_msg_error(s, r.e, r.ei)}
+        else
+            let k = jsn_skip(s, r.pos) in
+            if k < count(s) then
+                {ok: false, v: JNull, err: jsn_msg_error(s, "trailing characters", k + 1)}
+            else
+                {ok: true, v: r.v, err: ""}
+
+fn jsn_value(s, i, prof) =
+    let b = jsn_b(s, i) in
+    if b < 0 then
+        jsn_f("EOF while parsing a value", count(s))
+    else if b == 110 then
+        jsn_ident(s, i + 1, "ull", JNull)
+    else if b == 116 then
+        jsn_ident(s, i + 1, "rue", JBool(true))
+    else if b == 102 then
+        jsn_ident(s, i + 1, "alse", JBool(false))
+    else if b == 34 then
+        jsn_text_on(s, i)
+    else if b == 91 then
+        (if prof - 1 <= 0 then jsn_f("recursion limit exceeded", i + 1) else jsn_list(s, i + 1, jsn_descend(prof)))
+    else if b == 123 then
+        (if prof - 1 <= 0 then jsn_f("recursion limit exceeded", i + 1) else jsn_object(s, i + 1, jsn_descend(prof)))
+    else if b == 45 or jsn_digit(b) then
+        jsn_number(s, i)
+    else
+        jsn_f("expected value", i + 1)
+
+fn jsn_ident(s, i, resto, v) = jsn_ident_k(s, i, resto, 0, v)
+
+fn jsn_ident_k(s, i, resto, k, v) =
+    if k >= count(resto) then
+        jsn_r(v, i)
+    else
+        let b = jsn_b(s, i) in
+        if b < 0 then
+            jsn_f("EOF while parsing a value", count(s))
+        else if b != ord(at(resto, k)) then
+            jsn_f("expected ident", i + 1)
+        else
+            jsn_ident_k(s, i + 1, resto, k + 1, v)
+
+# ---- Listas
+
+fn jsn_list(s, i, prof) =
+    let j = jsn_skip(s, i) in
+    let b = jsn_b(s, j) in
+    if b < 0 then
+        jsn_f("EOF while parsing a list", count(s))
+    else if b == 93 then
+        jsn_r(JList(Nil), j + 1)
+    else
+        jsn_list_el(s, j, prof, Nil)
+
+fn jsn_list_el(s, i, prof, acc) =
+    let r = jsn_value(s, i, prof) in
+    if not r.ok then
+        r
+    else
+        let j = jsn_skip(s, r.pos) in
+        let b = jsn_b(s, j) in
+        if b < 0 then
+            jsn_f("EOF while parsing a list", count(s))
+        else if b == 93 then
+            jsn_r(JList(jsn_rev(Cons(r.v, acc))), j + 1)
+        else if b != 44 then
+            jsn_f("expected `,` or `]`", j + 1)
+        else
+            let k = jsn_skip(s, j + 1) in
+            if jsn_b(s, k) == 93 then
+                jsn_f("trailing comma", k + 1)
+            else
+                jsn_list_el(s, k, prof, Cons(r.v, acc))
+
+# ---- Objetos
+
+fn jsn_object(s, i, prof) =
+    let j = jsn_skip(s, i) in
+    let b = jsn_b(s, j) in
+    if b < 0 then
+        jsn_f("EOF while parsing an object", count(s))
+    else if b == 125 then
+        jsn_r(JObj(Nil), j + 1)
+    else
+        jsn_obj_peer(s, j, prof, Nil)
+
+fn jsn_obj_peer(s, i, prof, acc) =
+    let b = jsn_b(s, i) in
+    if b < 0 then
+        jsn_f("EOF while parsing a value", count(s))
+    else if b != 34 then
+        jsn_f("key must be a string", i + 1)
+    else
+        let kr = jsn_text_on(s, i) in
+        if not kr.ok then
+            kr
+        else
+            let j = jsn_skip(s, kr.pos) in
+            let c = jsn_b(s, j) in
+            if c < 0 then
+                jsn_f("EOF while parsing an object", count(s))
+            else if c != 58 then
+                jsn_f("expected `:`", j + 1)
+            else
+                let r = jsn_value(s, jsn_skip(s, j + 1), prof) in
+                if not r.ok then
+                    r
+                else
+                    jsn_obj_seg(s, jsn_skip(s, r.pos), prof, Cons(Jp(jsn_text_v(kr.v), r.v), acc))
+
+fn jsn_obj_seg(s, j, prof, acc) =
+    let b = jsn_b(s, j) in
+    if b < 0 then
+        jsn_f("EOF while parsing an object", count(s))
+    else if b == 125 then
+        jsn_r(jsn_obj(jsn_rev(acc)), j + 1)
+    else if b != 44 then
+        jsn_f("expected `,` or `}`", j + 1)
+    else
+        let k = jsn_skip(s, j + 1) in
+        if jsn_b(s, k) == 125 then
+            jsn_f("trailing comma", k + 1)
+        else
+            jsn_obj_peer(s, k, prof, acc)
+
+fn jsn_text_v(v) = match v
+    JText(t)      => t
+    JNull         => ""
+    JBool(b)      => ""
+    JNum(c, x, t) => ""
+    JList(xs)     => ""
+    JObj(ps)      => ""
+
+# ---- Strings
+#
+# i aponta para a aspa de abertura. Os trechos sem escape são copiados com
+# slice e juntados no fim (O(n)).
+
+fn jsn_text_on(s, i) = jsn_str(s, i + 1, i + 1, Nil)
+
+fn jsn_str(s, ini, j, acc) =
+    let b = jsn_b(s, j) in
+    if b < 0 then
+        jsn_f("EOF while parsing a string", count(s))
+    else if b == 34 then
+        jsn_r(JText(oct_unite(jsn_rev(Cons(slice(s, ini, j), acc)))), j + 1)
+    else if b == 92 then
+        jsn_escape(s, j, Cons(slice(s, ini, j), acc))
+    else if b < 32 then
+        jsn_f("control character (\\u0000-\\u001F) found while parsing a string", j + 1)
+    else
+        jsn_str(s, ini, j + 1, acc)
+
+fn jsn_simple(e) =
+    if e == 34 then
+        "\""
+    else if e == 92 then
+        "\\"
+    else if e == 47 then
+        "/"
+    else if e == 98 then
+        chr(8)
+    else if e == 102 then
+        chr(12)
+    else if e == 110 then
+        chr(10)
+    else if e == 114 then
+        chr(13)
+    else if e == 116 then
+        chr(9)
+    else
+        ""
+
+# j aponta para a barra invertida.
+fn jsn_escape(s, j, acc) =
+    let e = jsn_b(s, j + 1) in
+    if e < 0 then
+        jsn_f("EOF while parsing a string", count(s))
+    else if e == 117 then
+        jsn_unicode(s, j, acc)
+    else
+        let t = jsn_simple(e) in
+        if t == "" then
+            jsn_f("invalid escape", j + 2)
+        else
+            jsn_str(s, j + 2, j + 2, Cons(t, acc))
+
+fn jsn_hexval(b) =
+    if b >= 48 and b <= 57 then
+        b - 48
+    else if b >= 97 and b <= 102 then
+        b - 87
+    else if b >= 65 and b <= 70 then
+        b - 55
+    else
+        0 - 1
+
+# 4 dígitos hex em s[i..i+4): -1 se algum é inválido.
+fn jsn_hex4(s, i) =
+    let a = jsn_hexval(jsn_b(s, i)) in
+    let b = jsn_hexval(jsn_b(s, i + 1)) in
+    let c = jsn_hexval(jsn_b(s, i + 2)) in
+    let d = jsn_hexval(jsn_b(s, i + 3)) in
+    if a < 0 or b < 0 or c < 0 or d < 0 then
+        0 - 1
+    else
+        ((a * 16 + b) * 16 + c) * 16 + d
+
+# \uXXXX em j (barra). Posições de erro como o serde: fim dos 4 dígitos para
+# hex inválido e substitutos órfãos; byte ofensor + 1 para "unexpected end".
+fn jsn_unicode(s, j, acc) =
+    if j + 6 > count(s) then
+        jsn_f("EOF while parsing a string", count(s))
+    else
+        let cp = jsn_hex4(s, j + 2) in
+        if cp < 0 then
+            jsn_f("invalid escape", j + 6)
+        else if cp >= 56320 and cp <= 57343 then
+            jsn_f("lone leading surrogate in hex escape", j + 6)
+        else if cp >= 55296 and cp <= 56319 then
+            jsn_pair_subst(s, j, cp, acc)
+        else
+            jsn_str(s, j + 6, j + 6, Cons(jsn_utf8(cp), acc))
+
+fn jsn_pair_subst(s, j, high, acc) =
+    let b1 = jsn_b(s, j + 6) in
+    if b1 < 0 then
+        jsn_f("EOF while parsing a string", count(s))
+    else if b1 != 92 then
+        jsn_f("unexpected end of hex escape", j + 7)
+    else
+        let b2 = jsn_b(s, j + 7) in
+        if b2 < 0 then
+            jsn_f("EOF while parsing a string", count(s))
+        else if b2 != 117 then
+            jsn_f("unexpected end of hex escape", j + 8)
+        else if j + 12 > count(s) then
+            jsn_f("EOF while parsing a string", count(s))
+        else
+            let low = jsn_hex4(s, j + 8) in
+            if low < 0 then
+                jsn_f("invalid escape", j + 12)
+            else if low < 56320 or low > 57343 then
+                jsn_f("lone leading surrogate in hex escape", j + 12)
+            else
+                jsn_str(s, j + 12, j + 12, Cons(jsn_utf8(65536 + (high - 55296) * 1024 + (low - 56320)), acc))
+
+fn jsn_utf8(cp) =
+    if cp < 128 then
+        chr(cp)
+    else if cp < 2048 then
+        chr(192 + cp / 64) + chr(128 + cp % 64)
+    else if cp < 65536 then
+        chr(224 + cp / 4096) + chr(128 + cp / 64 % 64) + chr(128 + cp % 64)
+    else
+        chr(240 + cp / 262144) + chr(128 + cp / 4096 % 64) + chr(128 + cp / 64 % 64) + chr(128 + cp % 64)
+
+# ---- Números
+
+fn jsn_digits(s, i) = if jsn_digit(jsn_b(s, i)) then jsn_digits(s, i + 1) else i
+
+fn jsn_number(s, i) =
+    let neg = jsn_b(s, i) == 45 in
+    let j = if neg then i + 1 else i in
+    let b = jsn_b(s, j) in
+    if b < 0 then
+        jsn_f("EOF while parsing a value", count(s))
+    else if b == 48 then
+        (if jsn_digit(jsn_b(s, j + 1)) then jsn_f("invalid number", j + 2) else jsn_frac(s, i, neg, j, j + 1))
+    else if jsn_digit(b) then
+        jsn_frac(s, i, neg, j, jsn_digits(s, j))
+    else
+        jsn_f("invalid number", j + 1)
+
+# Parte inteira em s[j..k). Fração e expoente opcionais.
+fn jsn_frac(s, i, neg, j, k) =
+    if jsn_b(s, k) == 46 then
+        (let b = jsn_b(s, k + 1) in if b < 0 then jsn_f("EOF while parsing a value", count(s)) else if not jsn_digit(b) then jsn_f("invalid number", k + 2) else jsn_expo(s, i, neg, j, k, jsn_digits(s, k + 1)))
+    else
+        jsn_expo(s, i, neg, j, k, k)
+
+# Fração em s[k+1..f) (vazia quando f == k).
+fn jsn_expo(s, i, neg, j, k, f) =
+    let b = jsn_b(s, f) in
+    if b != 101 and b != 69 then
+        jsn_end_num(s, i, neg, j, k, f, f, 0, false)
+    else
+        let sign = jsn_b(s, f + 1) in
+        let d0 = if sign == 43 or sign == 45 then f + 2 else f + 1 in
+        let c = jsn_b(s, d0) in
+        if c < 0 then
+            jsn_f("EOF while parsing a value", count(s))
+        else if not jsn_digit(c) then
+            jsn_f("invalid number", d0 + 1)
+        else
+            jsn_exp_dig(s, i, neg, j, k, f, d0, 0, sign == 45)
+
+# Expoente acumulado em e; estoura como o serde ao passar de i32::MAX.
+fn jsn_exp_dig(s, i, neg, j, k, f, d, e, eneg) =
+    let b = jsn_b(s, d) in
+    if not jsn_digit(b) then
+        jsn_end_num(s, i, neg, j, k, f, d, e, eneg)
+    else
+        let x = b - 48 in
+        if e > 214748364 or (e == 214748364 and x > 7) then
+            (if eneg or jsn_mantissa_zero(s, j, k, f) then jsn_r(JNum("f", 0, slice(s, i, jsn_digits(s, d))), jsn_digits(s, d)) else jsn_f("number out of range", d + 1))
+        else
+            jsn_exp_dig(s, i, neg, j, k, f, d + 1, e * 10 + x, eneg)
+
+fn jsn_only_zeros(s, a, b) =
+    if a >= b then
+        true
+    else
+        (ord(at(s, a)) == 48 or ord(at(s, a)) == 46) and jsn_only_zeros(s, a + 1, b)
+
+fn jsn_mantissa_zero(s, j, k, f) = jsn_only_zeros(s, j, f)
+
+# Número em s[i..fim): inteiro s[j..k), fração s[k+1..f), expoente e.
+fn jsn_end_num(s, i, neg, j, k, f, end, e, eneg) =
+    let txt = slice(s, i, end) in
+    if f == k and end == f then
+        jsn_whole(s, i, neg, j, k, txt, end)
+    else
+        jsn_float(s, j, k, f, end, if eneg then 0 - e else e, txt)
+
+fn jsn_cmp_dig(a, b) =
+    if count(a) != count(b) then
+        (if count(a) < count(b) then 0 - 1 else 1)
+    else if a == b then
+        0
+    else if jsn_smaller(a, b) then
+        0 - 1
+    else
+        1
+
+fn jsn_value_dec(s, a, b, acc) = if a >= b then acc else jsn_value_dec(s, a + 1, b, acc *% 10 +% (ord(at(s, a)) - 48))
+
+fn jsn_whole(s, i, neg, j, k, txt, end) =
+    let d = slice(s, j, k) in
+    if neg then
+        (if d == "0" or jsn_cmp_dig(d, "9223372036854775808") > 0 then jsn_float(s, j, k, k, end, 0, txt) else jsn_r(JNum("i", 0 -% jsn_value_dec(s, j, k, 0), txt), end))
+    else
+        (if jsn_cmp_dig(d, "18446744073709551615") > 0 then jsn_float(s, j, k, k, end, 0, txt) else jsn_r(JNum("u", jsn_value_dec(s, j, k, 0), txt), end))
+
+# Float: recusa magnitude >= metade entre f64::MAX e 2^1024 (arredondaria para
+# infinito). Valor = 0.D x 10^(e10 + 1), com D os dígitos significativos.
+fn jsn_middle_max() = "17976931348623158079372897140530341507993413271003782693617377898044496829276475094664736"
+
+fn jsn_float(s, j, k, f, end, e, txt) =
+    let dig = slice(s, j, k) + (if f > k then slice(s, k + 1, f) else "") in
+    let z = jsn_zeros_left(dig, 0) in
+    if z >= count(dig) then
+        jsn_r(JNum("f", 0, txt), end)
+    else
+        let sig = slice(dig, z, count(dig)) in
+        let frac = if f > k then f - k - 1 else 0 in
+        let e10 = count(sig) - 1 + e - frac in
+        if e10 > 308 or (e10 == 308 and not jsn_smaller(sig, jsn_middle_max())) then
+            jsn_f("number out of range", end)
+        else
+            jsn_r(JNum("f", 0, txt), end)
+
+fn jsn_zeros_left(d, i) = if i < count(d) and ord(at(d, i)) == 48 then jsn_zeros_left(d, i + 1) else i
+
+# ---- Escrita
+
+# Acumula os pedaços em ordem inversa e inverte no fim (O(n)).
+fn jsn_text(v) = oct_unite(jsn_rev(jsn_esc_r(v, Nil)))
+
+fn jsn_esc_r(v, acc) = match v
+    JNull         => Cons("null", acc)
+    JBool(b)      => Cons(if b then "true" else "false", acc)
+    JNum(c, x, t) => Cons(if c == "f" then t else if c == "u" then jsn_u64_text(x) else str(x), acc)
+    JText(s)      => Cons(jsn_quotes(s), acc)
+    JList(xs)     => Cons("]", jsn_esc_list(xs, Cons("[", acc), true))
+    JObj(ps)      => Cons("}", jsn_esc_obj(ps, Cons("{", acc), true))
+
+fn jsn_esc_list(xs, acc, first) = match xs
+    Nil        => acc
+    Cons(h, t) => jsn_esc_list(t, jsn_esc_r(h, if first then acc else Cons(",", acc)), false)
+
+fn jsn_esc_obj(ps, acc, first) = match ps
+    Nil        => acc
+    Cons(p, t) => jsn_esc_obj(t, jsn_esc_r(jsn_pair_value(p), Cons(":", Cons(jsn_quotes(jsn_pair_key(p)), if first then acc else Cons(",", acc)))), false)
+
+fn jsn_hexd(x) = at("0123456789abcdef", x)
+
+fn jsn_esc_byte(b) =
+    if b == 34 then
+        "\\\""
+    else if b == 92 then
+        "\\\\"
+    else if b == 8 then
+        "\\b"
+    else if b == 12 then
+        "\\f"
+    else if b == 10 then
+        "\\n"
+    else if b == 13 then
+        "\\r"
+    else if b == 9 then
+        "\\t"
+    else
+        "\\u00" + jsn_hexd(b / 16) + jsn_hexd(b % 16)
+
+fn jsn_needs_esc(b) = b < 32 or b == 34 or b == 92
+
+fn jsn_quotes(s) = "\"" + oct_unite(jsn_rev(jsn_quotes_i(s, 0, 0, Nil))) + "\""
+
+fn jsn_quotes_i(s, ini, i, acc) =
+    if i >= count(s) then
+        Cons(slice(s, ini, i), acc)
+    else
+        let b = ord(at(s, i)) in
+        if jsn_needs_esc(b) then
+            jsn_quotes_i(s, i + 1, i + 1, Cons(jsn_esc_byte(b), Cons(slice(s, ini, i), acc)))
+        else
+            jsn_quotes_i(s, ini, i + 1, acc)
+
+# Decimal sem sinal do padrão de bits de 64 bits (u64::MAX = -1).
+fn jsn_u64_text(v) = if v >= 0 then str(v) else let q = oct_lsr(v, 1) / 5 in str(q) + str(v -% q *% 10)
+
+# Cada [ ou { consome um nível; com 1 nível restante a abertura é recusada.
+fn jsn_descend(prof)
+  requires prof >= 2 and prof <= 128
+  ensures result >= 1 and result < prof
+= prof - 1
+
+law depth_limited(p: int) = if p >= 2 and p <= 128 then p - 1 >= 1 and p - 1 < p else 1 == 1
+# ---- Casos escritos à mão a partir do RFC 8259 e da/§10
+# {e: entrada, t: "ok" (reescrita compacta esperada em s) | "erro" (mensagem esperada em s) | "float" (só lê)}.
+# Posição do erro: "at line L column C", coluna em bytes do último byte lido (07 §10).
+
+fn jsn_case_of(e, t, s) = {e: e, t: t, s: s}
+
+fn jsn_cases() = [
+    jsn_case_of("null", "ok", "null"),
+    jsn_case_of(" true ", "ok", "true"),
+    jsn_case_of("[1, 2 ,3]", "ok", "[1,2,3]"),
+    jsn_case_of("{\"b\": 1, \"a\": [false, null]}", "ok", "{\"a\":[false,null],\"b\":1}"),
+    jsn_case_of("{\"a\": 1, \"a\": 2}", "ok", "{\"a\":2}"),
+    jsn_case_of("{\"é\": 1, \"z\": 2, \"B\": 3}", "ok", "{\"B\":3,\"z\":2,\"é\":1}"),
+    jsn_case_of("\"a\\u00e9\\n\\/\"", "ok", "\"aé\\n/\""),
+    jsn_case_of("\"\\ud83d\\ude00\"", "ok", "\"😀\""),
+    jsn_case_of("18446744073709551615", "ok", "18446744073709551615"),
+    jsn_case_of("-9223372036854775808", "ok", "-9223372036854775808"),
+    jsn_case_of("[]", "ok", "[]"),
+    jsn_case_of("{}", "ok", "{}"),
+    jsn_case_of("1.5", "float", ""),
+    jsn_case_of("1e2", "float", ""),
+    jsn_case_of("-0", "float", ""),
+    jsn_case_of("18446744073709551616", "float", ""),
+    jsn_case_of("", "erro", "EOF while parsing a value at line 1 column 0"),
+    jsn_case_of("[1,", "erro", "EOF while parsing a value at line 1 column 3"),
+    jsn_case_of("[1", "erro", "EOF while parsing a list at line 1 column 2"),
+    jsn_case_of("{\"a\":1", "erro", "EOF while parsing an object at line 1 column 6"),
+    jsn_case_of("\"abc", "erro", "EOF while parsing a string at line 1 column 4"),
+    jsn_case_of("[1,]", "erro", "trailing comma at line 1 column 4"),
+    jsn_case_of("{\"a\":1,}", "erro", "trailing comma at line 1 column 8"),
+    jsn_case_of("[1 2]", "erro", "expected `,` or `]` at line 1 column 4"),
+    jsn_case_of("{\"a\":1 \"b\":2}", "erro", "expected `,` or `}` at line 1 column 8"),
+    jsn_case_of("{\"a\" 1}", "erro", "expected `:` at line 1 column 6"),
+    jsn_case_of("{1:2}", "erro", "key must be a string at line 1 column 2"),
+    jsn_case_of("x", "erro", "expected value at line 1 column 1"),
+    jsn_case_of("1 2", "erro", "trailing characters at line 1 column 3"),
+    jsn_case_of("\n\n  ]", "erro", "expected value at line 3 column 3"),
+    jsn_case_of("01", "erro", "invalid number at line 1 column 2"),
+    jsn_case_of("\"\\q\"", "erro", "invalid escape at line 1 column 3"),
+    jsn_case_of("\"a" + chr(10) + "\"", "erro", "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0"),
+    jsn_case_of("1e400", "erro", "number out of range at line 1 column 5")]
+
+fn jsn_case_of_ok(c) =
+    let r = jsn_read(c.e) in
+    if c.t == "ok" then r.ok and jsn_text(r.v) == c.s else if c.t == "erro" then not r.ok and r.err == c.s else r.ok
+
+# Casos que divergem (vazio = todos batem); devolve as entradas para o diagnóstico.
+fn test_jsn_rfc8259_cases() = seq_filter(jsn_cases(), fn(c) => not jsn_case_of_ok(c)) == Nil
+
+# Profundidade: 127 níveis passam, 128 dão "recursion limit exceeded".
+fn test_jsn_depth() = (jsn_read(jsn_repeats("[", 127) + jsn_repeats("]", 127))).ok and contains_txt((jsn_read(jsn_repeats("[", 128) + jsn_repeats("]", 128))).err, "recursion limit exceeded")
+
+fn contains_txt(t, x) = seq_any(seq_range(0, count(t) - count(x) + 1), fn(i) => slice(t, i, i + count(x)) == x) == 1
+
+# Classes numéricas e as_u64.
+fn jsn_num(s) = (jsn_read(s)).v
+
+fn test_jsn_classes() = jsn_num("18446744073709551615") == JNum("u", 0 - 1, "18446744073709551615") and jsn_num("-5") == JNum("i", 0 - 5, "-5") and jsn_num("-0") == JNum("f", 0, "-0") and jsn_num("1E2") == JNum("f", 0, "1E2")
+
+fn test_jsn_as_u64() = (jsn_into_u64(jsn_num("7"))).ok and not (jsn_into_u64(jsn_num("-1"))).ok and not (jsn_into_u64(jsn_num("1.0"))).ok and not (jsn_into_u64(jsn_num("\"7\""))).ok
+
+# Última chave vence e a ordem é por bytes.
+fn test_jsn_last_wins() =
+    let v = jsn_num("{\"b\":1,\"a\":2,\"b\":3}") in
+    jsn_text(v) == "{\"a\":2,\"b\":3}" and (jsn_field(v, "b")).v == jsn_u(3)
+
+fn test_jsn_byte_order() = jsn_smaller("B", "a") and jsn_smaller("a", "ab") and jsn_smaller("z", "é") and not jsn_smaller("a", "a")
+
+fn test_jsn_obj_order_preserved() = jsn_text(jsn_obj_order([Jp("z", JNull), Jp("a", jsn_u(1))])) == "{\"z\":null,\"a\":1}"
+
+fn test_jsn_obj_normalized() = jsn_text(jsn_obj([Jp("z", JNull), Jp("a", jsn_u(1)), Jp("z", JBool(true))])) == "{\"a\":1,\"z\":true}"
+
+fn test_jsn_write_escapes() = jsn_text(JText("a\"b\\c\0\x1f\x7fé\n")) == "\"a\\\"b\\\\c\\u0000\\u001f\x7fé\\n\""
+
+fn test_jsn_u64_text() = jsn_u64_text(0 - 1) == "18446744073709551615" and jsn_u64_text(bit_shl(1, 63)) == "9223372036854775808" and jsn_u64_text(0) == "0" and jsn_text(jsn_i(0 - 3)) == "-3"
+
+fn test_jsn_round_trip() =
+    let s = "{\"a\":[1,-2,\"x\\u0001\",true,null,{}],\"b\":\"olá\"}" in
+    jsn_text((jsn_read(s)).v) == s
+
+fn test_jsn_invalid_utf8() = (jsn_read("\"" + chr(255) + "\"")).err == "stream did not contain valid UTF-8"
+
+fn test_jsn_long_list() = let s = "[" + jsn_repeats("1,", 20000) + "1]" in count(jsn_items((jsn_read(s)).v)) == 20001
+
+fn jsn_repeats(x, n) = if n <= 0 then "" else let m = jsn_repeats(x, n / 2) in if n % 2 == 0 then m + m else m + m + x

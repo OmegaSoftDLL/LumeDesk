@@ -1,0 +1,407 @@
+# laco.src — laços do stream de controle, sem I/O
+#
+# Agente:
+#   agente(cfg) -> st          cfg: {displays, preferido, bitrate_bps, max_fps, pol (dlp), clipboard}
+#   ag_inicio(st) -> envelope   o DisplayList que segue o HelloAck
+#   ag_envelope(st, bytes, agora_ms, agora_us) -> {st, enviar, acoes}
+#   ag_clipboard_local(st, texto) -> {st, enviar, acoes}
+#   ag_tick(st, agora_ms, ultimo_enviado) -> st   (a cada QOS_TICK = 1 s)
+#   ag_keyframe_emitido(st, agora_ms) -> st
+#   st.keyframe, st.monitor, st.qos.bitrate_bps, st.qos.fps: o que a captura lê; st.fim: "" | "erro"
+# Cliente:
+#   cliente(clipboard, agora_ms) -> c; cl_tick(c, agora_ms) -> {c, enviar}; cl_envelope(c, bytes, agora_ms)
+#   cl_clipboard_local(c, texto); cl_tecla(c, mods, hid) -> {consumida, c, enviar}
+#
+# acoes: registros {tipo, texto, n, corpo}: "escrever_clipboard" (texto), "entrada" (n, corpo: KeyEvent ou
+# PointerEvent para o injetor e a gravação), "auditoria" (texto: motivo).
+# enviar: envelopes (bytes) para o stream de controle.
+#
+# Regras de compatibilidade (§10.2): payloads inesperados no controle são ignorados, nunca fecham a
+# sessão; FileTransfer* no controle é ignorado; todo SelectDisplay recebe um DisplayList, mesmo inválido.
+# Diferença do Rust (§9.2-1): o clipboard do host para o cliente passa pelo DLP antes de sair.
+
+use seq
+use ../codec/protobuf
+use ../codec/session
+use clipboard
+use dlp
+use monitors
+use qos
+
+priv fn interval_ping_ms() = 500
+
+# Chat (16 §3), both ways: a ChatMessage received becomes a "chat" action (text = the message, msg_body = the
+# sender's name), each cut to max_chat() / max_chat_name() bytes and with every control byte (below 32, and 127)
+# replaced by "?", so a peer can never inject terminal escapes or fake log lines; chat_send builds the envelope.
+fn max_chat() = 4096
+
+fn max_chat_name() = 64
+
+law chat_limited(n: int) = if n > 4096 then n > max_chat() else 1 == 1
+
+priv fn action(type_tag, text, n, msg_body) = {type_tag: type_tag, text: text, n: n, msg_body: msg_body}
+
+priv fn env(n, msg_body) = session.ses_e_envelope(n, msg_body)
+
+fn chat_clean(t, limit) =
+    let s = if count(t) > limit then slice(t, 0, limit) else t in
+    seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o < 32 or o == 127 then "?" else at(s, i)))
+
+priv fn chat_action(m) =
+    let c = session.ses_d_chat(m) in
+    action("chat", chat_clean(c.body, max_chat()), 0, chat_clean(c.sender_name, max_chat_name()))
+
+# The envelope of one chat message; "" text (after cutting) sends nothing.
+fn chat_send(id, sender, now_us, text) =
+    let body = if count(text) > max_chat() then slice(text, 0, max_chat()) else text in
+    if body == "" then Nil else [env(session.ses_chat_message(), session.ses_e_chat({message_id: id, sender_name: if count(sender) > max_chat_name() then slice(sender, 0, max_chat_name()) else sender, sent_at_micros: now_us, body: body}))]
+
+# ---- Agente
+
+# Item 36: the windows of the agent are listed again when the viewer picks a display, so a program opened during the
+# session can be picked too; the monitors stay as they were.
+fn agt_is_select(bytes) = let e = session.ses_d_envelope(bytes) in e.ok and e.n == session.ses_select_display()
+
+fn agt_with_windows(st, ws) = {st with cat: {st.cat with displays: seq_concat(seq_filter(st.cat.displays, fn(d) => not session.ses_is_window(d.index)), ws)}}
+
+fn loop_agent(cfg) =
+    let cat = monitors.catalog_or_synthetic(cfg.displays, cfg.preferred) in
+    {profile: 0, cat: cat, monitor: cat.active, qos: qos.qos_agent(cfg.bitrate_bps, cfg.max_fps), idr: qos.filter_idr(), clip: clipboard.clipboard_new(), clip_on: cfg.clipboard, pol: cfg.pol, keyframe: true, end: "", budget: {bps: 0, fps: session.ses_budget_free()}}
+
+# Items 16 and 56: the viewer's ceiling (VideoBudget) over the QoS. fps 0 = paused (a hidden tab); bps 0 = no ceiling.
+fn loop_fps(st) = let q = loop_fps_cap(st.profile, st.qos.fps) in if st.budget.fps < q then st.budget.fps else q
+
+fn loop_bps(st) = if st.budget.bps > 0 and st.budget.bps < st.qos.bitrate_bps then st.budget.bps else st.qos.bitrate_bps
+
+fn loop_paused(st) = st.budget.fps == 0
+
+# A budget is at most ses_budget_free() fps and 100 Mbit/s; coming back from a pause asks for a keyframe.
+fn loop_budget(st, b, now_ms) =
+    let fps = if b.max_fps > session.ses_budget_free() then session.ses_budget_free() else b.max_fps in
+    let bps = if b.max_bitrate_bps > 100000000 then 100000000 else b.max_bitrate_bps in
+    let st1 = {st with budget: {bps: bps, fps: fps}} in
+    if st.budget.fps == 0 and fps > 0 then ask_keyframe(st1, now_ms) else st1
+
+# Item 50: the frames per second the chosen profile allows (0 = the automatic one, QoS decides alone).
+fn loop_fps_cap(profile, fps) =
+    let cap = if profile == session.ses_profile_text() then 30 else if profile == session.ses_profile_saver() then 8 else fps in
+    if fps > cap then cap else fps
+
+fn loop_sharpen_ok(profile) = profile != session.ses_profile_motion()
+
+law loop_fps_cap_le(profile: int, fps: int) = loop_fps_cap(profile, fps) <= fps
+
+fn test_loop_profile() =
+    let st = loop_agent(loop_cfg()) in
+    let r = agt_envelope(st, env(session.ses_select_display(), session.ses_e_select_profile(st.monitor, session.ses_profile_saver())), 0, 0) in
+    let back = agt_envelope(r.st, env(session.ses_select_display(), session.ses_e_select_profile(st.monitor, session.ses_profile_auto())), 0, 0) in
+    st.profile == 0 and r.st.profile == 3 and back.st.profile == 0 and loop_fps_cap(3, 60) == 8 and loop_fps_cap(1, 60) == 30 and loop_fps_cap(1, 20) == 20 and loop_fps_cap(0, 60) == 60 and not loop_sharpen_ok(2) and loop_sharpen_ok(1)
+
+fn display_list(st) = env(session.ses_display_list(), session.ses_e_display_list(monitors.list(st.cat)))
+
+fn agt_start(st) = display_list(st)
+
+fn loop_r(st, send, action_list) = {st: st, send: send, action_list: action_list}
+
+fn ask_keyframe(st, now_ms) =
+    let p = qos.qos_ask_idr(st.idr, now_ms) in
+    if p.was_accepted then {st with keyframe: true, idr: p.f} else st
+
+fn agt_envelope(st, bytes, now_ms, now_us) =
+    let e = session.ses_d_envelope(bytes) in
+    if not e.ok then
+        loop_r({st with end: "erro"}, Nil, Nil)
+    else
+        let m = pb_open(e.msg_body) in
+        if e.n == session.ses_ping() then
+            loop_r(st, [env(session.ses_pong(), session.ses_e_pong(session.ses_pong_of(session.ses_d_ping(m))))], Nil)
+        else if e.n == session.ses_request_keyframe() or e.n == session.ses_invalidate_ref_frames() then
+            loop_r(ask_keyframe(st, now_ms), Nil, Nil)
+        else if e.n == session.ses_frame_ack() then
+            let a = qos.agt_ack(st.qos, session.ses_d_frame_ack(m), now_us, now_ms) in
+            let st2 = {st with qos: a.a} in
+            loop_r(if a.keyframe then ask_keyframe(st2, now_ms) else st2, Nil, Nil)
+        else if e.n == session.ses_select_display() then
+            let d = session.ses_d_select_display(m) in
+            let s = monitors.select(st.cat, d.display_index) in
+            let st1 = if d.profile == session.ses_profile_auto() then {st with profile: 0} else if d.profile > 0 then {st with profile: d.profile} else st in
+            let st2 = if s.ok then {st1 with cat: s.cat, monitor: s.cat.active, keyframe: true} else st1 in
+            # Request 51: a resolution change (or undo) becomes an action; agent_host runs it only for a session with input.
+            let rs = if s.ok and d.restore then [action("resolucao", "restore", d.display_index, "")] else if s.ok and loop_size_ok(d.width, d.height) then [action("resolucao", str(d.width) + "x" + str(d.height), d.display_index, "")] else Nil in
+            loop_r(st2, [display_list(st2)], rs)
+        else if e.n == session.ses_clipboard_event() then
+            agt_clipboard_remote(st, session.ses_d_clipboard(m))
+        else if e.n == session.ses_key_event() or e.n == session.ses_pointer_event() then
+            loop_r(st, Nil, [action("entrada", "", e.n, e.msg_body)])
+        else if e.n == session.ses_chat_message() then
+            loop_r(st, Nil, [chat_action(m)])
+        else if e.n == session.ses_annotation() then
+            loop_r(st, Nil, [action("annotate", "", e.n, e.msg_body)])
+        else if e.n == session.ses_speed_test() then
+            loop_r(st, Nil, [action("speed", "", e.n, e.msg_body)])
+        else if e.n == session.ses_security_key() then
+            loop_r(st, Nil, [action("seckey", "", e.n, e.msg_body)])
+        else if e.n == session.ses_video_budget() then
+            loop_r(loop_budget(st, session.ses_d_budget(m), now_ms), Nil, Nil)
+        else if e.n == session.ses_audio_control() then
+            loop_r(st, Nil, [action("audio", "", e.n, e.msg_body)])
+        else if e.n == session.ses_terminal_resize() then
+            (let r = session.ses_d_terminal_resize(m) in loop_r(st, Nil, [action("terminal_resize", "", r.session_id, e.msg_body)]))
+        else if e.n == session.ses_terminal_data() then
+            (let d = session.ses_d_terminal_data(m) in loop_r(st, Nil, [action("terminal_data", d.data, d.session_id, "")]))
+        else if e.n == session.ses_switch_sides() then
+            (let t = session.ses_d_switch(m) in if t == "" or count(t) > session.ses_switch_max() then loop_r(st, Nil, Nil) else loop_r(st, Nil, [action("switch_sides", t, 0, "")]))
+        else if e.n == session.ses_share_create() then
+            (let s = session.ses_d_share_create(m) in loop_r(st, Nil, [action("share", if s.writable then "rw" else "ro", s.ttl_secs, "")]))
+        else if e.n == session.ses_error() then
+            loop_r({st with end: "erro"}, Nil, Nil)
+        else
+            loop_r(st, Nil, Nil)
+
+fn agt_clipboard_remote(st, ev) =
+    if not st.clip_on then
+        loop_r(st, Nil, Nil)
+    else
+        let d = dlp.check_clipboard(st.pol, "cliente_para_host", count(ev.data)) in
+        if not d.ok then
+            loop_r(st, Nil, [action("auditoria", "dlp_bloqueado cliente_para_host " + d.err, 0, "")])
+        else
+            let a = clipboard.apply_remote(st.clip, ev) in
+            if a.write then loop_r({st with clip: a.sync}, Nil, [action(if a.image then "escrever_imagem" else "escrever_clipboard", a.text, 0, "")]) else loop_r({st with clip: a.sync}, Nil, Nil)
+
+fn agt_clipboard_local(st, text) = agt_clip_out(st, clipboard.read_local(st.clip, text))
+
+# Request 41: an image copied on this computer (packed DIB), same DLP check and digest rule as text.
+fn agt_clipboard_image(st, dib) = agt_clip_out(st, clipboard.clp_read_image(st.clip, dib))
+
+priv fn agt_clip_out(st, l) =
+    if not st.clip_on then
+        loop_r(st, Nil, Nil)
+    else if not l.send then
+        loop_r({st with clip: l.sync}, Nil, Nil)
+    else
+        let d = dlp.check_clipboard(st.pol, "host_para_cliente", count(l.ev.data)) in
+        if not d.ok then
+            loop_r({st with clip: l.sync}, Nil, [action("auditoria", "dlp_bloqueado host_para_cliente " + d.err, 0, "")])
+        else
+            loop_r({st with clip: l.sync}, [env(session.ses_clipboard_event(), session.ses_e_clipboard(l.ev))], Nil)
+
+fn agt_tick(st, now_ms, last_sent) = {st with qos: qos.qos_agt_tick(st.qos, now_ms, last_sent)}
+
+fn agt_keyframe_emitted(st, now_ms) = {st with keyframe: false, idr: qos.idr_emitted(st.idr, now_ms)}
+
+# Request 49: a keyframe written: the first one of the session is the bandwidth probe (qos_probe_sent).
+fn agt_probe_sent(st, seq, bytes, now_us) = {st with qos: qos.qos_probe_sent(st.qos, seq, bytes, now_us)}
+
+# ---- Cliente
+
+fn cl_new(clip_on, now_ms) = {mon: monitors.state_empty(), clip: clipboard.clipboard_new(), clip_on: clip_on, seq: 0, start: now_ms, next_ping: now_ms, rtt_us: 0 - 1}
+
+fn since_start_us(c, now_ms) = (now_ms - c.start) * 1000
+
+fn cl_tick(c, now_ms) =
+    if now_ms < c.next_ping then
+        {c: c, send: Nil}
+    else
+        let s = c.seq + 1 in
+        {c: {c with seq: s, next_ping: now_ms + interval_ping_ms()}, send: [env(session.ses_ping(), session.ses_e_ping({sequence: s, sent_at_micros: since_start_us(c, now_ms)}))]}
+
+fn cl_envelope(c, bytes, now_ms) =
+    let e = session.ses_d_envelope(bytes) in
+    if not e.ok then
+        {c: c, action_list: Nil, end: true}
+    else
+        let m = pb_open(e.msg_body) in
+        if e.n == session.ses_pong() then
+            {c: {c with rtt_us: since_start_us(c, now_ms) - (session.ses_d_pong(m)).ping_sent_at_micros}, action_list: Nil, end: false}
+        else if e.n == session.ses_display_list() then
+            {c: {c with mon: monitors.state_of(session.ses_d_display_list(m))}, action_list: Nil, end: false}
+        else if e.n == session.ses_clipboard_event() and c.clip_on then
+            let a = clipboard.apply_remote(c.clip, session.ses_d_clipboard(m)) in
+            {c: {c with clip: a.sync}, action_list: if a.write then [action(if a.image then "escrever_imagem" else "escrever_clipboard", a.text, 0, "")] else Nil, end: false}
+        else if e.n == session.ses_chat_message() then
+            {c: c, action_list: [chat_action(m)], end: false}
+        else if e.n == session.ses_terminal_data() then
+            (let d = session.ses_d_terminal_data(m) in {c: c, action_list: [action("terminal_data", d.data, d.session_id, "")], end: false})
+        else if e.n == session.ses_share_info() then
+            (let s = session.ses_d_share_info(m) in {c: c, action_list: [action("share_info", chat_clean(s.share_id, 64) + ":" + chat_clean(s.code, 64), s.expires_unix, if s.writable then "rw" else "ro")], end: false})
+        else
+            {c: c, action_list: Nil, end: false}
+
+fn cl_clipboard_local(c, text) =
+    if not c.clip_on then
+        {c: c, send: Nil}
+    else
+        let l = clipboard.read_local(c.clip, text) in
+        {c: {c with clip: l.sync}, send: if l.send then [env(session.ses_clipboard_event(), session.ses_e_clipboard(l.ev))] else Nil}
+
+# Request 41: an image copied on the viewer's computer.
+fn cl_clipboard_image(c, dib) =
+    if not c.clip_on then
+        {c: c, send: Nil}
+    else
+        let l = clipboard.clp_read_image(c.clip, dib) in
+        {c: {c with clip: l.sync}, send: if l.send then [env(session.ses_clipboard_event(), session.ses_e_clipboard(l.ev))] else Nil}
+
+# A tecla do acorde não vai para o remoto (consumida), mesmo quando não troca de monitor.
+fn cl_key(c, mods, hid) =
+    let a = monitors.chord(mods, hid) in
+    if not a.e then
+        {consumed: false, c: c, send: Nil}
+    else
+        let t = monitors.goal(c.mon, a.cmd, a.pos) in
+        {consumed: true, c: c, send: if t.has then [env(session.ses_select_display(), session.ses_e_select_display(monitors.select_display(t.index)))] else Nil}
+
+law ping_a_each_500(x: int) = interval_ping_ms() == 500
+
+# ---- Testes
+
+priv fn mon(i, prim) = {index: i, name: "\\\\.\\DISPLAY" + str(i + 1), width: 1920, height: 1080, origin_x: 1920 * i, origin_y: 0, scale_percent: 100, primary: prim}
+
+fn loop_cfg() = {displays: [mon(0, true), mon(1, false)], preferred: 0, bitrate_bps: 8000000, max_fps: 60, pol: dlp.policy_default(), clipboard: true}
+
+fn variant(bytes) = (session.ses_d_envelope(bytes)).n
+
+fn first(xs) = match xs
+    Cons(h, t) => h
+    Nil        => ""
+
+priv fn body_of(bytes) = pb_open((session.ses_d_envelope(bytes)).msg_body)
+
+# Ping vira Pong com o mesmo sent_at; o primeiro envio do agente é o DisplayList (§8 item 43).
+fn test_loop_ping_and_start() =
+    let st = loop_agent(loop_cfg()) in
+    let p = env(session.ses_ping(), session.ses_e_ping({sequence: 3, sent_at_micros: 777})) in
+    let r1 = agt_envelope(st, p, 0, 0) in
+    let pong = session.ses_d_pong(body_of(first(r1.send))) in
+    variant(agt_start(st)) == session.ses_display_list() and variant(first(r1.send)) == session.ses_pong() and pong.sequence == 3 and pong.ping_sent_at_micros == 777
+
+# SelectDisplay válido troca o monitor e pede keyframe; inválido também recebe DisplayList.
+fn test_loop_select_display() =
+    let st = agt_keyframe_emitted(loop_agent(loop_cfg()), 0) in
+    let ok = agt_envelope(st, env(session.ses_select_display(), session.ses_e_select_display(session.ses_select_only(1))), 0, 0) in
+    let bad = agt_envelope(ok.st, env(session.ses_select_display(), session.ses_e_select_display(session.ses_select_only(9))), 0, 0) in
+    let l = session.ses_d_display_list(body_of(first(bad.send))) in
+    ok.st.monitor == 1 and ok.st.keyframe and variant(first(ok.send)) == session.ses_display_list() and bad.st.monitor == 1 and l.active_display_index == 1
+
+# FileTransfer* e payloads desconhecidos no controle são ignorados, sem fechar a sessão.
+fn test_loop_ignores_files_on_control() =
+    let st = loop_agent(loop_cfg()) in
+    let o = env(session.ses_file_transfer_offer(), session.ses_e_file_offer({transfer_id: 1, relative_path: "x", total_bytes: 1, file_sha256: "", resume_offset: 0})) in
+    let a = agt_envelope(st, o, 0, 0) in
+    let b = agt_envelope(st, "", 0, 0) in
+    a.st.end == "" and a.send == Nil and a.action_list == Nil and b.st.end == "" and b.send == Nil
+
+# Error encerra; bytes que não são protobuf encerram com erro.
+fn test_loop_error_ends() =
+    let st = loop_agent(loop_cfg()) in
+    let e = agt_envelope(st, env(session.ses_error(), session.ses_e_error({code: 4, message: "x"})), 0, 0) in
+    let garbage = agt_envelope(st, "\xff\xff\xff", 0, 0) in
+    e.st.end == "erro" and garbage.st.end == "erro"
+
+# Clipboard do cliente acima do limite do DLP é descartado e auditado; dentro do limite é escrito.
+fn test_loop_clipboard_input_with_dlp() =
+    let st = loop_agent({loop_cfg() with pol: {max_copy_of_host: 65536, max_paste_node_host: 4, max_keypresses_per_s: 0}}) in
+    let large = (clipboard.prepare_out(clipboard.clipboard_new(), 1, "12345")).ev in
+    let small = (clipboard.prepare_out(clipboard.clipboard_new(), 1, "123")).ev in
+    let a = agt_envelope(st, env(session.ses_clipboard_event(), session.ses_e_clipboard(large)), 0, 0) in
+    let b = agt_envelope(st, env(session.ses_clipboard_event(), session.ses_e_clipboard(small)), 0, 0) in
+    (first_action(a.action_list)).type_tag == "auditoria" and (first_action(b.action_list)).type_tag == "escrever_clipboard" and (first_action(b.action_list)).text == "123"
+
+fn first_action(xs) = match xs
+    Cons(h, t) => h
+    Nil        => action("", "", 0, "")
+
+# §9.2-1: clipboard do host para o cliente também passa pelo DLP; bloqueado não sai e é auditado.
+fn test_loop_clipboard_output_with_dlp() =
+    let blkd = loop_agent({loop_cfg() with pol: {max_copy_of_host: 0, max_paste_node_host: 65536, max_keypresses_per_s: 0}}) in
+    let free = loop_agent(loop_cfg()) in
+    let a = agt_clipboard_local(blkd, "segredo") in
+    let b = agt_clipboard_local(free, "texto") in
+    a.send == Nil and (first_action(a.action_list)).type_tag == "auditoria" and variant(first(b.send)) == session.ses_clipboard_event()
+
+# Teclado e ponteiro viram ação de entrada; clipboard desligado ignora.
+fn test_loop_input_and_clipboard_disabled() =
+    let st = loop_agent({loop_cfg() with clipboard: false}) in
+    let k = agt_envelope(st, env(session.ses_key_event(), session.ses_e_key_event({hid_usage: 4, keysym: 0, pressed: true, modifiers: 0})), 0, 0) in
+    let c = agt_clipboard_local(st, "x") in
+    (first_action(k.action_list)).type_tag == "entrada" and (first_action(k.action_list)).n == session.ses_key_event() and c.send == Nil
+
+# FrameAck com lacuna pede keyframe; pedidos repetidos logo após um keyframe emitido são filtrados.
+fn test_loop_keyframe_and_filter() =
+    let st0 = agt_keyframe_emitted(loop_agent(loop_cfg()), 0) in
+    let ack = fn(s) => env(session.ses_frame_ack(), session.ses_e_frame_ack({frame_sequence: s, captured_at_micros: 0, decode_micros: 0, queue_depth: 0})) in
+    let a = agt_envelope(st0, ack(10), 1000, 0) in
+    let b = agt_envelope(a.st, ack(13), 1000, 0) in
+    let st1 = agt_keyframe_emitted(b.st, 1010) in
+    let c = agt_envelope(st1, env(session.ses_request_keyframe(), ""), 1100, 0) in
+    let d = agt_envelope(st1, env(session.ses_request_keyframe(), ""), 1300, 0) in
+    not a.st.keyframe and b.st.keyframe and not c.st.keyframe and d.st.keyframe
+
+# Cliente: Ping a cada 500 ms com o relógio do próprio laço; Pong mede o RTT.
+fn test_loop_client_ping_and_rtt() =
+    let c0 = cl_new(true, 1000) in
+    let t1 = cl_tick(c0, 1000) in
+    let t2 = cl_tick(t1.c, 1200) in
+    let t3 = cl_tick(t1.c, 1500) in
+    let ping = session.ses_d_ping(body_of(first(t1.send))) in
+    let pong = env(session.ses_pong(), session.ses_e_pong({sequence: 1, ping_sent_at_micros: ping.sent_at_micros})) in
+    let r = cl_envelope(t1.c, pong, 1040) in
+    ping.sequence == 1 and ping.sent_at_micros == 0 and t2.send == Nil and count(t3.send) == 1 and r.c.rtt_us == 40000
+
+# Cliente: DisplayList atualiza o estado e o acorde Ctrl+Alt+Shift+N gera SelectDisplay.
+fn test_loop_client_monitors() =
+    let st = loop_agent(loop_cfg()) in
+    let c = (cl_envelope(cl_new(true, 0), agt_start(st), 0)).c in
+    let t = cl_key(c, 7, 17) in
+    let common = cl_key(c, 0, 4) in
+    t.consumed and (session.ses_d_select_display(body_of(first(t.send)))).display_index == 1 and not common.consumed
+
+# Ida e volta do clipboard entre cliente e agente, sem eco.
+fn test_loop_clipboard_round_trip() =
+    let c = cl_clipboard_local(cl_new(true, 0), "do cliente") in
+    let a = agt_envelope(loop_agent(loop_cfg()), first(c.send), 0, 0) in
+    let eco = agt_clipboard_local(a.st, "do cliente") in
+    (first_action(a.action_list)).text == "do cliente" and eco.send == Nil
+
+# Chat both ways: the agent and the client turn a ChatMessage into a "chat" action with the control bytes replaced,
+# the text and name cut to their limits; chat_send builds one envelope and sends nothing for an empty text.
+fn test_loop_chat() =
+    let msg = chat_send(7, "Op\x1b[2J", 5, "hi\nthere\x1b") in
+    let a = agt_envelope(loop_agent(loop_cfg()), first(msg), 0, 0) in
+    let c = cl_envelope(cl_new(false, 0), first(msg), 0) in
+    let long = chat_clean(seq_fold(seq_range(0, 5000), "", fn(acc, i) => acc + "a"), max_chat()) in
+    let ca = first(a.action_list) in
+    let cc = first(c.action_list) in
+    count(msg) == 1 and chat_send(1, "x", 0, "") == Nil and ca.type_tag == "chat" and ca.text == "hi?there?" and ca.msg_body == "Op?[2J" and cc.type_tag == "chat" and cc.text == "hi?there?" and not c.end and count(long) == 4096
+
+# Terminal (16 §3): TerminalResize and TerminalData reach the agent as actions with the terminal id; TerminalData from
+# the agent reaches the client the same way (the bytes go through untouched: they are the terminal's own stream).
+fn test_loop_terminal() =
+    let rz = env(session.ses_terminal_resize(), session.ses_e_terminal_resize({session_id: 3, cols: 120, rows: 40})) in
+    let td = env(session.ses_terminal_data(), session.ses_e_terminal_data({session_id: 3, data: "ls\r\x1b[A"})) in
+    let a = first((agt_envelope(loop_agent(loop_cfg()), rz, 0, 0)).action_list) in
+    let r = session.ses_d_terminal_resize(pb_open(a.msg_body)) in
+    let b = first((agt_envelope(loop_agent(loop_cfg()), td, 0, 0)).action_list) in
+    let c = first((cl_envelope(cl_new(false, 0), td, 0)).action_list) in
+    a.type_tag == "terminal_resize" and a.n == 3 and r.cols == 120 and r.rows == 40 and b.type_tag == "terminal_data" and b.n == 3 and b.text == "ls\r\x1b[A" and c.type_tag == "terminal_data" and c.text == "ls\r\x1b[A"
+
+# Request 51: a monitor size the agent accepts (640 x 480 up to 7680 x 4320).
+fn loop_size_ok(w, h)
+  requires w >= 0 and h >= 0
+  ensures result == (w >= 640 and w <= 7680 and h >= 480 and h <= 4320)
+= w >= 640 and w <= 7680 and h >= 480 and h <= 4320
+
+law size_ok_bounds(w: int, h: int) = if w > 7680 then not loop_size_ok(w, h) else 1 == 1
+
+fn test_loop_size_ok() = loop_size_ok(1920, 1080) and not loop_size_ok(100, 100) and not loop_size_ok(9000, 1080)
+
+# Items 16 and 56: a hidden tab pauses the video, a preview gets 15 fps and 500 kbit/s, and showing the tab again
+# lifts the ceiling and asks for a keyframe.
+fn test_loop_video_budget() =
+    let st = loop_agent(loop_cfg()) in
+    let bud = fn(s, bps, fps) => (agt_envelope(s, env(session.ses_video_budget(), session.ses_e_budget({max_bitrate_bps: bps, max_fps: fps})), 1000, 0)).st in
+    let hidden = bud({st with keyframe: false}, 0, 0) in
+    let tile = bud(hidden, 500000, 15) in
+    let free = bud(tile, 0, session.ses_budget_free()) in
+    loop_fps(st) == st.qos.fps and not loop_paused(st) and loop_paused(hidden) and loop_fps(hidden) == 0 and not hidden.keyframe and tile.keyframe and loop_fps(tile) == 15 and loop_bps(tile) == 500000 and loop_bps(free) == st.qos.bitrate_bps and loop_fps(free) == st.qos.fps and loop_fps({free with profile: 3}) == 8

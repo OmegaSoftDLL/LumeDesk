@@ -1,0 +1,968 @@
+# servidor.src — servidor de controle do coordenador: Noise IK sobre TCP
+#
+# Um laço epoll, todos os sockets sem bloqueio (regras de segurança do CONTRIBUTING.md):
+#   - leitura com net_recv_some; frame acima de 1 MiB + 16 recusado antes de alocar (cliente.extrair);
+#   - escrita com net_send_some e fila por conexão; o que não sai espera epoll_out;
+#   - prazos (vistos a cada 100 ms): 15 s do accept até a inscrição (ENROLL_TIMEOUT), 120 s sem receber nada
+#     (IDLE_TIMEOUT), 20 s com a saída parada (WRITE_TIMEOUT); fila acima de 8 MiB derruba a conexão;
+#   - no máximo max_pendentes conexões ainda não inscritas; acima disso sai a mais antiga (slowloris).
+#
+#   coord_srv_config(id, ip, porta, segredo) + campos arquivo_estado, arquivo_auditoria, max_pendentes, prazo_inscricao_ms
+#   abrir(cfg, c) -> {ok, err, srv}      c: o coordenador (coordenador.src), com chaves e relays já criados
+#   passo(srv, espera_max_ms) -> srv;  servir_ate(srv, prazo_ms) -> srv;  fechar(srv)
+#
+# Mensagens na sessão ativa (§4.9): EndpointUpdate, RelayTicketRequest, Keepalive (eco), QuickSupportLookupRequest,
+# ControlError (encerra); o resto é ignorado. Primeira mensagem que não é EnrollRequest -> ControlError
+# NOT_ENROLLED e fecha. Inscrição do mesmo nó numa conexão nova fecha a antiga.
+# O estado (estado.src) é gravado no máximo uma vez por segundo depois de mudar; a auditoria vai para o
+# diário (politica/diario.src) quando arquivo_auditoria não é vazio.
+# RMM (rmm/servico.src): deployment_token resgatado em rmm/links.src (inscreve pelo prefixo da pré-chave, com o site do link);
+# InventoryReport e ScriptResult vão ao serviço; ScriptDispatch sai junto com os lotes de netmap; tick do RMM a cada 5 s.
+# API admin (rmm/admin.src, 08 §5.3, §5.5, §6.2): segundo listener no mesmo epoll, só em loopback (§9 item 9: o
+# endereço é recusado em abrir e o par é conferido no accept); uma requisição por conexão, moldura de até 4 MiB
+# checada pelos 4 bytes do prefixo, 10 s por conexão, no máximo max_admins() abertas (sai a mais antiga).
+
+use sysinfo
+use seq
+use map
+use netctl
+use ../codec/octets
+use ../codec/wire
+use ../codec/protobuf
+use ../codec/control
+use ../noise/noise
+use ../control/client
+use ../policy/audit
+use ../policy/journal
+use coordinator
+use accounts
+use state
+use ../rmm/service
+use ../rmm/links
+use ../rmm/schedule
+use ../rmm/admin
+use ../rmm/rmm_state
+use ../rmm/admin_client
+use ../crypto/crypto
+use keys
+use ../control/connection
+use ../identity/identity
+use ../codec/test_ports
+use ../codec/address
+use ../vpn/routes
+use ../rmm/update
+use ../session/disk
+use ../identity/node_key
+use ../identity/machine
+use session_log
+use ../codec/conn_limit
+
+fn coord_srv_now_ms() = os_monotonic_ns() / 1000000
+
+fn clock_ms() = os_unix_time() * 1000
+
+priv fn block_read() = 65536
+
+priv fn max_stopped() = 8388608
+
+priv fn idle_ms() = 120000
+
+fn writing_ms() = 20000
+
+priv fn interval_ticks() = 100
+
+fn wait(max_allowed, deadline, now)
+  requires max_allowed >= 0
+  ensures result >= 0 and result <= max_allowed
+= if deadline - now < 0 then 0 else if deadline - now < max_allowed then deadline - now else max_allowed
+
+law wait_limited(l: int) = if l >= 0 then l + 0 >= 0 else 1 == 1
+
+fn coord_srv_config(id, ip, port, key_material) = {api_clients: Nil, id: id, ip: ip, port: port, key_material: key_material, state_file: "", audit_file: "", max_pending: 256, deadline_enrollment_ms: 15000, admin_ip: "", admin_port: 0, admin_token: "", admin_read_token: "", rmm_file: "", update_dir: ""}
+
+fn admin_ms() = 10000
+
+fn max_admins() = 16
+
+fn adm_empty() = {fd: 0 - 1, buf: "", pend: "", out: false, deadline: 0, answered: false}
+
+priv fn conn_empty() = {acc_n: 0, pqd: false, fd: 0 - 1, phase: 0, buf: "", session: noise.session_empty(), pub: {sgn: "", exchange: ""}, did: "", generation: 0, pend: "", out: false, stopped: 0 - 1, deadline: 0, last: 0, close_after: false, remote: "", via: false}
+
+priv fn srv_empty() = {acc: accounts.acc_new(""), acc_dirty: false, acc_mail: false, acc_max_nodes: 0, op_place: map_new(), qs_look: map_new(), swaps: map_new(), hs_ip: map_new(), hooks: Nil, cfg: coord_srv_config("", "", 0, ""), c: coordinator.coordinator_new(""), ep: 0 - 1, lfd: 0 - 1, conns: map_new(), pending: map_new(), fd_of: map_new(), next_ticks: 0, state_dirty: false, next_save: 0, failures_state: 0, journal: {path: "", failures: 0, written: 0}, evicted: 0, rmm: service.service_new(), links: links.links_new(), key_links: "", next_rmm: 0, afd: 0 - 1, admins: map_new(), failures_rmm: 0, rel: {version: "", offer: (coordinator.release_none()).offer, bytes: ""}, dl: map_new(), nkeys: map_new(), slog: slog_new()}
+
+fn interval_rmm_ms() = 5000
+
+# A API admin só abre com token e em loopback; sem admin_ip ela fica desligada.
+fn listen_admin(cfg) =
+    if cfg.admin_ip == "" then
+        {ok: true, err: "", fd: 0 - 1}
+    else if not admin.ip_loopback(cfg.admin_ip) then
+        {ok: false, err: "admin_nao_loopback", fd: 0 - 1}
+    else if count(cfg.admin_token) == 0 then
+        {ok: false, err: "admin_sem_token", fd: 0 - 1}
+    else
+        let fd = net_tcp_listen_addr(cfg.admin_ip, cfg.admin_port) in
+        if fd < 0 then {ok: false, err: "nao_foi_possivel_ouvir_admin", fd: 0 - 1} else {ok: true, err: "", fd: fd}
+
+fn coord_srv_open(cfg, c) =
+    let ad = listen_admin(cfg) in
+    let lfd = if ad.ok then net_tcp_listen_addr(cfg.ip, cfg.port) else 0 - 1 in
+    if not ad.ok then
+        {ok: false, err: ad.err, srv: srv_empty()}
+    else if lfd < 0 then
+        let z = if ad.fd >= 0 then net_close(ad.fd) else 0 in
+        {ok: false, err: "nao_foi_possivel_ouvir", srv: srv_empty()}
+    else
+        let nb = net_set_nonblocking(lfd, 1) in
+        let ep = epoll_create_fd() in
+        let a = epoll_add(ep, lfd, lfd, epoll_in()) in
+        let b = if ad.fd >= 0 then net_set_nonblocking(ad.fd, 1) + epoll_add(ep, ad.fd, ad.fd, epoll_in()) else 0 in
+        let d = if cfg.audit_file == "" then {ok: true, err: "", d: {path: "", failures: 0, written: 0}} else journal.journal_open(cfg.audit_file) in
+        {ok: true, err: "", srv: {srv_empty() with cfg: cfg, c: c, ep: ep, lfd: lfd, afd: ad.fd, journal: d.d, key_links: links.key_of(cfg.key_material)}}
+
+# Every audit event also waits in hooks (at most max_hooks(), the oldest leaves) for the webhooks of lumedesk-server.
+fn max_hooks() = 1000
+
+fn do_audit(srv0, kind, outcome, actor, detail) =
+    let h = seq_concat(srv0.hooks, [{kind: kind, outcome: outcome, actor: actor, detail: detail, at_unix: os_unix_time()}]) in
+    let srv = {srv0 with hooks: if count(h) > max_hooks() then seq_drop(h, 1) else h} in
+    if srv.journal.path == "" then srv else {srv with journal: journal.journal_register(srv.journal, audit.with_detail(audit.with_actor(audit.event(clock_ms(), "coordinator", kind, outcome), actor), detail))}
+
+# Request 114: an RMM alert that opens or resolves is an audit event too, so it reaches the webhook (and its ready
+# formats: Slack, Teams, Discord, Telegram) and the audit file, with the machine name.
+priv fn rmm_alerts(srv, did, r) = seq_fold(r.transitions, {srv with rmm: r.s}, fn(acc, t) => (if coordinator.coordinator_in_maint(acc.c, did, os_unix_time()) then do_audit_quiet else do_audit)(acc, if t.state == "resolved" then "rmm_alert_resolved" else "rmm_alert", if t.state == "resolved" then "ok" else t.sev, (coordinator.node_by_did(acc.c, did)).fqdn, t.alert_id + ": " + t.detail_item))
+
+# Item 108: an alert of a machine in maintenance goes to the journal only (no webhook).
+fn do_audit_quiet(srv, kind, outcome, actor, detail) =
+    if srv.journal.path == "" then srv else {srv with journal: journal.journal_register(srv.journal, audit.with_detail(audit.with_actor(audit.event(clock_ms(), "coordinator", kind + "_maintenance", outcome), actor), detail))}
+
+fn take_hooks(srv) = {xs: srv.hooks, srv: {srv with hooks: Nil}}
+
+# ---- Conexões
+
+priv fn find(srv, fd) =
+    if map_has(srv.conns, fd) == 1 then
+        {found: true, x: map_get_or(srv.conns, fd, conn_empty())}
+    else
+        {found: false, x: conn_empty()}
+
+priv fn swap(srv, x) = {srv with conns: map_put(srv.conns, x.fd, x), pending: if x.phase < 2 then map_put(srv.pending, x.fd, 1) else if map_has(srv.pending, x.fd) == 1 then map_remove(srv.pending, x.fd) else srv.pending}
+
+priv fn close_conn(srv, x) =
+    let a = epoll_del(srv.ep, x.fd) in
+    let b = net_close(x.fd) in
+    let s1 = {srv with conns: map_remove(srv.conns, x.fd), pending: if map_has(srv.pending, x.fd) == 1 then map_remove(srv.pending, x.fd) else srv.pending} in
+    if x.phase == 2 and map_get_or(s1.fd_of, x.did, 0 - 1) == x.fd then
+        let off = slog_node_offline(s1.slog, x.did, os_unix_time()) in
+        let s2 = seq_fold(off.audit, {s1 with slog: off.st}, fn(s, a) => do_audit(s, a.kind, a.outcome, x.did, a.detail)) in
+        distribute(do_audit({s2 with fd_of: map_remove(s2.fd_of, x.did), c: coordinator.coordinator_presence_note(coordinator.disconnect(s2.c, x.did, x.generation, clock_ms()), x.did, false, os_unix_time()), rmm: service.service_disconnected(s2.rmm, x.did, x.generation, os_unix_time()), state_dirty: true}, "node_disconnected", "ok", x.did, "closed"))
+    else
+        s1
+
+# Põe bytes na fila e tenta mandar já; o resto espera epoll_out.
+priv fn send_out(srv, x, bytes) =
+    let everything = x.pend + bytes in
+    if everything == "" then
+        swap(srv, x)
+    else
+        let k = net_send_some(x.fd, everything) in
+        if k < 0 then
+            close_conn(srv, x)
+        else
+            let resto = oct_drop(everything, k) in
+            if count(resto) > max_stopped() then
+                close_conn(srv, x)
+            else
+                let wants = resto != "" in
+                let m = if wants != x.out then epoll_mod(srv.ep, x.fd, x.fd, if wants then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+                let x2 = {x with pend: resto, out: wants, stopped: if not wants then 0 - 1 else if x.stopped < 0 then coord_srv_now_ms() else x.stopped} in
+                if not wants and x.close_after then close_conn(srv, x2) else swap(srv, x2)
+
+# Envelopes de controle cifrados em ordem (um escritor por conexão).
+priv fn envelopes(srv, x, es) =
+    let w = seq_fold(es, {s: x.session, b: ""}, fn(acc, e) => let f = noise.noise_write(acc.s, e) in {s: f.session, b: acc.b + f.frame}) in
+    send_out(srv, {x with session: w.s}, w.b)
+
+fn coord_srv_env(n, msg_body) = ctl_e_envelope(n, msg_body)
+
+fn error_e_closes(srv, x, code, msg) = envelopes(srv, {x with close_after: true}, [coord_srv_env(ctl_error(), ctl_e_error({code: code, message: msg}))])
+
+# Lotes de netmap pendentes de cada assinante; quem o coordenador descartou (64 lotes) cai.
+fn distribute(srv) =
+    map_fold(srv.fd_of, srv, fn(acc, did, fd) => let a = find(acc, fd) in if not a.found or a.x.phase != 2 then acc else if not coordinator.signed(acc.c, did) then close_conn(acc, a.x) else let s = coordinator.output(acc.c, did) in let r = service.service_output(acc.rmm, did) in let es = seq_concat(seq_flatten(seq_map(s.batches, fn(l) => coordinator.msgs_batch(l))), seq_map(r.dispatches, fn(d) => coord_srv_env(ctl_script_dispatch(), ctl_e_dispatch(d)))) in if es == Nil then {acc with c: s.c, rmm: r.s} else envelopes({acc with c: s.c, rmm: r.s}, a.x, es))
+
+# ---- Agent self-update (16 §9)
+
+fn max_downloads() = 32
+
+fn download_window_ms() = 60000
+
+law downloads_bounded(n: int) = if n >= 0 and n < 32 then n + 1 <= max_downloads() else 1 == 1
+
+priv fn offer_env(o) = coord_srv_env(ctl_update_offer(), ctl_e_update_offer(o))
+
+# Offers the loaded release to every enrolled agent (each one decides by its own version and platform).
+priv fn offer_all(srv) = map_fold(srv.fd_of, srv, fn(acc, did, fd) => let a = find(acc, fd) in if not a.found or a.x.phase != 2 then acc else envelopes(acc, a.x, [offer_env(acc.rel.offer)]))
+
+# Only files inside the configured --update-dir (no ".." anywhere) are ever read: an admin token alone cannot make
+# the coordinator serve another file to the agents. No --update-dir = no release is served.
+fn inside_update_dir(dir, path) =
+    let d = if count(dir) > 0 and (slice(dir, count(dir) - 1, count(dir)) == "/" or slice(dir, count(dir) - 1, count(dir)) == "\\") then slice(dir, 0, count(dir) - 1) else dir in
+    d != "" and count(path) > count(d) + 1 and slice(path, 0, count(d)) == d and (at(path, count(d)) == "/" or at(path, count(d)) == "\\") and not has_dots(path)
+
+priv fn has_dots(p) = seq_any(seq_range(0, count(p) - 1), fn(i) => slice(p, i, i + 2) == "..") == 1
+
+# After an admin request: when the published version changed, the file is read once and kept only if its size and
+# SHA-256 match the manifest; then every enrolled agent gets the offer. A mismatch is audited and nothing is offered.
+fn release_load(srv) =
+    let r = srv.c.release in
+    if not r.has or r.offer.version == srv.rel.version then
+        srv
+    else
+        if not inside_update_dir(srv.cfg.update_dir, r.path) then
+            do_audit({srv with rel: {version: r.offer.version, offer: r.offer, bytes: ""}}, "update_rejected", "error", "", r.path + ": only files inside --update-dir are served")
+        else
+        let size = disk.disk_size(r.path) in
+        if size != r.offer.size or size > update.max_publish() then
+            do_audit({srv with rel: {version: r.offer.version, offer: r.offer, bytes: ""}}, "update_rejected", "error", "", r.path + ": the file size does not match the manifest")
+        else
+            let b = fs_read_file(r.path) in
+            if count(b) != r.offer.size or crypto.crypto_sha256(b) != r.offer.sha256 then
+                do_audit({srv with rel: {version: r.offer.version, offer: r.offer, bytes: ""}}, "update_rejected", "error", "", r.path + ": the file SHA-256 does not match the manifest")
+            else
+                offer_all(do_audit({srv with rel: {version: r.offer.version, offer: r.offer, bytes: b}, dl: map_new()}, "update_published", "ok", "", r.offer.platform + " " + r.offer.version))
+
+# 16 §7: expired or denied access requests leave every cycle; when one leaves, the grants are sent again.
+priv fn expire_requests(srv) =
+    let r = coordinator.requests_expire(srv.c, clock_ms()) in
+    if r.changed then
+        # Request 124: a permission whose start time came is announced in the audit (and its grant goes out now).
+        let s1 = seq_fold(r.started, {srv with c: r.c}, fn(acc, q) => do_audit(acc, "request_started", "ok", q.requester, "access request " + str(q.id) + " starts now (" + q.reason + ")")) in
+        distribute(s1)
+    else
+        srv
+
+# Agents that asked for a chunk within the window, other than did.
+priv fn downloading(srv, did, now) = map_fold(srv.dl, 0, fn(acc, k, t) => if k != did and now - t < download_window_ms() then acc + 1 else acc)
+
+# One chunk of at most update.max_chunk() bytes of the loaded release; a request for another version, past the end,
+# or beyond max_downloads() agents at once gets no answer (the agent asks again later).
+priv fn serve_chunk(srv, x, q) =
+    let now = clock_ms() in
+    let size = count(srv.rel.bytes) in
+    if srv.rel.bytes == "" or q.version != srv.rel.version or q.offset < 0 or q.offset >= size then
+        srv
+    else if map_has(srv.dl, x.did) == 0 and downloading(srv, x.did, now) >= max_downloads() then
+        srv
+    else
+        let stop = if q.offset + update.max_chunk() > size then size else q.offset + update.max_chunk() in
+        envelopes({srv with dl: map_put(srv.dl, x.did, now)}, x, [coord_srv_env(ctl_update_chunk(), ctl_e_update_chunk({version: srv.rel.version, offset: q.offset, data: slice(srv.rel.bytes, q.offset, stop)}))])
+
+# ---- Mensagens
+
+priv fn enroll(srv, x, req, vx) =
+    let adv = routes.advertised_check(vx.advertised_routes) in
+    if req.protocol_version != ctl_version_protocol() then
+        error_e_closes(do_audit(srv, "enrollment_denied", "denied", "", "unsupported protocol version"), x, ctl_error_unsupported_version(), "unsupported control protocol version")
+    else if not adv.ok then
+        error_e_closes(do_audit(srv, "enrollment_denied", "denied", "", adv.err), x, ctl_error_malformed_request(), adv.err)
+    else if not enroll_key_ok(srv, x.pub) then
+        error_e_closes(do_audit(srv, "enrollment_denied", "denied", coordinator.did_of(x.pub), "node key replaced by a rotation"), x, ctl_error_malformed_request(), "this node key was replaced by a rotation")
+    else if coordinator.coordinator_is_blocked(srv.c, coordinator.did_of(x.pub)) then
+        # Before the deployment link is redeemed, so a blocked device spends no use of it.
+        error_e_closes(do_audit(srv, "enrollment_denied", "denied", coordinator.did_of(x.pub), coordinator.e_blocked()), x, ctl_error_invalid_preauth_key(), coordinator.e_blocked())
+    else
+        let did0 = coordinator.did_of(x.pub) in
+        let per_link = req.preauth_key == "" and req.deployment_token != "" in
+        let lk = if per_link then links.redeem(srv.links, srv.key_links, did0, req.deployment_token, os_unix_time()) else {ok: true, err: "", ls: srv.links, prefix: "", tenant: "", site: ""} in
+        let request = {preauth_key: req.preauth_key, hostname: req.hostname, endpoints: req.endpoints, quicksupport_id: req.quicksupport_id} in
+        let r = if per_link then coordinator.enroll_per_link(srv.c, lk.prefix, request, x.pub, clock_ms()) else coordinator.enroll(srv.c, request, x.pub, clock_ms()) in
+        # A device that already joined comes back by its identity even when its link has expired (r.ok).
+        if not lk.ok and not r.ok then
+            error_e_closes(do_audit(srv, "enrollment_denied", "denied", did0, lk.err), x, ctl_error_invalid_deployment_token(), lk.err)
+        else if not r.ok then
+            error_e_closes(do_audit(srv, "enrollment_denied", "denied", "", r.err), x, r.code, r.err)
+        else
+            let did = coordinator.did_of(x.pub) in
+            let cv = coordinator.set_pq(coordinator.set_vpn(r.c, did, vx.capabilities, seq_map(adv.routes, fn(c) => routes.cidr_text(c))), did, vx.pq_key) in
+            let stale = map_get_or(srv.fd_of, did, 0 - 1) in
+            let sw = if stale >= 0 and stale != x.fd then coord_srv_swap(srv.swaps, did, coord_srv_now_ms()) else {m: srv.swaps, alarm: false} in
+            let old_remote = if stale >= 0 and stale != x.fd then (let a = find(srv, stale) in if a.found then a.x.remote else "") else "" in
+            let sa = if sw.alarm then do_audit({srv with swaps: sw.m}, "identity_clone_suspected", "warning", did, "the same identity keeps connecting from two places: " + old_remote + " and " + x.remote) else {srv with swaps: sw.m} in
+            let s0 = if stale >= 0 and stale != x.fd then (let a = find(sa, stale) in if a.found then {(close_conn({sa with fd_of: map_remove(sa.fd_of, did)}, a.x)) with c: cv} else {sa with c: cv}) else {sa with c: cv} in
+            let x2 = {x with phase: 2, did: did, generation: r.generation, last: coord_srv_now_ms()} in
+            let s1 = do_audit({s0 with c: coordinator.coordinator_presence_note(s0.c, did, true, os_unix_time()), fd_of: map_put(s0.fd_of, did, x.fd), state_dirty: true, links: lk.ls, rmm: service.did_connect(s0.rmm, did, r.me.tenant, r.me.hostname, lk.site, r.generation, os_unix_time())}, "node_enrolled", "ok", did, r.me.fqdn + " (" + r.me.ipv4 + ")") in
+            distribute(envelopes(s1, x2, seq_concat(coordinator.msgs_enrollment(coordinator.self_info(cv, did), r.mesh_peers, r.relays), if s1.rel.bytes != "" then [offer_env(s1.rel.offer)] else Nil)))
+
+# After a rotation a node may only come back with the last accepted key (or that key once marked expired, so it can
+# enroll and rotate again); a node that never rotated keeps the enrollment rules it always had.
+priv fn enroll_key_ok(srv, pub) =
+    let n = coordinator.node_by_did(srv.c, coordinator.did_of(pub)) in
+    nodekey_enroll_ok({sequence: n.nk.sequence, exchange: n.exchange}, pub.exchange) or (n.nk.sequence > 0 and n.exchange == machine.mark_as_key_stale(pub.exchange))
+
+# Expired rotated keys (01 §4.8): published with the expired prefix, so the peers refuse them until the node rotates.
+fn coord_srv_expire_keys(srv) =
+    let ds = coordinator.coordinator_expired_keys(srv.c, os_unix_time()) in
+    if ds == Nil then srv else distribute(seq_fold(ds, srv, fn(s, d) => do_audit({s with c: coordinator.coordinator_set_exchange(s.c, d, machine.mark_as_key_stale((coordinator.node_by_did(s.c, d)).exchange)), state_dirty: true}, "node_key_expired", "ok", d, "published with the expired prefix")))
+
+priv fn has_cap(srv, did, cap) = seq_any((coordinator.node_by_did(srv.c, did)).caps, fn(c) => c == cap) == 1
+
+# NodeKeyRotate (01 §4.8, proposal of 22/11/2026): checked against the machine key of the node of this channel; an
+# accepted key replaces the node's exchange key and reaches the peers as a PeerUpserted. A refusal keeps the channel.
+priv fn rotate(srv, x, body) =
+    let d = nodekey_d_rotate(body) in
+    let n = coordinator.node_by_did(srv.c, x.did) in
+    let last = map_get_or(srv.nkeys, x.did, 0 - 1000000) in
+    let rec0 = {(nodekey_rec(x.pub.sgn, n.exchange)) with sequence: n.nk.sequence, expires: n.nk.expires, last_at: last} in
+    let a = if d.ok then nodekey_accept(rec0, d.cert, os_unix_time()) else {ok: false, err: d.err, rec: rec0} in
+    let ack = coord_srv_env(nodekey_env_ack(), nodekey_e_ack({sequence: d.cert.sequence, accepted: a.ok, reason: a.err})) in
+    if a.ok then
+        distribute(envelopes(do_audit({srv with nkeys: map_put(srv.nkeys, x.did, a.rec.last_at), c: coordinator.coordinator_set_node_key(srv.c, x.did, a.rec.exchange, a.rec.sequence, a.rec.expires), state_dirty: true}, "node_key_rotated", "ok", x.did, "sequence " + str(a.rec.sequence)), x, [ack]))
+    else
+        envelopes(do_audit(srv, "node_key_rotation_denied", "denied", x.did, a.err), x, [ack])
+
+# ---- Accounts. Allowed before EnrollRequest; at most 20 per connection. The SRP proofs
+# are bound to the signing key of this channel's Noise peer.
+fn coord_srv_account_max() = 20
+
+fn coord_srv_take_mails(srv) = let t = accounts.acc_take_mails(srv.acc) in {xs: t.xs, srv: {srv with acc: t.a}}
+
+# a: the accounts read from disk; mail_on: an SMTP configuration exists (without it nobody can register or recover);
+# max_nodes: --max-nodes-per-account (0 = no limit).
+fn coord_srv_accounts(srv, a, mail_on, max_nodes) = {srv with acc: a, acc_mail: mail_on, acc_max_nodes: if max_nodes < 0 then 0 else max_nodes}
+
+fn coord_srv_accounts_swept(srv, now_s) = {srv with acc: accounts.acc_sweep(srv.acc, now_s), c: coordinator.coordinator_guest_sweep(srv.c, now_s)}
+
+fn coord_srv_accounts_saved(srv) = {srv with acc_dirty: false, acc: {srv.acc with dirty: false}}
+
+priv fn acc_secret(srv) = crypto.crypto_hmac_sha256(srv.c.key_material, "lumedesk-accounts-v1")
+
+priv fn account(srv, x, req) =
+    # qr_poll repeats every 2 s for up to 5 minutes (150 asks); everything else at most 20 per connection
+    if x.acc_n >= (if req.op == "qr_poll" then 10 * coord_srv_account_max() else coord_srv_account_max()) then close_conn(srv, x)
+    else if not srv.acc_mail and (req.op == "register" or req.op == "recover") then
+        envelopes(srv, {x with acc_n: x.acc_n + 1}, [coord_srv_env(ctl_account_response(), ctl_e_account_response({(accounts.acc_resp_none()) with err: "this server does not send e-mail, so accounts cannot be created here"}))])
+    else
+        let now = os_unix_time() in
+        let r = accounts.acc_handle({srv.acc with secret: acc_secret(srv)}, req, x.pub.sgn, now) in
+        let s1 = {srv with acc: r.a, acc_dirty: srv.acc_dirty or r.a.dirty} in
+        let x1 = {x with acc_n: x.acc_n + 1} in
+        let k = if r.key.want then account_key(s1, r.key) else {srv: s1, token: "", err: ""} in
+        let v = if r.resolve.want then account_resolve(k.srv, x1, r.resolve, now) else {srv: k.srv, address: "", err: ""} in
+        let out = {r.resp with ok: r.resp.ok and k.err == "" and v.err == "", err: if k.err != "" then k.err else if v.err != "" then v.err else r.resp.err, preauth: k.token, address: v.address} in
+        let s2 = if req.op == "login_proof" or req.op == "verify" or req.op == "reset" or req.op == "qr_approve" or (req.op == "qr_poll" and out.ok) then do_audit(v.srv, "account_" + req.op, if out.ok then "ok" else "denied", x.remote, "") else v.srv in
+        envelopes(s2, x1, [coord_srv_env(ctl_account_response(), ctl_e_account_response(out))])
+
+# A one-use key of the account's tenant, valid for one hour; "remote access only" machines get the tag.
+priv fn account_key(srv, k) =
+    let used = map_fold(srv.c.nodes, 0, fn(acc, d, n) => if n.tenant == k.tenant then acc + 1 else acc) in
+    if srv.acc_max_nodes > 0 and used >= srv.acc_max_nodes then {srv: srv, token: "", err: "this account already has " + str(used) + " machines (the server allows " + str(srv.acc_max_nodes) + ")"} else
+    let rnd = crypto.random(32) in
+    let tags = if k.remote_only then [coordinator.coordinator_remote_only_tag()] else ["tag:account"] in
+    let c = if rnd.ok then coordinator.create_key(srv.c, k.tenant, "", false, false, tags, os_unix_time() + 3600, rnd.data_bytes) else {ok: false, err: "no randomness", c: srv.c, token: ""} in
+    if not c.ok then {srv: srv, token: "", err: "could not make a key: " + c.err} else {srv: {srv with c: c.c, state_dirty: true}, token: c.token, err: ""}
+
+# The ID of a machine of any account, for a logged-in account whose machine is on this channel: both see each other
+# for 10 minutes (the machine's own password still decides the session).
+priv fn account_resolve(srv, x, r, now) =
+    let id = seq_fold(seq_range(0, count(r.target)), "", fn(acc, i) => let o = ord(at(r.target, i)) in if o >= 48 and o <= 57 then acc + at(r.target, i) else acc) in
+    let f = if count(id) == 9 then coordinator.coordinator_find_id(srv.c, id) else {found: false, did: ""} in
+    # the channel's own node, else (the account key of `lumedesk account find`) the machines of the account, at most 50
+    let self_did = if x.did != "" then x.did else map_fold(srv.c.nodes, "", fn(acc, d, n) => if acc == "" and n.sgn == x.pub.sgn then d else acc) in
+    let tenant = accounts.acc_tenant_of(srv.acc, r.email) in
+    let mine = if self_did != "" then [self_did] else seq_take(map_fold(srv.c.nodes, Nil, fn(acc, d, n) => if tenant != "" and n.tenant == tenant then Cons(d, acc) else acc), 50) in
+    if mine == Nil then {srv: srv, address: "", err: "add a computer to this account first: lumedesk account join"}
+    else if not f.found then {srv: srv, address: "", err: "no machine with that ID is online"}
+    else
+        let n = coordinator.node_by_did(srv.c, f.did) in
+        {srv: distribute({srv with c: seq_fold(mine, srv.c, fn(c, me) => coordinator.coordinator_guest_add(c, me, f.did, now + 600))}), address: if n.fqdn != "" then n.fqdn else n.hostname, err: ""}
+
+# SessionEvent (16 §5, proposal of 22/11/2026): the device is the node of this channel, never a field of the message.
+priv fn session_event(srv, x, body) =
+    let d = slog_d_event(body) in
+    let r = if d.ok then slog_ingest(srv.slog, x.did, d.e, os_unix_time()) else {ok: false, err: d.err, st: srv.slog, audit: Nil} in
+    let s1 = seq_fold(r.audit, {srv with slog: r.st}, fn(s, a) => do_audit(s, a.kind, a.outcome, x.did, a.detail)) in
+    swap(if r.ok and d.e.kind == slog_started() then new_place(s1, x.did, d.e) else s1, x)
+
+# Item 91: a session whose operator's computer is in another city (or country) than the last time writes
+# session_new_place, which reaches the webhooks. The place comes from --geoip-csv; without it nothing is said.
+priv fn new_place(srv, did, e) =
+    let who = if e.operator != "" then e.operator else e.operator_device in
+    let n = coordinator.node_by_did(srv.c, e.operator_device) in
+    let g = n.geo in
+    if who == "" or not g.found then srv
+    else
+        let here = g.country + "/" + g.city in
+        let before = map_get_or(srv.op_place, who, "") in
+        let s1 = {srv with op_place: if map_size(srv.op_place) >= 10000 and before == "" then srv.op_place else map_put(srv.op_place, who, here)} in
+        if before == "" or before == here then s1 else do_audit(s1, "session_new_place", "warning", did, who + " from " + here + " (before: " + before + ")")
+
+# The terminates the admin API or the panel queued (admin.op_sessions): one SessionTerminate each.
+fn coord_srv_ends(srv, ends) = seq_fold(ends, srv, fn(s, e) => if e.kind == "message" then coord_srv_message(s, e.did, e.reason) else (coord_srv_terminate(s, e.did, e.id, e.reason)).srv)
+
+# Request 105: a message for the person at a machine, only to nodes that announce message/1 (older ones would drop
+# an unknown envelope); audited with its size, not its text.
+# Item 37: a help request that names a technician's machine of the same network also reaches that machine, as a
+# "LDCALL|<caller name>|<caller address>|<text>" message; it shows the call and connects with one click (the
+# password is still asked: calling never opens the computer by itself).
+fn coord_srv_call(srv, did, t) =
+    let c = coordinator.coordinator_call_of(t) in
+    let me = coordinator.node_by_did(srv.c, did) in
+    let w = if c.call then coordinator.coordinator_resolve_in(srv.c, me.tenant, c.who) else {found: false, did: ""} in
+    if not c.call then srv
+    else if not w.found or w.did == did then do_audit(srv, "help_call", "error", did, "no machine " + c.who + " in this network")
+    else coord_srv_message(do_audit(srv, "help_call", "ok", did, me.hostname + " called " + c.who), w.did, "LDCALL|" + me.hostname + "|" + (if me.qs != "" then me.qs else me.fqdn) + "|" + c.text)
+
+fn coord_srv_message(srv, did, text) =
+    let fd = map_get_or(srv.fd_of, did, 0 - 1) in
+    let a = find(srv, fd) in
+    if not has_cap(srv, did, ctl_message_cap()) or fd < 0 or not a.found then
+        do_audit(srv, "user_message_sent", "error", did, "the device is not connected or cannot show messages")
+    else
+        envelopes(do_audit(srv, "user_message_sent", "ok", did, str(count(text)) + " bytes"), a.x, [coord_srv_env(ctl_user_message(), ctl_e_text1(text))])
+
+# The live sessions and the session history the panel and the admin API show.
+fn coord_srv_sessions(srv) = srv.slog
+
+# SessionTerminate to the agent of a live session (only an agent with sessions/1 gets it): {ok, err, srv}.
+fn coord_srv_terminate(srv, did, id, reason) =
+    let fd = map_get_or(srv.fd_of, did, 0 - 1) in
+    let a = find(srv, fd) in
+    if not slog_is_live(srv.slog, did, id) then {ok: false, err: "no such live session", srv: srv}
+    else if not has_cap(srv, did, slog_cap()) or fd < 0 or not a.found then {ok: false, err: "the device is not connected", srv: srv}
+    else {ok: true, err: "", srv: envelopes(do_audit(srv, "session_terminate_sent", "ok", did, id + " (" + reason + ")"), a.x, [coord_srv_env(slog_env_terminate(), slog_e_terminate({id: id, reason: reason}))])}
+
+priv fn msg_text(srv, x, e) =
+    let m = pb_open(e.msg_body) in
+    if e.n == ctl_account_request() then
+        account(srv, x, ctl_d_account_request(m))
+    else if x.phase == 1 then
+        (if e.n == ctl_enroll_request() then enroll(srv, x, ctl_d_enroll_request(m), ctl_vpn_d_enroll(m)) else error_e_closes(srv, x, ctl_error_not_enrolled(), "first message must be EnrollRequest"))
+    else if e.n == ctl_endpoint_update() then
+        distribute(swap({srv with c: coordinator.coordinator_update_endpoints(srv.c, x.did, (ctl_d_endpoint_update(m)).endpoints)}, x))
+    else if e.n == ctl_relay_ticket_request() then
+        envelopes(srv, x, [coord_srv_env(ctl_relay_ticket_response(), ctl_e_relay_ticket_response({relays: coordinator.tickets(srv.c, x.did, clock_ms())}))])
+    else if e.n == ctl_keepalive() then
+        envelopes({srv with rmm: service.service_seen(srv.rmm, x.did, os_unix_time())}, x, [coord_srv_env(ctl_keepalive(), e.msg_body)])
+    else if e.n == ctl_update_chunk_request() then
+        serve_chunk(srv, x, ctl_d_update_chunk_request(m))
+    else if e.n == ctl_qs_lookup_request() then
+        let q = ctl_d_qs_req(m) in
+        let r0 = coordinator.find_qs(srv.c, x.did, q.quicksupport_id) in
+        let g = coord_srv_lookup(srv.qs_look, x.did, r0.has, coord_srv_now_ms()) in
+        let s1 = if g.newly then do_audit({srv with qs_look: g.m}, "id_scan_blocked", "denied", x.did, "too many ID lookups from " + x.remote) else {srv with qs_look: g.m} in
+        envelopes(s1, x, [coord_srv_env(ctl_qs_lookup_response(), ctl_e_qs_resp({quicksupport_id: q.quicksupport_id, has_node: g.ok and r0.has, node_info: if g.ok then r0.node else ctl_node_empty()}))])
+    else if e.n == ctl_help_request() then
+        (let t = oct_take(ctl_d_text1(m), ctl_message_max()) in let h = coordinator.coordinator_help_add(srv.c, x.did, t, coord_srv_now_ms()) in if not h.ok then srv else coord_srv_call(do_audit({srv with c: h.c, state_dirty: true}, "help_requested", "ok", x.did, (coordinator.node_by_did(srv.c, x.did)).hostname + ": " + t), x.did, t))
+    else if e.n == ctl_inventory_report() then
+        distribute(swap(rmm_alerts(srv, x.did, service.report(srv.rmm, x.did, (coordinator.node_by_did(srv.c, x.did)).tenant, ctl_d_inventory(m), os_unix_time())), x))
+    else if e.n == ctl_script_result() then
+        distribute(swap(rmm_alerts(srv, x.did, service.result_value(srv.rmm, x.did, ctl_d_script_result(m), os_unix_time())), x))
+    else if e.n == nodekey_env_rotate() and has_cap(srv, x.did, nodekey_cap()) then
+        rotate(srv, x, e.msg_body)
+    else if e.n == slog_env_event() and has_cap(srv, x.did, slog_cap()) then
+        session_event(srv, x, e.msg_body)
+    else if e.n == ctl_error() then
+        close_conn(srv, x)
+    else
+        swap(srv, x)
+
+priv fn process_input(srv, fd) =
+    let a = find(srv, fd) in
+    if not a.found then
+        srv
+    else
+        let x = a.x in
+        if x.phase == 0 then
+            (if count(x.buf) < noise.size_msg1() then srv else let h = noise.accept(srv.cfg.id, wire.prologue_control(), oct_take(x.buf, noise.size_msg1())) in if not h.ok then close_conn(srv, x) else process_input(send_out(srv, {x with phase: 1, buf: oct_drop(x.buf, noise.size_msg1()), session: h.session, pub: {sgn: h.mesh_peer.sgn, exchange: h.mesh_peer.exchange}}, h.msg2), fd))
+        else if x.close_after then
+            srv
+        else
+            let f = client.client_extract(x.buf) in
+            if f.st == 0 then
+                srv
+            else if f.st == 2 then
+                close_conn(srv, x)
+            else
+                let l = noise.read_body(x.session, f.msg_body) in
+                if not l.ok then
+                    close_conn(srv, x)
+                else if not x.pqd and count(l.text) > count(wire.magic_pq()) and slice(l.text, 0, count(wire.magic_pq())) == wire.magic_pq() then
+                    # Item 96: the post-quantum step, only as the first message after the handshake.
+                    (let p = noise.noise_pq_answer(l.session, l.text) in if not p.ok then close_conn(srv, x) else process_input(send_out(srv, {x with pqd: true, buf: f.resto, session: p.session, last: coord_srv_now_ms()}, p.frame), fd))
+                else
+                    let e = ctl_d_envelope(l.text) in
+                    if not e.ok then close_conn(srv, x) else process_input(msg_text(srv, {x with pqd: true, buf: f.resto, session: l.session, last: coord_srv_now_ms()}, e), fd)
+
+# Coordinator on 443 (relay/ctl_proxy.src): a connection from this machine may start with "LDPX1 <ip> <port>\n", the
+# real address of a node that came in through the relay's TLS 443. Only a loopback peer is believed (a remote peer
+# cannot claim another address), the line has at most 64 bytes, and the per-address limit is applied to
+# the real address then. A loopback connection without the line (a node on this server) goes on as it is.
+fn coord_srv_proxy_header(buf) =
+    let i = seq_fold(seq_range(0, if count(buf) < 64 then count(buf) else 64), 0 - 1, fn(acc, k) => if acc < 0 and at(buf, k) == "\n" then k else acc) in
+    let ws = if i < 0 then Nil else strings_split_space(slice(buf, 0, i)) in
+    if count(buf) >= 6 and slice(buf, 0, 6) != "LDPX1 " then {state: "none", ip: "", rest: buf}
+    else if count(buf) < 6 and buf != slice("LDPX1 ", 0, count(buf)) then {state: "none", ip: "", rest: buf}
+    else if i < 0 and count(buf) < 64 then {state: "wait", ip: "", rest: buf}
+    else if i < 0 or count(ws) != 3 or not (address.read_ip(seq_nth(ws, 1))).ok or toint(seq_nth(ws, 2)) < 1 or toint(seq_nth(ws, 2)) > 65535 then {state: "bad", ip: "", rest: ""}
+    else {state: "ok", ip: seq_nth(ws, 1), rest: slice(buf, i + 1, count(buf))}
+
+priv fn strings_split_space(s) = seq_rev((seq_fold(seq_range(0, count(s) + 1), {xs: Nil, cur: ""}, fn(acc, k) => if k == count(s) or at(s, k) == " " then {xs: Cons(acc.cur, acc.xs), cur: ""} else {xs: acc.xs, cur: acc.cur + at(s, k)})).xs)
+
+priv fn proxy_input(srv, x) =
+    let h = coord_srv_proxy_header(x.buf) in
+    if h.state == "wait" then swap(srv, x)
+    else if h.state == "bad" then close_conn(srv, x)
+    else if h.state == "none" then process_input(swap(srv, {x with via: false}), x.fd)
+    else
+        let hs = conn_limit.clim_allow(srv.hs_ip, h.ip, coord_srv_now_ms()) in
+        if not hs.ok then close_conn({srv with hs_ip: hs.m, evicted: srv.evicted + 1}, x)
+        else process_input(swap({srv with hs_ip: hs.m}, {x with via: false, remote: h.ip, buf: h.rest}), x.fd)
+
+priv fn parse(srv, x) =
+    let r = net_recv_some(x.fd, block_read()) in
+    if r.n > 0 and x.via then
+        proxy_input(srv, {x with buf: x.buf + r.data, last: coord_srv_now_ms()})
+    else if r.n > 0 then
+        process_input(swap(srv, {x with buf: x.buf + r.data, last: coord_srv_now_ms()}), x.fd)
+    else if r.n == 0 - 2 then
+        srv
+    else
+        close_conn(srv, x)
+
+priv fn more_oldest(srv) = map_fold(srv.pending, {found: false, x: conn_empty()}, fn(acc, fd, u) => let a = find(srv, fd) in if a.found and (not acc.found or a.x.deadline < acc.x.deadline) then {found: true, x: a.x} else acc)
+
+priv fn open_slot(srv) = if map_size(srv.pending) < srv.cfg.max_pending then srv else let v = more_oldest(srv) in if v.found then {(close_conn(srv, v.x)) with evicted: srv.evicted + 1} else srv
+
+priv fn accept(srv) =
+    let fd = net_tcp_accept(srv.lfd) in
+    if fd < 0 then
+        srv
+    else
+        let peer = net_last_peer_ip() in
+        # A loopback peer may be the relay handing over a 443 connection: its limit is applied to the real address.
+        let via = peer == "127.0.0.1" or peer == "::1" in
+        let hs = if via then {ok: true, m: srv.hs_ip} else conn_limit.clim_allow(srv.hs_ip, peer, coord_srv_now_ms()) in
+        if not hs.ok then
+            (let z = net_close(fd) in {srv with hs_ip: hs.m, evicted: srv.evicted + 1})
+        else
+            let s0 = open_slot({srv with hs_ip: hs.m}) in
+            let nb = net_set_nonblocking(fd, 1) in
+            let nd = net_tcp_nodelay(fd, 1) in
+            let a = epoll_add(s0.ep, fd, fd, epoll_in()) in
+            swap(s0, {conn_empty() with fd: fd, deadline: coord_srv_now_ms() + s0.cfg.deadline_enrollment_ms, last: coord_srv_now_ms(), remote: peer, via: via})
+
+priv fn event(srv, fd, evs) =
+    let a = find(srv, fd) in
+    if not a.found then
+        srv
+    else if bit_and(evs, epoll_in()) != 0 then
+        parse(srv, a.x)
+    else if bit_and(evs, bit_or(epoll_err(), epoll_hup())) != 0 then
+        close_conn(srv, a.x)
+    else if bit_and(evs, epoll_out()) != 0 then
+        send_out(srv, a.x, "")
+    else
+        srv
+
+# ---- API admin (sem bloqueio; uma requisição por conexão)
+
+fn find_adm(srv, fd) =
+    if map_has(srv.admins, fd) == 1 then
+        {found: true, x: map_get_or(srv.admins, fd, adm_empty())}
+    else
+        {found: false, x: adm_empty()}
+
+fn close_adm(srv, x) =
+    let a = epoll_del(srv.ep, x.fd) in
+    let b = net_close(x.fd) in
+    {srv with admins: map_remove(srv.admins, x.fd)}
+
+fn send_out_adm(srv, x, bytes) =
+    let everything = x.pend + bytes in
+    let k = if everything == "" then 0 else net_send_some(x.fd, everything) in
+    if k < 0 then
+        close_adm(srv, x)
+    else
+        let resto = oct_drop(everything, k) in
+        if resto == "" and x.answered then
+            close_adm(srv, x)
+        else
+            let wants = resto != "" in
+            let m = if wants != x.out then epoll_mod(srv.ep, x.fd, x.fd, if wants then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+            {srv with admins: map_put(srv.admins, x.fd, {x with pend: resto, out: wants})}
+
+fn reply_large() = (ctl_admin_encode(ctl_e_admin_resp(ctl_resp_error(), ctl_e_text1("admin response too large")))).frame
+
+fn serve_adm(srv, x, msg) =
+    let al = crypto.random(admin.random_bytes()) in
+    let st = {clients: srv.cfg.api_clients, ro_token: srv.cfg.admin_read_token, token: srv.cfg.admin_token, rmm: srv.rmm, links: srv.links, key_links: srv.key_links, c: srv.c, slog: srv.slog, ends: Nil} in
+    let t = admin.treat(st, msg, os_unix_time(), if al.ok then al.data_bytes else "") in
+    let s0 = coord_srv_ends(srv, if t.respond then t.st.ends else Nil) in
+    let s1 = do_audit({s0 with rmm: t.st.rmm, links: t.st.links, c: t.st.c, state_dirty: srv.state_dirty or t.changed}, if t.denied then "admin_denied" else "admin_request", if t.denied then "denied" else if t.respond then "ok" else "malformed", "", if t.changed then (let ch = admin.adm_change(st, t.st) in if ch == "" then t.operation else t.operation + " [" + ch + "]") else t.operation) in
+    if not t.respond then
+        close_adm(s1, x)
+    else
+        let f = ctl_admin_encode(t.reply) in
+        distribute(send_out_adm(s1, {x with answered: true, buf: ""}, if f.ok then f.frame else reply_large()))
+
+fn read_adm(srv, x) =
+    let r = net_recv_some(x.fd, block_read()) in
+    if r.n == 0 - 2 then
+        srv
+    else if r.n <= 0 then
+        close_adm(srv, x)
+    else if x.answered then
+        srv
+    else
+        let f = ctl_admin_read(x.buf + r.data) in
+        if f.type_tag == "erro" then
+            close_adm(do_audit(srv, "admin_request", "malformed", "", "frame too large"), x)
+        else if f.type_tag == "faltam" then
+            {srv with admins: map_put(srv.admins, x.fd, {x with buf: f.resto})}
+        else
+            serve_adm(srv, x, f.msg)
+
+fn adm_oldest(srv) = map_fold(srv.admins, {found: false, x: adm_empty()}, fn(acc, fd, x) => if not acc.found or x.deadline < acc.x.deadline then {found: true, x: x} else acc)
+
+fn accept_adm(srv) =
+    let fd = net_tcp_accept(srv.afd) in
+    if fd < 0 then
+        srv
+    else if not admin.ip_loopback(net_last_peer_ip()) then
+        let z = net_close(fd) in
+        do_audit(srv, "admin_denied", "denied", "", "non-loopback peer")
+    else
+        let v = if map_size(srv.admins) < max_admins() then {found: false, x: adm_empty()} else adm_oldest(srv) in
+        let s0 = if v.found then close_adm(srv, v.x) else srv in
+        let nb = net_set_nonblocking(fd, 1) in
+        let a = epoll_add(s0.ep, fd, fd, epoll_in()) in
+        {s0 with admins: map_put(s0.admins, fd, {adm_empty() with fd: fd, deadline: coord_srv_now_ms() + admin_ms()})}
+
+fn event_adm(srv, fd, evs) =
+    let a = find_adm(srv, fd) in
+    if not a.found then
+        srv
+    else if bit_and(evs, epoll_in()) != 0 then
+        read_adm(srv, a.x)
+    else if bit_and(evs, bit_or(epoll_err(), epoll_hup())) != 0 then
+        close_adm(srv, a.x)
+    else if bit_and(evs, epoll_out()) != 0 then
+        send_out_adm(srv, a.x, "")
+    else
+        srv
+
+# ---- Prazos, estado e laço
+
+priv fn overdue(x, now) = x.phase < 2 and now >= x.deadline or x.phase == 2 and now - x.last >= idle_ms() or x.stopped >= 0 and now - x.stopped >= writing_ms()
+
+priv fn ticks(srv) =
+    let now = coord_srv_now_ms() in
+    if now < srv.next_ticks then
+        srv
+    else
+        let s0 = {srv with next_ticks: now + interval_ticks()} in
+        let s1a = map_fold(s0.conns, s0, fn(acc, fd, x0) => let a = find(acc, fd) in if a.found and overdue(a.x, now) then close_conn(acc, a.x) else acc) in
+        let s1 = map_fold(s1a.admins, s1a, fn(acc, fd, x) => if now >= x.deadline then close_adm(acc, x) else acc) in
+        let s2 = if now >= s1.next_rmm then save_rmm(coord_srv_expire_keys(distribute({s1 with rmm: service.service_tick(s1.rmm, os_unix_time()), next_rmm: now + interval_rmm_ms()}))) else s1 in
+        save_state(s2)
+
+# Estado RMM (--state-file, 08 §4.12): gravado no tick de 5 s quando mudou; falha mantém o "sujo" e tenta de novo.
+fn save_rmm(srv) =
+    if not srv.rmm.dirty then
+        srv
+    else if srv.cfg.rmm_file == "" then
+        {srv with rmm: {srv.rmm with dirty: false}}
+    else if rmm_state.rmm_state_save(srv.rmm, srv.links, srv.cfg.rmm_file) then
+        {srv with rmm: {srv.rmm with dirty: false}}
+    else
+        {srv with failures_rmm: srv.failures_rmm + 1}
+
+# relay-blocks.txt, next to the state file: the relay on the same volume reads it every second. The state is the
+# source of truth: the file is written again at start (main_prog) and whenever it differs, even with no block, so
+# the relay can tell "nobody is blocked" from "the list is missing".
+fn coord_srv_blocks_path(state_file) =
+    let i = seq_fold(seq_range(0, count(state_file)), 0 - 1, fn(acc, k) => if at(state_file, k) == "/" or at(state_file, k) == "\\" then k else acc) in
+    slice(state_file, 0, i + 1) + "relay-blocks.txt"
+
+fn coord_srv_write_blocks(c, state_file) =
+    let p = coord_srv_blocks_path(state_file) in
+    let t = coordinator.coordinator_blocked_relay_text(c) in
+    let there = fs_path_exists(p) == 1 in
+    if there and fs_size(p) == count(t) and fs_read_file(p) == t then true
+    else fs_write_private(p, t) == 1
+
+fn test_srv_blocks_path() = coord_srv_blocks_path("/data/coordinator-state.json") == "/data/relay-blocks.txt" and coord_srv_blocks_path("e.json") == "relay-blocks.txt"
+
+fn save_state(srv) =
+    if not srv.state_dirty or srv.cfg.state_file == "" or coord_srv_now_ms() < srv.next_save then
+        srv
+    else if state.save(srv.c, srv.cfg.state_file) and coord_srv_write_blocks(srv.c, srv.cfg.state_file) then
+        {srv with state_dirty: false, next_save: coord_srv_now_ms() + 1000}
+    else
+        {srv with failures_state: srv.failures_state + 1, next_save: coord_srv_now_ms() + 1000}
+
+fn coord_srv_step(srv, wait_max) =
+    let w = epoll_wait_ev(srv.ep, wait(wait_max, srv.next_ticks, coord_srv_now_ms())) in
+    let s1 = if w.tag < 0 then srv else if w.tag == srv.lfd then accept(srv) else if w.tag == srv.afd then accept_adm(srv) else if map_has(srv.admins, w.tag) == 1 then event_adm(srv, w.tag, w.events) else event(srv, w.tag, w.events) in
+    release_load(expire_requests(ticks(s1)))
+
+fn serve_until(srv, deadline) =
+    if coord_srv_now_ms() >= deadline then
+        srv
+    else
+        serve_until(coord_srv_step(srv, 50), deadline)
+
+fn coord_srv_shut(srv) =
+    let s = save_rmm(save_state({srv with next_save: 0})) in
+    let z = map_fold(s.conns, 0, fn(acc, fd, x) => acc + net_close(fd)) + map_fold(s.admins, 0, fn(acc, fd, x) => acc + net_close(fd)) in
+    let za = if s.afd >= 0 then net_close(s.afd) else 0 in
+    net_close(s.lfd) + net_close(s.ep)
+
+# ---- Testes de ponta a ponta: servidor num processo filho, clientes de controle reais (controle/conexao.src)
+
+priv fn port(k) = test_ports.range(15) + k
+
+fn token() = (keys.create("acme", "", true, false, ["tag:default"], 0 - 1, oct_repeat(1, 32))).token
+
+fn coord() = (coordinator.create_key(coordinator.add_relay(coordinator.coordinator_new(oct_repeat(9, 32)), "127.0.0.1:1", oct_repeat(50, 32), ""), "acme", "", true, false, ["tag:default"], 0 - 1, oct_repeat(1, 32))).c
+
+priv fn with_server(p, cfg_extra, ms, f) =
+    let pid = os_fork() in
+    if pid == 0 then
+        (let gq = test_ports.guarded(fn() => 0) in let a = coord_srv_open(cfg_extra({coord_srv_config(client.srv_id(), "127.0.0.1", p, oct_repeat(9, 32)) with max_pending: 4}), coord()) in if not a.ok then os_exit(9) else let s = serve_until(a.srv, coord_srv_now_ms() + ms) in let z = coord_srv_shut(s) in os_exit(0))
+    else
+        let s = os_sleep_ms(200) in
+        let r = f(p) in
+        let w = os_waitpid(pid) in
+        r
+
+fn connect_as(p, b, host, cred) = connection.connect(client.client_ide(b), identity.public(client.srv_id()), "127.0.0.1:" + str(p), client.config(cred, host, client.eps_test()), 5000)
+
+fn until(cxn, type_tag, n) = connection.until_event(cxn, type_tag, n)
+
+# Inscrição de dois nós: A recebe o upsert de B; tickets com um relay; nomes e IPs do coordenador real.
+priv fn server_flow(p) =
+    let a = connect_as(p, 1, "Alice Desk", token()) in
+    let b = connect_as(p, 3, "Bob", token()) in
+    let u = until(a.cxn, "upsert", 25) in
+    let pt = connection.send(u.cxn, client.ask_tickets(u.cxn.est, 7, coord_srv_now_ms())) in
+    let t = until(pt.cxn, "tickets", 25) in
+    let z = connection.shut(t.cxn) + connection.shut(b.cxn) in
+    a.ok and b.ok and a.enr.self.fqdn == "alice-desk.lume" and address.ip_text(a.enr.self.ipv4) == "198.19.0.1" and address.ip_text(b.enr.self.ipv4) == "198.19.0.2" and u.found and u.ev.peer.fqdn == "bob.lume" and t.found and connection.size_grants(t.ev.grants) == 1
+
+fn test_srv_enrollment_e_netmap() = with_server(port(1), fn(c) => c, 4000, server_flow)
+
+fn key_bad(p) =
+    let c = connect_as(p, 1, "x", "ldk_0123456789abcdef_" + oct_to_hex(oct_repeat(1, 24))) in
+    not c.ok and c.err == "rejeitado" and c.code == ctl_error_invalid_preauth_key() and c.message == "invalid pre-auth key"
+
+fn test_srv_key_rejected() = with_server(port(2), fn(c) => c, 3000, key_bad)
+
+# Node key rotation and session events (01 §4.8, 16 §5; proposals of 22/11/2026). A node with nodekey/1 and
+# sessions/1: a session event keeps the channel; the rotation is accepted (ack with its sequence), a second one within
+# 60 s is refused but the channel stays; a node without the capabilities gets no answer at all.
+priv fn connect_caps(p, b, host, caps) = connection.connect(client.client_ide(b), identity.public(client.srv_id()), "127.0.0.1:" + str(p), {(client.config(token(), host, client.eps_test())) with caps: caps}, 5000)
+
+priv fn rotation_flow(p) =
+    let now = os_unix_time() in
+    let a = connect_caps(p, 1, "Alice Desk", [nodekey_cap(), slog_cap()]) in
+    let e = connection.send(a.cxn, client.send_session_event(a.cxn.est, {slog_event_empty() with id: "s1", kind: slog_started(), operator: "bob@acme", transport: "mesh", at: now})) in
+    let r1 = connection.send(e.cxn, client.send_key_rotation(e.cxn.est, (nodekey_issue(client.client_ide(1), oct_repeat(21, 32), 1, now, now + 86400)).cert)) in
+    let k1 = until(r1.cxn, "key_ack", 25) in
+    let r2 = connection.send(k1.cxn, client.send_key_rotation(k1.cxn.est, (nodekey_issue(client.client_ide(1), oct_repeat(22, 32), 2, now, now + 86400)).cert)) in
+    let k2 = until(r2.cxn, "key_ack", 25) in
+    let b = connect_caps(p, 3, "Bob", Nil) in
+    let rb = connection.send(b.cxn, client.send_key_rotation(b.cxn.est, (nodekey_issue(client.client_ide(3), oct_repeat(23, 32), 1, now, now + 86400)).cert)) in
+    let kb = until(rb.cxn, "key_ack", 5) in
+    let z = connection.shut(k2.cxn) + connection.shut(kb.cxn) in
+    a.ok and e.ok and k1.found and k1.ev.has and k1.ev.tag == 1 and k2.found and not k2.ev.has and k2.ev.cause == "rate limited" and b.ok and not kb.found
+
+fn test_srv_node_key_rotation() = with_server(test_ports.range(10), fn(c) => c, 9000, rotation_flow)
+# Persistência: o estado gravado pelo primeiro servidor é lido por outro coordenador, e o nó volta com o mesmo IP.
+fn file_state() = ".tmp/t_srv_estado_" + str(os_getpid()) + ".json"
+
+fn only_enrolls(p) = let a = connect_as(p, 1, "Alice Desk", token()) in let z = connection.shut(a.cxn) in a.ok
+
+fn test_srv_state_saved() =
+    let f = file_state() in
+    let ok = with_server(port(3), fn(c) => {c with state_file: f}, 2500, only_enrolls) in
+    let l = state.load(coordinator.coordinator_new(oct_repeat(9, 32)), f) in
+    ok and l.ok and map_size(l.c.nodes) == 1 and (seq_nth(map_fold(l.c.nodes, Nil, fn(acc, d, n) => Cons(n, acc)), 0)).ipv4 == "198.19.0.1"
+
+# Conexões que não terminam o handshake: acima de max_pendentes (4), a mais antiga sai; quem fica calado
+# cai no prazo de inscrição (aqui 600 ms) e um nó legítimo ainda se inscreve.
+fn silent_list(p) =
+    let fds = seq_map(seq_range(0, 6), fn(i) => net_tcp_connect_addr_timeout("127.0.0.1", p, 1000)) in
+    let s = os_sleep_ms(900) in
+    let a = connect_as(p, 1, "depois", token()) in
+    let z = seq_fold(fds, 0, fn(acc, fd) => acc + net_close(fd)) + connection.shut(a.cxn) in
+    a.ok
+
+fn test_srv_silent_non_freeze() = with_server(port(4), fn(c) => {c with deadline_enrollment_ms: 600}, 3500, silent_list)
+
+# RMM pelo controle: inscrição por link ldl_ (site do link), script da fila despachado na conexão,
+# inventário e resultado recebidos. O servidor filho confere o próprio estado e devolve 0 se tudo chegou.
+fn link_random() = "\x01\x02\x03\x04\x05\x06"
+
+fn token_link(exp) = (links.links_create(links.links_new(), links.key_of(oct_repeat(9, 32)), "acme", "hq", (keys.split(token())).prefix, exp, 0, link_random())).token
+
+fn did_cli() = coordinator.did_of(identity.public(client.client_ide(1)))
+
+# Arquivo do --state-file do teste (o caminho depende só da porta, igual no pai e no filho).
+fn file_rmm(p) = ".tmp/t_srv_rmm_" + str(p) + ".json"
+
+fn server_rmm(p, ms, exp) =
+    let a = coord_srv_open({coord_srv_config(client.srv_id(), "127.0.0.1", p, oct_repeat(9, 32)) with max_pending: 4, rmm_file: file_rmm(p)}, coord()) in
+    if not a.ok then
+        9
+    else
+        let l = links.links_create(a.srv.links, a.srv.key_links, "acme", "hq", (keys.split(token())).prefix, exp, 0, link_random()) in
+        let sv = service.save_script(a.srv.rmm, "diag", "Diag", 3, "echo oi") in
+        let s0 = {a.srv with links: l.ls, rmm: {sv.s with queue: schedule.enqueue(sv.s.queue, did_cli(), "diag")}} in
+        let s = serve_until(s0, coord_srv_now_ms() + ms) in
+        let i = service.inv(s.rmm, did_cli()) in
+        let ok = i.has_rel and i.site == "hq" and count(s.rmm.result_list) == 1 and map_size(s.c.nodes) == 1 in
+        let z = coord_srv_shut(s) in
+        if ok then 0 else 7
+
+fn client_rmm(p, exp) =
+    let c = connect_as(p, 1, "loja-01", token_link(exp)) in
+    let already = client.pop(c.event_list, fn(e) => e.type_tag == "script", client.ev("")) in
+    let sc = if already.found then {cxn: c.cxn, found: true, ev: already.x} else until(c.cxn, "script", 25) in
+    let a = connection.send(sc.cxn, client.send_inventory(sc.cxn.est, ctl_inventory_ex())) in
+    let b = connection.send(a.cxn, client.send_result_value(a.cxn.est, {ctl_result_ex() with run_id: sc.ev.script.run_id, script_id: "diag"})) in
+    let w = until(b.cxn, "nada", 3) in
+    let z = connection.shut(w.cxn) in
+    c.ok and sc.found and sc.ev.script.script_id == "diag" and sc.ev.script.timeout_secs == 300 and a.ok and b.ok
+
+# A expiração do link é lida uma vez, no pai, antes do fork: duas leituras do relógio em segundos diferentes
+# dariam MACs diferentes e o resgate seria (corretamente) recusado.
+fn test_srv_rmm_per_link() =
+    let p = port(5) in
+    let exp = os_unix_time() + 3600 in
+    let clean = fs_write_sync(file_rmm(p), "") in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => server_rmm(p, 3500, exp)))
+    else
+        let s = os_sleep_ms(200) in
+        let r = client_rmm(p, exp) in
+        let st = os_waitpid_status(pid) in
+        let l = rmm_state.rmm_state_load(file_rmm(p)) in
+        let i = service.inv(l.s, did_cli()) in
+        r and st == 0 and l.ok and i.site == "hq" and not i.online and count(l.s.result_list) == 1 and map_size(l.ls.enrolled) == 1
+
+# API admin pela rede: token errado recusado; pré-chave criada pelo socket entra no coordenador do servidor;
+# moldura acima de 4 MiB fecha sem resposta (o prefixo basta) e o servidor segue atendendo.
+priv fn tk_admin() = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+# A porta vem do pai: porta(k) depende do PID e com_admin roda no processo filho.
+fn with_admin(pa) = fn(c) => {c with admin_ip: "127.0.0.1", admin_port: pa, admin_token: tk_admin()}
+
+fn large_too_much(p) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 1000) in
+    let w = net_send_str(fd, oct_u32be(4194305)) in
+    let ep = epoll_create_fd() in
+    let z = epoll_add_in(ep, fd, 7) in
+    let pr = epoll_wait_one(ep, 2000) % 1000 == 7 in
+    let b = if pr then net_recv_str(fd, 64) else "x" in
+    let c = net_close(ep) + net_close(fd) in
+    fd >= 0 and b == ""
+
+fn fluxo_admin(pa, p) =
+    let goal = "127.0.0.1:" + str(pa) in
+    let wrong = admin_client.call(goal, slice(tk_admin(), 0, 63) + (if at(tk_admin(), 63) == "0" then "1" else "0"), ctl_req_list_scripts(), "", 3000) in
+    let gd = large_too_much(pa) in
+    let k = admin_client.call(goal, tk_admin(), ctl_req_create_preauth_key(), ctl_e_create_preauth({tenant: "acme", reusable: false, ephemeral: false, tags: Nil, expires_in_secs: 0}), 3000) in
+    let key = ctl_d_text1(pb_open(k.msg_body)) in
+    let a = connect_as(p, 1, "pelo-admin", key) in
+    let z = connection.shut(a.cxn) in
+    wrong.err == "admin request failed: invalid admin token" and gd and k.ok and slice(key, 0, 4) == "ldk_" and a.ok
+
+fn test_srv_admin() = let pa = port(7) in with_server(port(6), with_admin(pa), 4000, fn(p) => fluxo_admin(pa, p))
+
+# §9 item 9: endereço admin fora de loopback ou sem token não abre (nem o listener de controle).
+fn test_srv_admin_only_loopback() =
+    let base = coord_srv_config(client.srv_id(), "127.0.0.1", port(8), oct_repeat(9, 32)) in
+    (coord_srv_open({base with admin_ip: "0.0.0.0", admin_port: port(9), admin_token: "x"}, coord())).err == "admin_nao_loopback" and (coord_srv_open({base with admin_ip: "192.168.1.10", admin_port: port(9), admin_token: "x"}, coord())).err == "admin_nao_loopback" and (coord_srv_open({base with admin_ip: "127.0.0.1", admin_port: port(9), admin_token: ""}, coord())).err == "admin_sem_token"
+
+# 16 §9: a published release is loaded only when the file matches the manifest (size and SHA-256).
+fn test_srv_release_load() =
+    let path = ".tmp/t_release_" + str(os_getpid()) + ".bin" in
+    let w = fs_write_sync(path, "agent-binary-v2") in
+    let good = {product: "lumedesk-agent", platform: "linux-x86_64", version: "2.0.0", size: 15, sha256: crypto.crypto_sha256("agent-binary-v2"), signature: oct_repeat(1, 64)} in
+    let e0 = srv_empty() in
+    let s0 = {e0 with cfg: {e0.cfg with update_dir: ".tmp"}} in
+    let a = release_load({s0 with c: coordinator.release_set(s0.c, good, path)}) in
+    let b = release_load({s0 with c: coordinator.release_set(s0.c, {good with sha256: oct_repeat(0, 32)}, path)}) in
+    let c = release_load({s0 with c: coordinator.release_set(s0.c, {good with size: 16}, path)}) in
+    let z = fs_remove(path) in
+    let out = release_load({e0 with c: coordinator.release_set(e0.c, good, path)}) in
+    let dots = release_load({s0 with c: coordinator.release_set(s0.c, good, ".tmp/../" + path)}) in
+    a.rel.version == "2.0.0" and a.rel.bytes == "agent-binary-v2" and b.rel.bytes == "" and c.rel.bytes == "" and (release_load(a)).rel.version == "2.0.0" and out.rel.bytes == "" and dots.rel.bytes == "" and inside_update_dir("/srv/up/", "/srv/up/a.exe") and not inside_update_dir("/srv/up", "/srv/upx/a.exe") and not inside_update_dir("", "/a")
+
+# ---- Request 85: a machine that sweeps QuickSupport IDs is blocked. Per machine, in windows of lookup_window_ms():
+# more than lookup_misses() lookups that find nothing, or more than lookup_max() in all, blocks its lookups for
+# lookup_block_ms() (answered "not found", whatever the ID) and audits it once. At most lookup_machines() entries;
+# when full, expired ones go first and then the table restarts (a sweeper cannot grow it without bound).
+fn lookup_window_ms() = 600000
+
+fn lookup_misses() = 10
+
+fn lookup_max() = 60
+
+fn lookup_block_ms() = 3600000
+
+fn lookup_machines() = 4096
+
+fn coord_srv_lookup(m, did, found, now) =
+    let e0 = map_get_or(m, did, {since: now, n: 0, miss: 0, until: 0}) in
+    if e0.until > now then
+        {m: m, ok: false, newly: false}
+    else
+        let e = if now - e0.since >= lookup_window_ms() then {since: now, n: 0, miss: 0, until: 0} else e0 in
+        let e2 = {e with n: e.n + 1, miss: e.miss + (if found then 0 else 1)} in
+        let over = e2.miss > lookup_misses() or e2.n > lookup_max() in
+        let m1 = if map_has(m, did) == 0 and map_size(m) >= lookup_machines() then map_fold(m, map_new(), fn(acc, k, v) => if v.until > now then map_put(acc, k, v) else acc) else m in
+        let m2 = if map_size(m1) >= lookup_machines() then map_new() else m1 in
+        {m: map_put(m2, did, if over then {e2 with until: now + lookup_block_ms()} else e2), ok: not over, newly: over}
+
+fn test_coord_srv_lookup() =
+    let s = seq_fold(seq_range(0, 10), {m: map_new(), ok: true, newly: false}, fn(acc, i) => coord_srv_lookup(acc.m, "d1", false, 1000 + i)) in
+    let b = coord_srv_lookup(s.m, "d1", false, 2000) in
+    let c = coord_srv_lookup(b.m, "d1", true, 3000) in
+    let other = coord_srv_lookup(b.m, "d2", false, 3000) in
+    let later = coord_srv_lookup(b.m, "d1", true, 2000 + lookup_block_ms()) in
+    s.ok and not b.ok and b.newly and not c.ok and not c.newly and other.ok and later.ok
+
+# ---- Request 88: a cloned identity. Two computers with the same keys keep taking the session from each other; the
+# coordinator counts those swaps per identity and, at swap_alarm() swaps inside swap_window_ms(), audits a warning
+# with both addresses (once per window), so the operator can revoke the key.
+fn swap_window_ms() = 600000
+
+fn swap_alarm() = 3
+
+fn coord_srv_swap(m, did, now) =
+    let e0 = map_get_or(m, did, {since: now, n: 0}) in
+    let e = if now - e0.since >= swap_window_ms() then {since: now, n: 0} else e0 in
+    let n = e.n + 1 in
+    let m1 = if map_has(m, did) == 0 and map_size(m) >= lookup_machines() then map_new() else m in
+    {m: map_put(m1, did, {e with n: n}), alarm: n == swap_alarm()}
+
+fn test_coord_srv_swap() =
+    let a = coord_srv_swap(map_new(), "d", 0) in
+    let b = coord_srv_swap(a.m, "d", 10) in
+    let c = coord_srv_swap(b.m, "d", 20) in
+    let d = coord_srv_swap(c.m, "d", 30) in
+    let e = coord_srv_swap(d.m, "d", swap_window_ms() + 40) in
+    not a.alarm and not b.alarm and c.alarm and not d.alarm and not e.alarm
+
+fn test_coord_srv_proxy_header() =
+    let ok = coord_srv_proxy_header("LDPX1 203.0.113.9 51000\nNOISE") in
+    let part = coord_srv_proxy_header("LDPX1 203.0") in
+    let short = coord_srv_proxy_header("LDP") in
+    let plain = coord_srv_proxy_header("\x01\x02\x03\x04\x05\x06\x07") in
+    let bad = coord_srv_proxy_header("LDPX1 nothing 5\n") in
+    let long = coord_srv_proxy_header("LDPX1 " + oct_repeat(49, 70)) in
+    ok.state == "ok" and ok.ip == "203.0.113.9" and ok.rest == "NOISE" and part.state == "wait" and short.state == "wait" and plain.state == "none" and plain.rest == "\x01\x02\x03\x04\x05\x06\x07" and bad.state == "bad" and long.state == "bad"

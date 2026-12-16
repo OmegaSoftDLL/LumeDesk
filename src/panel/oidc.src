@@ -1,0 +1,162 @@
+# oidc.src — OpenID Connect login for the operator panel, without I/O
+#
+#   b64url_encode(bytes) / b64url_decode(text) -> {ok, v}          RFC 4648 §5, no padding
+#   pkce_challenge(verifier) -> text                               S256 (RFC 7636 §4.2)
+#   auth_url(cfg, state, nonce, verifier) -> URL                   authorization code flow with PKCE
+#   token_body(cfg, code, verifier) -> form body for the token endpoint (client_secret_post)
+#   jwt_verify(token, jwks_text, cfg, nonce, now_s) -> {ok, err, claims: {sub, email, email_verified, name}}
+#
+# cfg = {issuer, authorization_endpoint, token_endpoint, client_id, client_secret, redirect_uri}. The id_token is
+# accepted only when: it has three parts; alg is RS256 or ES256 (never "none", never HS*: the client secret is not a
+# signing key here); the key comes from the provider's JWKS by kid with the matching kty; the signature checks
+# (std/tlspki: RSA PKCS #1 v1.5 or ECDSA P-256 with the raw r|s turned into DER); iss is the issuer, aud contains the
+# client id, exp is in the future and iat not in the future (60 s of clock skew), and nonce is the one this login
+# sent. The HTTPS calls (discovery, token, JWKS) are the caller's, through std/http and its certificate checks.
+
+use seq
+use std/tlspki
+use ../codec/octets
+use ../codec/base64
+use ../codec/json
+use ../crypto/crypto
+
+fn skew_s() = 60
+
+law skew_minute(x: int) = skew_s() == 60
+
+priv fn swap_chars(t, a, b, c, d) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let x = at(t, i) in acc + (if x == a then b else if x == c then d else x))
+
+fn b64url_encode(s) =
+    let t = swap_chars(b64_encode(s), "+", "-", "/", "_") in
+    seq_fold(seq_range(0, count(t)), "", fn(acc, i) => if at(t, i) == "=" then acc else acc + at(t, i))
+
+fn b64url_decode(t) =
+    if seq_any(seq_range(0, count(t)), fn(i) => at(t, i) == "+" or at(t, i) == "/" or at(t, i) == "=") == 1 then
+        {ok: false, v: ""}
+    else
+        let s = swap_chars(t, "-", "+", "_", "/") in
+        let pad = (4 - count(s) % 4) % 4 in
+        if pad == 3 then {ok: false, v: ""} else let d = b64_decode(s + (if pad == 2 then "==" else if pad == 1 then "=" else "")) in {ok: d.ok, v: d.data_bytes}
+
+fn pkce_challenge(verifier) = b64url_encode(crypto.crypto_sha256(verifier))
+
+priv fn hexd(n) = at("0123456789ABCDEF", n)
+
+# application/x-www-form-urlencoded / query component: unreserved bytes stay, everything else is %HH.
+fn url_escape(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = ord(at(t, i)) in if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 46 or c == 95 or c == 126 then acc + at(t, i) else acc + "%" + hexd(c / 16) + hexd(c % 16))
+
+fn auth_url(cfg, state, nonce, verifier) = cfg.authorization_endpoint + "?response_type=code&client_id=" + url_escape(cfg.client_id) + "&redirect_uri=" + url_escape(cfg.redirect_uri) + "&scope=" + url_escape("openid email profile") + "&state=" + url_escape(state) + "&nonce=" + url_escape(nonce) + "&code_challenge=" + pkce_challenge(verifier) + "&code_challenge_method=S256"
+
+fn token_body(cfg, code, verifier) = "grant_type=authorization_code&code=" + url_escape(code) + "&redirect_uri=" + url_escape(cfg.redirect_uri) + "&client_id=" + url_escape(cfg.client_id) + (if cfg.client_secret == "" then "" else "&client_secret=" + url_escape(cfg.client_secret)) + "&code_verifier=" + url_escape(verifier)
+
+# ---- JWT
+
+priv fn dots(t) = seq_fold(seq_range(0, count(t)), Nil, fn(acc, i) => if at(t, i) == "." then seq_concat(acc, [i]) else acc)
+
+priv fn txt(v, k) = (jsn_into_text((jsn_field(v, k)).v)).v
+
+priv fn num(v, k) = let f = jsn_field(v, k) in let n = jsn_into_u64(f.v) in {ok: f.found and n.ok, v: n.v}
+
+priv fn bad(e) = {ok: false, err: e, claims: {sub: "", email: "", email_verified: false, name: ""}}
+
+priv fn jwk_for(jwks, kid, kty) = seq_fold(jsn_items((jsn_field(jwks, "keys")).v), {found: false, k: JNull}, fn(acc, k) => if not acc.found and txt(k, "kid") == kid and txt(k, "kty") == kty then {found: true, k: k} else acc)
+
+# DER INTEGER of an unsigned big-endian value: leading zeros removed, a 0x00 when the top bit is set.
+priv fn der_int(b) =
+    let t = seq_fold(seq_range(0, count(b)), {s: "", lead: true}, fn(acc, i) => if acc.lead and oct_on(b, i) == 0 and i < count(b) - 1 then acc else {s: acc.s + at(b, i), lead: false}) in
+    let v = if oct_on(t.s, 0) >= 128 then "\x00" + t.s else t.s in
+    "\x02" + chr(count(v)) + v
+
+priv fn es256_der(sig) =
+    let body = der_int(slice(sig, 0, 32)) + der_int(slice(sig, 32, 64)) in
+    "\x30" + chr(count(body)) + body
+
+priv fn aud_has(p, id) =
+    let f = (jsn_field(p, "aud")).v in
+    if jsn_kind(f) == "str" then
+        (jsn_into_text(f)).v == id
+    else
+        seq_any(jsn_items(f), fn(x) => (jsn_into_text(x)).v == id) == 1
+
+priv fn sig_ok(alg, key, signing_input, sig) =
+    if alg == "RS256" then
+        let n = b64url_decode(txt(key, "n")) in
+        let e = b64url_decode(txt(key, "e")) in
+        n.ok and e.ok and count(n.v) >= 256 and tlspki.rsa_verify_pkcs1(n.v, e.v, "sha256", signing_input, sig)
+    else
+        let x = b64url_decode(txt(key, "x")) in
+        let y = b64url_decode(txt(key, "y")) in
+        txt(key, "crv") == "P-256" and x.ok and y.ok and count(x.v) == 32 and count(y.v) == 32 and count(sig) == 64 and tlspki.ecdsa_verify("p256", "\x04" + x.v + y.v, "sha256", signing_input, es256_der(sig))
+
+fn jwt_verify(token, jwks_text, cfg, nonce, now) =
+    let ds = dots(token) in
+    if count(ds) != 2 or count(token) > 16384 then
+        bad("malformed id_token")
+    else
+        let a = seq_nth(ds, 0) in
+        let b = seq_nth(ds, 1) in
+        let h = b64url_decode(slice(token, 0, a)) in
+        let p = b64url_decode(slice(token, a + 1, b)) in
+        let s = b64url_decode(slice(token, b + 1, count(token))) in
+        let hj = (jsn_read(h.v)).v in
+        let pj = (jsn_read(p.v)).v in
+        let alg = txt(hj, "alg") in
+        let jw = jsn_read(jwks_text) in
+        let key = jwk_for(jw.v, txt(hj, "kid"), if alg == "RS256" then "RSA" else "EC") in
+        let exp = num(pj, "exp") in
+        let iat = num(pj, "iat") in
+        if not h.ok or not p.ok or not s.ok or jsn_kind(hj) != "obj" or jsn_kind(pj) != "obj" then bad("malformed id_token")
+        else if alg != "RS256" and alg != "ES256" then bad("id_token algorithm not allowed: " + alg)
+        else if not jw.ok or not key.found then bad("no provider key for the id_token")
+        else if not sig_ok(alg, key.k, slice(token, 0, b), s.v) then bad("id_token signature invalid")
+        else if txt(pj, "iss") != cfg.issuer then bad("id_token issuer mismatch")
+        else if not aud_has(pj, cfg.client_id) then bad("id_token audience mismatch")
+        else if not exp.ok or exp.v + skew_s() < now then bad("id_token expired")
+        else if not iat.ok or iat.v > now + skew_s() then bad("id_token issued in the future")
+        else if nonce == "" or not oct_equal_ct(txt(pj, "nonce"), nonce) then bad("id_token nonce mismatch")
+        else {ok: true, err: "", claims: {sub: txt(pj, "sub"), email: strings_lower(txt(pj, "email")), email_verified: (jsn_field(pj, "email_verified")).v == JBool(true), name: txt(pj, "name")}}
+
+priv fn strings_lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+# ---- Tests (an ES256 token signed here with a fixed P-256 key; RFC 7636 Appendix B for PKCE)
+
+fn test_oidc_pkce_rfc7636() = pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+fn test_oidc_b64url() = b64url_encode("\xfb\xff") == "-_8" and (b64url_decode("-_8")).v == "\xfb\xff" and not (b64url_decode("a+b")).ok and not (b64url_decode("abcde")).ok
+
+fn test_oidc_urls() =
+    let cfg = {issuer: "https://id.example", authorization_endpoint: "https://id.example/auth", token_endpoint: "https://id.example/token", client_id: "lumedesk panel", client_secret: "", redirect_uri: "https://panel.example/oidc/callback"} in
+    auth_url(cfg, "st", "no", "v") == "https://id.example/auth?response_type=code&client_id=lumedesk%20panel&redirect_uri=https%3A%2F%2Fpanel.example%2Foidc%2Fcallback&scope=openid%20email%20profile&state=st&nonce=no&code_challenge=" + pkce_challenge("v") + "&code_challenge_method=S256" and token_body(cfg, "c1", "v") == "grant_type=authorization_code&code=c1&redirect_uri=https%3A%2F%2Fpanel.example%2Foidc%2Fcallback&client_id=lumedesk%20panel&code_verifier=v"
+
+fn test_oidc_rejects() =
+    let cfg = {issuer: "https://id.example", authorization_endpoint: "", token_endpoint: "", client_id: "c", client_secret: "", redirect_uri: ""} in
+    let none_alg = b64url_encode("{\"alg\":\"none\"}") + "." + b64url_encode("{\"iss\":\"https://id.example\"}") + "." in
+    let hs = b64url_encode("{\"alg\":\"HS256\",\"kid\":\"k\"}") + "." + b64url_encode("{}") + "." + b64url_encode("x") in
+    (jwt_verify("a.b", "{}", cfg, "n", 0)).err == "malformed id_token" and (jwt_verify(none_alg, "{\"keys\":[]}", cfg, "n", 0)).err == "id_token algorithm not allowed: none" and (jwt_verify(hs, "{\"keys\":[]}", cfg, "n", 0)).err == "id_token algorithm not allowed: HS256"
+
+# DER SEQUENCE{r, s} -> raw r|s of 32 + 32 bytes (what a JWT carries), for the test signer.
+priv fn raw_of_der(d) =
+    let lr = oct_on(d, 3) in
+    let r = slice(d, 4, 4 + lr) in
+    let ls = oct_on(d, 5 + lr) in
+    let s = slice(d, 6 + lr, 6 + lr + ls) in
+    let fit = fn(x) => let y = if count(x) > 32 then slice(x, count(x) - 32, count(x)) else x in
+        oct_repeat(0, 32 - count(y)) + y in
+    fit(r) + fit(s)
+
+priv fn es256_token(k, payload) =
+    let input = b64url_encode("{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"JWT\"}") + "." + b64url_encode(payload) in
+    input + "." + b64url_encode(raw_of_der(crypto.p256_sign(k, input)))
+
+fn test_oidc_es256_valid() =
+    let k = oct_repeat(3, 32) in
+    let pub_key = crypto.p256_public(k) in
+    let jwks = "{\"keys\":[{\"kty\":\"EC\",\"kid\":\"k1\",\"crv\":\"P-256\",\"x\":\"" + b64url_encode(slice(pub_key, 1, 33)) + "\",\"y\":\"" + b64url_encode(slice(pub_key, 33, 65)) + "\"}]}" in
+    let cfg = {issuer: "https://id.example", authorization_endpoint: "", token_endpoint: "", client_id: "c", client_secret: "", redirect_uri: ""} in
+    let t = es256_token(k, "{\"iss\":\"https://id.example\",\"aud\":[\"x\",\"c\"],\"exp\":2000,\"iat\":1000,\"nonce\":\"n1\",\"sub\":\"u1\",\"email\":\"Ops@Example.com\",\"email_verified\":true}") in
+    let ok = jwt_verify(t, jwks, cfg, "n1", 1500) in
+    let late = jwt_verify(t, jwks, cfg, "n1", 2061) in
+    let other_nonce = jwt_verify(t, jwks, cfg, "n2", 1500) in
+    let tampered = jwt_verify(slice(t, 0, count(t) - 2) + "AA", jwks, cfg, "n1", 1500) in
+    let wrong_aud = jwt_verify(t, jwks, {cfg with client_id: "z"}, "n1", 1500) in
+    ok.ok and ok.claims.sub == "u1" and ok.claims.email == "ops@example.com" and ok.claims.email_verified and late.err == "id_token expired" and other_nonce.err == "id_token nonce mismatch" and tampered.err == "id_token signature invalid" and wrong_aud.err == "id_token audience mismatch"

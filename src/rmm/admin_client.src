@@ -1,0 +1,80 @@
+# cliente_admin.src — cliente da API admin
+#
+#   chamar(endereco, token, n, corpo, ms) -> {ok, err, n, corpo}
+#       endereco: "ip:porta" ou "[ipv6]:porta" (só IP: a API escuta em loopback); ms: prazo total (10 s no CLI)
+#       uma requisição por conexão; a moldura da resposta é checada pelos 4 bytes do prefixo (≤ 4 MiB) antes de
+#       esperar o corpo; erro: "admin request failed: <motivo>" (resposta AdminError incluída)
+
+use netctl
+use ../codec/octets
+use ../codec/address
+use ../codec/protobuf
+use ../codec/control
+use ../codec/dialer
+
+fn deadline_default_ms() = 10000
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn fail(m) = {ok: false, err: "admin request failed: " + m, n: 0, msg_body: ""}
+
+priv fn non_negative(ms)
+  ensures result >= 0
+= if ms < 0 then 0 else ms
+
+law wait_non_negative(ms: int) = non_negative(ms) >= 0
+
+priv fn ready(ep, ms) = epoll_wait_one(ep, non_negative(ms)) % 1000 == 7
+
+priv fn read_reply(fd, ep, buf, deadline) =
+    let f = ctl_admin_read(buf) in
+    if f.type_tag == "frame" then
+        {ok: true, err: "", msg: f.msg}
+    else if f.type_tag == "erro" then
+        {ok: false, err: "admin frame exceeds the limit", msg: ""}
+    else
+        let remains = deadline - now_ms() in
+        if remains <= 0 then
+            {ok: false, err: "admin request timed out", msg: ""}
+        else if not ready(ep, remains) then
+            read_reply(fd, ep, buf, deadline)
+        else
+            let b = net_recv_str(fd, 65536) in
+            if b == "" then {ok: false, err: "admin connection closed without a reply", msg: ""} else read_reply(fd, ep, buf + b, deadline)
+
+fn converse(fd, frame, deadline) =
+    let ep = epoll_create_fd() in
+    let z = epoll_add_in(ep, fd, 7) in
+    let nb = net_set_nonblocking(fd, 1) in
+    let r = if dialer.write_until(fd, frame, deadline) then read_reply(fd, ep, "", deadline) else {ok: false, err: "admin connection: write failed", msg: ""} in
+    let c = net_close(ep) in
+    r
+
+fn call(goal, token, n, msg_body, ms) =
+    let s = address.read_socket(goal) in
+    let request = ctl_admin_encode(ctl_e_admin_req({token: token, n: n, msg_body: msg_body})) in
+    if not s.ok then
+        fail("invalid admin address `" + goal + "`")
+    else if not request.ok then
+        fail("admin request exceeds the limit")
+    else
+        let deadline = now_ms() + ms in
+        let fd = net_tcp_connect_addr_timeout(address.ip_text(s.sock.ip), s.sock.port, ms) in
+        if fd < 0 then
+            fail("admin connection: cannot connect to " + goal)
+        else
+            let r = converse(fd, request.frame, deadline) in
+            let c = net_close(fd) in
+            let d = ctl_d_admin_resp(r.msg) in
+            if not r.ok then
+                fail(r.err)
+            else if not d.ok then
+                fail("malformed admin reply")
+            else if d.n == ctl_resp_error() then
+                fail(ctl_d_text1(pb_open(d.msg_body)))
+            else if d.n == 0 then
+                fail("unexpected admin reply")
+            else
+                {ok: true, err: "", n: d.n, msg_body: d.msg_body}
+
+fn test_cad_addr_invalid() = (call("localhost:8081", "t", ctl_req_list_scripts(), "", 100)).err == "admin request failed: invalid admin address `localhost:8081`" and (call("127.0.0.1:99999", "t", 14, "", 100)).ok == false

@@ -1,0 +1,103 @@
+# base32.src — Base32 do RFC 4648 §6, alfabeto padrão (A-Z2-7), sem padding
+#
+# É o formato do DeviceId, que o Rust gera com
+# data-encoding BASE32_NOPAD. A decodificação é estrita, como a dele:
+#   - só letras maiúsculas e dígitos 2-7 (o DeviceId converte antes);
+#   - sem '=' (sem padding);
+#   - o tamanho tem de ser válido (resto 0, 2, 4, 5 ou 7 por 8 caracteres);
+#   - os bits que sobram no fim têm de ser zero (codificação canônica).
+#
+# Uso: use ../codec/base32 e base32.codificar(x), base32.decodificar(t).
+
+use seq
+use octets
+use ../crypto/rfc
+
+priv fn alphabet() = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+# Caracteres na saída de n bytes: teto(8n / 5).
+fn size_encoded(n)
+  requires n >= 0 and n <= 1048576
+  ensures result >= n and result <= 2 * n
+= (8 * n + 4) / 5
+
+law encoded_not_shrink(n: int) = if n >= 0 and n <= 1048576 then (8 * n + 4) / 5 >= n else 1 == 1
+
+fn byte_or_zero(s, k) = if k < count(s) then ord_at(s, k) else 0
+
+# Os 5 bits que começam no bit p (contando do bit mais alto do primeiro byte).
+fn five_bits(s, p) =
+    let k = p / 8 in
+    let w = byte_or_zero(s, k) * 256 + byte_or_zero(s, k + 1) in
+    bit_and(bit_shr(w, 11 - p % 8), 31)
+
+fn base32_encode(s) =
+    let n = count(s) in
+    if n == 0 then
+        ""
+    else if n > 1048576 then
+        ""
+    else
+        let m = size_encoded(n) in
+        buf_to_str(seq_loop(0, m, buf_new(m), fn(i, b) => buf_set(b, i, ord_at(alphabet(), five_bits(s, 5 * i)))), 0, m)
+
+# Valor 0..31 de um caractere, ou -1.
+priv fn value(c) = if c >= 65 and c <= 90 then c - 65 else if c >= 50 and c <= 55 then c - 24 else 0 - 1
+
+fn size_valid(m) = let r = m % 8 in r == 0 or r == 2 or r == 4 or r == 5 or r == 7
+
+# Estado: acc guarda os bits ainda não escritos (no máximo 12), nb quantos são.
+priv fn step(t, i, st) =
+    if not st.ok then
+        st
+    else
+        let v = value(ord_at(t, i)) in
+        if v < 0 then
+            {st with ok: false}
+        else
+            let acc = st.acc * 32 + v in
+            let nb = st.nb + 5 in
+            if nb >= 8 then
+                {ok: true, acc: bit_and(acc, bit_shl(1, nb - 8) - 1), nb: nb - 8, k: st.k + 1, b: buf_set(st.b, st.k, bit_shr(acc, nb - 8))}
+            else
+                {st with acc: acc, nb: nb}
+
+# {ok, dados}
+fn decode_msg(t) =
+    let m = count(t) in
+    if m == 0 then
+        {ok: true, data_bytes: ""}
+    else if m > 1677722 or not size_valid(m) then
+        {ok: false, data_bytes: ""}
+    else
+        let n = m * 5 / 8 in
+        let st = seq_loop(0, m, {ok: true, acc: 0, nb: 0, k: 0, b: buf_new(n)}, fn(i, s) => step(t, i, s)) in
+        if st.ok and st.acc == 0 and st.k == n then
+            {ok: true, data_bytes: buf_to_str(st.b, 0, n)}
+        else
+            {ok: false, data_bytes: ""}
+
+# ---- Testes: RFC 4648 §10 (os vetores trazem padding, que esta forma não usa)
+
+fn no_padding(s) = seq_loop(0, count(s), "", fn(i, acc) => if at(s, i) == "=" then acc else acc + at(s, i))
+
+# Pares (entrada, saída com padding) lidos do texto do RFC 4648, linhas 666 a 685.
+fn vector_pairs() = seq_map([666, 668, 670, 679, 681, 683, 685], fn(l) => rfc.chains(4648, l, l))
+
+fn test_b32_rfc4648_encode() = count(vector_pairs()) == 7 and seq_all(vector_pairs(), fn(p) => base32_encode(seq_nth(p, 0)) == no_padding(seq_nth(p, 1))) == 1
+
+fn test_b32_rfc4648_decode() = seq_all(vector_pairs(), fn(p) => let r = decode_msg(no_padding(seq_nth(p, 1))) in r.ok and r.data_bytes == seq_nth(p, 0)) == 1
+
+fn test_b32_binary_forth_back() =
+    let s = oct_range(0, 256) in
+    let r = decode_msg(base32_encode(s)) in
+    r.ok and r.data_bytes == s and count(base32_encode(s)) == size_encoded(256)
+
+fn test_b32_20_bytes_give_32_characters() = count(base32_encode(oct_repeat(66, 20))) == 32
+
+fn test_b32_rejects_character_invalid() = not (decode_msg("MZXW6Y=B")).ok and not (decode_msg("mzxw6ytb")).ok and not (decode_msg("MZXW 6YT")).ok and not (decode_msg("MZXW6YT1")).ok
+
+fn test_b32_rejects_size_invalid() = not (decode_msg("M")).ok and not (decode_msg("MZX")).ok and not (decode_msg("MZXW6Y")).ok
+
+# Dois caracteres dão um byte e 2 bits de sobra: "MY" é 'f' com sobra zero; "MZ" e "M3" sobram 01 e 11.
+fn test_b32_rejects_bits_of_leftover() = (decode_msg("MY")).ok and not (decode_msg("MZ")).ok and not (decode_msg("M3")).ok

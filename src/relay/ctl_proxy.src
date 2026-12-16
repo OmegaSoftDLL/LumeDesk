@@ -1,0 +1,103 @@
+# ctl_proxy.src — the coordinator on port 443, next to the relay (like Tailscale, whose control plane answers on 443).
+#
+# One server, one address: the relay owns TCP 443 (TLS 1.3). A node whose coordinator address ends in :443 opens TLS
+# there asking for ALPN wire.alpn_control(); when the relay's TLS handshake ends with that ALPN, the connection leaves
+# the relay (server.src, detach) and comes here. This module opens a TCP connection to the coordinator on this machine
+# (--control-upstream, normally 127.0.0.1:8080), sends one header line "LDPX1 <ip> <port>\n" with the node's real
+# address (the coordinator believes it only from a loopback peer: coord_srv_proxy_header), and then copies bytes both
+# ways: TLS records from the node are opened and their plaintext goes up; what the coordinator answers is sealed and
+# goes down. The Noise IK session of the control protocol runs inside, end to end with the coordinator, so the relay
+# never sees control plaintext that is not already encrypted by Noise.
+#
+# Limits: at most cpx_max_pairs() connections; at most cpx_max_buffer() bytes waiting each way (a side that does not
+# read is closed, never buffered without end).
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../gateway/web_tls
+
+fn cpx_max_pairs() = 4096
+
+fn cpx_max_buffer() = 1048576
+
+fn cpx_header_max() = 64
+
+fn cpx_new(up) = {up: up, pairs: map_new(), of_up: map_new(), forwarded: 0, forward_failed: 0}
+
+fn cpx_on(px) = px.up != ""
+
+fn cpx_owns(px, fd) = fd >= 0 and (map_has(px.pairs, fd) == 1 or map_has(px.of_up, fd) == 1)
+
+fn cpx_header(ip, port) = "LDPX1 " + ip + " " + str(port) + "\n"
+
+priv fn pair_none() = {cfd: 0 - 1, ufd: 0 - 1, tls: web_tls.web_tls_blank(), to_up: "", to_cl: "", out_c: false, out_u: false}
+
+priv fn shut(px, ep, p) =
+    let a = epoll_del(ep, p.cfd) + net_close(p.cfd) in
+    let b = if p.ufd >= 0 then epoll_del(ep, p.ufd) + net_close(p.ufd) else 0 in
+    {px with pairs: map_remove(px.pairs, p.cfd), of_up: if p.ufd >= 0 then map_remove(px.of_up, p.ufd) else px.of_up}
+
+priv fn close_fd(ep, fd) = epoll_del(ep, fd) + net_close(fd)
+
+# Takes a client connection whose TLS just finished with the control ALPN. pend = bytes still owed to the client,
+# first = plaintext the client already sent.
+fn cpx_adopt(px, ep, cfd, tls, pend, first, ip, port) =
+    let s = address.split_host_port(px.up) in
+    if not cpx_on(px) or map_size(px.pairs) >= cpx_max_pairs() or not s.ok then
+        (let z = close_fd(ep, cfd) in px)
+    else
+        let ufd = net_tcp_connect_addr_timeout(s.host, s.port, 1000) in
+        if ufd < 0 then
+            (let z = close_fd(ep, cfd) in {px with forward_failed: px.forward_failed +% 1})
+        else
+            let nb = net_set_nonblocking(ufd, 1) in
+            let nd = net_tcp_nodelay(ufd, 1) in
+            let a = epoll_add(ep, ufd, ufd, epoll_in()) in
+            let p = {cfd: cfd, ufd: ufd, tls: tls, to_up: cpx_header(ip, port) + first, to_cl: pend, out_c: false, out_u: false} in
+            flush({px with pairs: map_put(px.pairs, cfd, p), of_up: map_put(px.of_up, ufd, cfd), forwarded: px.forwarded +% 1}, ep, p)
+
+priv fn send_part(fd, data) = if data == "" then 0 else net_send_some(fd, data)
+
+priv fn flush(px, ep, p) =
+    let kc = send_part(p.cfd, p.to_cl) in
+    let ku = send_part(p.ufd, p.to_up) in
+    if kc < 0 or ku < 0 then
+        shut(px, ep, p)
+    else
+        let rc = oct_drop(p.to_cl, kc) in
+        let ru = oct_drop(p.to_up, ku) in
+        if count(rc) > cpx_max_buffer() or count(ru) > cpx_max_buffer() then
+            shut(px, ep, p)
+        else
+            let wc = rc != "" in
+            let wu = ru != "" in
+            let m1 = if wc != p.out_c then epoll_mod(ep, p.cfd, p.cfd, if wc then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+            let m2 = if wu != p.out_u then epoll_mod(ep, p.ufd, p.ufd, if wu then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in
+            {px with pairs: map_put(px.pairs, p.cfd, {p with to_cl: rc, to_up: ru, out_c: wc, out_u: wu})}
+
+fn cpx_event(px, ep, fd, evs) =
+    let cfd = if map_has(px.pairs, fd) == 1 then fd else map_get_or(px.of_up, fd, 0 - 1) in
+    let p = map_get_or(px.pairs, cfd, pair_none()) in
+    if p.cfd < 0 then
+        px
+    else if bit_and(evs, bit_or(epoll_err(), epoll_hup())) != 0 and bit_and(evs, epoll_in()) == 0 then
+        shut(px, ep, p)
+    else if bit_and(evs, epoll_in()) == 0 then
+        flush(px, ep, p)
+    else
+        let rr = net_recv_some(fd, 65536) in
+        if rr.n == 0 - 2 then
+            flush(px, ep, p)
+        else if rr.n <= 0 then
+            shut(px, ep, p)
+        else if fd == p.cfd then
+            (let w = web_tls.web_tls_recv(p.tls, rr.data) in if w.st.phase == "erro" then shut(px, ep, p) else flush(px, ep, {p with tls: w.st, to_cl: p.to_cl + w.output, to_up: p.to_up + w.data_bytes}))
+        else
+            (let s = web_tls.web_tls_send(p.tls, rr.data) in flush(px, ep, {p with tls: s.st, to_cl: p.to_cl + s.output}))
+
+fn cpx_shut_all(px, ep) = map_fold(px.pairs, px, fn(acc, fd, p) => shut(acc, ep, p))
+
+law pairs_bounded() = cpx_max_pairs() > 0 and cpx_max_buffer() >= 65536 and cpx_header_max() >= count("LDPX1 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 65535\n")
+
+fn test_cpx_header() = cpx_header("203.0.113.9", 51000) == "LDPX1 203.0.113.9 51000\n" and not cpx_on(cpx_new("")) and cpx_on(cpx_new("127.0.0.1:8080")) and not cpx_owns(cpx_new("x"), 5)

@@ -1,0 +1,207 @@
+# chaves.src — chaves e proteção de pacotes do QUIC v1 (RFC 9001 §5)
+#
+# - Segredos Initial (§5.2): HKDF-Extract(sal_v1, DCID do cliente) e os
+#   rótulos "client in" / "server in".
+# - Chaves de um nível (§5.1): "quic key", "quic iv" e "quic hp"; atualização
+#   de chave (§6.1): "quic ku".
+# - Nonce (§5.3): IV XOR o número do pacote, alinhado à direita.
+# - Proteção de pacote e de cabeçalho: AES-128-GCM com máscara AES-128 nos
+#   pacotes Initial (§5.2, §5.4.3; chaves_aes) e ChaCha20-Poly1305 com máscara
+#   ChaCha20 no resto (§5.4.4; chaves_de com 32 bytes).
+# - Tag de integridade do Retry (§5.8).
+#
+#   proteger(ch, cabecalho, pn_off, pn_len, payload, pn) -> {ok, err, pacote}
+#        cabecalho = cabeçalho sem proteção, já com o número do pacote truncado
+#   desproteger(ch, pacote, pn_off, maior_pn) -> {ok, err, cabecalho, pn, payload}
+# ch = chaves_de(segredo, 32) para ChaCha20-Poly1305 ou chaves_aes(segredo) para AES-128-GCM.
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+use ../crypto/rfc
+use codec
+
+fn salt_v1() = "\x38\x76\x2c\xf7\xf5\x59\x34\xb3\x4d\x17\x9a\xe6\xa4\xc8\x0c\xad\xcc\xbb\x7f\x0a"
+
+fn size_sample() = 16
+
+# ---- Contratos
+
+fn offset_sample(pn_off)
+  requires pn_off >= 1
+  ensures result == pn_off + 4
+= pn_off + 4
+
+law sample_fits(pn_off: int, n: int) = if pn_off >= 1 and n >= pn_off + 20 then n - (pn_off + 4) >= 16 else 1 == 1
+
+# ---- Segredos e chaves
+
+fn label(key_material, r, n) = crypto.hkdf_expand_label(key_material, r, "", n)
+
+fn key_materials_initial(dcid) =
+    let ini = crypto.hkdf_extract(salt_v1(), dcid) in
+    {initial: ini, client: label(ini, "client in", 32), server: label(ini, "server in", 32)}
+
+fn keys_of(key_material, n_key) = {key_material: key_material, key: label(key_material, "quic key", n_key), iv: label(key_material, "quic iv", 12), hp: label(key_material, "quic hp", n_key), aes: false}
+
+fn keys_aes(key_material) = let c = keys_of(key_material, 16) in {c with aes: true}
+
+fn next_key_material(key_material) = label(key_material, "quic ku", 32)
+
+priv fn nonce(iv, pn) =
+    let p = oct_repeat(0, 4) + oct_u64be(pn) in
+    seq_loop(0, 12, "", fn(i, acc) => acc + chr(bit_xor(oct_on(iv, i), oct_on(p, i))))
+
+# ---- Máscara de cabeçalho (ChaCha20)
+
+fn mask(ch, sample) =
+    if ch.aes then
+        oct_take(crypto.aes128_block(ch.hp, sample), 5)
+    else
+        crypto.chacha20(ch.hp, oct_slice_part(sample, 4, 16), oct_read_le(sample, 0, 4), oct_repeat(0, 5))
+
+fn seal_aead(ch, nonce, aad, text) =
+    if ch.aes then
+        crypto.aes128_gcm_seal(ch.key, nonce, aad, text)
+    else
+        crypto.aead_seal(ch.key, nonce, aad, text)
+
+fn open_aead(ch, nonce, aad, sealed) =
+    if ch.aes then
+        crypto.aes128_gcm_open(ch.key, nonce, aad, sealed)
+    else
+        crypto.aead_open(ch.key, nonce, aad, sealed)
+
+# Tag do Retry (§5.8): AES-128-GCM com chave e nonce fixos sobre o pseudo-pacote.
+fn key_retry() = "\xbe\x0c\x69\x0b\x9f\x66\x57\x5a\x1d\x76\x6b\x54\xe3\x68\xc8\x4e"
+
+fn nonce_retry() = "\x46\x15\x99\xd3\x5d\x63\x2b\xf2\x23\x98\x25\xbb"
+
+fn tag_retry(odcid, retry_no_tag) = (crypto.aes128_gcm_seal(key_retry(), nonce_retry(), chr(count(odcid)) + odcid + retry_no_tag, "")).data_bytes
+
+fn xor_on(b, i, m) = oct_take(b, i) + chr(bit_xor(oct_on(b, i), m)) + oct_drop(b, i + 1)
+
+fn bits_first(b0) = if bit_and(b0, 128) != 0 then 15 else 31
+
+fn apply_mask(head, pn_off, pn_len, m) =
+    let c1 = xor_on(head, 0, bit_and(oct_on(m, 0), bits_first(oct_on(head, 0)))) in
+    seq_loop(0, pn_len, c1, fn(k, acc) => xor_on(acc, pn_off + k, oct_on(m, 1 + k)))
+
+# ---- Proteção
+
+fn protect(ch, head, pn_off, pn_len, payload, pn) =
+    let s = seal_aead(ch, nonce(ch.iv, pn), head, payload) in
+    if not s.ok then
+        {ok: false, err: "aead", packet: ""}
+    else
+        let pk = head + s.data_bytes in
+        let to = offset_sample(pn_off) in
+        if count(pk) < to + size_sample() then
+            {ok: false, err: "pacote_curto_para_amostra", packet: ""}
+        else
+            let m = mask(ch, oct_slice_part(pk, to, to + size_sample())) in
+            {ok: true, err: "", packet: apply_mask(head, pn_off, pn_len, m) + s.data_bytes}
+
+fn fail_d(e) = {ok: false, err: e, header: "", pn: 0, payload: ""}
+
+# Tira a proteção de cabeçalho: número do pacote, tamanho dele e o bit de fase (cabeçalho curto, §6).
+fn pop_header(ch, pk, pn_off, larger) =
+    let to = offset_sample(pn_off) in
+    if count(pk) < to + size_sample() then
+        {ok: false, err: "pacote_curto_para_amostra", header: "", pn: 0, phase: 0}
+    else
+        let m = mask(ch, oct_slice_part(pk, to, to + size_sample())) in
+        let b0 = bit_xor(oct_on(pk, 0), bit_and(oct_on(m, 0), bits_first(oct_on(pk, 0)))) in
+        let pn_len = bit_and(b0, 3) + 1 in
+        let head = apply_mask(oct_take(pk, pn_off + pn_len), pn_off, pn_len, m) in
+        let trunc = oct_read_be(head, pn_off, pn_len) in
+        {ok: true, err: "", header: head, pn: codec.decode_pn(larger, trunc, 8 * pn_len), phase: if bit_and(b0, 128) == 0 and bit_and(b0, 4) != 0 then 1 else 0}
+
+# Abre o AEAD de um pacote cujo cabeçalho já saiu (t = tirar_cabecalho); ch pode ser de outra geração.
+fn open_body(ch, pk, t) =
+    let a = open_aead(ch, nonce(ch.iv, t.pn), t.header, oct_drop(pk, count(t.header))) in
+    if a.ok then
+        {ok: true, err: "", header: t.header, pn: t.pn, payload: a.text}
+    else
+        fail_d("aead")
+
+# Tira a proteção de cabeçalho, reconstrói o número do pacote e abre o AEAD.
+fn unprotect(ch, pk, pn_off, larger) =
+    let t = pop_header(ch, pk, pn_off, larger) in
+    if not t.ok then
+        fail_d(t.err)
+    else
+        open_body(ch, pk, t)
+
+# Atualização de chave (§6.1): segredo seguinte por "quic ku"; a chave de cabeçalho não muda.
+fn keys_update(ch) =
+    let c = keys_of(next_key_material(ch.key_material), count(ch.key)) in
+    {c with hp: ch.hp, aes: ch.aes}
+
+# ---- Testes: RFC 9001 A.1 e A.5
+
+priv fn two(l1, l2) = rfc.after(9001, l1, "=") + rfc.hex(9001, l2, l2)
+
+fn test_ch_salt_v1() = salt_v1() == rfc.hex_0x(9001, 1066, 0)
+
+fn test_ch_key_materials_initial_rfc9001() =
+    let s = key_materials_initial(rfc.hex_0x(9001, 2325, 0)) in
+    let c = keys_of(s.client, 16) in
+    let v = keys_of(s.server, 16) in
+    s.initial == two(2347, 2348) and s.client == two(2354, 2355) and c.key == rfc.after(9001, 2358, "=") and c.iv == rfc.after(9001, 2361, "=") and c.hp == rfc.after(9001, 2364, "=") and s.server == two(2370, 2371) and v.key == rfc.after(9001, 2374, "=") and v.iv == rfc.after(9001, 2377, "=")
+
+fn a5() = keys_of(two(2511, 2512), 32)
+
+fn test_ch_keys_chacha_rfc9001() =
+    let c = a5() in
+    c.key == two(2515, 2516) and c.iv == rfc.after(9001, 2519, "=") and c.hp == two(2522, 2523) and next_key_material(c.key_material) == two(2526, 2527)
+
+# pn = 654360564 (RFC 9001 A.5, linha 2537), com 3 bytes (49140 = 0x00bff4).
+fn test_ch_nonce_rfc9001() = nonce((a5()).iv, 654360564) == rfc.after(9001, 2538, "=")
+
+fn test_ch_mask_rfc9001() = mask(a5(), rfc.after(9001, 2546, "=")) == rfc.after(9001, 2547, "=")
+
+fn test_ch_protect_rfc9001_a5() =
+    let p = protect(a5(), rfc.after(9001, 2539, "="), 1, 3, rfc.after(9001, 2540, "="), 654360564) in
+    p.ok and p.packet == rfc.after(9001, 2553, "=") and count(p.packet) == 21
+
+fn test_ch_unprotect_rfc9001_a5() =
+    let d = unprotect(a5(), rfc.after(9001, 2553, "="), 1, 654360563) in
+    d.ok and d.pn == 654360564 and d.payload == "\x01" and d.header == rfc.after(9001, 2539, "=")
+
+fn test_ch_tampered_e_short() =
+    let pk = rfc.after(9001, 2553, "=") in
+    not (unprotect(a5(), xor_on(pk, 20, 1), 1, 654360563)).ok and (unprotect(a5(), oct_take(pk, 20), 1, 654360563)).err == "pacote_curto_para_amostra" and not (unprotect(keys_of(oct_repeat(1, 32), 32), pk, 1, 654360563)).ok
+
+# ---- RFC 9001 A.2, A.3 e A.4 (AES-128-GCM)
+
+fn cid_rfc() = rfc.hex_0x(9001, 2325, 0)
+
+fn payload_a2() = let c = rfc.hex(9001, 2388, 2395) in c + oct_repeat(0, 1162 - count(c))
+
+fn test_ch_initial_of_client_rfc9001_a2() =
+    let ch = keys_aes((key_materials_initial(cid_rfc())).client) in
+    let p = protect(ch, rfc.hex(9001, 2401, 2401), 18, 4, payload_a2(), 2) in
+    p.ok and count(p.packet) == 1200 and p.packet == rfc.hex(9001, 2421, 2458) and mask(ch, rfc.after(9001, 2408, "=")) == rfc.after(9001, 2411, "=")
+
+fn test_ch_initial_of_server_rfc9001_a3() =
+    let ch = keys_aes((key_materials_initial(cid_rfc())).server) in
+    let p = protect(ch, rfc.hex(9001, 2473, 2473), 18, 2, rfc.hex(9001, 2465, 2468), 1) in
+    p.ok and p.packet == rfc.hex(9001, 2484, 2488) and mask(ch, rfc.after(9001, 2478, "=")) == rfc.after(9001, 2479, "=")
+
+fn test_ch_unprotect_initial_rfc9001() =
+    let c = unprotect(keys_aes((key_materials_initial(cid_rfc())).client), rfc.hex(9001, 2421, 2458), 18, 0 - 1) in
+    let s = unprotect(keys_aes((key_materials_initial(cid_rfc())).server), rfc.hex(9001, 2484, 2488), 18, 0 - 1) in
+    c.ok and c.pn == 2 and c.payload == payload_a2() and s.ok and s.pn == 1 and s.payload == rfc.hex(9001, 2465, 2468)
+
+fn test_ch_retry_rfc9001_a4() =
+    let r = rfc.hex(9001, 2497, 2498) in
+    key_retry() == rfc.hex_0x(9001, 1500, 0) and nonce_retry() == rfc.hex_0x(9001, 1502, 0) and tag_retry(cid_rfc(), oct_take(r, count(r) - 16)) == oct_drop(r, count(r) - 16)
+
+# Atualização de chave (RFC 9001 §6): ku de A.5, hp mantida, e o pacote da geração nova só abre com ela.
+fn test_ch_update_key() =
+    let c0 = a5() in
+    let c1 = keys_update(c0) in
+    let p = protect(c1, "\x46\x00\xbf\xf4", 1, 3, "\x01", 654360564) in
+    let t = pop_header(c0, p.packet, 1, 654360563) in
+    c1.key_material == two(2526, 2527) and c1.hp == c0.hp and c1.key != c0.key and p.ok and t.ok and t.phase == 1 and t.pn == 654360564 and (open_body(c1, p.packet, t)).ok and not (open_body(c0, p.packet, t)).ok and (unprotect(c1, p.packet, 1, 654360563)).payload == "\x01"

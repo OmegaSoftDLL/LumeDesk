@@ -1,0 +1,372 @@
+# lumedesk-mcp — MCP server (stdio) that lets an AI agent see and drive trusted computers of the mesh (16 §13)
+#
+#   lumedesk-mcp --server <host:port> --server-key <128 hex> --preauth-key <ldk_...> --passwords <file>
+#                --machine <name>=view|control|confirm [--machine ...]   (also: lumedesk mcp stop | resume)
+#                [--files-dir <folder>]   (send_file sends only plain file names of this folder, always confirmed)
+#
+# One JSON-RPC message per line on standard input and output (MCP stdio transport); nothing else is written to
+# standard output. The passwords file (readable only by its owner) has one "<machine>=<access password>" per line.
+# One remote session at a time: a call for another machine closes the open one (one identity enrolls once). A
+# screenshot is the last decoded picture of the session as PNG (waits up to 8 s for the first one); click, type_text
+# and key go through the same viewer layer as lumedesk-client, so the agent sees ordinary input from a client.
+
+use sysinfo
+use seq
+use process
+use ../codec/strings
+use ../media/ocr
+use ../session/transfer_io
+use ../codec/base64
+use ../identity/identity
+use ../identity/storage
+use ../control/client
+use ../mesh/node
+use ../session/client_args
+use ../session/viewer
+use ../session/viewer_io
+use ../media/png
+use ../mcp/mcp_server
+use ../mcp/mcp_keys
+use ../codec/wire
+use ../codec/octets
+use text
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn clock_us() = fn() => os_monotonic_ns() / 1000
+
+fn picture_wait_ms() = 8000
+
+law wait_positive(x: int) = picture_wait_ms() > 0
+
+priv fn split_eq(t) =
+    let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == "=" then i else acc) in
+    if k <= 0 then
+        {ok: false, a: "", b: ""}
+    else
+        {ok: true, a: strings.trim(slice(t, 0, k)), b: slice(t, k + 1, count(t))}
+
+priv fn lines(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == "\n" then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs
+
+priv fn flags(xs, c) = match xs
+    Nil        => c
+    Cons(a, t) => (match t
+        Nil         => {c with bad: "a value is required for '" + a + "'"}
+        Cons(v, t2) => if a == "--server" then
+                flags(t2, {c with server: v})
+            else if a == "--server-key" then
+                flags(t2, {c with server_key: v})
+            else if a == "--preauth-key" then
+                flags(t2, {c with preauth: v})
+            else if a == "--passwords" then
+                flags(t2, {c with passwords: v})
+            else if a == "--machine" then
+                flags(t2, {c with machines: seq_concat(c.machines, [v])})
+            else if a == "--files-dir" then
+                flags(t2, {c with files: v})
+            else if a == "--key-file" then
+                flags(t2, {c with key_file: v})
+            else
+                {c with bad: "unexpected argument '" + a + "'"})
+
+priv fn trust_of(ms) = seq_fold(ms, {ok: true, err: "", xs: Nil}, fn(acc, m) => let p = split_eq(m) in if not acc.ok then acc else if not p.ok or (p.b != "view" and p.b != "control" and p.b != "confirm") then {ok: false, err: "--machine expects <name>=view|control|confirm, got '" + m + "'", xs: Nil} else {acc with xs: seq_concat(acc.xs, [{machine: p.a, level: p.b}])})
+
+priv fn passwords_of(path) =
+    let pr = fs_is_private(path) in
+    if pr != 1 then
+        {ok: false, err: path + (if pr < 0 then ": cannot read" else ": must be readable only by its owner (chmod 600)"), xs: Nil}
+    else
+        {ok: true, err: "", xs: seq_fold(lines(fs_read_file(path)), Nil, fn(acc, l) => let t = strings.trim(l) in let p = split_eq(t) in if t == "" or at(t, 0) == "#" or not p.ok then acc else seq_concat(acc, [{machine: p.a, password: p.b}]))}
+
+priv fn password_for(c, m) = seq_fold(c.pw, "", fn(acc, x) => if acc == "" and x.machine == m then x.password else acc)
+
+# ---- The session with one machine
+
+priv fn none() = {flog: Nil, term: "", open: false, machine: "", s: 0, frame: {w: 0, h: 0, y: "", u: "", v: ""}, ended: ""}
+
+priv fn view_cfg(pw, id) = {password: pw, totp: "", view_only: false, clipboard: false, device_key: id.pub_sig, device_name: "lumedesk-mcp", posture: client_args.posture_of(if os_platform() == "windows" then "windows" else "linux", os_uname_field(2)), max_w: 16384, max_h: 16384, srp: false, srp_rnd: "", share: ""}
+
+priv fn close_session(ss) = if ss.open then (let z = viewer_io.io_close(ss.s, viewer_io.io_ops_mesh()) in none()) else ss
+
+priv fn open_session(c, machine) =
+    let tg = viewer_io.mesh_target(machine) in
+    let pw = password_for(c, machine) in
+    if pw == "" then
+        {ok: false, err: "no password for " + machine + " in " + c.passwords, ss: none()}
+    else if not tg.ok then
+        {ok: false, err: tg.err, ss: none()}
+    else
+        let cfg = {server_pub: c.key.pub, server: c.server, preauth: c.preauth, hostname: "lumedesk-mcp", bind: node_sk("0.0.0.0:0"), relay_only: false, target: machine} in
+        let o = viewer_io.io_open_mesh(cfg, tg, c.id, now_ms()) in
+        if not o.ok then
+            {ok: false, err: o.err, ss: none()}
+        else
+            let st = viewer_io.io_start(o.t, viewer_io.io_ops_mesh(), viewer.viewer_new(view_cfg(pw, c.id), now_ms())) in
+            if not st.ok then {ok: false, err: st.err, ss: none()} else {ok: true, err: "", ss: {(none()) with open: true, machine: machine, s: st.s}}
+
+priv fn note(ss, e) =
+    if e.type_tag == "picture" then
+        {ss with frame: e.frame}
+    else if e.type_tag == "ended" then
+        {ss with ended: e.text}
+    else if e.type_tag == "log" then
+        {ss with flog: if count(ss.flog) >= 50 then ss.flog else seq_concat(ss.flog, [e.text])}
+    else if e.type_tag == "terminal" then
+        {ss with term: if count(ss.term) + count(e.text) > mcp_app_output_max() then ss.term else ss.term + e.text}
+    else
+        ss
+
+priv fn turn(ss, wait) =
+    if not ss.open then
+        ss
+    else
+        let t = viewer_io.io_turn(ss.s, viewer_io.io_ops_mesh(), wait, now_ms(), clock_us()) in
+        let s1 = seq_fold(t.ev, {ss with s: t.s}, fn(acc, e) => note(acc, e)) in
+        if s1.ended != "" then {(close_session(s1)) with ended: s1.ended} else s1
+
+# Item 148: the next picture whose luma differs from the one held (the agent sends nothing while the screen is still).
+priv fn until_changed(ss, before, deadline) =
+    if not ss.open or ss.frame.y != before or now_ms() >= deadline then ss else until_changed(turn(ss, 50), before, deadline)
+
+# Item 149: a file goes on until the transfer is idle or mcp_app_send_ms() passed (the reply says how it went).
+fn mcp_app_send_ms() = 120000
+
+priv fn until_sent(ss, deadline) =
+    if not ss.open or now_ms() >= deadline or not transfer_io.xfer_busy(ss.s.xf) then ss else until_sent(turn(ss, 20), deadline)
+
+priv fn until_picture(ss, deadline) =
+    if not ss.open or ss.frame.w > 0 or now_ms() >= deadline then
+        ss
+    else
+        until_picture(turn(ss, 20), deadline)
+
+priv fn session_for(c, ss, machine) =
+    if ss.open and ss.machine == machine then
+        {ok: true, err: "", ss: ss}
+    else
+        let z = close_session(ss) in
+        open_session(c, machine)
+
+priv fn mcp_app_input(ss, out) = {ss with s: viewer_io.io_input(ss.s, viewer_io.io_ops_mesh(), out)}
+
+priv fn key_tap(ss, xt) =
+    let a = mcp_app_input(ss, viewer.viewer_key(ss.s.vw, 0, xt, true, false, false, now_ms())) in
+    mcp_app_input(a, viewer.viewer_key(a.s.vw, 0, xt, false, false, false, now_ms()))
+
+priv fn stroke(ss, k) =
+    if k.shift then
+        let a = mcp_app_input(ss, viewer.viewer_key(ss.s.vw, 16, mcp_keys.shift(), true, false, false, now_ms())) in
+        let b = key_tap(a, k.xt) in
+        mcp_app_input(b, viewer.viewer_key(b.s.vw, 16, mcp_keys.shift(), false, false, false, now_ms()))
+    else
+        key_tap(ss, k.xt)
+
+priv fn button_of(b) = if b == "right" then 2 else if b == "middle" then 3 else 1
+
+# Item 149: run_command waits for the shell's output: up to mcp_app_command_ms() in all, and it ends once the output
+# was quiet for 1.5 s. Terminal colour and cursor codes are taken out; at most mcp_app_output_max() bytes go back.
+fn mcp_app_command_ms() = 15000
+
+fn mcp_app_output_max() = 32768
+
+priv fn collect(ss, deadline, last_len, quiet_until) =
+    if not ss.open or now_ms() >= deadline then
+        ss
+    else
+        let s1 = turn(ss, 50) in
+        if count(s1.term) != last_len then collect(s1, deadline, count(s1.term), now_ms() + 1500)
+        else if count(s1.term) > 0 and now_ms() >= quiet_until then s1
+        else collect(s1, deadline, last_len, quiet_until)
+
+# ESC [ ... final letter, ESC ] ... BEL or ESC \, and other ESC x pairs are dropped; carriage returns too.
+fn mcp_app_plain(t) =
+    (seq_fold(seq_range(0, count(t)), {out: "", st: 0}, fn(acc, i) =>
+        let c = at(t, i) in
+        let o = ord(c) in
+        if acc.st == 0 then (if o == 27 then {acc with st: 1} else if o == 13 then acc else {acc with out: acc.out + c})
+        else if acc.st == 1 then (if c == "[" then {acc with st: 2} else if c == "]" then {acc with st: 3} else {acc with st: 0})
+        else if acc.st == 2 then (if o >= 64 and o <= 126 then {acc with st: 0} else acc)
+        else (if o == 7 then {acc with st: 0} else if o == 27 then {acc with st: 1} else acc))).out
+
+fn test_mcp_app_plain() = mcp_app_plain("\x1b[2J\x1b[1;1HC:\\>dir\r\n\x1b]0;title\x07ok") == "C:\\>dir\nok"
+
+# One action of mcp_server on the open session: {ss, reply}.
+priv fn act(c, ss0, a) =
+    let o = session_for(c, ss0, a.machine) in
+    if not o.ok then
+        {ss: o.ss, reply: mcp_server.mcp_tool_text(a.id, "cannot reach " + a.machine + ": " + o.err, true)}
+    else
+        let ss = until_picture(o.ss, now_ms() + picture_wait_ms()) in
+        let w = ss.frame.w in
+        let h = ss.frame.h in
+        if not ss.open then
+            {ss: ss, reply: mcp_server.mcp_tool_text(a.id, "session with " + a.machine + " ended: " + ss.ended, true)}
+        else if a.kind == "screenshot" then
+            (if w <= 0 then {ss: ss, reply: mcp_server.mcp_tool_text(a.id, "no picture from " + a.machine + " yet", true)} else {ss: ss, reply: mcp_server.mcp_image(a.id, b64_encode(png.png_of_i420(ss.frame)))})
+        else if a.kind == "click" then
+            let x = if a.x >= w then w - 1 else a.x in
+            let y = if a.y >= h then h - 1 else a.y in
+            let m = mcp_app_input(ss, viewer.viewer_move(ss.s.vw, x, y, w, h)) in
+            let d = mcp_app_input(m, viewer.viewer_button(m.s.vw, button_of(a.button), true, x, y, w, h)) in
+            let u = mcp_app_input(d, viewer.viewer_button(d.s.vw, button_of(a.button), false, x, y, w, h)) in
+            {ss: u, reply: mcp_server.mcp_tool_text(a.id, "clicked " + a.button + " at " + str(x) + "," + str(y), false)}
+        else if a.kind == "send_file" then
+            let path = c.files + "/" + a.text in
+            if c.files == "" then {ss: ss, reply: mcp_server.mcp_tool_text(a.id, "start lumedesk mcp with --files-dir <folder> to send files", true)}
+            else if not mcp_server.mcp_file_name_ok(a.text) or fs_path_exists(path) != 1 then {ss: ss, reply: mcp_server.mcp_tool_text(a.id, a.text + " is not in " + c.files, true)}
+            else
+                let q = {ss with flog: Nil, s: viewer_io.io_send_file(ss.s, path)} in
+                let r = until_sent(turn(q, 20), now_ms() + mcp_app_send_ms()) in
+                let said = seq_fold(r.flog, "", fn(acc, t) => acc + t + chr(10)) in
+                {ss: {r with flog: Nil}, reply: mcp_server.mcp_tool_text(a.id, if said == "" then "sending " + a.text + " (still going)" else said, false)}
+        else if a.kind == "click_text" then
+            let f = ocr.ocr_find(ss.frame, a.text) in
+            if not f.ok then {ss: ss, reply: mcp_server.mcp_tool_text(a.id, "cannot read the screen: " + f.err, true)}
+            else if not f.found then {ss: ss, reply: mcp_server.mcp_tool_text(a.id, "the text \"" + a.text + "\" is not on the screen", true)}
+            else
+                let x = f.x + f.w / 2 in
+                let y = f.y + f.h / 2 in
+                let m = mcp_app_input(ss, viewer.viewer_move(ss.s.vw, x, y, w, h)) in
+                let d = mcp_app_input(m, viewer.viewer_button(m.s.vw, button_of(a.button), true, x, y, w, h)) in
+                let u = mcp_app_input(d, viewer.viewer_button(d.s.vw, button_of(a.button), false, x, y, w, h)) in
+                {ss: u, reply: mcp_server.mcp_tool_text(a.id, "clicked " + a.button + " on \"" + a.text + "\" at " + str(x) + "," + str(y), false)}
+        else if a.kind == "wait_change" then
+            let before = ss.frame.y in
+            let r = until_changed(ss, before, now_ms() + a.x * 1000) in
+            if not r.open then {ss: r, reply: mcp_server.mcp_tool_text(a.id, "session with " + a.machine + " ended", true)}
+            else if r.frame.y == before then {ss: r, reply: mcp_server.mcp_tool_text(a.id, "the screen did not change in " + str(a.x) + " s", false)}
+            else {ss: r, reply: mcp_server.mcp_image(a.id, b64_encode(png.png_of_i420(r.frame)))}
+        else if a.kind == "run_command" then
+            let o1 = mcp_app_input({ss with term: ""}, viewer.viewer_terminal_open(ss.s.vw, 9, 160, 50)) in
+            let o2 = mcp_app_input(o1, viewer.viewer_terminal_input(o1.s.vw, 9, a.text + chr(13))) in
+            let r = collect(o2, now_ms() + mcp_app_command_ms(), 0, 0) in
+            let out = mcp_app_plain(r.term) in
+            {ss: {r with term: ""}, reply: mcp_server.mcp_tool_text(a.id, if out == "" then "no output (the session must allow the terminal on " + a.machine + ")" else out, out == "")}
+        else if a.kind == "type_text" then
+            let t = mcp_keys.text_strokes(a.text) in
+            if not t.ok then {ss: ss, reply: mcp_server.mcp_tool_text(a.id, t.err, true)} else {ss: seq_fold(t.strokes, ss, fn(acc, k) => stroke(acc, k)), reply: mcp_server.mcp_tool_text(a.id, "typed " + str(count(a.text)) + " characters", false)}
+        else
+            let xt = mcp_keys.key_xt(a.key) in
+            {ss: key_tap(ss, xt), reply: mcp_server.mcp_tool_text(a.id, "pressed " + a.key, false)}
+
+# ---- Standard input: one line at a time, never blocking the session
+
+priv fn read_some(buf) =
+    let r = os_fd_read_some(0, 65536) in
+    if r.n > 0 then
+        {buf: buf + r.data, eof: false}
+    else
+        {buf: buf, eof: r.n == 0}
+
+priv fn newline(t) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == "\n" then i else acc)
+
+priv fn handle_line(c, st, line) =
+    let r = mcp_server.mcp_handle(st.m, strings.trim(line)) in
+    let st1 = {st with m: r.s} in
+    let z = if r.reply != "" then emit(r.reply + chr(10)) else 0 in
+    if r.action.kind == "" then st1
+    else if r.action.kind == "rec_start" or r.action.kind == "rec_stop" or r.action.kind == "replay" then procedure(c, st1, r.action)
+    else (let a = act(c, st1.ss, r.action) in let w = emit(a.reply + chr(10)) in {st1 with ss: a.ss, rec: recorded(st1.rec, r.action, a.reply)})
+
+# ---- Item 150: record and repeat. While recording, every click, typing, key and command that worked is kept; the
+# procedure is saved as one line per step (kind|x|y|button|key|text in hex) in the configuration folder, at most
+# mcp_app_max_steps() steps. A replay runs the steps on each machine in turn and answers with one line per machine.
+fn mcp_app_max_steps() = 200
+
+priv fn rec_none() = {on: false, name: "", steps: Nil}
+
+priv fn failed(reply) = str_find(reply, "\"isError\":true", 0) >= 0
+
+priv fn recorded(rec, a, reply) =
+    if not rec.on or failed(reply) or count(rec.steps) >= mcp_app_max_steps() or (a.kind != "click" and a.kind != "type_text" and a.kind != "key" and a.kind != "run_command") then rec
+    else {rec with steps: seq_concat(rec.steps, [a])}
+
+fn mcp_app_proc_path(name) =
+    let b = storage.base_config() in
+    storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "procedure-" + name + ".txt")
+
+fn mcp_app_steps_text(steps) = seq_fold(steps, "", fn(acc, a) => acc + a.kind + "|" + str(a.x) + "|" + str(a.y) + "|" + a.button + "|" + a.key + "|" + oct_to_hex(a.text) + "\n")
+
+priv fn bars(l) = (seq_fold(seq_range(0, count(l) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(l) or at(l, i) == "|" then {xs: seq_concat(acc.xs, [slice(l, acc.start, i)]), start: i + 1} else acc)).xs
+
+fn mcp_app_steps_of(text) =
+    seq_take(seq_fold(lines(text), Nil, fn(acc, l) =>
+        let f = bars(l) in
+        let tx = if count(f) == 6 then oct_of_hex(seq_nth(f, 5)) else {ok: false, v: ""} in
+        let k = if count(f) == 6 then seq_nth(f, 0) else "" in
+        if not tx.ok or (k != "click" and k != "type_text" and k != "key" and k != "run_command") then acc
+        else seq_concat(acc, [{kind: k, machine: "", x: toint(seq_nth(f, 1)), y: toint(seq_nth(f, 2)), button: seq_nth(f, 3), text: tx.v, key: seq_nth(f, 4), id: "null"}])), mcp_app_max_steps())
+
+fn test_mcp_app_steps() =
+    let a = [{kind: "click", machine: "pc", x: 10, y: 20, button: "left", text: "", key: "", id: "1"}, {kind: "type_text", machine: "pc", x: 0, y: 0, button: "", text: "a|b\nc", key: "", id: "2"}] in
+    let back = mcp_app_steps_of(mcp_app_steps_text(a)) in
+    count(back) == 2 and (seq_nth(back, 1)).text == "a|b\nc" and (seq_nth(back, 0)).x == 10 and mcp_app_steps_of("format|0|0|||\n") == Nil
+
+priv fn procedure(c, st, a) =
+    let say = fn(t, bad) => let w = emit(mcp_server.mcp_tool_text(a.id, t, bad) + chr(10)) in 0 in
+    if a.kind == "rec_start" then
+        (let z = say("recording the procedure " + a.text + "; call record_stop to save it", false) in {st with rec: {on: true, name: a.text, steps: Nil}})
+    else if a.kind == "rec_stop" then
+        (if not st.rec.on then (let z = say("nothing is being recorded", true) in st)
+        else (let w = fs_write_sync(mcp_app_proc_path(st.rec.name), mcp_app_steps_text(st.rec.steps)) in let z = say(if w == 1 then "saved the procedure " + st.rec.name + " with " + str(count(st.rec.steps)) + " steps" else "could not save the procedure", w != 1) in {st with rec: rec_none()}))
+    else
+        let p = mcp_app_proc_path(a.text) in
+        let steps = if fs_path_exists(p) == 1 and fs_size(p) <= 1048576 then mcp_app_steps_of(fs_read_file(p)) else Nil in
+        if steps == Nil then
+            (let z = say("there is no procedure " + a.text, true) in st)
+        else
+            let r = seq_fold(mcp_server.mcp_machines_of(a.machine), {ss: st.ss, text: ""}, fn(acc, m) =>
+                let run = seq_fold(steps, {ss: acc.ss, ok: true}, fn(x, s) => if not x.ok then x else (let o = act(c, x.ss, {s with machine: m, id: "null"}) in {ss: o.ss, ok: not failed(o.reply)})) in
+                {ss: run.ss, text: acc.text + m + ": " + (if run.ok then "done" else "stopped at an error") + "\n"}) in
+            let z = say(r.text, false) in
+            {st with ss: r.ss}
+
+priv fn lines_of(c, st) =
+    let k = newline(st.buf) in
+    if k < 0 then
+        st
+    else
+        lines_of(c, handle_line(c, {st with buf: slice(st.buf, k + 1, count(st.buf))}, slice(st.buf, 0, k)))
+
+priv fn serve(c, st0) =
+    let halt = fs_path_exists(mcp_stop_path()) == 1 in
+    let st = if halt == st0.m.stopped then st0 else (let w = emit_note(if halt then "emergency stop on: AI actions refused" else "emergency stop lifted") in {st0 with m: mcp_server.mcp_stop(st0.m, halt), ss: if halt then close_session(st0.ss) else st0.ss}) in
+    let r = read_some(st.buf) in
+    if r.eof then
+        (let z = close_session(st.ss) in 0)
+    else if count(r.buf) > mcp_server.max_line() + 1 then
+        (let z = emit(mcp_server.mcp_tool_text("null", "message too large", true) + chr(10)) in serve(c, {st with buf: ""}))
+    else
+        let s1 = lines_of(c, {st with buf: r.buf}) in
+        serve(c, {s1 with ss: turn(s1.ss, if s1.ss.open then 20 else 0), dummy: if s1.ss.open then 0 else os_sleep_ms(20)})
+
+# Request 147: the emergency stop is a file in the LumeDesk config folder; while it exists every AI action is refused
+# and the open session is closed. `lumedesk mcp stop` creates it, `lumedesk mcp resume` removes it (any terminal of
+# the same user, while the agent runs).
+fn mcp_stop_path() =
+    let b = storage.base_config() in
+    storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "mcp-stop")
+
+priv fn emit_note(t) = os_fd_write(2, "lumedesk-mcp: " + t + chr(10))
+
+priv fn stop_command(on) =
+    if on then
+        (let m = fs_mkdir_private(storage.join_path((storage.base_config()).base, wire.dir_config())) in let w = fs_write_private(mcp_stop_path(), "stop\n") in let z = emit_note("emergency stop on") in 0)
+    else
+        (let r = fs_remove(mcp_stop_path()) in let z = emit_note("emergency stop lifted") in 0)
+
+fn mcp_app_main(xs) =
+    if xs == ["stop"] then stop_command(true) else if xs == ["resume"] then stop_command(false) else
+    let f = flags(xs, {server: os_getenv("LUMEDESK_SERVER"), server_key: os_getenv("LUMEDESK_SERVER_KEY"), preauth: os_getenv("LUMEDESK_PREAUTH_KEY"), files: "", passwords: "", machines: Nil, key_file: "", bad: ""}) in
+    let t = trust_of(f.machines) in
+    let k = client.key_server(f.server_key) in
+    let p = if f.passwords == "" then {ok: false, err: "--passwords <file> is required", xs: Nil} else passwords_of(f.passwords) in
+    if f.bad != "" or not t.ok or f.server == "" or not k.ok or f.preauth == "" or not p.ok or t.xs == Nil then
+        (let e = emit(mcp_server.mcp_tool_text("null", "lumedesk-mcp: " + (if f.bad != "" then f.bad else if not t.ok then t.err else if f.server == "" then "--server is required" else if not k.ok then "invalid --server-key" else if f.preauth == "" then "--preauth-key is required" else if not p.ok then p.err else "at least one --machine is required"), true) + chr(10)) in 2)
+    else
+        let r = storage.resolve_store("mcp", f.key_file) in
+        let i = if r.ok then storage.load_or_create(r) else {ok: false, err: r.err, id: (identity.fail("")).id} in
+        if not i.ok then
+            (let e = emit(mcp_server.mcp_tool_text("null", "lumedesk-mcp: device key store: " + i.err, true) + chr(10)) in 1)
+        else
+            serve({files: f.files, server: f.server, preauth: f.preauth, key: k, id: i.id, pw: p.xs, passwords: f.passwords}, {m: mcp_server.mcp_new(t.xs), ss: none(), buf: "", dummy: 0, rec: rec_none()})

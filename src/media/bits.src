@@ -1,0 +1,277 @@
+# bits.src — fluxo de bits do H.264: Exp-Golomb, bytes de prevenção de emulação e NAL Annex B (ITU-T H.264 §7.2, §7.3.1, §7.4.1, §9.1, anexo B)
+#
+# Escrita sobre um buffer zerado (buf_new): as funções recebem o buffer e a posição em bits e devolvem a nova posição.
+#   escrever(b, p, v, n)    n bits de v, do mais significativo ao menos (0 <= n <= 32)
+#   ue(b, p, v) / se(b, p, v)   Exp-Golomb sem e com sinal (§9.1, tabela 9-3)
+#   parada(b, p)            rbsp_trailing_bits: um bit 1 e zeros até o byte
+#   copiar(b, p, src, o, n) n bytes de um buffer, com p alinhado em byte
+# Leitura com limite: ler(b, total, p, n), ler_ue(b, total, p), ler_se(b, total, p) -> {ok, v, p}.
+#   O ue aceita no máximo 31 zeros de prefixo (valores até 2^32 - 2) e nunca lê além de `total` bits.
+# NAL:
+#   com_prevencao(rbsp) insere 0x03 depois de dois zeros seguidos de byte <= 3 (§7.4.1)
+#   sem_prevencao(ebsp) remove esses 0x03
+#   nal(tipo, ref_idc, rbsp) = 00 00 00 01 + cabeçalho + EBSP
+#   nals(annexb) -> lista de {tipo, ref, rbsp}; recusa cabeçalho com forbidden_zero_bit = 1
+
+use seq
+
+# Quantidade de bits significativos de x >= 0.
+# Comparison tree instead of one recursive call per bit (the motion search calls it millions of times per frame);
+# width_ref is the plain definition, test_bits_width compares them.
+fn width(x) =
+    if x <= 0 then
+        0
+    else if x < 256 then
+        width8(x)
+    else if x < 65536 then
+        8 + width8(bit_shr(x, 8))
+    else if x < 4294967296 then
+        16 + width(bit_shr(x, 16))
+    else
+        32 + width(bit_shr(x, 32))
+
+fn width8(x) =
+    if x < 16 then
+        (if x < 4 then (if x < 2 then 1 else 2) else if x < 8 then 3 else 4)
+    else if x < 64 then
+        (if x < 32 then 5 else 6)
+    else if x < 128 then
+        7
+    else
+        8
+
+fn width_ref(x) = if x <= 0 then 0 else 1 + width_ref(bit_shr(x, 1))
+
+fn per_bit(b, p) = let i = bit_shr(p, 3) in buf_set(b, i, bit_or(buf_get(b, i), bit_shr(128, bit_and(p, 7))))
+
+# Escrita pelos builtins do runtime (buf_bits_write / buf_bits_ue / buf_bits_se, lote de 19/11/2026), conferidos
+# contra a escrita por byte anterior em .tmp/conf_bits.src. Os builtins gravam os bits no lugar (não fazem OR).
+# Falha fechada: posição -1 = a escrita falhou (fora do buffer ou argumento errado; é o que os builtins devolvem).
+# Ela fica -1 em todas as escritas seguintes, e quem fecha a fatia confere (h264: err "slice_overflow"). Por isso
+# nenhum código pula bits somando à posição: zeros são escritos como bits. n = 0 não escreve nada (o builtin só
+# aceita 1..32).
+fn write(b, p, v, n) = if p < 0 then 0 - 1 else if n == 0 then p else buf_bits_write(b, p, v, n)
+
+# ue(v): (largura(v + 1) - 1) zeros e depois v + 1 em binário; v em [0, 2^32 - 2], fora disso -1.
+fn ue(b, p, v) = if p < 0 then 0 - 1 else buf_bits_ue(b, p, v)
+
+fn when_to_ue(v) = if v > 0 then 2 * v - 1 else 0 - 2 * v
+
+fn when(b, p, v) = if p < 0 then 0 - 1 else buf_bits_se(b, p, v)
+
+fn align(p) = if p < 0 then p else if bit_and(p, 7) == 0 then p else p + 8 - bit_and(p, 7)
+
+fn halted(b, p) = align(write(b, p, 1, 1))
+
+fn copy_to(b, p, src, o, n) =
+    if p < 0 or bit_shr(p, 3) + n > buf_len(b) then
+        0 - 1
+    else
+        let q = buf_copy(b, bit_shr(p, 3), src, o, n) in
+        p + 8 * n
+
+# Só para p >= 0: quem fecha a fatia confere a falha antes.
+fn bytes_of(b, p) = buf_to_str(b, 0, bit_shr(align(p), 3))
+
+# ---- Leitura
+
+fn bit_em(b, p) = bit_and(bit_shr(buf_get(b, bit_shr(p, 3)), 7 - bit_and(p, 7)), 1)
+
+# k bits a partir de p, já validados contra o total (buf_bits_read só aceita 1..32 e devolve -1 além do buffer,
+# o que só acontece se `total` passar do tamanho do buffer: quem chama trata o negativo como erro).
+fn read_of(b, p, k) = if k == 0 then 0 else buf_bits_read(b, p, k)
+
+fn bits_parse(b, total, p, n) =
+    if n < 0 or n > 32 or p < 0 or p + n > total then
+        {ok: false, v: 0, p: p}
+    else
+        let v = read_of(b, p, n) in
+        if v < 0 then
+            {ok: false, v: 0, p: p}
+        else
+            {ok: true, v: v, p: p + n}
+
+fn zeros_of(b, total, p, z) =
+    if p >= total or z > 31 then
+        z
+    else if bit_em(b, p) == 1 then
+        z
+    else
+        zeros_of(b, total, p + 1, z + 1)
+
+fn read_ue(b, total, p) =
+    let z = zeros_of(b, total, p, 0) in
+    if z > 31 or p + 2 * z + 1 > total then
+        {ok: false, v: 0, p: p}
+    else
+        let c = read_of(b, p + z, z + 1) in
+        if c < 1 then
+            {ok: false, v: 0, p: p}
+        else
+            {ok: true, v: c - 1, p: p + 2 * z + 1}
+
+fn ue_to_when(k) = if bit_and(k, 1) == 1 then (k + 1) / 2 else 0 - k / 2
+
+fn read_when(b, total, p) = let r = read_ue(b, total, p) in {ok: r.ok, v: ue_to_when(r.v), p: r.p}
+
+# ---- Prevenção de emulação (§7.4.1)
+
+fn prevent(src, n, i, dst, j, zeros) =
+    if i >= n then
+        j
+    else
+        let c = buf_get(src, i) in
+        let extra = zeros >= 2 and c <= 3 in
+        let j1 = if extra then let q = buf_set(dst, j, 3) in j + 1 else j in
+        let q2 = buf_set(dst, j1, c) in
+        prevent(src, n, i + 1, dst, j1 + 1, if c == 0 then (if extra then 1 else zeros + 1) else 0)
+
+fn with_prevention(rbsp) =
+    let n = count(rbsp) in
+    let dst = buf_new(n + n / 2 + 2) in
+    let j = prevent(buf_from_str(rbsp), n, 0, dst, 0, 0) in
+    let j2 = if n > 0 and ord(at(rbsp, n - 1)) == 0 then let q = buf_set(dst, j, 3) in j + 1 else j in
+    buf_to_str(dst, 0, j2)
+
+priv fn remove(src, n, i, dst, j, zeros) =
+    if i >= n then
+        j
+    else
+        let c = buf_get(src, i) in
+        if zeros >= 2 and c == 3 then
+            remove(src, n, i + 1, dst, j, 0)
+        else
+            let q = buf_set(dst, j, c) in
+            remove(src, n, i + 1, dst, j + 1, if c == 0 then zeros + 1 else 0)
+
+fn no_prevention(ebsp) =
+    let n = count(ebsp) in
+    let dst = buf_new(n + 1) in
+    buf_to_str(dst, 0, remove(buf_from_str(ebsp), n, 0, dst, 0, 0))
+
+# ---- NAL Annex B
+
+fn nal(type_tag, ref_idc, rbsp) = "\0\0\0\x01" + chr(bit_and(ref_idc, 3) * 32 + bit_and(type_tag, 31)) + with_prevention(rbsp)
+
+# Posição do próximo código de início 00 00 01 a partir de i (ou n).
+fn start(s, n, i) =
+    if i + 3 > n then
+        n
+    else if ord(at(s, i)) == 0 and ord(at(s, i + 1)) == 0 and ord(at(s, i + 2)) == 1 then
+        i
+    else
+        start(s, n, i + 1)
+
+# Remove zeros finais (trailing_zero_8bits e o primeiro zero de um código 00 00 00 01).
+fn no_zeros_final(s) =
+    let n = count(s) in
+    if n > 0 and ord(at(s, n - 1)) == 0 then
+        no_zeros_final(slice(s, 0, n - 1))
+    else
+        s
+
+fn nals_of(s, n, i, acc) =
+    if i >= n then
+        {ok: true, list: seq_fold(acc, [], fn(l, x) => Cons(x, l))}
+    else
+        let end = start(s, n, i) in
+        let msg_body = no_zeros_final(slice(s, i, end)) in
+        if count(msg_body) == 0 then
+            nals_of(s, n, end + 3, acc)
+        else
+            let h = ord(at(msg_body, 0)) in
+            if h >= 128 then
+                {ok: false, list: []}
+            else
+                nals_of(s, n, end + 3, Cons({type_tag: bit_and(h, 31), ref: bit_shr(h, 5), rbsp: no_prevention(slice(msg_body, 1, count(msg_body)))}, acc))
+
+fn nals(annexb) =
+    let n = count(annexb) in
+    let i = start(annexb, n, 0) in
+    if i >= n then {ok: false, list: []} else nals_of(annexb, n, i + 3, [])
+
+law ue_grows(v: int) = if v >= 0 then when_to_ue(v) >= 0 else when_to_ue(v) > 0
+
+# ---- Testes (tabelas 9-2 e 9-3 e §7.4.1 do H.264)
+
+fn of_bits_of(s, i, b, p) =
+    if i >= count(s) then
+        p
+    else
+        let q = if at(s, i) == "1" then per_bit(b, p) else b in
+        of_bits_of(s, i + 1, b, p + 1)
+
+# Texto "0101..." para bytes, completando com zeros.
+fn of_bits(s) = let b = buf_new(count(s) / 8 + 1) in bytes_of(b, of_bits_of(s, 0, b, 0))
+
+fn writes_ues(b, p, l) = match l
+    Nil        => p
+    Cons(v, r) => writes_ues(b, ue(b, p, v), r)
+
+# Tabela 9-2: 0 -> 1, 1 -> 010, 2 -> 011, 3 -> 00100, ... 8 -> 0001001.
+fn test_bits_ue_table() =
+    let b = buf_new(16) in
+    let p = writes_ues(b, 0, [0, 1, 2, 3, 4, 5, 6, 7, 8]) in
+    p == 41 and bytes_of(b, p) == of_bits("1" + "010" + "011" + "00100" + "00101" + "00110" + "00111" + "0001000" + "0001001")
+
+# Tabela 9-3: codeNum 0, 1, 2, 3, 4 <-> 0, 1, -1, 2, -2.
+fn test_bits_when_table() =
+    let b = buf_new(8) in
+    let p = when(b, when(b, when(b, when(b, when(b, 0, 0), 1), 0 - 1), 2), 0 - 2) in
+    bytes_of(b, p) == of_bits("1" + "010" + "011" + "00100" + "00101") and when_to_ue(0 - 2) == 4 and ue_to_when(3) == 2 and ue_to_when(4) == 0 - 2
+
+fn le_ues(b, total, p, n, acc) =
+    if n <= 0 then
+        acc
+    else
+        let r = read_ue(b, total, p) in
+        if not r.ok then
+            []
+        else
+            le_ues(b, total, r.p, n - 1, seq_concat(acc, [r.v]))
+
+fn test_bits_reading() =
+    let s = of_bits("1" + "010" + "011" + "00100" + "00101" + "00110" + "00111" + "0001000" + "0001001") in
+    let b = buf_from_str(s) in
+    let total = 8 * count(s) in
+    let r = bits_parse(b, total, 0, 4) in
+    le_ues(b, total, 0, 9, []) == [0, 1, 2, 3, 4, 5, 6, 7, 8] and r.v == 10 and r.p == 4 and (read_when(b, total, 1)).v == 1 and (read_when(b, total, 4)).v == 0 - 1
+
+# Leitura nunca passa do fim: prefixo de zeros sem fim, mais de 31 zeros, campo longo demais.
+fn test_bits_reading_limits() =
+    let z = buf_from_str("\0\0\0\0\0") in
+    not (read_ue(z, 40, 0)).ok and not (read_ue(buf_from_str("\0\0\x01"), 23, 0)).ok and not (bits_parse(z, 40, 30, 11)).ok and not (bits_parse(z, 40, 0, 33)).ok and (read_ue(buf_from_str("\x01\xff"), 16, 0)).v == 254 and not (read_ue(buf_from_str("\0\x01\0"), 24, 0)).ok
+
+fn test_bits_writing_stopped() =
+    let b = buf_new(5) in
+    let p = halted(b, write(b, 0, 5, 3)) in
+    p == 8 and bytes_of(b, p) == "\xb0" and write(b, 8, 4294967295, 32) == 40 and bytes_of(b, 40) == "\xb0\xff\xff\xff\xff"
+
+# Falha fechada: escrita além do buffer dá -1, que fica -1 nas escritas seguintes (inclusive parada e copiar);
+# ue fora de [0, 2^32 - 2] dá -1; a escrita grava no lugar (zeros sobre 0xff); leitura com total maior que o buffer
+# não devolve valor.
+fn test_bits_fail_closed() =
+    let b = buf_new(2) in
+    let f = write(b, 12, 7, 5) in
+    let c = buf_new(2) in
+    let q = buf_set(c, 0, 255) in
+    let z = write(c, 4, 0, 8) in
+    f == 0 - 1 and write(b, f, 1, 1) == 0 - 1 and ue(b, f, 3) == 0 - 1 and when(b, f, 0 - 3) == 0 - 1 and halted(b, f) == 0 - 1 and copy_to(b, f, "ab", 0, 1) == 0 - 1 and copy_to(b, 8, "ab", 0, 2) == 0 - 1 and ue(buf_new(16), 0, 4294967295) == 0 - 1 and ue(buf_new(16), 0, 0 - 1) == 0 - 1 and write(b, 0, 1, 0) == 0 and z == 12 and buf_get(c, 0) == 240 and not (bits_parse(b, 64, 40, 8)).ok
+
+# §7.4.1: 00 00 0x (x <= 3) recebe 0x03; 00 00 04 não; último byte zero recebe 0x03.
+fn test_bits_prevention() = with_prevention("\0\0\0") == "\0\0\x03\0\x03" and with_prevention("\0\0\x01") == "\0\0\x03\x01" and with_prevention("\0\0\x02\0\0\x03") == "\0\0\x03\x02\0\0\x03\x03" and with_prevention("\0\0\x04") == "\0\0\x04" and with_prevention("\x05\0\0\0\0\x07") == "\x05\0\0\x03\0\0\x07" and with_prevention("") == ""
+
+fn test_bits_prevention_back() =
+    let cases = ["\0\0\0\x01", "\0\0\x03\x05", "\x10\0\0\x02\0\0\0\0", "abc"] in
+    seq_all(cases, fn(c) => no_prevention(with_prevention(c)) == c) and no_prevention("\0\0\x03\x03") == "\0\0\x03"
+
+fn test_bits_nal() =
+    let a = nal(7, 3, "\x42\0\0") + nal(8, 3, "\xce") + "\0\0\x01\x65\x88\0\0\x03\x01" in
+    let r = nals(a) in
+    let l = r.list in
+    a == "\0\0\0\x01\x67\x42\0\0\x03\0\0\0\x01\x68\xce\0\0\x01\x65\x88\0\0\x03\x01" and r.ok and count(l) == 3 and (seq_nth(l, 0)).type_tag == 7 and (seq_nth(l, 0)).ref == 3 and (seq_nth(l, 0)).rbsp == "\x42\0\0" and (seq_nth(l, 1)).rbsp == "\xce" and (seq_nth(l, 2)).type_tag == 5 and (seq_nth(l, 2)).rbsp == "\x88\0\0\x01" and not (nals("\0\0\x01\xe5")).ok and not (nals("abc")).ok
+
+# width (comparison tree) equals width_ref on every value up to 70000, around each power of two and on the extremes.
+fn test_bits_width() = seq_all(seq_range(0 - 3, 70000), fn(x) => width(x) == width_ref(x)) and seq_all(seq_range(1, 62), fn(k) => let p = pow_two(k) in width(p - 1) == k and width(p) == k + 1 and width(p + 1) == k + 1) and width(9223372036854775807) == 63
+
+fn pow_two(k) = if k <= 0 then 1 else 2 * pow_two(k - 1)

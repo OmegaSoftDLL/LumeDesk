@@ -1,0 +1,310 @@
+# inventario_windows.src — regras do inventário no Windows, sem I/O
+#
+# Os leitores do sistema entram como parâmetro:
+#   reg = {texto(chave, valor) -> {ok, v}, dword(chave, valor) -> {ok, v}, chave_existe(chave), valor_existe(chave, valor)}
+#   (tudo em HKEY_LOCAL_MACHINE, só leitura)
+#
+#   versao_os(reg, descricao) -> {os_version, os_build, os_description}
+#   windows_update(reg) -> WindowsUpdateReport {pending_*, reboot_required, last_scan_unix_secs, reboot_reasons, scanned}
+#   usuario_sessao(console, sessoes) -> "DOMINIO\usuario" | "usuario" | ""
+#       sessoes: [{id, ativa, usuario, dominio}]
+#   servicos(nomes) -> nomes distintos e ordenados
+
+use seq
+use ../codec/strings
+use agent
+use winsys
+use sysinfo
+use proc_linux
+
+fn cv() = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+
+fn cbs() = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending"
+
+fn wu() = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate"
+
+fn wu_rr() = wu() + "\\Auto Update\\RebootRequired"
+
+fn wu_detect() = wu() + "\\Auto Update\\Results\\Detect"
+
+fn session_mgr() = "SYSTEM\\CurrentControlSet\\Control\\Session Manager"
+
+fn name_active() = "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName"
+
+fn name_config() = "SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName"
+
+fn no_console() = 0 - 1
+
+# ---- Versão (fill_os_version)
+
+priv fn contains(t, x) = contains_go(t, x, 0)
+
+priv fn contains_go(t, x, i) =
+    if i + count(x) > count(t) then
+        false
+    else if slice(t, i, i + count(x)) == x then
+        true
+    else
+        contains_go(t, x, i + 1)
+
+priv fn version_os(reg, desc) =
+    let ma = (reg.dword)(cv(), "CurrentMajorVersionNumber") in
+    let mi = (reg.dword)(cv(), "CurrentMinorVersionNumber") in
+    let b = (reg.text)(cv(), "CurrentBuild") in
+    let ubr = (reg.dword)(cv(), "UBR") in
+    let dv = (reg.text)(cv(), "DisplayVersion") in
+    let has = ma.ok and mi.ok and b.ok in
+    {os_version: if has then str(ma.v) + "." + str(mi.v) + "." + b.v else "", os_build: if not b.ok then "" else if ubr.ok then b.v + "." + str(ubr.v) else b.v, os_description: if dv.ok and strings.trim(dv.v) != "" and not contains(desc, dv.v) then strings.trim(desc) + " " + dv.v else desc}
+
+# ---- Windows Update (motivos de reboot pendente, em ordem)
+
+fn same_name(a, b) = strings.lowercase(a) == strings.lowercase(b)
+
+fn reasons(reg) =
+    let a = if (reg.key_exists)(cbs()) then ["Component Based Servicing"] else Nil in
+    let b = if (reg.key_exists)(wu_rr()) or (reg.value_exists)(wu(), "RebootRequired") then ["Windows Update"] else Nil in
+    let c = if (reg.value_exists)(session_mgr(), "PendingFileRenameOperations") then ["File Rename"] else Nil in
+    let x = (reg.text)(name_active(), "ComputerName") in
+    let y = (reg.text)(name_config(), "ComputerName") in
+    let d = if x.ok and y.ok and not same_name(x.v, y.v) then ["System Rename"] else Nil in
+    seq_concat(seq_concat(a, b), seq_concat(c, d))
+
+fn windows_update(reg) =
+    let rs = reasons(reg) in
+    let det = (reg.text)(wu_detect(), "LastSuccessTime") in
+    let t = if det.ok then agent.data_utc(det.v) else 0 - 1 in
+    {pending_security_updates: 0, pending_optional_updates: 0, reboot_required: rs != Nil, last_scan_unix_secs: if t < 0 then 0 else t, reboot_reasons: rs, scanned: false}
+
+# ---- Usuário da sessão (current_user)
+
+fn format_text(domain_name, user_name) =
+    let u = strings.trim(user_name) in
+    if u == "" then "" else if strings.trim(domain_name) == "" then u else strings.trim(domain_name) + "\\" + u
+
+# Sessão do console primeiro; senão a primeira sessão ativa (WTSActive) com usuário.
+fn user_session(console, ss) =
+    let c = seq_filter(ss, fn(s) => console != no_console() and s.id == console and format_text(s.domain_name, s.user_name) != "") in
+    if c != Nil then
+        format_text((seq_nth(c, 0)).domain_name, (seq_nth(c, 0)).user_name)
+    else
+        let a = seq_filter(ss, fn(s) => s.is_active and format_text(s.domain_name, s.user_name) != "") in
+        if a == Nil then "" else format_text((seq_nth(a, 0)).domain_name, (seq_nth(a, 0)).user_name)
+
+# ---- Serviços
+
+priv fn smaller(a, b) = smaller_go(a, b, 0)
+
+priv fn smaller_go(a, b, i) =
+    if i >= count(a) then
+        i < count(b)
+    else if i >= count(b) then
+        false
+    else if ord(at(a, i)) != ord(at(b, i)) then
+        ord(at(a, i)) < ord(at(b, i))
+    else
+        smaller_go(a, b, i + 1)
+
+priv fn insert(x, xs) = match xs
+    Nil        => [x]
+    Cons(h, t) => if x == h then xs else if smaller(x, h) then Cons(x, xs) else Cons(h, insert(x, t))
+
+fn services(ns) = seq_fold(seq_filter(ns, fn(n) => n != ""), Nil, fn(acc, n) => insert(n, acc))
+
+law no_console_negative(x: int) = no_console() < 0
+
+# ---- Leitores do sistema (use winsys; fora do Windows tudo responde "ausente")
+
+# reg_get_string devolve "" quando não há valor: a existência é conferida antes (valor vazio != ausente).
+fn reg_system() = {text: fn(c, v) => if reg_value_exists("HKLM", c, v) == 1 then {ok: true, v: reg_get_string("HKLM", c, v)} else {ok: false, v: ""}, dword: fn(c, v) => let d = reg_get_dword("HKLM", c, v) in {ok: d >= 0, v: if d >= 0 then d else 0}, key_exists: fn(c) => reg_key_exists("HKLM", c) == 1, value_exists: fn(c, v) => reg_value_exists("HKLM", c, v) == 1}
+
+fn sessions_system() = seq_map(wts_sessions(), fn(s) => let u = wts_session_user(s.id) in {id: s.id, is_active: s.state == "active", user_name: u.user, domain_name: u.domain})
+
+# Partes do inventário só do Windows: versão, Windows Update, usuário da sessão e serviços.
+priv fn collect(description) =
+    let v = version_os(reg_system(), description) in
+    {os_version: v.os_version, os_build: v.os_build, os_description: v.os_description, windows_update: windows_update(reg_system()), current_user: user_session(wts_active_console_session(), sessions_system()), running_services: services(services_running())}
+
+fn cpu_key() = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"
+
+# sysinfo's long_os_version: ProductName, which still says "Windows 10" on Windows 11 (build 22000 and later).
+fn product_name(reg) =
+    let p = (reg.text)(cv(), "ProductName") in
+    let b = (reg.text)(cv(), "CurrentBuild") in
+    let name = if p.ok and strings.trim(p.v) != "" then strings.trim(p.v) else "Windows" in
+    if b.ok and toint(b.v) >= 22000 and slice(name, 0, 10) == "Windows 10" then "Windows 11" + slice(name, 10, count(name)) else name
+
+priv fn drive_of(letter) =
+    let v = fs_statvfs(letter + ":\\") in
+    if v.ok != 1 or v.total_bytes <= 0 then Nil else [{name: letter + ":\\", filesystem: v.type, total_bytes: v.total_bytes, used_bytes: v.total_bytes - v.free_bytes}]
+
+# Every volume with a drive letter, A: to Z:, in letter order.
+fn drives_system() = seq_fold(seq_range(0, 26), Nil, fn(acc, i) => seq_concat(acc, drive_of(chr(65 + i))))
+
+# Distinct process names, sorted (the System Idle Process, pid 0, is not a program and stays out).
+fn inw_processes(ps) = services(seq_map(seq_filter(ps, fn(p) => p.pid != 0), fn(p) => p.name))
+
+# Used memory from sysinfo.mem_info(): total minus available, never negative.
+fn inw_used_memory(m) = if m.total_bytes > m.available_bytes then m.total_bytes - m.available_bytes else 0
+
+# CPU usage (08 §4.2), as on Linux: the delta since the previous collection (cpu_times(), all CPUs, milliseconds since
+# boot), and on the first collection two readings 200 ms apart. The sample has proc_linux's shape {idle, total}.
+fn inw_cpu_sample() =
+    let c = cpu_times() in
+    if c.total > 0 then
+        {idle: c.idle, total: c.total}
+    else
+        {idle: 0, total: 0 - 1}
+
+# The InventoryReport with the CPU usage since `previous`, and the sample to keep for the next collection.
+fn inventory_with(cause, version, previous) =
+    let a0 = if previous.total < 0 then (let x = inw_cpu_sample() in let z = os_sleep_ms(200) in x) else previous in
+    let a1 = inw_cpu_sample() in
+    {rel: {(inventory(cause, version)) with cpu_utilization_pct: proc_linux.usage_cpu(a0, a1)}, sample: a1}
+
+# The whole InventoryReport on Windows (08 §4.2), without the CPU usage (inventory_with measures it).
+fn inventory(cause, version) =
+    let reg = reg_system() in
+    let mem = mem_info() in
+    let c = collect(product_name(reg)) in
+    let m = (reg.text)(cpu_key(), "ProcessorNameString") in
+    let a = str(os_uname_field(4)) in
+    {reason: cause, collected_at_unix_secs: os_unix_time(), hostname: str(os_uname_field(1)), platform: "Windows", os_description: c.os_description, os_version: c.os_version, os_build: c.os_build, architecture: a, is_64_bit: proc_linux.arch_64(a), cpu_model: if m.ok then strings.trim(m.v) else "", processor_count: os_cpu_count(), cpu_utilization_pct: 0, total_memory_bytes: mem.total_bytes, used_memory_bytes: inw_used_memory(mem), drives: drives_system(), nics: proc_linux.proc_interfaces(net_interfaces()), current_user: c.current_user, uptime_secs: uptime_secs(), agent_version: version, has_windows_update: true, windows_update: c.windows_update, running_processes: inw_processes(process_names()), running_services: c.running_services, security: inw_security(reg, c.running_services, inw_bitlocker_cached(os_unix_time()))}
+
+fn test_inw_product_name() =
+    let w11 = reg_of([{k: key(cv(), "ProductName"), v: "Windows 10 Pro"}, {k: key(cv(), "CurrentBuild"), v: "22631"}], Nil, Nil) in
+    let w10 = reg_of([{k: key(cv(), "ProductName"), v: "Windows 10 Enterprise"}, {k: key(cv(), "CurrentBuild"), v: "19045"}], Nil, Nil) in
+    product_name(w11) == "Windows 11 Pro" and product_name(w10) == "Windows 10 Enterprise" and product_name(reg_of(Nil, Nil, Nil)) == "Windows"
+
+fn test_inw_inventory_shape() =
+    let r = inventory(1, "0.1.0") in
+    r.platform == "Windows" and r.reason == 1 and r.has_windows_update and r.agent_version == "0.1.0" and r.hostname == str(os_uname_field(1)) and (os_platform() != "windows" or r.drives != Nil and r.total_memory_bytes > 0 and r.used_memory_bytes > 0 and r.uptime_secs > 0 and r.running_processes != Nil)
+
+# CPU usage: the first collection takes two samples 200 ms apart and gives 0..100; the sample is kept for the next one; on
+# Windows cpu_times() always answers, elsewhere it may not, and the usage is then 0.
+fn test_inw_cpu() =
+    let r = inventory_with(1, "0.1.0", {idle: 0, total: 0 - 1}) in
+    let s = inw_cpu_sample() in
+    r.rel.cpu_utilization_pct >= 0 and r.rel.cpu_utilization_pct <= 100 and (os_platform() != "windows" or s.total > 0 and r.sample.total > 0)
+
+# Fora do Windows os leitores dizem "ausente" e a coleta não falha.
+fn test_inw_system_readers() =
+    let c = collect("Windows 11 Pro") in
+    if os_platform() == "windows" then c.os_version != "" and count(c.running_services) > 0 else c.os_version == "" and c.os_description == "Windows 11 Pro" and c.current_user == "" and c.running_services == Nil and not c.windows_update.reboot_required and not (((reg_system()).text)(cv(), "CurrentBuild")).ok
+
+# ---- Testes (com um registro de mentira)
+
+priv fn key(c, v) = c + "|" + v
+
+priv fn find(xs, k) = seq_fold(xs, {ok: false, v: ""}, fn(acc, p) => if p.k == k then {ok: true, v: p.v} else acc)
+
+fn reg_of(texts, dwords, keys) = {text: fn(c, v) => find(texts, key(c, v)), dword: fn(c, v) => let r = find(dwords, key(c, v)) in {ok: r.ok, v: if r.ok then r.v else 0}, key_exists: fn(c) => seq_any(keys, fn(x) => x == c) == 1, value_exists: fn(c, v) => (find(texts, key(c, v))).ok or (find(dwords, key(c, v))).ok}
+
+fn reg_win11() = reg_of([{k: key(cv(), "CurrentBuild"), v: "22631"}, {k: key(cv(), "DisplayVersion"), v: "23H2"}, {k: key(name_active(), "ComputerName"), v: "PC-01"}, {k: key(name_config(), "ComputerName"), v: "pc-01"}, {k: key(wu_detect(), "LastSuccessTime"), v: "2026-10-31 14:03:11"}], [{k: key(cv(), "CurrentMajorVersionNumber"), v: 10}, {k: key(cv(), "CurrentMinorVersionNumber"), v: 0}, {k: key(cv(), "UBR"), v: 4317}], Nil)
+
+# Versão "10.0.22631", build com UBR, DisplayVersion somado à descrição só se ainda não está nela.
+fn test_inw_version() =
+    let v = version_os(reg_win11(), "Windows 11 Pro ") in
+    let already = version_os(reg_win11(), "Windows 11 Pro 23H2") in
+    let empty = version_os(reg_of(Nil, Nil, Nil), "Windows") in
+    v.os_version == "10.0.22631" and v.os_build == "22631.4317" and v.os_description == "Windows 11 Pro 23H2" and already.os_description == "Windows 11 Pro 23H2" and empty.os_version == "" and empty.os_build == "" and empty.os_description == "Windows" and slice(v.os_version, 0, 5) == "10.0."
+
+# 5: reboot_required == motivos não vazios, scanned=false; motivos na ordem; nome do computador sem diferença de caixa.
+fn test_inw_windows_update() =
+    let clean = windows_update(reg_win11()) in
+    let everything = windows_update(reg_of([{k: key(name_active(), "ComputerName"), v: "NOVO"}, {k: key(name_config(), "ComputerName"), v: "VELHO"}, {k: key(session_mgr(), "PendingFileRenameOperations"), v: "x"}], [{k: key(wu(), "RebootRequired"), v: 1}], [cbs()])) in
+    not clean.reboot_required and clean.reboot_reasons == Nil and not clean.scanned and clean.last_scan_unix_secs == 1793455391 and everything.reboot_required == (everything.reboot_reasons != Nil) and everything.reboot_reasons == ["Component Based Servicing", "Windows Update", "File Rename", "System Rename"] and (windows_update(reg_of([{k: key(wu_detect(), "LastSuccessTime"), v: "lixo"}], Nil, Nil))).last_scan_unix_secs == 0
+
+fn test_inw_user() =
+    let ss = [{id: 1, is_active: false, user_name: "ana", domain_name: "EMPRESA"}, {id: 2, is_active: true, user_name: "bia", domain_name: ""}, {id: 3, is_active: true, user_name: "  ", domain_name: "X"}] in
+    user_session(1, ss) == "EMPRESA\\ana" and user_session(no_console(), ss) == "bia" and user_session(3, ss) == "bia" and user_session(no_console(), Nil) == "" and format_text(" D ", " u ") == "D\\u"
+
+fn test_inw_processes_memory() =
+    let ps = [{pid: 0, name: "[System Process]"}, {pid: 4, name: "System"}, {pid: 900, name: "svchost.exe"}, {pid: 901, name: "svchost.exe"}, {pid: 77, name: ""}] in
+    inw_processes(ps) == ["System", "svchost.exe"] and inw_used_memory({total_bytes: 100, available_bytes: 30, free_bytes: 10}) == 70 and inw_used_memory({total_bytes: 0, available_bytes: 5, free_bytes: 0}) == 0
+
+fn test_inw_services() = services(["Spooler", "RpcEptMapper", "Spooler", "", "BITS"]) == ["BITS", "RpcEptMapper", "Spooler"] and services(Nil) == Nil
+
+# ---- Request 104: the security state, as one text "firewall=on,on,off;defender=on;antivirus=WinDefend;bitlocker=on"
+# (firewall per profile: domain, private, public). From the registry and the running services, which need no outside
+# program; BitLocker from manage-bde, which is part of Windows. "unknown" when it cannot be told.
+fn fw_key(profile) = "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\" + profile
+
+fn defender_rt() = "SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection"
+
+# Antivirus services known by name (Defender and the usual ones); the first running one is reported.
+fn inw_av_services() = ["WinDefend", "ekrn", "AVP", "avast! Antivirus", "AvastSvc", "AVGSvc", "McAfeeFramework", "mfefire", "SepMasterService", "Sophos Endpoint Defense Service", "CSFalconService", "SentinelAgent", "bdservicehost", "WRSVC", "MBAMService"]
+
+priv fn onoff(r) = if not r.ok then "unknown" else if r.v != 0 then "on" else "off"
+
+fn inw_security(reg, running, bitlocker) =
+    let fw = onoff((reg.dword)(fw_key("DomainProfile"), "EnableFirewall")) + "," + onoff((reg.dword)(fw_key("StandardProfile"), "EnableFirewall")) + "," + onoff((reg.dword)(fw_key("PublicProfile"), "EnableFirewall")) in
+    let off = (reg.dword)(defender_rt(), "DisableRealtimeMonitoring") in
+    let def = if not seq_any(running, fn(s) => strings.lowercase(s) == "windefend") == 1 then "off" else if off.ok and off.v != 0 then "off" else "on" in
+    let av = seq_fold(inw_av_services(), "", fn(acc, n) => if acc != "" then acc else if seq_any(running, fn(s) => strings.lowercase(s) == strings.lowercase(n)) == 1 then n else "") in
+    "firewall=" + fw + ";defender=" + def + ";antivirus=" + (if av == "" then "none" else av) + ";bitlocker=" + bitlocker
+
+# manage-bde -status C: — the line with a percent sign is "Percentage Encrypted" in every language; 100 = on.
+fn inw_bitlocker_of(text) =
+    let lines = seq_filter(inw_lines(text), fn(l) => seq_any(seq_range(0, count(l)), fn(i) => at(l, i) == "%") == 1) in
+    if lines == Nil then "unknown" else (let l = seq_nth(lines, 0) in let digits = seq_fold(seq_range(0, count(l)), "", fn(acc, i) => if ord(at(l, i)) >= 48 and ord(at(l, i)) <= 57 then acc + at(l, i) else if acc != "" and count(acc) >= 1 and (at(l, i) == "," or at(l, i) == ".") then acc else acc) in if count(digits) >= 3 and slice(digits, 0, 3) == "100" then "on" else if digits == "" or slice(digits, 0, 1) == "0" then "off" else "partial")
+
+priv fn inw_lines(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, w: ""}, fn(acc, i) => if at(t, i) == "\n" then {xs: seq_concat(acc.xs, [acc.w]), w: ""} else {acc with w: acc.w + at(t, i)}) in
+    seq_concat(r.xs, [r.w])
+
+# The owner saw a console window flash at every report (manage-bde is a console program, 10/12/2026). BitLocker
+# rarely changes: the answer is kept in %ProgramData%\LumeDesk\bitlocker.txt ("<unix secs> <state>") and asked again
+# at most once a day. The window itself goes away when the Lume runtime can start a child without a console.
+fn inw_bitlocker_max_age_s() = 86400
+
+fn inw_bitlocker_cache_path() =
+    let p = os_getenv("ProgramData") in
+    (if p != "" then p else "C:\\ProgramData") + "\\LumeDesk\\bitlocker.txt"
+
+# {fresh, state}: a cache line younger than the maximum age, with a known word, is used as it is.
+fn inw_bitlocker_cache_read(text, now) =
+    let sp = seq_fold(seq_range(0, count(text)), 0 - 1, fn(acc, i) => if acc < 0 and at(text, i) == " " then i else acc) in
+    let t = if sp > 0 then toint(slice(text, 0, sp)) else 0 - 1 in
+    let s = if sp > 0 then strings.trim(slice(text, sp + 1, count(text))) else "" in
+    if sp > 0 and t > 0 and now >= t and now - t < inw_bitlocker_max_age_s() and (s == "on" or s == "off" or s == "unknown") then {fresh: true, state: s} else {fresh: false, state: ""}
+
+fn inw_bitlocker_cached(now) =
+    let path = inw_bitlocker_cache_path() in
+    let c = if fs_path_exists(path) == 1 then inw_bitlocker_cache_read(fs_read_file(path), now) else {fresh: false, state: ""} in
+    if c.fresh then
+        c.state
+    else
+        let s = inw_bitlocker() in
+        let w = fs_write_sync(path, str(now) + " " + s + "\n") in
+        s
+
+fn test_inw_bitlocker_cache() =
+    (inw_bitlocker_cache_read("1000 on\n", 1500)).fresh and (inw_bitlocker_cache_read("1000 on\n", 1500)).state == "on" and not (inw_bitlocker_cache_read("1000 on", 1000 + 86400)).fresh and not (inw_bitlocker_cache_read("1000 maybe", 1001)).fresh and not (inw_bitlocker_cache_read("", 5)).fresh and not (inw_bitlocker_cache_read("2000 off", 1000)).fresh
+
+fn inw_bitlocker() =
+    let w = os_getenv("WINDIR") in
+    let exe = (if w != "" then w else "C:\\Windows") + "\\System32\\manage-bde.exe" in
+    if fs_path_exists(exe) == 0 then
+        "unknown"
+    else
+        let s = os_spawn_pipes(exe, ["-status", "C:"], true) in
+        if not (s.ok == 1 or s.ok == true) then "unknown" else (let t = inw_read_all(s.out_fd, "", 0) in let z = os_fd_close(s.out_fd) + os_fd_close(s.err_fd) in inw_bitlocker_of(t))
+
+# At most 64 KiB and 5 s (200 tries of 25 ms): manage-bde prints a few lines and exits. The pipe does not block:
+# -2 means nothing yet, 0 or an error means it ended.
+priv fn inw_read_all(fd, acc, n) =
+    if n >= 200 or count(acc) > 65536 then
+        acc
+    else
+        let r = os_fd_read_some(fd, 4096) in
+        if r.n > 0 then
+            inw_read_all(fd, acc + r.data, n + 1)
+        else if r.n == 0 - 2 then
+            let z = os_sleep_ms(25) in
+            inw_read_all(fd, acc, n + 1)
+        else
+            acc
+
+fn test_inw_security() =
+    let reg = reg_of(Nil, [{k: fw_key("DomainProfile") + "|EnableFirewall", v: 1}, {k: fw_key("StandardProfile") + "|EnableFirewall", v: 1}, {k: fw_key("PublicProfile") + "|EnableFirewall", v: 0}], Nil) in
+    inw_security(reg, ["Dnscache", "WinDefend"], "on") == "firewall=on,on,off;defender=on;antivirus=WinDefend;bitlocker=on" and inw_security(reg_of(Nil, Nil, Nil), Nil, "unknown") == "firewall=unknown,unknown,unknown;defender=off;antivirus=none;bitlocker=unknown" and inw_bitlocker_of("Volume C:\n    Percentage Encrypted: 100.0%\n") == "on" and inw_bitlocker_of("    Porcentagem Criptografada: 0,0%\n") == "off" and inw_bitlocker_of("nada") == "unknown"

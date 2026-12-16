@@ -1,0 +1,120 @@
+# agent_task_e2e.src — end-to-end tests of the agent's RMM task against a real coordinator.
+# Kept apart from agent_task.src so the agent binary does not carry the coordinator and the admin client.
+#
+#   over the agent's own control connection (ops_connection), and
+#   over the mesh node's control session (ops_node), as lumedesk-agent runs it in mesh mode.
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../control/client
+use ../control/connection
+use ../identity/identity
+use ../mesh/node
+use agent
+use agent_task
+use alerting
+use service
+use admin_client
+use ../codec/protobuf
+use ../codec/control
+use ../codec/test_ports
+use ../coordinator/server
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn port(k) = test_ports.range(16) + k
+
+priv fn tk_admin() = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
+
+priv fn dir_test() = let d = ".tmp/t_tarefa_agente_" + str(os_getpid()) in let x = fs_mkdir_private(d) in d
+
+# Test coordinator: saved script "echo-marker" and a check for a process that does not exist (fails on the 1st sample).
+fn server_e2e(pc, pa, ms) =
+    let a = server.coord_srv_open({server.coord_srv_config(client.srv_id(), "127.0.0.1", pc, oct_repeat(9, 32)) with admin_ip: "127.0.0.1", admin_port: pa, admin_token: tk_admin()}, server.coord()) in
+    if not a.ok then
+        9
+    else
+        let sv = (service.save_script(a.srv.rmm, "echo-marker", "Echo marker", 3, "echo marcador-e2e")).s in
+        let rmm = {sv with layers: alerting.per_tenant(sv.layers, "acme", alerting.check("ghost", "Ghost", alerting.t_process("processo-fantasma-xyz"), "warning", 1))} in
+        let s = server.serve_until({a.srv with rmm: rmm}, server.coord_srv_now_ms() + ms) in
+        let z = server.coord_srv_shut(s) in
+        0
+
+fn adm(pa, n, msg_body) = admin_client.call("127.0.0.1:" + str(pa), tk_admin(), n, msg_body, 3000)
+
+priv fn detail_item(pa, host) = ctl_d_device_detail(pb_open((adm(pa, ctl_req_show_device(), ctl_e_text1(host))).msg_body))
+
+fn run_script(pa, host) = ctl_d_run_resp(pb_open((adm(pa, ctl_req_run_script(), ctl_e_run_script({device: host, script_id: "echo-marker", shell: 0, content: "", timeout_secs: 0}))).msg_body))
+
+fn result_list(pa, host) = (ctl_d_result_list(pb_open((adm(pa, ctl_req_list_script_results(), ctl_e_list_results({device: host, limit: 0}))).msg_body))).results
+
+priv fn connect(pc) = server.connect_as(pc, 1, "agente-e2e", server.token())
+
+priv fn with_coordinator(f) =
+    let pc = port(1) in
+    let pa = port(2) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => server_e2e(pc, pa, 12000)))
+    else
+        let s = os_sleep_ms(300) in
+        let r = f(pc, pa) in
+        let k = os_kill(pid, 15) in
+        let st = os_waitpid_status(pid) in
+        r
+
+fn agent_e2e(pc, pa) =
+    let host = str(os_uname_field(1)) in
+    let a = connect(pc) in
+    let r1 = agent_task.run_until(agent_task.on_enrolled(agent_task.fresh(15, dir_test(), now_ms()), a.event_list), a.cxn, now_ms() + 1500) in
+    let d1 = detail_item(pa, host) in
+    let run = run_script(pa, host) in
+    let r2 = agent_task.run_until(r1.t, r1.l, now_ms() + 2000) in
+    let res1 = result_list(pa, host) in
+    let z = connection.shut(r2.l) in
+    let w = os_sleep_ms(800) in
+    let d2 = detail_item(pa, host) in
+    let queue = run_script(pa, host) in
+    let d3 = detail_item(pa, host) in
+    let b = connect(pc) in
+    let r3 = agent_task.run_until(agent_task.on_enrolled(r2.t, b.event_list), b.cxn, now_ms() + 2500) in
+    let res2 = result_list(pa, host) in
+    let y = connection.shut(r3.l) in
+    let inv = d1.inventory in
+    let ghost = seq_filter(d1.alerts, fn(x) => x.check_id == "ghost") in
+    a.ok and b.ok and d1.summary.status == 1 and d1.summary.open_alerts == 1 and inv.platform == "Linux" and inv.agent_version == agent.version_agent() and inv.running_processes != Nil and inv.drives != Nil and count(ghost) == 1 and (seq_nth(ghost, 0)).cur_state == "open" and run.run_id >= 1 and not run.queued and count(res1) == 1 and (seq_nth(res1, 0)).result.stdout == "marcador-e2e\n" and d2.summary.status == 2 and queue.queued and queue.run_id == 0 and d3.queued_scripts == ["echo-marker"] and count(res2) == 2
+
+# 33: real inventory at enrollment, online status, "ghost" alert open, a saved script runs by hostname and its output
+# comes back; disconnected the device goes offline and the run is queued; on reconnect the queued script runs and
+# its result comes back.
+fn test_tag_end_point_a_end_point() = with_coordinator(agent_e2e)
+
+# ---- Mesh mode: the RMM rides the node's control session
+
+priv fn mesh_until(n, t, deadline) =
+    if now_ms() >= deadline then
+        {n: n, t: t}
+    else
+        let n1 = node.step(n, 20) in
+        let e = node.events_app(n1) in
+        let r = agent_task.turn(t, agent_task.ops_node(), e.node, e.xs) in
+        mesh_until(r.l, r.t, deadline)
+
+fn agent_mesh_e2e(pc, pa) =
+    let host = str(os_uname_field(1)) in
+    let m = node.open_mesh(client.client_ide(1), identity.public(client.srv_id()), "127.0.0.1:" + str(pc), client.config(server.token(), "agente-mesh", Nil), (address.read_socket("127.0.0.1:0")).sock, false) in
+    if not m.ok then
+        false
+    else
+        let r1 = mesh_until(m.node, agent_task.fresh(15, dir_test(), now_ms()), now_ms() + 2000) in
+        let d1 = detail_item(pa, host) in
+        let run = run_script(pa, host) in
+        let r2 = mesh_until(r1.n, r1.t, now_ms() + 2000) in
+        let res = result_list(pa, host) in
+        let z = node.node_shut(r2.n) in
+        d1.summary.status == 1 and d1.inventory.agent_version == agent.version_agent() and d1.inventory.drives != Nil and run.run_id >= 1 and not run.queued and count(res) == 1 and (seq_nth(res, 0)).result.stdout == "marcador-e2e\n" and r2.t.agt.has_fp
+
+# The mesh agent enrolls through its node, sends the ENROLLMENT inventory, receives the saved script over the node's
+# control session and its result reaches the coordinator, without a second connection.
+fn test_tag_mesh_end_to_end() = with_coordinator(agent_mesh_e2e)

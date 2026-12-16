@@ -1,0 +1,646 @@
+# installer.src — install and uninstall LumeDesk on Windows
+#
+#   ins_paths(env) -> {dir, exe, data, start_lnk, desktop_lnk}     env = {program_files, program_data, public}
+#   ins_uninstall_values(exe, version, size_kib) -> [{name, kind ("sz" | "dword"), value}]
+#   ins_plan(p, opts) -> [step]        opts = {autostart, desktop, firewall_public, source, version, size_kib, node_args}
+#   ins_uninstall_plan(p, purge) -> [step]
+#   ins_run(steps, ops) -> {ok, err, done: [kind], pending: [kind]}
+#   ins_install_main(args) / ins_uninstall_main(args) -> exit code     `lumedesk install` / `lumedesk uninstall`
+#
+# A step is {kind, a, b}. The plan is data, tested without touching the computer (17 §5 item 6); ins_run executes it
+# with injected operations and stops at the first failure of a required step. Steps the Lume cannot do yet (registry
+# write, shortcuts, firewall rule:) are kept in the plan and reported as pending instead of failing,
+# so `lumedesk install` already copies the program, makes the data folder and installs and starts the service.
+#
+# Security (17 §4): the program is copied under %ProgramFiles% (only administrators write there) and the service runs
+# that copy, never a file in a user's folder; every command line puts the path in quotes (unquoted service path).
+
+use seq
+use bundled
+use process
+use winsys
+use ../service/commands
+use ../service/scm
+use ../service/recovery
+use ../service/conout
+use ../service/agent_child
+use sysinfo
+use ../crypto/crypto
+use ../quicksupport/password
+use ../codec/octets
+use ../codec/version
+use ../service/selfexe
+use ../identity/storage
+use ../codec/wire
+
+fn ins_product() = "LumeDesk"
+
+fn ins_publisher() = "LumeDesk"
+
+fn ins_uninstall_key() = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LumeDesk"
+
+fn ins_firewall_rule() = "LumeDesk"
+
+priv fn join(a, b) = if a == "" then b else if at(a, count(a) - 1) == "\\" then a + b else a + "\\" + b
+
+fn ins_paths(env) =
+    let dir = join(if env.program_files != "" then env.program_files else "C:\\Program Files", ins_product()) in
+    let pd = if env.program_data != "" then env.program_data else "C:\\ProgramData" in
+    {dir: dir, exe: join(dir, "lumedesk.exe"), data: join(pd, ins_product()), start_lnk: join(pd, "Microsoft\\Windows\\Start Menu\\Programs\\LumeDesk.lnk"), desktop_lnk: join(if env.public != "" then env.public else "C:\\Users\\Public", "Desktop\\LumeDesk.lnk")}
+
+fn ins_env_here() = {program_files: os_getenv("ProgramFiles"), program_data: os_getenv("ProgramData"), public: os_getenv("PUBLIC")}
+
+fn ins_quoted(exe) = "\"" + exe + "\""
+
+fn ins_uninstall_values(exe, version, size_kib) =
+    [{name: "DisplayName", kind: "sz", value: ins_product()}, {name: "DisplayVersion", kind: "sz", value: version}, {name: "Publisher", kind: "sz", value: ins_publisher()}, {name: "DisplayIcon", kind: "sz", value: exe}, {name: "InstallLocation", kind: "sz", value: slice(exe, 0, count(exe) - count("\\lumedesk.exe"))}, {name: "UninstallString", kind: "sz", value: ins_quoted(exe) + " uninstall"}, {name: "QuietUninstallString", kind: "sz", value: ins_quoted(exe) + " uninstall --quiet"}, {name: "NoModify", kind: "dword", value: "1"}, {name: "NoRepair", kind: "dword", value: "1"}, {name: "EstimatedSize", kind: "dword", value: str(size_kib)}]
+
+priv fn step(kind, a, b) = {kind: kind, a: a, b: b}
+
+# Install (17 §1 item 2). An existing service is stopped first, so a second install is an update (§5 item 5).
+fn ins_plan(p, o) =
+    let base = [step("stop_service", p.exe, ""), step("make_dir", p.dir, ""), step("copy", o.source, p.exe), step("wintun", p.dir, ""), step("make_data_dir", p.data, ""), step("service_options", seq_fold(o.node_args, "", fn(acc, x) => acc + x + "\n"), ""), step("install_service", p.exe, if o.autostart then "1" else "0"), step("start_service", "", ""), step("autostart", p.exe, if o.autostart then "1" else "0"), step("trust_certificate", p.dir, "")] in
+    let lnks = seq_concat([step("shortcut", p.start_lnk, p.exe)], if o.desktop then [step("shortcut", p.desktop_lnk, p.exe)] else Nil) in
+    let fw = [step("firewall", ins_firewall_rule(), if o.firewall_public then "domain,private,public" else "domain,private")] in
+    let reg = seq_map(ins_uninstall_values(p.exe, o.version, o.size_kib), fn(v) => step("registry_" + v.kind, v.name, v.value)) in
+    seq_concat(seq_concat(seq_concat(seq_concat(base, lnks), fw), reg), [step("url_protocol", p.exe, "")])
+
+# Uninstall (17 §1): the data folder only with purge.
+fn ins_uninstall_plan(p, purge) =
+    let base = [step("stop_service", p.exe, ""), step("remove_service", "", ""), step("firewall_remove", ins_firewall_rule(), ""), step("autostart", p.exe, "0"), step("untrust_certificate", "", ""), step("shortcut_remove", p.start_lnk, ""), step("shortcut_remove", p.desktop_lnk, ""), step("registry_remove", ins_uninstall_key(), ""), step("remove_program", p.exe, p.dir)] in
+    let all = seq_concat(base, [step("url_protocol_remove", "", "")]) in
+    if purge then seq_concat(seq_take(all, 1), seq_concat([step("purge_system", p.exe, "")], seq_concat(seq_drop(all, 1), [step("remove_data", p.data, "")]))) else all
+
+# Steps whose failure stops the install; the others are reported and the install goes on.
+fn ins_required(kind) = kind == "make_dir" or kind == "copy" or kind == "make_data_dir" or kind == "install_service"
+
+# ops.run(step) -> {ok, err, pending}: pending = the Lume cannot do this step yet.
+fn ins_run(steps, ops) =
+    seq_fold(steps, {ok: true, err: "", done: Nil, pending: Nil, warn: Nil}, fn(acc, s) => if not acc.ok then acc else (let r = (ops.run)(s) in if r.pending then {acc with pending: seq_concat(acc.pending, [s.kind])} else if r.ok then {acc with done: seq_concat(acc.done, [s.kind])} else if ins_required(s.kind) then {acc with ok: false, err: s.kind + ": " + r.err} else {acc with warn: seq_concat(acc.warn, [s.kind + ": " + r.err])}))
+
+priv fn ok() = {ok: true, err: "", pending: false}
+
+priv fn fail(e) = {ok: false, err: e, pending: false}
+
+priv fn pending() = {ok: false, err: "", pending: true}
+
+# ---- A new version replaces the old one entirely (owner, 09/12/2026): besides the service, every LumeDesk process
+# still running ends before the files are copied. An agent left over from an older service held UDP port 7070 for days,
+# so the agent of each later installation could not start (no nine-digit ID, no network adapter). Only this process
+# and the window that asked for the elevation (--asker) stay.
+
+priv fn system32(exe) =
+    let w = reg_get_string("HKLM", "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "SystemRoot") in
+    (if w != "" then w else "C:\\Windows") + "\\System32\\" + exe
+
+fn ins_leftovers(ps, me, asker) = seq_map(seq_filter(ps, fn(p) => (lower(p.name) == "lumedesk.exe" or lower(p.name) == "lumedesk-agent.exe") and p.pid > 4 and p.pid != me and p.pid != asker), fn(p) => p.pid)
+
+priv fn leftovers_now() = ins_leftovers(process_names(), os_getpid(), ins_asker())
+
+priv fn end_rounds(n) =
+    let xs = leftovers_now() in
+    if xs == Nil or n <= 0 then
+        xs
+    else
+        let z = seq_fold(xs, 0, fn(acc, pid) => let r = os_run_capture_limit(system32("taskkill.exe"), ["/F", "/PID", str(pid)], 65536, 15000) in acc + 1) in
+        let w = os_sleep_ms(300) in
+        end_rounds(n - 1)
+
+priv fn end_leftovers(exe) =
+    let left = end_rounds(5) in
+    let z = if exe == "" then 0 else seq_fold(seq_range(1, 10), 0, fn(acc, i) => acc + (if fs_path_exists(old_name(exe, i)) == 1 then fs_remove(old_name(exe, i)) else 0)) in
+    if left == Nil then
+        ok()
+    else
+        fail("an older LumeDesk process could not be ended (process " + str(seq_nth(left, 0)) + "); restart the computer to finish the update")
+
+fn test_ins_leftovers() =
+    let ps = [{pid: 10, name: "lumedesk.exe"}, {pid: 11, name: "LumeDesk.exe"}, {pid: 12, name: "explorer.exe"}, {pid: 13, name: "lumedesk-agent.exe"}, {pid: 14, name: "lumedesk.exe"}, {pid: 0, name: "lumedesk.exe"}] in
+    ins_leftovers(ps, 10, 14) == [11, 13] and ins_leftovers(ps, 10, 0) == [11, 13, 14] and ins_leftovers(Nil, 1, 0) == Nil
+
+priv fn mkdir_tree(d) = if fs_path_exists(d) == 1 then 1 else fs_mkdir(d)
+
+# The real operations: what the Lume does today; registry write, shortcuts and firewall wait for.
+fn ins_real_ops() =
+    {run: fn(s) => if s.kind == "purge_system" then ins_purge_as_system(s.a) else if s.kind == "stop_service" then (let rv = recovery.rcv_stop() in let r = scm.stop() in end_leftovers(s.a)) else if s.kind == "make_dir" then (if mkdir_tree(s.a) == 1 then ok() else fail("cannot create " + s.a + " (run as administrator)")) else if s.kind == "copy" then copy_over(s.a, s.b) else if s.kind == "make_data_dir" then (if fs_mkdir_service(s.a) == 1 then ok() else fail("cannot create " + s.a + " for the service")) else if s.kind == "service_options" then (if s.a == "" then ok() else (let w = agent_child.child_options_save(split_lines(s.a)) in if w.ok then ok() else fail(w.err))) else if s.kind == "install_service" then (let r = scm.scm_install(s.a) in if r.ok or str_has(r.err, "already") then (let t = svc_set_start(commands.display_name(), if s.b == "0" then 0 else 1) in let rv = recovery.rcv_install(s.a) in ok()) else fail(r.err)) else if s.kind == "start_service" then (let r = scm.scm_begin() in if r.ok then ok() else fail(r.err)) else if s.kind == "remove_service" then (let rv = recovery.rcv_uninstall() in let r = scm.uninstall() in if r.ok then ok() else fail(r.err)) else if s.kind == "remove_program" then remove_program(s.a, s.b) else if s.kind == "remove_data" then (if fs_remove_tree(s.a) then ok() else fail("cannot remove " + s.a)) else system_op(s)}
+
+# Copy the new program over the installed one. Windows refuses to overwrite an .exe that a process still runs (the
+# service's worker in the user's session keeps it open for a moment after the service stops), but lets it be renamed:
+# so on failure the old file becomes lumedesk.exe.old and the copy is tried again; the next install removes the .old.
+fn ins_old_path(target) = target + ".old"
+
+# A LumeDesk window may still run the copy of the previous update, so that .old cannot be deleted: the next free
+# name is used (.old, .old2 ... .old9).
+priv fn old_name(target, i) = if i <= 1 then ins_old_path(target) else ins_old_path(target) + str(i)
+
+priv fn free_old(target, i) =
+    let p = old_name(target, i) in
+    if fs_path_exists(p) == 0 or fs_remove(p) == 1 or i >= 9 then
+        p
+    else
+        free_old(target, i + 1)
+
+priv fn copy_over(src, target) =
+    if lower(src) == lower(target) then
+        ok()
+    else if fs_copy(src, target) == 1 then
+        ok()
+    else if fs_path_exists(target) == 0 then
+        fail("cannot copy to " + target + " (not administrator)")
+    else
+        let aside = free_old(target, 1) in
+        if fs_rename(target, aside) != 1 then
+            fail("cannot copy to " + target + " (not administrator, or the file is locked)")
+        else if fs_copy(src, target) == 1 then
+            ok()
+        else
+            let back = fs_rename(aside, target) in
+            fail("cannot copy to " + target)
+
+# The uninstaller runs from the very file it removes; Windows lets a running .exe be moved, not deleted, so it goes to
+# the temporary folder and the program folder can be removed.
+priv fn remove_program(exe, dir) =
+    let z = seq_fold(["wintun.dll", "wintun-LICENSE.txt", "lumedesk-codesign.cer"], 0, fn(acc, n) => acc + fs_remove(join(dir, n))) in
+    let o = seq_fold(seq_range(1, 10), 0, fn(acc, i) => acc + fs_remove(old_name(exe, i))) in
+    let gone = fs_remove(exe) == 1 or fs_rename(exe, join(os_getenv("TEMP"), "lumedesk-removed-" + str(os_getpid()) + ".exe")) == 1 in
+    let d = fs_rmdir(dir) in
+    if gone then ok() else fail("cannot remove " + exe)
+
+# "Start with Windows": the window's icon at logon (HKLM Run, only administrators write there) next to the service's
+# own start type (svc_set_start).
+priv fn run_key() = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+fn ins_run_value(exe) = ins_quoted(exe) + " tray"
+
+fn ins_autostart(exe, on) =
+    if on then
+        reg_set_string("HKLM", run_key(), ins_product(), ins_run_value(exe)) == 1
+    else
+        let z = reg_delete_value("HKLM", run_key(), ins_product()) in
+        true
+
+fn test_ins_run_value() = ins_run_value("C:\\Program Files\\LumeDesk\\lumedesk.exe") == "\"C:\\Program Files\\LumeDesk\\lumedesk.exe\" tray" and old_name("a.exe", 1) == "a.exe.old" and old_name("a.exe", 3) == "a.exe.old3"
+
+# Registry and shortcuts (Lume #32, 28/11/2026); the firewall rule waits for win_firewall_add in the native Lume.
+# Request 4: the lumedesk:// link opens LumeDesk on the Connect page with the other computer filled in. Windows reads
+# the class under HKLM\SOFTWARE\Classes (only administrators write there); the link itself never carries a password.
+priv fn url_class() = "SOFTWARE\\Classes\\lumedesk"
+
+priv fn url_register(exe) =
+    let a = reg_set_string("HKLM", url_class(), "", "URL:LumeDesk") in
+    let b = reg_set_string("HKLM", url_class(), "URL Protocol", "") in
+    let c = reg_set_string("HKLM", url_class() + "\\shell\\open\\command", "", ins_quoted(exe) + " \"%1\"") in
+    if a == 1 and b == 1 and c == 1 then
+        ok()
+    else
+        fail("cannot register the lumedesk:// link")
+
+# Between the computers of the network: ping, Remote Desktop and SSH (the owner, 11/12/2026). Windows sees the LumeDesk
+# adapter as a public network and blocks them. Only from a mesh address to a mesh address, so nothing opens on the Wi-Fi;
+# the network's policy and "shields" still decide first (vpn/filter.src), and RDP and SSH must be on in that Windows.
+fn ins_mesh_rules() =
+    let base = fn(name, proto) => ["name=" + name, "dir=in", "action=allow", "protocol=" + proto, "localip=198.19.0.0/16", "remoteip=198.19.0.0/16", "profile=any", "enable=yes"] in
+    [{name: "LumeDesk mesh ping", args: base("LumeDesk mesh ping", "icmpv4:8,any")}, {name: "LumeDesk mesh RDP SSH", args: seq_concat(base("LumeDesk mesh RDP SSH", "TCP"), ["localport=22,3389"])}]
+
+fn ins_mesh_firewall(on) =
+    let w = os_getenv("SystemRoot") in
+    let exe = (if w != "" then w else "C:\\Windows") + "\\System32\\netsh.exe" in
+    seq_fold(ins_mesh_rules(), 0, fn(acc, r) => let z = win_firewall_remove(r.name) in if on then acc + (if os_run(exe, seq_concat(["advfirewall", "firewall", "add", "rule"], r.args)) == 0 then 0 else 1) else acc)
+
+fn test_ins_mesh_rules() = count(ins_mesh_rules()) == 2 and seq_all(ins_mesh_rules(), fn(r) => seq_any(r.args, fn(a) => a == "remoteip=198.19.0.0/16") == 1 and seq_any(r.args, fn(a) => a == "localip=198.19.0.0/16") == 1)
+
+priv fn system_op(s) =
+    if s.kind == "registry_sz" then
+        (if reg_set_string("HKLM", ins_uninstall_key(), s.a, s.b) == 1 then ok() else fail("cannot write HKLM\\" + ins_uninstall_key()))
+    else if s.kind == "registry_dword" then
+        (if reg_set_dword("HKLM", ins_uninstall_key(), s.a, toint(s.b)) == 1 then ok() else fail("cannot write HKLM\\" + ins_uninstall_key()))
+    else if s.kind == "registry_remove" then
+        let z = reg_delete_key("HKLM", s.a) in
+        ok()
+    else if s.kind == "shortcut" then
+        (if win_shortcut_create(s.a, s.b, "gui", slice(s.b, 0, count(s.b) - count("\\lumedesk.exe")), s.b, "LumeDesk remote access") == 1 then ok() else fail("cannot create " + s.a))
+    else if s.kind == "autostart" then
+        (if ins_autostart(s.a, s.b == "1") then ok() else fail("cannot write the Run key"))
+    else if s.kind == "shortcut_remove" then
+        let z = win_shortcut_delete(s.a) in
+        ok()
+    else if s.kind == "wintun" then
+        write_wintun(s.a)
+    else if s.kind == "trust_certificate" then
+        trust_certificate(s.a)
+    else if s.kind == "untrust_certificate" then
+        untrust_certificate()
+    else if s.kind == "firewall" then
+        let z = win_firewall_remove(s.a) in
+        let m = ins_mesh_firewall(true) in
+        if win_firewall_add(s.a, (ins_paths(ins_env_here())).exe, "UDP", s.b) == 1 then
+            ok()
+        else
+            fail("cannot add the firewall rule " + s.a)
+    else if s.kind == "firewall_remove" then
+        let z = win_firewall_remove(s.a) + ins_mesh_firewall(false) in
+        ok()
+    else if s.kind == "url_protocol" then
+        url_register(s.a)
+    else if s.kind == "url_protocol_remove" then
+        let z = reg_delete_key("HKLM", url_class() + "\\shell\\open\\command") + reg_delete_key("HKLM", url_class() + "\\shell\\open") + reg_delete_key("HKLM", url_class() + "\\shell") + reg_delete_key("HKLM", url_class()) in
+        ok()
+    else
+        pending()
+
+priv fn str_has(s, part) = seq_any(seq_range(0, count(s) - count(part) + 1), fn(i) => slice(s, i, i + count(part)) == part) == 1
+
+priv fn fs_remove_tree(d) =
+    let names = seq_filter(split_lines(fs_read_dir(d)), fn(n) => n != "") in
+    let z = seq_fold(names, 0, fn(acc, n) => let p = join(d, n) in if fs_rmdir(p) == 1 then acc else (let y = fs_remove_tree(p) in fs_remove(p) + fs_rmdir(p))) in
+    fs_rmdir(d) == 1
+
+priv fn split_lines(t) = (seq_fold(seq_range(0, count(t)), {cur: "", xs: Nil}, fn(acc, i) => if at(t, i) == "\n" then {cur: "", xs: seq_concat(acc.xs, [acc.cur])} else {acc with cur: acc.cur + at(t, i)})).xs
+
+priv fn has_flag(args, f) = seq_any(args, fn(a) => a == f) == 1
+
+priv fn report(r, what) =
+    let msg = (if r.ok then what + " done" else what + " failed: " + r.err) + (if r.pending != Nil then "; not supported yet: " + seq_fold(r.pending, "", fn(acc, k) => if acc == "" then k else acc + ", " + k) else "") + seq_fold(r.warn, "", fn(acc, w) => acc + chr(10) + "warning: " + w) in
+    let e = con_out(msg + chr(10)) in
+    if r.ok then 0 else 1
+
+fn ins_install_main(args) =
+    if os_platform() != "windows" then
+        (let e = con_out("error: `lumedesk install` is for Windows" + chr(10)) in 2)
+    else
+        let p = ins_paths(ins_env_here()) in
+        let src = selfexe.sxe_path() in
+        let node_args = seq_filter(args, fn(a) => a != "--quiet" and a != "--no-autostart" and a != "--no-desktop" and a != "--firewall-public" and a != ins_leave_flag()) in
+        let left = if has_flag(args, ins_leave_flag()) then ins_leave_local_network() else 0 in
+        let o = {autostart: not has_flag(args, "--no-autostart"), desktop: not has_flag(args, "--no-desktop"), firewall_public: has_flag(args, "--firewall-public"), source: src, version: version.ver_text(), size_kib: fs_size(src) / 1024, node_args: node_args} in
+        let r = ins_run(ins_plan(p, o), ins_real_ops()) in
+        let a = if r.ok and password_of(node_args) != "" then ins_save_access(password_of(node_args)) else false in
+        report(r, "install")
+
+# Joining another network (the window's invite box) leaves the network this computer ran: the coordinator and relay
+# roles of the service stop (their option files are renamed *.old, never deleted, so nothing is lost). In the first
+# internet test (10/12/2026) the old roles kept running and both computers stayed in the old network.
+fn ins_leave_flag() = "--leave-local-network"
+
+fn ins_leave_local_network() =
+    seq_fold(agent_child.child_roles(), 0, fn(acc, role) => let p = agent_child.child_role_options_path(role) in if fs_path_exists(p) == 1 then (let o = fs_remove(p + ".old") in acc + (if fs_rename(p, p + ".old") == 0 or fs_path_exists(p) == 0 then 1 else 0)) else acc)
+
+# `lumedesk purge-system`, run as SYSTEM by uninstall --purge: forgets the agent's identity (credential store of
+# SYSTEM) and the cached network map. Nothing else; the data folder goes in the step after.
+fn ins_purge_system_main() =
+    let f = storage.storage_forget("agent") in
+    let b = storage.base_config() in
+    let cache = if b.ok then storage.join_path(storage.join_path(b.base, wire.dir_config()), "netmap.cache") else "" in
+    let c = if cache != "" and fs_path_exists(cache) == 1 then fs_remove(cache) else 0 in
+    let e = con_out("identity entries removed: " + str(f.removed) + chr(10)) in
+    if f.ok then 0 else 1
+
+# Only SYSTEM reaches its own credential store: a one-shot scheduled task runs `<exe> purge-system` as SYSTEM, waits
+# for it (at most 15 s) and is deleted. A failure is reported and the uninstall goes on.
+fn ins_purge_as_system(exe) =
+    let tn = "LumeDeskPurge" in
+    let mk = os_run_capture_limit(system32("schtasks.exe"), ["/create", "/tn", tn, "/ru", "SYSTEM", "/sc", "once", "/st", "23:59", "/f", "/tr", "\"" + exe + "\" purge-system"], 65536, 15000) in
+    let rn = os_run_capture_limit(system32("schtasks.exe"), ["/run", "/tn", tn], 65536, 15000) in
+    let w = os_sleep_ms(5000) in
+    let dl = os_run_capture_limit(system32("schtasks.exe"), ["/delete", "/tn", tn, "/f"], 65536, 15000) in
+    if mk.exit_code == 0 and rn.exit_code == 0 then ok() else fail("could not forget the identity of this computer (schtasks)")
+
+fn ins_uninstall_main(args) =
+    if os_platform() != "windows" then
+        let e = con_out("error: `lumedesk uninstall` is for Windows" + chr(10)) in
+        2
+    else
+        report(ins_run(ins_uninstall_plan(ins_paths(ins_env_here()), has_flag(args, "--purge")), ins_real_ops()), "uninstall")
+
+# Wintun, the signed WireGuard LLC driver the VPN needs on Windows (owner's decisions of 22/11 and 29/11/2026: through
+# the Lume chameleon). It travels inside lumedesk.exe (bundled.src) and the installer writes it
+# into Program Files. Its SHA-256 is pinned here; the chameleon checks the Authenticode signature again
+# when the VPN loads it. Without the file, the installation goes on and only the VPN switch is unavailable.
+fn ins_wintun_sha256() = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+
+fn ins_wintun_ok(bytes) = oct_to_hex(crypto.sha256_end(crypto.sha256_add(crypto.sha256_new(), bytes))) == ins_wintun_sha256()
+
+priv fn dir_of(path) =
+    let k = seq_fold(seq_range(0, count(path)), 0 - 1, fn(acc, i) => if at(path, i) == "\\" or at(path, i) == "/" then i else acc) in
+    if k < 0 then
+        "."
+    else
+        slice(path, 0, k)
+
+priv fn write_wintun(dir) =
+    let b = bundled.bdl_wintun_dll() in
+    if not ins_wintun_ok(b) then
+        fail("the VPN driver inside this program is not the official one (SHA-256 differs); not copied")
+    else if fs_write_sync(join(dir, "wintun.dll"), b) == 1 then
+        (let z = fs_write_sync(join(dir, "wintun-LICENSE.txt"), bundled.bdl_wintun_license()) + fs_write_sync(join(dir, "lumedesk-codesign.cer"), bundled.bdl_certificate()) in ok())
+    else
+        fail("cannot write wintun.dll in " + dir)
+
+fn test_ins_wintun_hash() = not ins_wintun_ok("x") and ins_wintun_ok(bundled.bdl_wintun_dll()) and count(ins_wintun_sha256()) == 64
+
+# The certificate lumedesk.exe is signed with becomes trusted on this computer, so Windows recognizes LumeDesk and its
+# updates (owner's decision of 09/12/2026). It is self-signed, limited to code signing, and its private key cannot be
+# exported from the computer that signs. Only the bytes pinned here are ever added; uninstalling takes them out again.
+fn ins_cert_sha256() = "e921cb05c043a6c282e38c4378b856942eab08a65bdea55b085159f68a55bef6"
+
+fn ins_cert_thumbprint() = "FB80E54479BBF4B514BB737914C5ABAEFA33A34B"
+
+fn ins_cert_ok(bytes) = oct_to_hex(crypto.sha256_end(crypto.sha256_add(crypto.sha256_new(), bytes))) == ins_cert_sha256()
+
+priv fn cert_stores() = ["Root", "TrustedPublisher"]
+
+# Windows' own certutil, by its full path, without a window. The Windows folder comes from HKLM (only administrators
+# write there): this runs elevated, and the person's own environment could point %SystemRoot% at another program.
+priv fn certutil(args) =
+    let r = os_run_capture_limit(system32("certutil.exe"), args, 65536, 30000) in
+    r.timed_out == 0 and r.exit_code == 0
+
+priv fn trust_certificate(dir) =
+    let f = join(dir, "lumedesk-codesign.cer") in
+    if not ins_cert_ok(bundled.bdl_certificate()) or fs_path_exists(f) == 0 then
+        fail("the certificate inside this program is not the expected one; not trusted")
+    else if not ins_cert_ok(fs_read_file(f)) then
+        fail("the certificate in " + dir + " was changed; not trusted")
+    else if seq_all(cert_stores(), fn(st) => certutil(["-f", "-addstore", st, f])) == 1 then
+        ok()
+    else
+        fail("Windows did not accept the LumeDesk certificate")
+
+priv fn untrust_certificate() =
+    let z = seq_fold(cert_stores(), 0, fn(acc, st) => if certutil(["-delstore", st, ins_cert_thumbprint()]) then acc + 1 else acc) in
+    ok()
+
+fn test_ins_cert() = ins_cert_ok(bundled.bdl_certificate()) and not ins_cert_ok("x") and count(ins_cert_thumbprint()) == 40 and cert_stores() == ["Root", "TrustedPublisher"]
+
+# ---- The window's folder: what the LumeDesk window of the person at the computer shows and cannot read from the
+# service (the access password, the network invite, the settings), in %LOCALAPPDATA%\LumeDesk of THAT person.
+# The UAC prompt often runs the elevated copy as another account (a standard user types an administrator's name and
+# password: found on the owner's PC on 29/11/2026, where everything landed in the administrator's profile and the
+# window saw nothing). So the window passes its folder with `--user-dir <dir>`, and the elevated copy writes there
+# with plain fs_mkdir/fs_write_sync: the files inherit the folder's DACL (that user, SYSTEM, Administrators), so no
+# other standard user reads them. Only X:\Users\<name>\AppData\Local\LumeDesk is accepted (no "..", no "/").
+# The folder keeps the permissions of %LOCALAPPDATA% (the person, SYSTEM and Administrators): the first versions made it
+# reachable by the person only, so the administrator's copy could write neither the invite nor its "finished" answer
+# (09/12/2026); ins_share_dir gives such a folder its inherited permissions back.
+
+fn ins_user_dir_env() = "LUMEDESK_USER_DIR"
+
+priv fn parts(s) =
+    let r = seq_fold(seq_range(0, count(s)), {xs: Nil, cur: ""}, fn(acc, i) => if at(s, i) == "\\" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(s, i)}) in
+    seq_concat(r.xs, [r.cur])
+
+fn ins_user_dir_ok(p) =
+    let xs = parts(lower(p)) in
+    let has_bad = seq_any(seq_range(0, count(p)), fn(i) => at(p, i) == "/" or at(p, i) == chr(34) or ord(at(p, i)) < 32) == 1 in
+    let d = seq_nth(xs, 0) in
+    count(p) < 260 and not has_bad and count(xs) == 6 and count(d) == 2 and at(d, 1) == ":" and ord(at(d, 0)) >= 97 and ord(at(d, 0)) <= 122 and seq_nth(xs, 1) == "users" and seq_nth(xs, 2) != "" and seq_nth(xs, 2) != "." and seq_nth(xs, 2) != ".." and seq_nth(xs, 3) == "appdata" and seq_nth(xs, 4) == "local" and seq_nth(xs, 5) == "lumedesk"
+
+priv fn override_dir() = let o = os_getenv(ins_user_dir_env()) in if o != "" and ins_user_dir_ok(o) then o else ""
+
+fn ins_user_dir() = if override_dir() != "" then override_dir() else join(os_getenv("LOCALAPPDATA"), ins_product())
+
+fn ins_user_path(name) = join(ins_user_dir(), name)
+
+fn ins_user_write(name, data) =
+    if override_dir() != "" then
+        let m = if fs_path_exists(override_dir()) == 1 then 1 else fs_mkdir(override_dir()) in
+        fs_write_sync(ins_user_path(name), data) == 1
+    else if os_getenv("LOCALAPPDATA") == "" then
+        false
+    else
+        let m = if fs_path_exists(ins_user_dir()) == 1 then 1 else fs_mkdir(ins_user_dir()) in
+        fs_write_sync(ins_user_path(name), data) == 1
+
+fn ins_share_dir() =
+    let d = ins_user_dir() in
+    if os_platform() != "windows" or override_dir() != "" or not ins_user_dir_ok(d) or fs_path_exists(d) == 0 then
+        0
+    else
+        let r = os_run_capture_limit(system32("icacls.exe"), [d, "/reset", "/T", "/C", "/Q"], 65536, 15000) in
+        if r.timed_out == 0 and r.exit_code == 0 then 1 else 0
+
+# An earlier version is installed: this run updates it.
+fn ins_installed() = os_platform() == "windows" and fs_path_exists((ins_paths(ins_env_here())).exe) == 1
+
+# What each step does, for the progress bar.
+fn ins_step_label(kind, update) =
+    if kind == "stop_service" then
+        (if update then "Closing and removing the previous version" else "Checking for a previous version")
+    else if kind == "make_dir" or kind == "copy" then
+        "Copying LumeDesk"
+    else if kind == "wintun" then
+        "Copying the network adapter driver"
+    else if kind == "make_data_dir" or kind == "service_options" then
+        "Saving the settings"
+    else if kind == "install_service" or kind == "start_service" or kind == "autostart" then
+        "Starting the LumeDesk service"
+    else if kind == "trust_certificate" then
+        "Trusting the LumeDesk certificate"
+    else if kind == "firewall" then
+        "Opening the Windows firewall for LumeDesk"
+    else if kind == "shortcut" then
+        "Creating the shortcuts"
+    else
+        "Finishing"
+
+fn test_ins_step_label() = ins_step_label("stop_service", true) == "Closing and removing the previous version" and ins_step_label("stop_service", false) != ins_step_label("stop_service", true) and seq_all(ins_plan(ins_paths(env_t()), opts_t(true, true)), fn(s) => count(ins_step_label(s.kind, true)) < 60) == 1
+
+fn ins_user_read(name) = if fs_path_exists(ins_user_path(name)) == 1 then fs_read_file(ins_user_path(name)) else ""
+
+# `--asker <pid>`: the window that asked for this elevated copy; the cleanup of older processes spares it, because it
+# waits for the answer.
+priv fn asker_env() = "LUMEDESK_ASKER"
+
+priv fn digits(s) = count(s) > 0 and count(s) <= 9 and seq_all(seq_range(0, count(s)), fn(i) => ord(at(s, i)) >= 48 and ord(at(s, i)) <= 57) == 1
+
+fn ins_asker() = let t = os_getenv(asker_env()) in if digits(t) then toint(t) else 0
+
+fn ins_take_asker(xs) =
+    let i = seq_fold(seq_range(0, count(xs)), 0 - 1, fn(acc, k) => if acc < 0 and seq_nth(xs, k) == "--asker" then k else acc) in
+    if i < 0 or i + 1 >= count(xs) then
+        xs
+    else
+        let z = os_setenv(asker_env(), if digits(seq_nth(xs, i + 1)) then seq_nth(xs, i + 1) else "") in
+        seq_concat(seq_take(xs, i), seq_drop(xs, i + 2))
+
+fn test_ins_asker() =
+    let a = ins_take_asker(["install", "--asker", "123", "--x"]) in
+    let seen = ins_asker() in
+    let b = ins_take_asker(["install", "--asker", "1;2"]) in
+    let bad = ins_asker() in
+    let z = os_setenv(asker_env(), "") in
+    a == ["install", "--x"] and seen == 123 and b == ["install"] and bad == 0 and ins_asker() == 0 and ins_take_asker(["gui"]) == ["gui"]
+
+# `--user-dir <dir>` anywhere in the arguments: kept for this process (environment) and removed from the arguments.
+fn ins_take_user_dir(xs) =
+    let i = seq_fold(seq_range(0, count(xs)), 0 - 1, fn(acc, k) => if acc < 0 and seq_nth(xs, k) == "--user-dir" then k else acc) in
+    if i < 0 or i + 1 >= count(xs) then
+        xs
+    else
+        let d = seq_nth(xs, i + 1) in
+        let z = if ins_user_dir_ok(d) then os_setenv(ins_user_dir_env(), d) else 0 in
+        seq_concat(seq_take(xs, i), seq_drop(xs, i + 2))
+
+# The argument the window adds to every elevated command (quoted only when the folder has a space).
+fn ins_user_dir_arg() =
+    let d = join(os_getenv("LOCALAPPDATA"), ins_product()) in
+    " --asker " + str(os_getpid()) + " --user-dir " + (if seq_any(seq_range(0, count(d)), fn(i) => at(d, i) == " ") == 1 then chr(34) + d + chr(34) else d)
+
+fn test_ins_user_dir() =
+    let t = ins_take_user_dir(["install-gui", "--elevated", "--user-dir", "C:\\Users\\a\\AppData\\Local\\LumeDesk"]) in
+    let seen = os_getenv(ins_user_dir_env()) in
+    let bad = ins_take_user_dir(["gui", "--user-dir", "C:\\Windows"]) in
+    let after_bad = os_getenv(ins_user_dir_env()) in
+    let z = os_setenv(ins_user_dir_env(), "") in
+    t == ["install-gui", "--elevated"] and seen == "C:\\Users\\a\\AppData\\Local\\LumeDesk" and bad == ["gui"] and after_bad == seen and ins_user_dir_ok("C:\\Users\\Joao.Silva\\AppData\\Local\\LumeDesk") and ins_user_dir_ok("d:\\users\\Ana Maria\\appdata\\local\\lumedesk") and not ins_user_dir_ok("C:\\Users\\..\\AppData\\Local\\LumeDesk") and not ins_user_dir_ok("C:\\Windows\\System32") and not ins_user_dir_ok("C:\\Users\\x\\AppData\\Local\\LumeDesk\\..") and not ins_user_dir_ok("C:/Users/x/AppData/Local/LumeDesk") and not ins_user_dir_ok("\\\\server\\Users\\x\\AppData\\Local\\LumeDesk") and not ins_user_dir_ok("") and ins_take_user_dir(["gui"]) == ["gui"]
+
+# The same folder when the installer was opened with "Run as administrator" (no window passed --user-dir): the person
+# logged on in this session, whose window will read it, can be another account than the administrator's.
+fn ins_session_user_dir(users_root, user) =
+    let d = join(join(users_root, user), "AppData\\Local\\LumeDesk") in
+    if user != "" and ins_user_dir_ok(d) then
+        d
+    else
+        ""
+
+fn ins_adopt_session_user() =
+    if override_dir() != "" or win_is_elevated() != 1 then
+        0
+    else
+        let pub = (ins_env_here()).public in
+        let u = wts_session_user(process_session_id(os_getpid())) in
+        let d = ins_session_user_dir(dir_of(if pub != "" then pub else "C:\\Users\\Public"), u.user) in
+        if d != "" and fs_path_exists(dir_of(d)) == 1 then
+            os_setenv(ins_user_dir_env(), d)
+        else
+            0
+
+fn test_ins_session_user_dir() = ins_session_user_dir("C:\\Users", "Ana Maria") == "C:\\Users\\Ana Maria\\AppData\\Local\\LumeDesk" and ins_session_user_dir("C:\\Users", "") == "" and ins_session_user_dir("C:\\Users", "..\\x") == "" and ins_session_user_dir("C:\\Users", "..") == ""
+
+# The access password for the window (it cannot read the service's options). Written at install and "New password".
+fn ins_access_path() = ins_user_path("access.txt")
+
+fn ins_save_access(pw) = ins_user_write("access.txt", pw)
+
+fn ins_load_access() = ins_user_read("access.txt")
+
+# An update keeps the access password this computer already has: a new one at every update made the password saved on
+# the other computers wrong (11/12/2026). The file is the person's, so only a plain password (12 to 64 letters and
+# digits, what password.src makes) is taken into the service's command line.
+fn ins_access_keep(old) = if count(old) >= 12 and count(old) <= 64 and seq_all(seq_range(0, count(old)), fn(i) => let o = ord(at(old, i)) in o >= 48 and o <= 57 or o >= 97 and o <= 122) == 1 then old else ""
+
+fn test_ins_access_keep() = ins_access_keep("abcdefgh23456789") == "abcdefgh23456789" and ins_access_keep("") == "" and ins_access_keep("short2") == "" and ins_access_keep("abcdefgh2345 --x") == "" and ins_access_keep("abcdefgh\"23456") == ""
+
+priv fn password_of(args) = seq_fold(seq_range(0, count(args)), "", fn(acc, i) => if seq_nth(args, i) == "--password" and i + 1 < count(args) then seq_nth(args, i + 1) else acc)
+
+# ---- Double click (17 §1), on the console until the Lume has native dialogs
+#
+# lumedesk.exe opened with no arguments from outside %ProgramFiles%\LumeDesk is a download someone double-clicked: it
+# offers to install, to just run, or to quit. Installing makes a strong access password (16 characters from the
+# system's random source), shows it once and keeps it only in the service's options (readable by SYSTEM and
+# administrators); nothing has to be typed. Without administrator rights the copy into Program Files fails and the
+# message says to open the file again with "Run as administrator".
+
+priv fn lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else at(s, i)))
+
+# exe is outside the install folder (case-insensitive, as Windows paths are).
+fn ins_outside(exe, dir) =
+    let e = lower(exe) in
+    let d = lower(dir) + "\\" in
+    count(e) < count(d) or slice(e, 0, count(d)) != d
+
+fn ins_double_click(args) = args == Nil and os_platform() == "windows" and ins_outside(selfexe.sxe_path(), (ins_paths(ins_env_here())).dir)
+
+priv fn read_line(acc) =
+    let r = os_fd_read_some(0, 1) in
+    if r.n == 0 - 2 then
+        let z = os_sleep_ms(20) in
+        read_line(acc)
+    else if r.n <= 0 or r.data == chr(10) then
+        acc
+    else
+        read_line(if r.data == chr(13) then acc else acc + r.data)
+
+fn ins_menu_text() = "LumeDesk - remote access, mesh VPN and RMM" + chr(10) + chr(10) + "  1) Install on this computer (starts with Windows; needs administrator)" + chr(10) + "  2) Just run it now (nothing is installed)" + chr(10) + "  3) Quit" + chr(10) + chr(10) + "Choose 1, 2 or 3: "
+
+# The answer to the menu: "install", "run" or "quit" (anything else, or the end of input, quits).
+fn ins_choice(line) =
+    let t = lower(line) in
+    if t == "1" or t == "i" then
+        "install"
+    else if t == "2" or t == "r" then
+        "run"
+    else
+        "quit"
+
+priv fn strong_password() =
+    let r = crypto.random(64) in
+    let s = password.password_fresh(16, r.data_bytes) in
+    if r.ok and s.ok then
+        s.g.password
+    else
+        ""
+
+priv fn wait_enter() = let e = con_out(chr(10) + "Press Enter to close." + chr(10)) in let l = read_line("") in 0
+
+# Returns {run_node: true} for "just run", else the exit code after installing or quitting.
+fn ins_console_main() =
+    let e = con_out(ins_menu_text()) in
+    let c = ins_choice(read_line("")) in
+    if c == "run" then
+        {run_node: true, code: 0}
+    else if c == "quit" then
+        {run_node: false, code: 0}
+    else
+        let pw = (let k = ins_access_keep(ins_load_access()) in if k != "" then k else strong_password()) in
+        if pw == "" then
+            (let x = con_out("error: no entropy for the access password" + chr(10)) in {run_node: false, code: 1 + wait_enter()})
+        else
+            let code = ins_install_main(["--password", pw, "--name", str(os_uname_field(1))]) in
+            let m = if code == 0 then con_out(chr(10) + "LumeDesk is installed and running." + chr(10) + "Access password (write it down, it is shown only now): " + pw + chr(10) + "Connect from another computer with: lumedesk connect <this computer's IP>:7070 --password <password>" + chr(10)) else con_out(chr(10) + "The installation needs administrator rights: right-click lumedesk.exe and choose \"Run as administrator\"." + chr(10)) in
+            {run_node: false, code: code + wait_enter()}
+
+# ---- Tests
+
+fn test_ins_double_click_rules() =
+    ins_outside("C:\\Users\\ana\\Downloads\\lumedesk.exe", "C:\\Program Files\\LumeDesk") and not ins_outside("c:\\program files\\lumedesk\\LUMEDESK.EXE", "C:\\Program Files\\LumeDesk") and ins_outside("C:\\Program Files\\LumeDeskOld\\lumedesk.exe", "C:\\Program Files\\LumeDesk") and ins_choice("1") == "install" and ins_choice(" ") == "quit" and ins_choice("2") == "run" and ins_choice("") == "quit" and not ins_double_click(["--password", "x"])
+
+priv fn env_t() = {program_files: "C:\\Program Files", program_data: "C:\\ProgramData", public: "C:\\Users\\Public"}
+
+priv fn opts_t(autostart, desktop) = {autostart: autostart, desktop: desktop, firewall_public: false, source: "D:\\dl\\lumedesk.exe", version: "0.1.0", size_kib: 13400, node_args: ["--join", "ldi_x"]}
+
+priv fn kinds(steps) = seq_map(steps, fn(s) => s.kind)
+
+fn test_ins_paths() =
+    let p = ins_paths(env_t()) in
+    let d = ins_paths({program_files: "", program_data: "", public: ""}) in
+    p.dir == "C:\\Program Files\\LumeDesk" and p.exe == "C:\\Program Files\\LumeDesk\\lumedesk.exe" and p.data == "C:\\ProgramData\\LumeDesk" and p.start_lnk == "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\LumeDesk.lnk" and p.desktop_lnk == "C:\\Users\\Public\\Desktop\\LumeDesk.lnk" and d.exe == p.exe
+
+# 17 §3, §4: quoted command lines, the values Windows' "Installed apps" reads.
+fn test_ins_uninstall_values() =
+    let v = ins_uninstall_values("C:\\Program Files\\LumeDesk\\lumedesk.exe", "0.1.0", 13400) in
+    let val_of = fn(n) => (seq_nth(seq_filter(v, fn(x) => x.name == n), 0)).value in
+    val_of("UninstallString") == "\"C:\\Program Files\\LumeDesk\\lumedesk.exe\" uninstall" and val_of("QuietUninstallString") == "\"C:\\Program Files\\LumeDesk\\lumedesk.exe\" uninstall --quiet" and val_of("InstallLocation") == "C:\\Program Files\\LumeDesk" and val_of("EstimatedSize") == "13400" and val_of("DisplayName") == "LumeDesk" and count(v) == 10
+
+# The plan: stop (update), copy into Program Files, data, service, start, shortcuts, firewall, registry; options vary it.
+fn test_ins_plan() =
+    let p = ins_paths(env_t()) in
+    let a = ins_plan(p, opts_t(true, true)) in
+    let b = ins_plan(p, opts_t(false, false)) in
+    let cp = seq_nth(seq_filter(a, fn(s) => s.kind == "copy"), 0) in
+    seq_take(kinds(a), 8) == ["stop_service", "make_dir", "copy", "wintun", "make_data_dir", "service_options", "install_service", "start_service"] and cp.b == p.exe and count(seq_filter(a, fn(s) => s.kind == "shortcut")) == 2 and count(seq_filter(b, fn(s) => s.kind == "shortcut")) == 1 and seq_any(b, fn(s) => s.kind == "start_service") == 1 and (seq_nth(seq_filter(b, fn(s) => s.kind == "autostart"), 0)).b == "0" and (seq_nth(seq_filter(b, fn(s) => s.kind == "install_service"), 0)).b == "0" and (seq_nth(seq_filter(a, fn(s) => s.kind == "firewall"), 0)).b == "domain,private" and (seq_nth(seq_filter(a, fn(s) => s.kind == "service_options"), 0)).a == "--join\nldi_x\n" and count(seq_filter(a, fn(s) => s.kind == "trust_certificate")) == 1
+
+fn test_ins_uninstall_plan() =
+    let p = ins_paths(env_t()) in
+    let a = ins_uninstall_plan(p, false) in
+    let b = ins_uninstall_plan(p, true) in
+    seq_any(a, fn(s) => s.kind == "untrust_certificate") == 1 and seq_any(a, fn(s) => s.kind == "remove_data") == 0 and (seq_nth(b, count(b) - 1)).a == "C:\\ProgramData\\LumeDesk" and seq_take(kinds(a), 2) == ["stop_service", "remove_service"] and seq_take(kinds(b), 3) == ["stop_service", "purge_system", "remove_service"] and seq_any(a, fn(s) => s.kind == "purge_system") == 0
+
+# Running: a failed required step stops everything after it; a failed optional step is a warning; pending is reported.
+fn test_ins_run() =
+    let p = ins_paths(env_t()) in
+    let plan = ins_plan(p, opts_t(true, false)) in
+    let all_ok = ins_run(plan, {run: fn(s) => if s.kind == "shortcut" or s.kind == "firewall" or str_has(s.kind, "registry") then pending() else ok()}) in
+    let no_copy = ins_run(plan, {run: fn(s) => if s.kind == "copy" then fail("denied") else ok()}) in
+    let no_start = ins_run(plan, {run: fn(s) => if s.kind == "start_service" then fail("busy") else ok()}) in
+    all_ok.ok and seq_any(all_ok.pending, fn(k) => k == "firewall") == 1 and not no_copy.ok and no_copy.err == "copy: denied" and seq_any(no_copy.done, fn(k) => k == "install_service") == 0 and no_start.ok and no_start.warn == ["start_service: busy"]

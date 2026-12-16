@@ -1,0 +1,235 @@
+# octetos.src — sequências de bytes para o codec do LumeDesk
+#
+# Bytes são strings do Lume. A string do runtime guarda o comprimento e carrega
+# qualquer byte 0..255, inclusive o 0 (testado em 13/11/2026: count, at, slice,
+# ==, fs_write_sync, fs_read_file, net_send_str e net_recv_str preservam NUL).
+# Os literais aceitam "\0" e "\xHH" (Linux e Windows, desde 13/11/2026).
+# Para estado que muda no lugar (blocos de cifra, buffers de
+# mídia) o runtime tem buf_new/buf_get/buf_set/buf_copy/buf_slice/buf_from_str/
+# buf_to_str; o codec continua em strings imutáveis, lidas por posição.
+# Inteiros de 64 bits sem sinal (uint64 do protobuf, contadores) usam o padrão
+# de bits do inteiro com sinal de 64 bits: u64::MAX é -1.
+#
+# Prefixo dos nomes: oct_ (o espaço de nomes do Lume é plano entre módulos).
+
+# ---- Acesso
+
+fn oct_size(s) = count(s)
+
+# Byte na posição i (0..255). Fora do intervalo devolve -1.
+fn oct_on(s, i) = if i < 0 or i >= count(s) then 0 - 1 else ord(at(s, i))
+
+# Fatia [a, b), com limites ajustados ao tamanho.
+fn oct_slice_part(s, a, b) =
+    let n = count(s) in
+    let a2 = if a < 0 then 0 else if a > n then n else a in
+    let b2 = if b < a2 then a2 else if b > n then n else b in
+    slice(s, a2, b2)
+
+fn oct_take(s, n) = oct_slice_part(s, 0, n)
+
+fn oct_drop(s, n) = oct_slice_part(s, n, count(s))
+
+fn oct_empty(s) = count(s) == 0
+
+# ---- Construção
+
+fn oct_one(b) = chr(bit_and(b, 255))
+
+# Junta uma lista de strings numa árvore balanceada: O(n log n) em vez de O(n²).
+fn oct_null(xs) = match xs
+    Nil        => true
+    Cons(h, t) => false
+
+fn oct_peers(xs) = match xs
+    Nil        => Nil
+    Cons(a, t) => oct_peers2(a, t)
+
+fn oct_peers2(a, t) = match t
+    Nil        => Cons(a, Nil)
+    Cons(b, r) => Cons(a + b, oct_peers(r))
+
+fn oct_unite(xs) = match xs
+    Nil        => ""
+    Cons(a, t) => if oct_null(t) then a else oct_unite(oct_peers(xs))
+
+fn oct_chars(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(oct_one(h), oct_chars(t))
+
+# Lista de inteiros 0..255 → bytes.
+fn oct_of_list(xs) = oct_unite(oct_chars(xs))
+
+fn oct_list_i(s, i, n) = if i >= n then Nil else Cons(ord(at(s, i)), oct_list_i(s, i + 1, n))
+
+# Bytes → lista de inteiros 0..255.
+fn oct_list(s) = oct_list_i(s, 0, count(s))
+
+fn oct_repeat_l(b, n) = if n <= 0 then Nil else Cons(b, oct_repeat_l(b, n - 1))
+
+# n cópias do byte b.
+fn oct_repeat(b, n) = oct_unite(oct_repeat_l(oct_one(b), n))
+
+fn oct_range_l(a, b) = if a >= b then Nil else Cons(oct_one(a), oct_range_l(a + 1, b))
+
+# Bytes a, a+1, ..., b-1.
+fn oct_range(a, b) = oct_unite(oct_range_l(a, b))
+
+fn oct_has_zero_i(s, i, n) = if i >= n then false else ord(at(s, i)) == 0 or oct_has_zero_i(s, i + 1, n)
+
+fn oct_has_zero(s) = oct_has_zero_i(s, 0, count(s))
+
+# ---- Hexadecimal (minúsculo, dois caracteres por byte)
+
+fn oct_digit_hex(n) = at("0123456789abcdef", n)
+
+fn oct_hex_byte(b) = oct_digit_hex(b / 16) + oct_digit_hex(b % 16)
+
+fn oct_hex_l(s, i, n) = if i >= n then Nil else Cons(oct_hex_byte(ord(at(s, i))), oct_hex_l(s, i + 1, n))
+
+fn oct_to_hex(s) = oct_unite(oct_hex_l(s, 0, count(s)))
+
+fn oct_value_hex(c) =
+    if c >= "0" and c <= "9" then
+        ord(c) - 48
+    else if c >= "a" and c <= "f" then
+        ord(c) - 87
+    else if c >= "A" and c <= "F" then
+        ord(c) - 55
+    else
+        0 - 1
+
+fn oct_hex_i(s, i, n) =
+    if i >= n then
+        {ok: true, v: Nil}
+    else
+        let a = oct_value_hex(at(s, i)) in
+        let b = oct_value_hex(at(s, i + 1)) in
+        if a < 0 or b < 0 then
+            {ok: false, v: Nil}
+        else
+            let r = oct_hex_i(s, i + 2, n) in
+            if r.ok then
+                {ok: true, v: Cons(oct_one(a * 16 + b), r.v)}
+            else
+                r
+
+# Hex → bytes; número ímpar de dígitos ou caractere inválido dá ok = false.
+fn oct_of_hex(s) =
+    let n = count(s) in
+    if n % 2 != 0 then
+        {ok: false, v: ""}
+    else
+        let r = oct_hex_i(s, 0, n) in
+        {ok: r.ok, v: if r.ok then oct_unite(r.v) else ""}
+
+# Para literais de teste confiáveis: hex inválido vira "".
+fn oct_hex(s) = (oct_of_hex(s)).v
+
+# ---- Inteiros de largura fixa
+
+# Deslocamento lógico à direita de um padrão de 64 bits (bit_shr é aritmético).
+# n deve estar em 1..63; fora disso o resultado não tem sentido.
+fn oct_lsr(v, n) = bit_and(bit_shr(v, n), bit_shl(1, 64 - n) -% 1)
+
+# Byte i (0 = menos significativo, até 7) do padrão de 64 bits de v.
+fn oct_byte(v, i) = if i == 0 then bit_and(v, 255) else bit_and(oct_lsr(v, 8 * i), 255)
+
+# Little-endian: n bytes menos significativos de v.
+fn oct_le_l(v, i, n) = if i >= n then Nil else Cons(oct_one(oct_byte(v, i)), oct_le_l(v, i + 1, n))
+
+fn oct_le(v, n) = oct_unite(oct_le_l(v, 0, n))
+
+fn oct_be_l(v, i) = if i < 0 then Nil else Cons(oct_one(oct_byte(v, i)), oct_be_l(v, i - 1))
+
+fn oct_be(v, n) = oct_unite(oct_be_l(v, n - 1))
+
+fn oct_u16be(v) = oct_be(v, 2)
+
+fn oct_u32be(v) = oct_be(v, 4)
+
+fn oct_u64be(v) = oct_be(v, 8)
+
+fn oct_u32le(v) = oct_le(v, 4)
+
+fn oct_u64le(v) = oct_le(v, 8)
+
+# Lê inteiro de n bytes (n <= 8) a partir de pos. O chamador garante pos + n <= count(s).
+fn oct_read_le_i(s, pos, i, n, acc) =
+    if i >= n then
+        acc
+    else
+        oct_read_le_i(s, pos, i + 1, n, bit_or(acc, bit_shl(ord(at(s, pos + i)), 8 * i)))
+
+fn oct_read_le(s, pos, n) = oct_read_le_i(s, pos, 0, n, 0)
+
+fn oct_read_be_i(s, pos, i, n, acc) =
+    if i >= n then
+        acc
+    else
+        oct_read_be_i(s, pos, i + 1, n, bit_or(bit_shl(acc, 8), ord(at(s, pos + i))))
+
+fn oct_read_be(s, pos, n) = oct_read_be_i(s, pos, 0, n, 0)
+
+# ---- Comparação de segredos em tempo constante (regras de segurança do CONTRIBUTING.md)
+# Percorre sempre o maior dos dois; o tamanho diferente entra na diferença.
+
+fn oct_b0(s, i, n) = if i < n then ord(at(s, i)) else 0
+
+fn oct_dif_i(a, b, i, on, nb, m, acc) =
+    if i >= m then
+        acc
+    else
+        oct_dif_i(a, b, i + 1, on, nb, m, bit_or(acc, bit_xor(oct_b0(a, i, on), oct_b0(b, i, nb))))
+
+fn oct_equal_ct(a, b) =
+    let on = count(a) in
+    let nb = count(b) in
+    let m = if on > nb then on else nb in
+    bit_or(oct_dif_i(a, b, 0, on, nb, m, 0), bit_xor(on, nb)) == 0
+
+# ---- Leis
+
+law byte_in_range(v: int) = if v >= 0 and v <= 255 then bit_and(v, 255) == v else 1 == 1
+
+law slice_part_within(a: int, b: int, n: int) = if a >= 0 and a <= b and b <= n then b - a <= n else 1 == 1
+
+# ---- Testes
+
+fn test_nul_preserved() = let s = "a\0b" in oct_size(s) == 3 and oct_on(s, 1) == 0 and oct_on(s, 2) == 98
+
+fn test_at_out_of_range() = oct_on("ab", 2) == 0 - 1 and oct_on("ab", 0 - 1) == 0 - 1
+
+fn test_hex_round_trip() = oct_to_hex(oct_hex("00ff7f80")) == "00ff7f80" and oct_size(oct_hex("00ff7f80")) == 4
+
+fn test_hex_uppercase() = oct_list(oct_hex("ABcd")) == [171, 205]
+
+fn test_hex_odd_fails() = not (oct_of_hex("abc")).ok
+
+fn test_hex_invalid_fails() = not (oct_of_hex("zz")).ok
+
+fn test_hex_empty() = oct_empty(oct_hex("")) and oct_to_hex("") == ""
+
+fn test_text_utf8() = oct_list("çé") == [195, 167, 195, 169]
+
+fn test_list_round_trip() = oct_list(oct_of_list([0, 1, 255, 128])) == [0, 1, 255, 128]
+
+fn test_slice_clamps_limits() = oct_slice_part("abcde", 0 - 3, 2) == "ab" and oct_slice_part("abcde", 3, 99) == "de" and oct_slice_part("abc", 2, 1) == ""
+
+fn test_take_drop() = oct_take("abcde", 2) == "ab" and oct_drop("abcde", 2) == "cde"
+
+fn test_lsr_negative() = oct_lsr(0 - 1, 60) == 15 and oct_lsr(0 - 1, 1) == 9223372036854775807
+
+fn test_be_le() = oct_list(oct_u32be(16909060)) == [1, 2, 3, 4] and oct_list(oct_u32le(16909060)) == [4, 3, 2, 1]
+
+fn test_u64_max() = oct_u64be(0 - 1) == oct_repeat(255, 8) and oct_read_be(oct_repeat(255, 8), 0, 8) == 0 - 1
+
+fn test_read_le() = oct_read_le(oct_of_list([9, 4, 3, 2, 1]), 1, 4) == 16909060 and oct_read_le(oct_u64le(0 - 2), 0, 8) == 0 - 2
+
+fn test_ct_equal() = oct_equal_ct("abc", "abc") and not oct_equal_ct("abc", "abd")
+
+fn test_ct_different_size() = not oct_equal_ct("ab", "ab\0") and not oct_equal_ct("ab\0", "ab") and oct_equal_ct("", "")
+
+fn test_range_repeat() = oct_list(oct_range(0, 4)) == [0, 1, 2, 3] and oct_size(oct_repeat(0, 5)) == 5
+
+fn test_has_zero() = oct_has_zero("a\0") and not oct_has_zero("abc")

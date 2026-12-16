@@ -1,0 +1,1151 @@
+# controle.src — plano de controle e API admin (lumedesk.control.v1, control.proto)
+#
+# Pacote protobuf "lumedesk.control.v1" (see wire.src).
+#
+# - ControlEnvelope: uma mensagem por frame Noise (u32 BE || texto cifrado). O
+#   frame Noise é da etapa 4 (src/noise/); aqui ficam só as mensagens.
+# - API admin: um AdminRequest e um AdminResponse por conexão TCP, cada um
+#   precedido de u32 big-endian; MAX_ADMIN_FRAME = 4 MiB, verificado antes de
+#   acumular o corpo (08 §5.5).
+#
+# Registros:
+# - submensagem opcional (NodeInfo.session, EnrollResponse.self_node...): campo
+#   tem_<nome>, porque presença com corpo vazio é distinta de ausência;
+# - `optional uint64` (SessionGrant.max_clipboard_*): tem_<campo> + valor;
+# - oneof: {n (número do campo escolhido, 0 = nenhum), corpo (bytes)} no
+#   ControlEnvelope, AdminRequest e AdminResponse; NetmapDelta é tipado.
+#
+# Prefixo dos nomes: ctl_.
+
+use seq
+use protobuf
+
+fn ctl_version_protocol() = 1
+
+fn ctl_max_admin_frame() = 4194304
+
+fn ctl_table_map(f, xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(f(h), ctl_table_map(f, t))
+
+fn ctl_table_any(xs, f) = match xs
+    Nil        => false
+    Cons(h, t) => f(h) or ctl_table_any(t, f)
+
+# ---- oneof ControlEnvelope.payload
+
+fn ctl_enroll_request() = 1
+fn ctl_enroll_response() = 2
+fn ctl_netmap_batch() = 3
+fn ctl_endpoint_update() = 4
+fn ctl_relay_ticket_request() = 5
+fn ctl_relay_ticket_response() = 6
+fn ctl_keepalive() = 7
+fn ctl_error() = 8
+fn ctl_qs_lookup_request() = 9
+fn ctl_qs_lookup_response() = 10
+fn ctl_inventory_report() = 100
+fn ctl_script_dispatch() = 101
+fn ctl_script_result() = 102
+
+# LumeDesk extension (16 §9, agent self-update): numbers 200+ are skipped by nodes that do not know them.
+fn ctl_update_offer() = 200
+
+fn ctl_update_chunk_request() = 201
+
+fn ctl_update_chunk() = 202
+
+# Behind a capability (nodekey/1: 01 §4.8; sessions/1: 16 §5), proposals of 22/11/2026, to be confirmed.
+fn ctl_node_key_rotate() = 300
+
+fn ctl_node_key_ack() = 301
+
+fn ctl_session_event() = 310
+
+fn ctl_session_terminate() = 311
+
+fn ctl_variants() = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100, 101, 102, 200, 201, 202, 300, 301, 310, 311, 320, 321, 330, 331]
+
+# oneof NetmapDelta.change
+fn ctl_delta_peer_upserted() = 1
+fn ctl_delta_endpoints_updated() = 2
+fn ctl_delta_peer_removed() = 3
+
+# oneof AdminRequest.request (10..24) e AdminResponse.response (1, 10..11, 13..24)
+fn ctl_admin_req_variants() = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216]
+
+fn ctl_admin_resp_variants() = [1, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 200, 201, 202, 203, 204, 205, 206]
+
+fn ctl_req_list_devices() = 10
+fn ctl_req_show_device() = 11
+fn ctl_req_update_device() = 12
+fn ctl_req_list_alerts() = 13
+fn ctl_req_list_scripts() = 14
+fn ctl_req_save_script() = 15
+fn ctl_req_run_script() = 16
+fn ctl_req_add_schedule() = 17
+fn ctl_req_list_schedules() = 18
+fn ctl_req_list_script_results() = 19
+fn ctl_req_add_check() = 20
+fn ctl_req_list_checks() = 21
+fn ctl_req_create_deployment_link() = 22
+fn ctl_req_create_preauth_key() = 23
+fn ctl_req_add_alert_template() = 24
+
+# Admin extension of the general VPN (15 §6), LumeDesk only: a Rust server answers these with "empty request".
+fn ctl_req_list_routes() = 200
+
+fn ctl_req_approve_route() = 201
+
+fn ctl_req_revoke_route() = 202
+
+# 16 §9: publish a signed agent release (manifest, signature and the file path on the coordinator).
+fn ctl_req_publish_update() = 203
+
+# 16 §7: access requests (create, approve, deny, list).
+fn ctl_req_request_create() = 204
+
+fn ctl_req_request_approve() = 205
+
+fn ctl_req_request_deny() = 206
+
+fn ctl_req_list_requests() = 207
+
+# 16 §5 (proposal of 22/11/2026): the session log of the agents with sessions/1, and ending a live session.
+fn ctl_req_list_sessions() = 208
+
+fn ctl_req_terminate_session() = 209
+
+# Request 86 (LumeDesk addition): remove a machine from the network (text1 = device) and revoke an invitation key
+# (text1 = the 16-hex prefix of ldk_<prefix>_...). Both answer ctl_resp_done() with a text1 summary.
+fn ctl_req_remove_device() = 210
+
+fn ctl_req_revoke_key() = 211
+
+# Infra review of 10/12/2026 (LumeDesk addition): list the invitation keys, never their secret. Empty body; answers
+# ctl_resp_done() with text1 = one line per key (prefix, tenant, kind, tags, expiry, state).
+fn ctl_req_list_keys() = 213
+
+# Infra review of 11/12/2026 (LumeDesk addition): block a device by its identity (text1 = device), unblock it, and list
+# the blocked ones (empty body). All answer ctl_resp_done() with text1.
+fn ctl_req_block_device() = 214
+
+fn ctl_req_unblock_device() = 215
+
+fn ctl_req_list_blocked() = 216
+
+# Request 105 (LumeDesk addition): a message for the person at a machine (field 1 = device, 2 = text, at most
+# ctl_message_max() bytes); answers ctl_resp_done(). The coordinator delivers it as UserMessage (320, field 1 = text)
+# to nodes that announce the capability ctl_message_cap(), and the agent shows it as a notification.
+fn ctl_req_user_message() = 212
+
+fn ctl_user_message() = 320
+
+fn ctl_message_cap() = "message/1"
+
+fn ctl_message_max() = 512
+
+# Request 5 (LumeDesk addition): the person at a machine asks for help (node -> coordinator, field 1 = text, at most
+# ctl_message_max() bytes). Older coordinators ignore an unknown envelope, so it needs no capability.
+fn ctl_help_request() = 321
+
+# Items 82/97: accounts. AccountRequest (node -> coordinator, allowed before EnrollRequest) and
+# AccountResponse (coordinator -> node). The password never travels: register and reset carry the SRP record made on
+# the person's computer, login is SRP-6a in two steps bound to the device key of the channel.
+fn ctl_account_request() = 330
+
+fn ctl_account_response() = 331
+
+fn ctl_e_account_request(r) = pb_msg_of([pb_e_str(1, r.op), pb_e_str(2, r.email), pb_e_str(3, r.record), pb_e_bytes(4, r.a_pub), pb_e_bytes(5, r.m1), pb_e_str(6, r.code), pb_e_str(7, r.token), pb_e_str(8, r.target), pb_e_bool(9, r.remote_only)])
+
+fn ctl_d_account_request(m) = {op: oct_take(pb_str(m, 1), 32), email: oct_take(pb_str(m, 2), 300), record: oct_take(pb_str(m, 3), 1200), a_pub: oct_take(pb_bytes(m, 4), 512), m1: oct_take(pb_bytes(m, 5), 64), code: oct_take(pb_str(m, 6), 16), token: oct_take(pb_str(m, 7), 128), target: oct_take(pb_str(m, 8), 300), remote_only: pb_bool(m, 9)}
+
+fn ctl_e_account_response(r) = pb_msg_of([pb_e_bool(1, r.ok), pb_e_str(2, r.err), pb_e_bytes(3, r.salt), pb_e_bytes(4, r.b_pub), pb_e_u32(5, r.iterations), pb_e_bytes(6, r.m2), pb_e_str(7, r.token), pb_e_u64(8, r.expires), pb_e_str(9, r.tenant), pb_e_str(10, r.preauth), pb_e_str(11, r.address)])
+
+fn ctl_d_account_response(m) = {ok: pb_bool(m, 1), err: oct_take(pb_str(m, 2), 300), salt: oct_take(pb_bytes(m, 3), 64), b_pub: oct_take(pb_bytes(m, 4), 512), iterations: pb_u32(m, 5), m2: oct_take(pb_bytes(m, 6), 64), token: oct_take(pb_str(m, 7), 128), expires: pb_u64(m, 8), tenant: oct_take(pb_str(m, 9), 64), preauth: oct_take(pb_str(m, 10), 256), address: oct_take(pb_str(m, 11), 300)}
+
+fn test_ctl_account() =
+    let q = ctl_d_account_request(pb_open(ctl_e_account_request({op: "login_start", email: "a@b", record: "", a_pub: "xyz", m1: "", code: "", token: "", target: "", remote_only: true}))) in
+    let r = ctl_d_account_response(pb_open(ctl_e_account_response({ok: true, err: "", salt: "s", b_pub: "b", iterations: 100000, m2: "", token: "t", expires: 9, tenant: "acct-1", preauth: "", address: ""}))) in
+    q.op == "login_start" and q.a_pub == "xyz" and q.remote_only and r.ok and r.iterations == 100000 and r.expires == 9 and r.tenant == "acct-1"
+
+fn ctl_e_user_message_req(device, text) = pb_msg_of([pb_e_str(1, device), pb_e_str(2, text)])
+
+fn ctl_d_user_message_req(m) = {device: pb_str(m, 1), text: pb_str(m, 2)}
+
+fn ctl_resp_error() = 1
+fn ctl_resp_devices() = 10
+fn ctl_resp_device() = 11
+fn ctl_resp_alerts() = 13
+fn ctl_resp_scripts() = 14
+fn ctl_resp_script() = 15
+fn ctl_resp_run() = 16
+fn ctl_resp_schedule() = 17
+fn ctl_resp_schedules() = 18
+fn ctl_resp_script_results() = 19
+fn ctl_resp_check() = 20
+fn ctl_resp_checks() = 21
+fn ctl_resp_deployment_link() = 22
+fn ctl_resp_preauth_key() = 23
+fn ctl_resp_alert_template() = 24
+
+fn ctl_resp_routes() = 200
+
+fn ctl_resp_route() = 201
+
+fn ctl_resp_update() = 202
+
+fn ctl_resp_request() = 203
+
+fn ctl_resp_requests() = 204
+
+fn ctl_resp_sessions() = 205
+
+fn ctl_resp_done() = 206
+
+# ---- Enums (abertos)
+
+fn ctl_error_unspecified() = 0
+fn ctl_error_unsupported_version() = 1
+fn ctl_error_invalid_preauth_key() = 2
+fn ctl_error_not_enrolled() = 3
+fn ctl_error_internal() = 4
+fn ctl_error_malformed_request() = 5
+fn ctl_error_invalid_deployment_token() = 100
+
+fn ctl_inv_unspecified() = 0
+fn ctl_inv_enrollment() = 1
+fn ctl_inv_periodic() = 2
+fn ctl_inv_change() = 3
+
+fn ctl_shell_unspecified() = 0
+fn ctl_shell_powershell() = 1
+fn ctl_shell_pwsh() = 2
+fn ctl_shell_sh() = 3
+fn ctl_shell_cmd() = 4
+
+fn ctl_status_unspecified() = 0
+fn ctl_status_online() = 1
+fn ctl_status_offline() = 2
+fn ctl_status_overdue() = 3
+
+fn ctl_interval_unspecified() = 0
+fn ctl_interval_hourly() = 1
+fn ctl_interval_daily() = 2
+fn ctl_interval_weekly() = 3
+fn ctl_interval_monthly() = 4
+
+fn ctl_check_unspecified() = 0
+fn ctl_check_cpu() = 1
+fn ctl_check_memory() = 2
+fn ctl_check_disk() = 3
+fn ctl_check_process_running() = 4
+fn ctl_check_service_running() = 5
+fn ctl_check_script_exit_code() = 6
+fn ctl_check_offline() = 7
+
+fn ctl_sev_unspecified() = 0
+fn ctl_sev_info() = 1
+fn ctl_sev_warning() = 2
+fn ctl_sev_critical() = 3
+
+# ---- Esquemas
+
+fn ctl_left_envelope() = [pb_fm(1, "msg", "EnrollRequest"), pb_fm(2, "msg", "EnrollResponse"), pb_fm(3, "msg", "NetmapBatch"), pb_fm(4, "msg", "EndpointUpdate"), pb_fm(5, "msg", "RelayTicketRequest"), pb_fm(6, "msg", "RelayTicketResponse"), pb_fm(7, "msg", "Keepalive"), pb_fm(8, "msg", "ControlError"), pb_fm(9, "msg", "QuickSupportLookupRequest"), pb_fm(10, "msg", "QuickSupportLookupResponse"), pb_fm(100, "msg", "InventoryReport"), pb_fm(101, "msg", "ScriptDispatch"), pb_fm(102, "msg", "ScriptResult"), pb_fm(200, "msg", "UpdateOffer"), pb_fm(201, "msg", "UpdateChunkRequest"), pb_fm(202, "msg", "UpdateChunk"), pb_fm(300, "msg", "NodeKeyRotate"), pb_fm(301, "msg", "NodeKeyRotateAck"), pb_fm(310, "msg", "SessionEvent"), pb_fm(311, "msg", "SessionTerminate")]
+
+fn ctl_left_admin_req() = [pb_f(1, "str"), pb_fm(10, "msg", "ListDevicesRequest"), pb_fm(11, "msg", "ShowDeviceRequest"), pb_fm(12, "msg", "UpdateDeviceRequest"), pb_fm(13, "msg", "ListAlertsRequest"), pb_fm(14, "msg", "ListScriptsRequest"), pb_fm(15, "msg", "SaveScriptRequest"), pb_fm(16, "msg", "RunScriptRequest"), pb_fm(17, "msg", "AddScheduleRequest"), pb_fm(18, "msg", "ListSchedulesRequest"), pb_fm(19, "msg", "ListScriptResultsRequest"), pb_fm(20, "msg", "AddCheckRequest"), pb_fm(21, "msg", "ListChecksRequest"), pb_fm(22, "msg", "CreateDeploymentLinkRequest"), pb_fm(23, "msg", "CreatePreauthKeyRequest"), pb_fm(24, "msg", "AddAlertTemplateRequest"), pb_fm(200, "msg", "ListRoutesRequest"), pb_fm(201, "msg", "RouteChange"), pb_fm(202, "msg", "RouteChange"), pb_fm(203, "msg", "PublishUpdateRequest"), pb_fm(204, "msg", "RequestCreate"), pb_fm(205, "msg", "RequestDecision"), pb_fm(206, "msg", "RequestDecision"), pb_fm(207, "msg", "ListRequests"), pb_fm(208, "msg", "ListSessionsRequest"), pb_fm(209, "msg", "TerminateSessionRequest")]
+
+fn ctl_left_admin_resp() = [pb_fm(1, "msg", "AdminError"), pb_fm(10, "msg", "DeviceList"), pb_fm(11, "msg", "DeviceDetail"), pb_fm(13, "msg", "AlertList"), pb_fm(14, "msg", "ScriptList"), pb_fm(15, "msg", "SavedScriptInfo"), pb_fm(16, "msg", "RunScriptResponse"), pb_fm(17, "msg", "ScheduleInfo"), pb_fm(18, "msg", "ScheduleList"), pb_fm(19, "msg", "ScriptResultList"), pb_fm(20, "msg", "CheckInfo"), pb_fm(21, "msg", "CheckList"), pb_fm(22, "msg", "DeploymentLinkInfo"), pb_fm(23, "msg", "PreauthKeyInfo"), pb_fm(24, "msg", "AlertTemplateInfo"), pb_fm(200, "msg", "RouteList"), pb_fm(201, "msg", "RouteChange"), pb_fm(202, "msg", "UpdateInfo"), pb_fm(203, "msg", "RequestEntry"), pb_fm(204, "msg", "RequestList"), pb_fm(205, "msg", "SessionList")]
+
+fn ctl_left_plane(display_name) =
+    if display_name == "ControlEnvelope" then
+        ctl_left_envelope()
+    else if display_name == "EnrollRequest" then
+        [pb_f(1, "u32"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "rep_str"), pb_f(5, "str"), pb_f(100, "str")]
+    else if display_name == "NodeInfo" then
+        [pb_f(1, "bytes"), pb_f(2, "bytes"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "str"), pb_f(6, "str"), pb_f(7, "str"), pb_f(8, "rep_str"), pb_f(9, "rep_str"), pb_f(10, "bool"), pb_f(11, "str"), pb_f(12, "str"), pb_fm(13, "msg", "SessionGrant")]
+    else if display_name == "SessionGrant" then
+        [pb_f(1, "bool"), pb_f(2, "bool"), pb_f(3, "bool"), pb_f(4, "opt_u64"), pb_f(5, "opt_u64"), pb_f(6, "bool"), pb_fm(7, "rep_msg", "OsRequirement"), pb_f(8, "rep_str")]
+    else if display_name == "OsRequirement" then
+        [pb_f(1, "str"), pb_f(2, "u32"), pb_f(3, "u32"), pb_f(4, "u32")]
+    else if display_name == "RelayInfo" then
+        [pb_f(1, "str"), pb_f(2, "bytes"), pb_f(3, "bytes"), pb_f(4, "str")]
+    else if display_name == "EnrollResponse" then
+        [pb_f(1, "u32"), pb_fm(2, "msg", "NodeInfo"), pb_fm(3, "rep_msg", "NodeInfo"), pb_fm(4, "rep_msg", "RelayInfo"), pb_f(5, "u32")]
+    else if display_name == "NetmapDelta" then
+        [pb_fm(1, "msg", "NodeInfo"), pb_fm(2, "msg", "EndpointUpdate"), pb_f(3, "bytes")]
+    else if display_name == "NetmapBatch" then
+        [pb_fm(1, "rep_msg", "NetmapDelta")]
+    else if display_name == "EndpointUpdate" then
+        [pb_f(1, "bytes"), pb_f(2, "rep_str")]
+    else if display_name == "RelayTicketRequest" then
+        Nil
+    else if display_name == "RelayTicketResponse" then
+        [pb_fm(1, "rep_msg", "RelayInfo")]
+    else if display_name == "Keepalive" then
+        [pb_f(1, "u64")]
+    else if display_name == "QuickSupportLookupRequest" then
+        [pb_f(1, "str")]
+    else if display_name == "QuickSupportLookupResponse" then
+        [pb_f(1, "str"), pb_fm(2, "msg", "NodeInfo")]
+    else if display_name == "ControlError" then
+        [pb_f(1, "enum"), pb_f(2, "str")]
+    else
+        Nil
+
+fn ctl_left_rmm(display_name) =
+    if display_name == "DriveReport" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "u64"), pb_f(4, "u64")]
+    else if display_name == "NicReport" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "rep_str")]
+    else if display_name == "WindowsUpdateReport" then
+        [pb_f(1, "u32"), pb_f(2, "u32"), pb_f(3, "bool"), pb_f(4, "u64"), pb_f(5, "rep_str"), pb_f(6, "bool")]
+    else if display_name == "InventoryReport" then
+        [pb_f(1, "enum"), pb_f(2, "u64"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "str"), pb_f(6, "str"), pb_f(7, "str"), pb_f(8, "str"), pb_f(9, "bool"), pb_f(10, "str"), pb_f(11, "u32"), pb_f(12, "u32"), pb_f(13, "u64"), pb_f(14, "u64"), pb_fm(15, "rep_msg", "DriveReport"), pb_fm(16, "rep_msg", "NicReport"), pb_f(17, "str"), pb_f(18, "u64"), pb_f(19, "str"), pb_fm(20, "msg", "WindowsUpdateReport"), pb_f(21, "rep_str"), pb_f(22, "rep_str")]
+    else if display_name == "ScriptDispatch" then
+        [pb_f(1, "u64"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "enum"), pb_f(5, "str"), pb_f(6, "u32")]
+    else if display_name == "ScriptResult" then
+        [pb_f(1, "u64"), pb_f(2, "str"), pb_f(3, "i32"), pb_f(4, "str"), pb_f(5, "str"), pb_f(6, "u64"), pb_f(7, "u32"), pb_f(8, "bool"), pb_f(9, "bool"), pb_f(10, "str")]
+    else if display_name == "UpdateOffer" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "u64"), pb_f(5, "bytes"), pb_f(6, "bytes")]
+    else if display_name == "UpdateChunkRequest" then
+        [pb_f(1, "str"), pb_f(2, "u64")]
+    else if display_name == "UpdateChunk" then
+        [pb_f(1, "str"), pb_f(2, "u64"), pb_f(3, "bytes")]
+    else
+        Nil
+
+fn ctl_left_admin(display_name) =
+    if display_name == "AdminRequest" then
+        ctl_left_admin_req()
+    else if display_name == "AdminResponse" then
+        ctl_left_admin_resp()
+    else if display_name == "AdminError" or display_name == "ListDevicesRequest" or display_name == "ShowDeviceRequest" or display_name == "PreauthKeyInfo" then
+        [pb_f(1, "str")]
+    else if display_name == "DeviceSummary" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "str"), pb_f(6, "str"), pb_f(7, "str"), pb_f(8, "enum"), pb_f(9, "u64"), pb_f(10, "u32"), pb_f(11, "u32"), pb_f(12, "u32"), pb_f(13, "u32"), pb_f(14, "str"), pb_f(15, "str")]
+    else if display_name == "DeviceList" then
+        [pb_fm(1, "rep_msg", "DeviceSummary")]
+    else if display_name == "DeviceDetail" then
+        [pb_fm(1, "msg", "DeviceSummary"), pb_fm(2, "msg", "InventoryReport"), pb_fm(3, "rep_msg", "AlertInfo"), pb_fm(4, "rep_msg", "ScriptResultInfo"), pb_f(5, "rep_str")]
+    else if display_name == "UpdateDeviceRequest" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str")]
+    else if display_name == "ListAlertsRequest" then
+        [pb_f(1, "bool")]
+    else if display_name == "AlertInfo" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "str"), pb_f(6, "str"), pb_f(7, "str"), pb_f(8, "u32"), pb_f(9, "u64"), pb_f(10, "u64"), pb_f(11, "str"), pb_f(12, "rep_str")]
+    else if display_name == "AlertList" then
+        [pb_fm(1, "rep_msg", "AlertInfo")]
+    else if display_name == "ListScriptsRequest" or display_name == "ListSchedulesRequest" or display_name == "ListChecksRequest" then
+        Nil
+    else if display_name == "SavedScriptInfo" or display_name == "SaveScriptRequest" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "enum"), pb_f(4, "str")]
+    else if display_name == "ScriptList" then
+        [pb_fm(1, "rep_msg", "SavedScriptInfo")]
+    else if display_name == "RunScriptRequest" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "enum"), pb_f(4, "str"), pb_f(5, "u32")]
+    else if display_name == "RunScriptResponse" then
+        [pb_f(1, "str"), pb_f(2, "u64"), pb_f(3, "bool")]
+    else
+        ctl_left_admin2(display_name)
+
+fn ctl_left_admin2(display_name) =
+    if display_name == "AddScheduleRequest" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "enum"), pb_f(6, "u64"), pb_f(7, "bool"), pb_f(8, "rep_str"), pb_f(9, "rep_str")]
+    else if display_name == "ScheduleInfo" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "enum"), pb_f(6, "u64"), pb_f(7, "u64"), pb_f(8, "bool"), pb_f(9, "rep_str"), pb_f(10, "rep_str")]
+    else if display_name == "ScheduleList" then
+        [pb_fm(1, "rep_msg", "ScheduleInfo")]
+    else if display_name == "ListScriptResultsRequest" then
+        [pb_f(1, "str"), pb_f(2, "u32")]
+    else if display_name == "ScriptResultInfo" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_fm(3, "msg", "ScriptResult"), pb_f(4, "u64")]
+    else if display_name == "ScriptResultList" then
+        [pb_fm(1, "rep_msg", "ScriptResultInfo")]
+    else if display_name == "CheckInfo" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "enum"), pb_f(4, "u32"), pb_f(5, "str"), pb_f(6, "i32"), pb_f(7, "u64"), pb_f(8, "enum"), pb_f(9, "u32"), pb_f(10, "str"), pb_f(11, "str"), pb_f(12, "str")]
+    else if display_name == "AddCheckRequest" then
+        [pb_fm(1, "msg", "CheckInfo")]
+    else if display_name == "CheckList" then
+        [pb_fm(1, "rep_msg", "CheckInfo")]
+    else if display_name == "CreateDeploymentLinkRequest" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "u64"), pb_f(4, "u32"), pb_f(5, "rep_str"), pb_f(6, "bool")]
+    else if display_name == "DeploymentLinkInfo" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "u64"), pb_f(6, "u32")]
+    else if display_name == "CreatePreauthKeyRequest" then
+        [pb_f(1, "str"), pb_f(2, "bool"), pb_f(3, "bool"), pb_f(4, "rep_str"), pb_f(5, "u64")]
+    else if display_name == "AddAlertTemplateRequest" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "str")]
+    else if display_name == "AlertTemplateInfo" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "rep_str"), pb_f(5, "rep_str")]
+    else if display_name == "RouteChange" then
+        [pb_f(1, "str"), pb_f(2, "str")]
+    else if display_name == "RouteList" then
+        [pb_fm(1, "rep_msg", "RouteEntry")]
+    else if display_name == "RouteEntry" then
+        [pb_f(1, "str"), pb_f(2, "rep_str"), pb_f(3, "rep_str")]
+    else if display_name == "PublishUpdateRequest" or display_name == "UpdateInfo" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "u64"), pb_f(5, "bytes"), pb_f(6, "bytes"), pb_f(7, "str")]
+    else if display_name == "RequestCreate" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "u32"), pb_f(5, "u32")]
+    else if display_name == "RequestDecision" then
+        [pb_f(1, "u64"), pb_f(2, "str")]
+    else if display_name == "RequestEntry" then
+        [pb_f(1, "u64"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "u32"), pb_f(6, "rep_str"), pb_f(7, "bool"), pb_f(8, "u64")]
+    else if display_name == "RequestList" then
+        [pb_fm(1, "rep_msg", "RequestEntry")]
+    else if display_name == "ListSessionsRequest" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "bool"), pb_f(4, "u32"), pb_f(5, "bool")]
+    else if display_name == "TerminateSessionRequest" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str")]
+    else if display_name == "SessionEntry" then
+        [pb_f(1, "str"), pb_f(2, "str"), pb_f(3, "str"), pb_f(4, "str"), pb_f(5, "u64"), pb_f(6, "bool"), pb_f(7, "enum"), pb_f(8, "str"), pb_f(9, "u32"), pb_f(10, "str"), pb_f(11, "u64"), pb_f(12, "bytes")]
+    else if display_name == "SessionList" then
+        [pb_fm(1, "rep_msg", "SessionEntry")]
+    else
+        Nil
+
+# Mensagens sem campos e nomes desconhecidos dão Nil nos três blocos.
+fn ctl_left(display_name) =
+    let a = ctl_left_plane(display_name) in
+    if not oct_null(a) then
+        a
+    else
+        let b = ctl_left_rmm(display_name) in
+        if not oct_null(b) then
+            b
+        else
+            let c = ctl_left_admin(display_name) in
+            if not oct_null(c) then c else ctl_left_ext(display_name)
+
+# Messages behind a capability (nodekey/1: 01 §4.8; sessions/1: 16 §5), proposals of 22/11/2026, to be confirmed.
+fn ctl_left_ext(display_name) =
+    if display_name == "NodeKeyRotate" then [pb_fm(1, "msg", "NodeKeyCertificate")]
+    else if display_name == "NodeKeyCertificate" then [pb_f(1, "bytes"), pb_f(2, "bytes"), pb_f(3, "u64"), pb_f(4, "u64"), pb_f(5, "u64"), pb_f(6, "bytes")]
+    else if display_name == "NodeKeyRotateAck" then [pb_f(1, "u64"), pb_f(2, "bool"), pb_f(3, "str")]
+    else if display_name == "SessionEvent" then [pb_f(1, "str"), pb_f(2, "enum"), pb_f(3, "str"), pb_f(4, "bytes"), pb_f(5, "str"), pb_f(6, "u64"), pb_f(7, "u32"), pb_f(8, "str"), pb_f(9, "str"), pb_f(10, "u64"), pb_f(11, "bytes")]
+    else if display_name == "SessionTerminate" then [pb_f(1, "str"), pb_f(2, "str")]
+    else Nil
+
+# ---- Envelopes com oneof
+
+fn ctl_e_envelope(n, msg_body) = if n == 0 then "" else pb_e_msg(n, msg_body)
+
+# {ok, n (0 = nenhuma/desconhecida), corpo, err}
+fn ctl_d_envelope(s) =
+    let r = pb_decode(s, ctl_left_envelope(), ctl_left) in
+    if not r.ok then
+        {ok: false, n: 0, msg_body: "", err: r.err}
+    else
+        let o = pb_oneof(r.m, ctl_variants()) in
+        {ok: true, n: o.n, msg_body: o.b, err: ""}
+
+fn ctl_e_admin_req(r) = pb_msg_of([pb_e_str(1, r.token), (if r.n == 0 then "" else pb_e_msg(r.n, r.msg_body))])
+
+# {ok, token, n, corpo, err}
+fn ctl_d_admin_req(s) =
+    let r = pb_decode(s, ctl_left_admin_req(), ctl_left) in
+    if not r.ok then
+        {ok: false, token: "", n: 0, msg_body: "", err: r.err}
+    else
+        let o = pb_oneof(r.m, ctl_admin_req_variants()) in
+        {ok: true, token: pb_str(r.m, 1), n: o.n, msg_body: o.b, err: ""}
+
+fn ctl_e_admin_resp(n, msg_body) = if n == 0 then "" else pb_e_msg(n, msg_body)
+
+fn ctl_d_admin_resp(s) =
+    let r = pb_decode(s, ctl_left_admin_resp(), ctl_left) in
+    if not r.ok then
+        {ok: false, n: 0, msg_body: "", err: r.err}
+    else
+        let o = pb_oneof(r.m, ctl_admin_resp_variants()) in
+        {ok: true, n: o.n, msg_body: o.b, err: ""}
+
+# ---- Plano de controle
+
+fn ctl_e_enroll_request(r) = pb_msg_of([pb_e_u32(1, r.protocol_version), pb_e_str(2, r.preauth_key), pb_e_str(3, r.hostname), pb_e_rep_str(4, r.endpoints), pb_e_str(5, r.quicksupport_id), pb_e_str(100, r.deployment_token)])
+
+fn ctl_d_enroll_request(m) = {protocol_version: pb_u32(m, 1), preauth_key: pb_str(m, 2), hostname: pb_str(m, 3), endpoints: pb_rep_str(m, 4), quicksupport_id: pb_str(m, 5), deployment_token: pb_str(m, 100)}
+
+fn ctl_e_os_req(o) = pb_msg_of([pb_e_str(1, o.family), pb_e_u32(2, o.major), pb_e_u32(3, o.minor), pb_e_u32(4, o.patch)])
+
+fn ctl_d_os_req(m) = {family: pb_str(m, 1), major: pb_u32(m, 2), minor: pb_u32(m, 3), patch: pb_u32(m, 4)}
+
+fn ctl_e_grant(g) = pb_msg_of([pb_e_bool(1, g.allowed), pb_e_bool(2, g.require_mfa), pb_e_bool(3, g.record), pb_e_opt_u64(4, g.has_max_copy, g.max_clipboard_copy_bytes), pb_e_opt_u64(5, g.has_max_paste, g.max_clipboard_paste_bytes), pb_e_bool(6, g.watermark), pb_e_rep(7, ctl_table_map(ctl_e_os_req, g.min_os)), pb_e_rep_str(8, g.networks), pb_e_opt_u64(200, g.has_permissions, g.permissions), pb_e_str(201, g.consent), pb_e_rep_str(202, ctl_mask_cut(g.mask)), pb_e_str(203, g.hours)])
+
+fn ctl_d_grant(m) = {allowed: pb_bool(m, 1), require_mfa: pb_bool(m, 2), record: pb_bool(m, 3), has_max_copy: pb_has(m, 4), max_clipboard_copy_bytes: pb_u64(m, 4), has_max_paste: pb_has(m, 5), max_clipboard_paste_bytes: pb_u64(m, 5), watermark: pb_bool(m, 6), min_os: ctl_table_map(ctl_d_os_req, pb_rep_msg(m, 7)), networks: pb_rep_str(m, 8), has_permissions: pb_has(m, 200), permissions: pb_u64(m, 200), consent: pb_str(m, 201), mask: ctl_mask_cut(pb_rep_str(m, 202)), hours: (let h = pb_str(m, 203) in if count(h) > 64 then "invalid" else h)}
+
+# Request 133: SessionGrant field 202 "mask" (repeated "x,y,w,h", an extension unknown fields of older agents skip).
+# At most 16 areas of at most 32 bytes each are kept from the wire, so a peer cannot make the agent hold more.
+fn ctl_mask_cut(xs) = seq_take(seq_filter(xs, fn(x) => count(x) >= 7 and count(x) <= 32), 16)
+
+fn ctl_grant_empty() = {allowed: false, require_mfa: false, record: false, has_max_copy: false, max_clipboard_copy_bytes: 0, has_max_paste: false, max_clipboard_paste_bytes: 0, watermark: false, min_os: Nil, networks: Nil, has_permissions: false, permissions: 0, consent: "", mask: Nil, hours: ""}
+
+fn ctl_e_node(n) = pb_msg_of([pb_e_bytes(1, n.signing_key), pb_e_bytes(2, n.exchange_key), pb_e_str(3, n.tenant), pb_e_str(4, n.hostname), pb_e_str(5, n.fqdn), pb_e_str(6, n.ipv4), pb_e_str(7, n.ipv6), pb_e_rep_str(8, n.endpoints), pb_e_rep_str(9, n.tags), pb_e_bool(10, n.ephemeral), pb_e_str(11, n.quicksupport_id), pb_e_str(12, n.user), (if n.has_session then pb_e_msg(13, ctl_e_grant(n.session_grant)) else ""), ctl_vpn_e_node(n.vpn)])
+
+fn ctl_d_node(m) = {signing_key: pb_bytes(m, 1), exchange_key: pb_bytes(m, 2), tenant: pb_str(m, 3), hostname: pb_str(m, 4), fqdn: pb_str(m, 5), ipv4: pb_str(m, 6), ipv6: pb_str(m, 7), endpoints: pb_rep_str(m, 8), tags: pb_rep_str(m, 9), ephemeral: pb_bool(m, 10), quicksupport_id: pb_str(m, 11), user: pb_str(m, 12), has_session: pb_has(m, 13), session_grant: ctl_d_grant(pb_msg(m, 13)), vpn: ctl_vpn_d_node(m)}
+
+fn ctl_node_empty() = {signing_key: "", exchange_key: "", tenant: "", hostname: "", fqdn: "", ipv4: "", ipv6: "", endpoints: Nil, tags: Nil, ephemeral: false, quicksupport_id: "", user: "", has_session: false, session_grant: ctl_grant_empty(), vpn: ctl_vpn_empty()}
+
+# ---- vpn/1 extension: fields numbered from 200, ignored by Rust nodes and coordinators
+# (proto3 skips unknown fields), so the protocol stays protocol_version 1 and the capability "vpn/1" says who
+# understands the rest. NodeInfo: 200 capabilities, 201 primary_routes, 202 packet_filter (FilterRule: 1 srcs,
+# 2 dsts (FilterDst: 1 cidr, 2 port_first, 3 port_last), 3 protos packed). EnrollRequest: 200 capabilities,
+# 201 advertised_routes, appended to the ctl_e_enroll_request bytes.
+
+fn ctl_cap_vpn() = "vpn/1"
+
+fn ctl_max_port() = 65535
+
+fn ctl_vpn_capable(caps) = ctl_table_any(caps, fn(c) => c == ctl_cap_vpn())
+
+fn ctl_vpn_empty() = {capabilities: Nil, primary_routes: Nil, packet_filter: Nil, resources: Nil, split_dns: Nil, pq_key: ""}
+
+# Item 96, tunnel-pq/1: the node's ML-KEM-768 encapsulation key, EnrollRequest field 202 and NodeInfo field 205.
+# Anything but exactly 1184 bytes reads as no key (the engine also checks the key itself, FIPS 203 §7.2).
+fn ctl_pq_key_size() = 1184
+
+fn ctl_pq_key_cut(k) = if count(k) == ctl_pq_key_size() then k else ""
+
+# Item 68: field 203 of the vpn/1 extension, "name|address|ports" for each resource this machine may reach (only in
+# the machine's own NodeInfo). At most 256, each at most 200 bytes; older nodes ignore the field.
+fn ctl_resources_cut(xs) = seq_take(seq_filter(xs, fn(x) => count(x) >= 5 and count(x) <= 200), 256)
+
+# Items 73 and 80 (split DNS): field 204, "domain|server,server" for each domain of the policy's "split_dns" that the
+# machine resolves through the listed servers (reached over the VPN). At most 32 entries of at most 300 bytes.
+fn ctl_split_cut(xs) = seq_take(seq_filter(xs, fn(x) => count(x) >= 3 and count(x) <= 300), 32)
+
+fn ctl_vpn_e_enroll(x) = pb_msg_of([pb_e_rep_str(200, x.capabilities), pb_e_rep_str(201, x.advertised_routes), pb_e_bytes(202, ctl_pq_key_cut(x.pq_key))])
+
+fn ctl_vpn_d_enroll(m) = {capabilities: pb_rep_str(m, 200), advertised_routes: pb_rep_str(m, 201), pq_key: ctl_pq_key_cut(pb_bytes(m, 202))}
+
+fn ctl_vpn_e_dst(d) = pb_msg_of([pb_e_str(1, d.cidr), pb_e_u32(2, d.first), pb_e_u32(3, d.last)])
+
+fn ctl_vpn_d_dst(m) =
+    let a = pb_u32(m, 2) in
+    let b = pb_u32(m, 3) in
+    {cidr: pb_str(m, 1), first: if a > ctl_max_port() then ctl_max_port() else a, last: if b > ctl_max_port() then ctl_max_port() else b}
+
+fn ctl_vpn_e_rule(r) = pb_msg_of([pb_e_rep_str(1, r.srcs), pb_e_rep(2, ctl_table_map(ctl_vpn_e_dst, r.dsts)), pb_e_packed(3, r.protos)])
+
+fn ctl_vpn_d_rule(m) = {srcs: pb_rep_str(m, 1), dsts: ctl_table_map(ctl_vpn_d_dst, pb_rep_msg(m, 2)), protos: pb_rep_u32(m, 3)}
+
+fn ctl_vpn_e_node(x) = pb_msg_of([pb_e_rep_str(200, x.capabilities), pb_e_rep_str(201, x.primary_routes), pb_e_rep(202, ctl_table_map(ctl_vpn_e_rule, x.packet_filter)), pb_e_rep_str(203, ctl_resources_cut(x.resources)), pb_e_rep_str(204, ctl_split_cut(x.split_dns)), pb_e_bytes(205, ctl_pq_key_cut(x.pq_key))])
+
+fn ctl_vpn_d_node(m) = {capabilities: pb_rep_str(m, 200), primary_routes: pb_rep_str(m, 201), packet_filter: ctl_table_map(ctl_vpn_d_rule, pb_rep_msg(m, 202)), resources: ctl_resources_cut(pb_rep_str(m, 203)), split_dns: ctl_split_cut(pb_rep_str(m, 204)), pq_key: ctl_pq_key_cut(pb_bytes(m, 205))}
+
+fn ctl_e_relay(r) = pb_msg_of([pb_e_str(1, r.host_port), pb_e_bytes(2, r.exchange_key), pb_e_bytes(3, r.ticket), pb_e_str(4, r.stun_address)])
+
+fn ctl_d_relay(m) = {host_port: pb_str(m, 1), exchange_key: pb_bytes(m, 2), ticket: pb_bytes(m, 3), stun_address: pb_str(m, 4)}
+
+fn ctl_e_enroll_response(r) = pb_msg_of([pb_e_u32(1, r.protocol_version), (if r.has_self_node then pb_e_msg(2, ctl_e_node(r.self_node)) else ""), pb_e_rep(3, ctl_table_map(ctl_e_node, r.peers)), pb_e_rep(4, ctl_table_map(ctl_e_relay, r.relays)), pb_e_u32(5, r.peer_count)])
+
+# Item 96: field 200 of EnrollResponse says the coordinator answers the post-quantum step. A node that
+# saw it once always offers the step to that coordinator (no silent fallback); older nodes ignore the field.
+fn ctl_e_enroll_pq() = pb_e_bool(200, true)
+
+fn ctl_d_enroll_pq(m) = pb_bool(m, 200)
+
+fn ctl_d_enroll_response(m) = {protocol_version: pb_u32(m, 1), has_self_node: pb_has(m, 2), self_node: ctl_d_node(pb_msg(m, 2)), peers: ctl_table_map(ctl_d_node, pb_rep_msg(m, 3)), relays: ctl_table_map(ctl_d_relay, pb_rep_msg(m, 4)), peer_count: pb_u32(m, 5)}
+
+fn ctl_e_endpoint_update(e) = pb_msg_of([pb_e_bytes(1, e.signing_key), pb_e_rep_str(2, e.endpoints)])
+
+fn ctl_d_endpoint_update(m) = {signing_key: pb_bytes(m, 1), endpoints: pb_rep_str(m, 2)}
+
+fn ctl_ep_empty() = {signing_key: "", endpoints: Nil}
+
+# NetmapDelta: {n (1 = peer_upserted, 2 = endpoints_updated, 3 = peer_removed, 0 = nenhum), peer, endpoints, removido}.
+# peer_removed é bytes: a presença conta mesmo vazia, por isso o campo é emitido sempre que n == 3.
+fn ctl_delta_upsert(node) = {n: 1, peer: node, endpoints: ctl_ep_empty(), removed: ""}
+
+fn ctl_delta_endpoints(e) = {n: 2, peer: ctl_node_empty(), endpoints: e, removed: ""}
+
+fn ctl_delta_removed(key) = {n: 3, peer: ctl_node_empty(), endpoints: ctl_ep_empty(), removed: key}
+
+fn ctl_e_delta(d) =
+    if d.n == 1 then
+        pb_e_msg(1, ctl_e_node(d.peer))
+    else if d.n == 2 then
+        pb_e_msg(2, ctl_e_endpoint_update(d.endpoints))
+    else if d.n == 3 then
+        pb_ld(3, d.removed)
+    else
+        ""
+
+fn ctl_d_delta(m) =
+    let o = pb_oneof(m, [1, 2, 3]) in
+    if o.n == 1 then
+        ctl_delta_upsert(ctl_d_node(pb_open(o.b)))
+    else if o.n == 2 then
+        ctl_delta_endpoints(ctl_d_endpoint_update(pb_open(o.b)))
+    else if o.n == 3 then
+        ctl_delta_removed(o.b)
+    else
+        {n: 0, peer: ctl_node_empty(), endpoints: ctl_ep_empty(), removed: ""}
+
+fn ctl_e_netmap_batch(b) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_delta, b.deltas))])
+
+fn ctl_d_netmap_batch(m) = {deltas: ctl_table_map(ctl_d_delta, pb_rep_msg(m, 1))}
+
+fn ctl_e_relay_ticket_request(r) = ""
+
+fn ctl_e_relay_ticket_response(r) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_relay, r.relays))])
+
+fn ctl_d_relay_ticket_response(m) = {relays: ctl_table_map(ctl_d_relay, pb_rep_msg(m, 1))}
+
+fn ctl_e_keepalive(k) = pb_msg_of([pb_e_u64(1, k.sequence)])
+
+fn ctl_d_keepalive(m) = {sequence: pb_u64(m, 1)}
+
+fn ctl_e_qs_req(q) = pb_msg_of([pb_e_str(1, q.quicksupport_id)])
+
+fn ctl_d_qs_req(m) = {quicksupport_id: pb_str(m, 1)}
+
+fn ctl_e_qs_resp(q) = pb_msg_of([pb_e_str(1, q.quicksupport_id), (if q.has_node then pb_e_msg(2, ctl_e_node(q.node_info)) else "")])
+
+fn ctl_d_qs_resp(m) = {quicksupport_id: pb_str(m, 1), has_node: pb_has(m, 2), node_info: ctl_d_node(pb_msg(m, 2))}
+
+fn ctl_e_error(e) = pb_msg_of([pb_e_enum(1, e.code), pb_e_str(2, e.message)])
+
+fn ctl_d_error(m) = {code: pb_enum(m, 1), message: pb_str(m, 2)}
+
+# ---- RMM no canal de controle
+
+fn ctl_e_drive(d) = pb_msg_of([pb_e_str(1, d.name), pb_e_str(2, d.filesystem), pb_e_u64(3, d.total_bytes), pb_e_u64(4, d.used_bytes)])
+
+fn ctl_d_drive(m) = {name: pb_str(m, 1), filesystem: pb_str(m, 2), total_bytes: pb_u64(m, 3), used_bytes: pb_u64(m, 4)}
+
+fn ctl_e_nic(n) = pb_msg_of([pb_e_str(1, n.name), pb_e_str(2, n.mac_address), pb_e_rep_str(3, n.addresses)])
+
+fn ctl_d_nic(m) = {name: pb_str(m, 1), mac_address: pb_str(m, 2), addresses: pb_rep_str(m, 3)}
+
+fn ctl_e_wu(w) = pb_msg_of([pb_e_u32(1, w.pending_security_updates), pb_e_u32(2, w.pending_optional_updates), pb_e_bool(3, w.reboot_required), pb_e_u64(4, w.last_scan_unix_secs), pb_e_rep_str(5, w.reboot_reasons), pb_e_bool(6, w.scanned)])
+
+fn ctl_d_wu(m) = {pending_security_updates: pb_u32(m, 1), pending_optional_updates: pb_u32(m, 2), reboot_required: pb_bool(m, 3), last_scan_unix_secs: pb_u64(m, 4), reboot_reasons: pb_rep_str(m, 5), scanned: pb_bool(m, 6)}
+
+fn ctl_e_inventory(i) = pb_msg_of([pb_e_enum(1, i.reason), pb_e_u64(2, i.collected_at_unix_secs), pb_e_str(3, i.hostname), pb_e_str(4, i.platform), pb_e_str(5, i.os_description), pb_e_str(6, i.os_version), pb_e_str(7, i.os_build), pb_e_str(8, i.architecture), pb_e_bool(9, i.is_64_bit), pb_e_str(10, i.cpu_model), pb_e_u32(11, i.processor_count), pb_e_u32(12, i.cpu_utilization_pct), pb_e_u64(13, i.total_memory_bytes), pb_e_u64(14, i.used_memory_bytes), pb_e_rep(15, ctl_table_map(ctl_e_drive, i.drives)), pb_e_rep(16, ctl_table_map(ctl_e_nic, i.nics)), pb_e_str(17, i.current_user), pb_e_u64(18, i.uptime_secs), pb_e_str(19, i.agent_version), (if i.has_windows_update then pb_e_msg(20, ctl_e_wu(i.windows_update)) else ""), pb_e_rep_str(21, i.running_processes), pb_e_rep_str(22, i.running_services), pb_e_str(30, i.security)])
+
+fn ctl_d_inventory(m) = {reason: pb_enum(m, 1), collected_at_unix_secs: pb_u64(m, 2), hostname: pb_str(m, 3), platform: pb_str(m, 4), os_description: pb_str(m, 5), os_version: pb_str(m, 6), os_build: pb_str(m, 7), architecture: pb_str(m, 8), is_64_bit: pb_bool(m, 9), cpu_model: pb_str(m, 10), processor_count: pb_u32(m, 11), cpu_utilization_pct: pb_u32(m, 12), total_memory_bytes: pb_u64(m, 13), used_memory_bytes: pb_u64(m, 14), drives: ctl_table_map(ctl_d_drive, pb_rep_msg(m, 15)), nics: ctl_table_map(ctl_d_nic, pb_rep_msg(m, 16)), current_user: pb_str(m, 17), uptime_secs: pb_u64(m, 18), agent_version: pb_str(m, 19), has_windows_update: pb_has(m, 20), windows_update: ctl_d_wu(pb_msg(m, 20)), running_processes: pb_rep_str(m, 21), running_services: pb_rep_str(m, 22), security: pb_str(m, 30)}
+
+fn ctl_e_dispatch(d) = pb_msg_of([pb_e_u64(1, d.run_id), pb_e_str(2, d.script_id), pb_e_str(3, d.name), pb_e_enum(4, d.shell), pb_e_str(5, d.content), pb_e_u32(6, d.timeout_secs)])
+
+fn ctl_d_dispatch(m) = {run_id: pb_u64(m, 1), script_id: pb_str(m, 2), name: pb_str(m, 3), shell: pb_enum(m, 4), content: pb_str(m, 5), timeout_secs: pb_u32(m, 6)}
+
+fn ctl_e_script_result(r) = pb_msg_of([pb_e_u64(1, r.run_id), pb_e_str(2, r.script_id), pb_e_i32(3, r.exit_code), pb_e_str(4, r.stdout), pb_e_str(5, r.stderr), pb_e_u64(6, r.started_at_unix_secs), pb_e_u32(7, r.duration_ms), pb_e_bool(8, r.timed_out), pb_e_bool(9, r.failed_to_start), pb_e_str(10, r.error)])
+
+fn ctl_d_script_result(m) = {run_id: pb_u64(m, 1), script_id: pb_str(m, 2), exit_code: pb_i32(m, 3), stdout: pb_str(m, 4), stderr: pb_str(m, 5), started_at_unix_secs: pb_u64(m, 6), duration_ms: pb_u32(m, 7), timed_out: pb_bool(m, 8), failed_to_start: pb_bool(m, 9), error: pb_str(m, 10)}
+
+# ---- API admin: mensagens
+
+fn ctl_e_text1(t) = pb_msg_of([pb_e_str(1, t)])
+
+fn ctl_d_text1(m) = pb_str(m, 1)
+
+fn ctl_e_summary(s) = pb_msg_of([pb_e_str(1, s.device_id), pb_e_str(2, s.tenant), pb_e_str(3, s.site_id), pb_e_str(4, s.hostname), pb_e_str(5, s.alias), pb_e_str(6, s.platform), pb_e_str(7, s.os_description), pb_e_enum(8, s.status), pb_e_u64(9, s.last_seen_unix_secs), pb_e_u32(10, s.cpu_pct), pb_e_u32(11, s.memory_pct), pb_e_u32(12, s.storage_pct), pb_e_u32(13, s.open_alerts), pb_e_str(14, s.agent_version), pb_e_str(15, s.current_user)])
+
+fn ctl_d_summary(m) = {device_id: pb_str(m, 1), tenant: pb_str(m, 2), site_id: pb_str(m, 3), hostname: pb_str(m, 4), alias: pb_str(m, 5), platform: pb_str(m, 6), os_description: pb_str(m, 7), status: pb_enum(m, 8), last_seen_unix_secs: pb_u64(m, 9), cpu_pct: pb_u32(m, 10), memory_pct: pb_u32(m, 11), storage_pct: pb_u32(m, 12), open_alerts: pb_u32(m, 13), agent_version: pb_str(m, 14), current_user: pb_str(m, 15)}
+
+fn ctl_e_device_list(l) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_summary, l.devices))])
+
+fn ctl_d_device_list(m) = {devices: ctl_table_map(ctl_d_summary, pb_rep_msg(m, 1))}
+
+fn ctl_e_alert(a) = pb_msg_of([pb_e_str(1, a.alert_id), pb_e_str(2, a.device_id), pb_e_str(3, a.hostname), pb_e_str(4, a.check_id), pb_e_str(5, a.check_name), pb_e_str(6, a.severity), pb_e_str(7, a.cur_state), pb_e_u32(8, a.consecutive_failures), pb_e_u64(9, a.opened_at_unix_secs), pb_e_u64(10, a.resolved_at_unix_secs), pb_e_str(11, a.detail), pb_e_rep_str(12, a.actions)])
+
+fn ctl_d_alert(m) = {alert_id: pb_str(m, 1), device_id: pb_str(m, 2), hostname: pb_str(m, 3), check_id: pb_str(m, 4), check_name: pb_str(m, 5), severity: pb_str(m, 6), cur_state: pb_str(m, 7), consecutive_failures: pb_u32(m, 8), opened_at_unix_secs: pb_u64(m, 9), resolved_at_unix_secs: pb_u64(m, 10), detail: pb_str(m, 11), actions: pb_rep_str(m, 12)}
+
+fn ctl_e_alert_list(l) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_alert, l.alerts))])
+
+fn ctl_d_alert_list(m) = {alerts: ctl_table_map(ctl_d_alert, pb_rep_msg(m, 1))}
+
+fn ctl_e_result_info(r) = pb_msg_of([pb_e_str(1, r.device_id), pb_e_str(2, r.hostname), (if r.has_result then pb_e_msg(3, ctl_e_script_result(r.result)) else ""), pb_e_u64(4, r.received_at_unix_secs)])
+
+fn ctl_d_result_info(m) = {device_id: pb_str(m, 1), hostname: pb_str(m, 2), has_result: pb_has(m, 3), result: ctl_d_script_result(pb_msg(m, 3)), received_at_unix_secs: pb_u64(m, 4)}
+
+fn ctl_e_result_list(l) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_result_info, l.results))])
+
+fn ctl_d_result_list(m) = {results: ctl_table_map(ctl_d_result_info, pb_rep_msg(m, 1))}
+
+fn ctl_e_device_detail(d) = pb_msg_of([(if d.has_summary then pb_e_msg(1, ctl_e_summary(d.summary)) else ""), (if d.has_inventory then pb_e_msg(2, ctl_e_inventory(d.inventory)) else ""), pb_e_rep(3, ctl_table_map(ctl_e_alert, d.alerts)), pb_e_rep(4, ctl_table_map(ctl_e_result_info, d.recent_results)), pb_e_rep_str(5, d.queued_scripts)])
+
+fn ctl_d_device_detail(m) = {has_summary: pb_has(m, 1), summary: ctl_d_summary(pb_msg(m, 1)), has_inventory: pb_has(m, 2), inventory: ctl_d_inventory(pb_msg(m, 2)), alerts: ctl_table_map(ctl_d_alert, pb_rep_msg(m, 3)), recent_results: ctl_table_map(ctl_d_result_info, pb_rep_msg(m, 4)), queued_scripts: pb_rep_str(m, 5)}
+
+fn ctl_e_update_device(u) = pb_msg_of([pb_e_str(1, u.device), pb_e_str(2, u.site_id), pb_e_str(3, u.alias)])
+
+fn ctl_d_update_device(m) = {device: pb_str(m, 1), site_id: pb_str(m, 2), alias: pb_str(m, 3)}
+
+fn ctl_e_list_alerts(l) = pb_msg_of([pb_e_bool(1, l.include_resolved)])
+
+fn ctl_d_list_alerts(m) = {include_resolved: pb_bool(m, 1)}
+
+# SavedScriptInfo e SaveScriptRequest têm os mesmos campos.
+fn ctl_e_script(s) = pb_msg_of([pb_e_str(1, s.script_id), pb_e_str(2, s.name), pb_e_enum(3, s.shell), pb_e_str(4, s.content)])
+
+fn ctl_d_script(m) = {script_id: pb_str(m, 1), name: pb_str(m, 2), shell: pb_enum(m, 3), content: pb_str(m, 4)}
+
+fn ctl_e_script_list(l) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_script, l.scripts))])
+
+fn ctl_d_script_list(m) = {scripts: ctl_table_map(ctl_d_script, pb_rep_msg(m, 1))}
+
+fn ctl_e_run_script(r) = pb_msg_of([pb_e_str(1, r.device), pb_e_str(2, r.script_id), pb_e_enum(3, r.shell), pb_e_str(4, r.content), pb_e_u32(5, r.timeout_secs)])
+
+fn ctl_d_run_script(m) = {device: pb_str(m, 1), script_id: pb_str(m, 2), shell: pb_enum(m, 3), content: pb_str(m, 4), timeout_secs: pb_u32(m, 5)}
+
+fn ctl_e_run_resp(r) = pb_msg_of([pb_e_str(1, r.device_id), pb_e_u64(2, r.run_id), pb_e_bool(3, r.queued)])
+
+fn ctl_d_run_resp(m) = {device_id: pb_str(m, 1), run_id: pb_u64(m, 2), queued: pb_bool(m, 3)}
+
+fn ctl_e_add_schedule(a) = pb_msg_of([pb_e_str(1, a.schedule_id), pb_e_str(2, a.name), pb_e_str(3, a.tenant), pb_e_str(4, a.script_id), pb_e_enum(5, a.interval), pb_e_u64(6, a.start_at_unix_secs), pb_e_bool(7, a.run_on_next_connect), pb_e_rep_str(8, a.device_ids), pb_e_rep_str(9, a.site_ids)])
+
+fn ctl_d_add_schedule(m) = {schedule_id: pb_str(m, 1), name: pb_str(m, 2), tenant: pb_str(m, 3), script_id: pb_str(m, 4), interval: pb_enum(m, 5), start_at_unix_secs: pb_u64(m, 6), run_on_next_connect: pb_bool(m, 7), device_ids: pb_rep_str(m, 8), site_ids: pb_rep_str(m, 9)}
+
+fn ctl_e_schedule(s) = pb_msg_of([pb_e_str(1, s.schedule_id), pb_e_str(2, s.name), pb_e_str(3, s.tenant), pb_e_str(4, s.script_id), pb_e_enum(5, s.interval), pb_e_u64(6, s.next_run_unix_secs), pb_e_u64(7, s.last_run_unix_secs), pb_e_bool(8, s.run_on_next_connect), pb_e_rep_str(9, s.device_ids), pb_e_rep_str(10, s.site_ids)])
+
+fn ctl_d_schedule(m) = {schedule_id: pb_str(m, 1), name: pb_str(m, 2), tenant: pb_str(m, 3), script_id: pb_str(m, 4), interval: pb_enum(m, 5), next_run_unix_secs: pb_u64(m, 6), last_run_unix_secs: pb_u64(m, 7), run_on_next_connect: pb_bool(m, 8), device_ids: pb_rep_str(m, 9), site_ids: pb_rep_str(m, 10)}
+
+fn ctl_e_schedule_list(l) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_schedule, l.schedules))])
+
+fn ctl_d_schedule_list(m) = {schedules: ctl_table_map(ctl_d_schedule, pb_rep_msg(m, 1))}
+
+fn ctl_e_list_results(l) = pb_msg_of([pb_e_str(1, l.device), pb_e_u32(2, l.limit)])
+
+fn ctl_d_list_results(m) = {device: pb_str(m, 1), limit: pb_u32(m, 2)}
+
+fn ctl_e_check(c) = pb_msg_of([pb_e_str(1, c.check_id), pb_e_str(2, c.name), pb_e_enum(3, c.kind), pb_e_u32(4, c.max_percent), pb_e_str(5, c.target), pb_e_i32(6, c.expected_exit_code), pb_e_u64(7, c.max_offline_secs), pb_e_enum(8, c.severity), pb_e_u32(9, c.failures_before_alert), pb_e_str(10, c.tenant), pb_e_str(11, c.site_id), pb_e_str(12, c.device_id)])
+
+fn ctl_d_check(m) = {check_id: pb_str(m, 1), name: pb_str(m, 2), kind: pb_enum(m, 3), max_percent: pb_u32(m, 4), target: pb_str(m, 5), expected_exit_code: pb_i32(m, 6), max_offline_secs: pb_u64(m, 7), severity: pb_enum(m, 8), failures_before_alert: pb_u32(m, 9), tenant: pb_str(m, 10), site_id: pb_str(m, 11), device_id: pb_str(m, 12)}
+
+fn ctl_e_add_check(a) = pb_msg_of([(if a.has_check then pb_e_msg(1, ctl_e_check(a.check)) else "")])
+
+fn ctl_d_add_check(m) = {has_check: pb_has(m, 1), check: ctl_d_check(pb_msg(m, 1))}
+
+fn ctl_e_check_list(l) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_check, l.checks))])
+
+fn ctl_d_check_list(m) = {checks: ctl_table_map(ctl_d_check, pb_rep_msg(m, 1))}
+
+fn ctl_e_create_link(c) = pb_msg_of([pb_e_str(1, c.tenant), pb_e_str(2, c.site_id), pb_e_u64(3, c.expires_in_secs), pb_e_u32(4, c.max_uses), pb_e_rep_str(5, c.tags), pb_e_bool(6, c.ephemeral)])
+
+fn ctl_d_create_link(m) = {tenant: pb_str(m, 1), site_id: pb_str(m, 2), expires_in_secs: pb_u64(m, 3), max_uses: pb_u32(m, 4), tags: pb_rep_str(m, 5), ephemeral: pb_bool(m, 6)}
+
+fn ctl_e_link(l) = pb_msg_of([pb_e_str(1, l.link_id), pb_e_str(2, l.token), pb_e_str(3, l.tenant), pb_e_str(4, l.site_id), pb_e_u64(5, l.expires_at_unix_secs), pb_e_u32(6, l.max_uses)])
+
+fn ctl_d_link(m) = {link_id: pb_str(m, 1), token: pb_str(m, 2), tenant: pb_str(m, 3), site_id: pb_str(m, 4), expires_at_unix_secs: pb_u64(m, 5), max_uses: pb_u32(m, 6)}
+
+fn ctl_e_create_preauth(c) = pb_msg_of([pb_e_str(1, c.tenant), pb_e_bool(2, c.reusable), pb_e_bool(3, c.ephemeral), pb_e_rep_str(4, c.tags), pb_e_u64(5, c.expires_in_secs)])
+
+fn ctl_d_create_preauth(m) = {tenant: pb_str(m, 1), reusable: pb_bool(m, 2), ephemeral: pb_bool(m, 3), tags: pb_rep_str(m, 4), expires_in_secs: pb_u64(m, 5)}
+
+fn ctl_e_add_template(a) = pb_msg_of([pb_e_str(1, a.template_id), pb_e_str(2, a.name), pb_e_str(3, a.tenant), pb_e_str(4, a.on_failure_script_id), pb_e_str(5, a.on_resolution_script_id)])
+
+fn ctl_d_add_template(m) = {template_id: pb_str(m, 1), name: pb_str(m, 2), tenant: pb_str(m, 3), on_failure_script_id: pb_str(m, 4), on_resolution_script_id: pb_str(m, 5)}
+
+fn ctl_e_template(t) = pb_msg_of([pb_e_str(1, t.template_id), pb_e_str(2, t.name), pb_e_str(3, t.tenant), pb_e_rep_str(4, t.on_failure_actions), pb_e_rep_str(5, t.on_resolution_actions)])
+
+fn ctl_d_template(m) = {template_id: pb_str(m, 1), name: pb_str(m, 2), tenant: pb_str(m, 3), on_failure_actions: pb_rep_str(m, 4), on_resolution_actions: pb_rep_str(m, 5)}
+
+# ---- Moldura da API admin (08 §5.5): u32 BE || mensagem
+
+fn ctl_admin_fits(len) = len >= 0 and len <= ctl_max_admin_frame()
+
+fn ctl_admin_encode(msg) =
+    let n = count(msg) in
+    if not ctl_admin_fits(n) then
+        {ok: false, frame: "", err: "grande_demais"}
+    else
+        {ok: true, frame: oct_u32be(n) + msg, err: ""}
+
+# Lê a moldura do começo de s: {tipo ("frame" | "faltam" | "erro"), msg, resto, err}.
+# O comprimento é checado assim que os 4 bytes chegam, antes de esperar o corpo.
+fn ctl_admin_read(s) =
+    if count(s) < 4 then
+        {type_tag: "faltam", msg: "", resto: s, err: ""}
+    else
+        let len = oct_read_be(s, 0, 4) in
+        if not ctl_admin_fits(len) then
+            {type_tag: "erro", msg: "", resto: "", err: "grande_demais"}
+        else if count(s) < 4 + len then
+            {type_tag: "faltam", msg: "", resto: s, err: ""}
+        else
+            {type_tag: "frame", msg: slice(s, 4, 4 + len), resto: slice(s, 4 + len, count(s)), err: ""}
+
+fn ctl_admin_reserve(len)
+  requires len >= 0 and len <= 4194304
+  ensures result >= 4 and result <= 4194308
+= len + 4
+
+law admin_frame_limited(len: int) = if len >= 0 and len <= 4194304 then len + 4 <= 4194308 else 1 == 1
+
+# ---- Vetores derivados à mão da control.proto e da codificação protobuf (varint, tag = campo << 3 | tipo)
+# Cada hex abaixo foi montado campo a campo a partir da especificação: campos com valor padrão proto3 não vão
+# ao fio, int32 negativo vai em varint de 10 bytes, repeated string repete a tag por item e submensagem
+# presente com corpo vazio vira tag + 00.
+# Envelope: o campo do oneof é a variante (enroll_request = 1 -> tag 0a; inventory_report = 100 -> tag a2 06;
+# script_dispatch = 101 -> aa 06; script_result = 102 -> b2 06).
+# Nos pedaços grandes, ctl_ld junta a tag (escrita à mão) + varint do comprimento + corpo.
+
+# Varint do comprimento, escrito à mão para até 2 bytes (corpos < 16384).
+fn ctl_size(n) = if n < 128 then oct_one(n) else oct_one(128 + n % 128) + oct_one(n / 128)
+
+fn ctl_ld(tag, msg_body) = oct_hex(tag) + ctl_size(count(msg_body)) + msg_body
+
+fn ctl_check(n, msg_body, expected) = ctl_e_envelope(n, msg_body) == expected
+
+fn ctl_open(b) = let e = ctl_d_envelope(b) in {ok: e.ok, n: e.n, m: pb_open(e.msg_body)}
+
+fn ctl_k(b) = oct_repeat(b, 32)
+
+fn ctl_grant_ex() = {allowed: true, require_mfa: true, record: false, has_max_copy: true, max_clipboard_copy_bytes: 0, has_max_paste: true, max_clipboard_paste_bytes: 1048576, watermark: true, min_os: [{family: "windows", major: 10, minor: 0, patch: 19045}, {family: "linux", major: 6, minor: 1, patch: 0}], networks: ["10.0.0.0/8", "192.168.0.0/16"], has_permissions: false, permissions: 0, consent: "", mask: Nil, hours: ""}
+
+# SessionGrant (70 bytes = 0x46): 08 01 allowed | 10 01 require_mfa | (record false omitido) |
+# 20 00 max_clipboard_copy_bytes presente com 0 | 28 80 80 40 max_clipboard_paste_bytes = 2^20 | 30 01 watermark |
+# 3a 0f [0a 07 "windows", 10 0a, (minor 0 omitido), 20 e5 94 01 = 19045] |
+# 3a 0b [0a 05 "linux", 10 06, 18 01, (patch 0 omitido)] | 42 0a "10.0.0.0/8" | 42 0e "192.168.0.0/16"
+fn ctl_grant_bytes() = oct_hex("0801100120002880804030013a0f0a07") + "windows" + oct_hex("100a20e594013a0b0a05") + "linux" + oct_hex("10061801420a") + "10.0.0.0/8" + oct_hex("420e") + "192.168.0.0/16"
+
+fn ctl_node_ex() = {signing_key: ctl_k(1), exchange_key: ctl_k(2), tenant: "acme", hostname: "pc-01", fqdn: "pc-01.acme.lume", ipv4: "100.64.0.1", ipv6: "fd7a:115c:a1e0::1", endpoints: ["192.168.1.10:41641", "[2001:db8::1]:41641"], tags: ["tag:server"], ephemeral: false, quicksupport_id: "", user: "ana@acme", has_session: true, session_grant: ctl_grant_ex(), vpn: ctl_vpn_empty()}
+
+# NodeInfo: 0a 20 signing_key | 12 20 exchange_key | 1a 04 "acme" | 22 05 "pc-01" | 2a 0f fqdn | 32 0a ipv4 |
+# 3a 11 ipv6 | 42 12 e 42 13 endpoints | 4a 0a tags | (ephemeral false e quicksupport_id vazio omitidos) |
+# 62 08 user | 6a 46 session
+fn ctl_node_bytes() = oct_hex("0a20") + ctl_k(1) + oct_hex("1220") + ctl_k(2) + oct_hex("1a04") + "acme" + oct_hex("2205") + "pc-01" + oct_hex("2a0f") + "pc-01.acme.lume" + oct_hex("320a") + "100.64.0.1" + oct_hex("3a11") + "fd7a:115c:a1e0::1" + oct_hex("4212") + "192.168.1.10:41641" + oct_hex("4213") + "[2001:db8::1]:41641" + oct_hex("4a0a") + "tag:server" + oct_hex("6208") + "ana@acme" + oct_hex("6a46") + ctl_grant_bytes()
+
+# Peer sem política (session ausente) e com SessionGrant presente mas vazio.
+fn ctl_node_no_session() = {signing_key: ctl_k(3), exchange_key: ctl_k(4), tenant: "acme", hostname: "qs", fqdn: "qs.acme.lume", ipv4: "100.64.0.2", ipv6: "", endpoints: Nil, tags: Nil, ephemeral: true, quicksupport_id: "123456789", user: "", has_session: false, session_grant: ctl_grant_empty(), vpn: ctl_vpn_empty()}
+
+# 117 bytes = 0x75: 0a 20 | 12 20 | 1a 04 "acme" | 22 02 "qs" | 2a 0c "qs.acme.lume" | 32 0a "100.64.0.2" |
+# (ipv6 vazio omitido) | 50 01 ephemeral | 5a 09 quicksupport_id | (user vazio e session ausente omitidos)
+fn ctl_node_no_session_bytes() = oct_hex("0a20") + ctl_k(3) + oct_hex("1220") + ctl_k(4) + oct_hex("1a04") + "acme" + oct_hex("2202") + "qs" + oct_hex("2a0c") + "qs.acme.lume" + oct_hex("320a") + "100.64.0.2" + oct_hex("50015a09") + "123456789"
+
+fn ctl_node_session_empty() = {signing_key: ctl_k(5), exchange_key: "", tenant: "", hostname: "", fqdn: "", ipv4: "", ipv6: "", endpoints: Nil, tags: Nil, ephemeral: false, quicksupport_id: "", user: "", has_session: true, session_grant: ctl_grant_empty(), vpn: ctl_vpn_empty()}
+
+# 36 bytes = 0x24: 0a 20 signing_key | 6a 00 session presente e vazia
+fn ctl_node_session_empty_bytes() = oct_hex("0a20") + ctl_k(5) + oct_hex("6a00")
+
+fn ctl_relay_ex() = {host_port: "relay.acme.lume:443", exchange_key: ctl_k(9), ticket: oct_hex("00ff00ff10"), stun_address: "relay.acme.lume:3478"}
+
+# RelayInfo (84 bytes = 0x54): 0a 13 address | 12 20 exchange_key | 1a 05 ticket | 22 14 stun_address
+fn ctl_relay_bytes() = oct_hex("0a13") + "relay.acme.lume:443" + oct_hex("1220") + ctl_k(9) + oct_hex("1a0500ff00ff102214") + "relay.acme.lume:3478"
+
+fn ctl_preauth_ex() = "ldk_0123456789abcdef_" + oct_to_hex(oct_repeat(170, 24))
+
+fn ctl_token_ex() = "ldl_a1b2c3d4e5f6_" + oct_to_hex(oct_repeat(15, 32))
+
+fn ctl_enroll_req_ex() = {protocol_version: 1, preauth_key: ctl_preauth_ex(), hostname: "PC Ação", endpoints: ["192.168.1.10:41641"], quicksupport_id: "", deployment_token: ""}
+
+# 0a 68 (104) | 08 01 versão | 12 45 preauth_key (69 bytes) | 1a 09 "PC Ação" (UTF-8) | 22 12 endpoint |
+# (quicksupport_id e deployment_token vazios omitidos)
+fn ctl_enroll_req_env() = oct_hex("0a6808011245") + ctl_preauth_ex() + oct_hex("1a09") + "PC Ação" + oct_hex("2212") + "192.168.1.10:41641"
+
+# 0a 65 (101) | 08 01 | (preauth_key vazio omitido) | 1a 02 "pc" | 2a 09 quicksupport_id | a2 06 51 deployment_token (campo 100, 81 bytes)
+fn ctl_enroll_link_env() = oct_hex("0a6508011a02") + "pc" + oct_hex("2a09") + "987654321" + oct_hex("a20651") + ctl_token_ex()
+
+fn ctl_enroll_resp_ex() = {protocol_version: 1, has_self_node: true, self_node: ctl_node_ex(), peers: [ctl_node_no_session(), ctl_node_session_empty()], relays: [ctl_relay_ex()], peer_count: 300}
+
+# 12 len | 08 01 | 12 len self_node | 1a 75 peer sem session | 1a 24 peer com session vazia | 22 54 relay | 28 ac 02 peer_count = 300
+fn ctl_enroll_resp_env() = ctl_ld("12", oct_hex("0801") + ctl_ld("12", ctl_node_bytes()) + oct_hex("1a75") + ctl_node_no_session_bytes() + oct_hex("1a24") + ctl_node_session_empty_bytes() + oct_hex("2254") + ctl_relay_bytes() + oct_hex("28ac02"))
+
+fn ctl_batch_ex() = {deltas: [ctl_delta_upsert(ctl_node_no_session()), ctl_delta_endpoints({signing_key: ctl_k(1), endpoints: ["1.2.3.4:5"]}), ctl_delta_removed(ctl_k(7)), ctl_delta_removed("")]}
+
+# 1a len | 0a 77 [0a 75 peer_upserted] | 0a 2f [12 2d endpoints_updated: 0a 20 chave, 12 09 "1.2.3.4:5"] |
+# 0a 22 [1a 20 peer_removed] | 0a 02 [1a 00 peer_removed vazio, presente no oneof]
+fn ctl_batch_env() = ctl_ld("1a", oct_hex("0a770a75") + ctl_node_no_session_bytes() + oct_hex("0a2f122d0a20") + ctl_k(1) + oct_hex("1209") + "1.2.3.4:5" + oct_hex("0a221a20") + ctl_k(7) + oct_hex("0a021a00"))
+
+fn ctl_inventory_ex() ={reason: ctl_inv_periodic(), collected_at_unix_secs: 1763000000, hostname: "pc-01", platform: "Windows", os_description: "Windows 11 Pro", os_version: "10.0.26200", os_build: "26200.1234", architecture: "x86_64", is_64_bit: true, cpu_model: "Intel(R) Core(TM) i7", processor_count: 8, cpu_utilization_pct: 12, total_memory_bytes: 17179869184, used_memory_bytes: 8589934592, drives: [{name: "C:\\", filesystem: "NTFS", total_bytes: 512110190592, used_bytes: 256055095296}], nics: [{name: "Ethernet", mac_address: "aa:bb:cc:dd:ee:ff", addresses: ["192.168.1.10/24", "fe80::1/64"]}], current_user: "ACME\\ana", uptime_secs: 86400, agent_version: "0.1.0", has_windows_update: true, windows_update: {pending_security_updates: 0, pending_optional_updates: 0, reboot_required: true, last_scan_unix_secs: 1762990000, reboot_reasons: ["Windows Update"], scanned: false}, running_processes: ["explorer.exe", "svchost.exe"], running_services: ["Dnscache"], security: ""}
+
+# InventoryReport: 08 02 reason PERIODIC | 10 c0 fd d4 c8 06 = 1763000000 | 1a 05 "pc-01" | 22 07 "Windows" |
+# 2a 0e "Windows 11 Pro" | 32 0a os_version | 3a 0a os_build | 42 06 "x86_64" | 48 01 is_64_bit |
+# 52 14 cpu_model (20 bytes) | 58 08 | 60 0c | 68 80 80 80 80 40 = 2^34 | 70 80 80 80 80 20 = 2^33 |
+# 7a 19 [0a 03 "C:\", 12 04 "NTFS", 18 80 c0 95 e1 f3 0e = 512110190592, 20 80 e0 ca f0 b9 07 = 256055095296] |
+# 82 01 3a [0a 08 "Ethernet", 12 11 mac, 1a 0f "192.168.1.10/24", 1a 0a "fe80::1/64"] | 8a 01 08 "ACME\ana" |
+# 90 01 80 a3 05 = 86400 | 9a 01 05 "0.1.0" | a2 01 18 [(pendentes 0 omitidos), 18 01, 20 b0 af d4 c8 06 = 1762990000,
+# 2a 0e "Windows Update", (scanned false omitido)] | aa 01 0c "explorer.exe" | aa 01 0b "svchost.exe" | b2 01 08 "Dnscache"
+fn ctl_inventory_bytes() = oct_hex("080210c0fdd4c8061a05") + "pc-01" + oct_hex("2207") + "Windows" + oct_hex("2a0e") + "Windows 11 Pro" + oct_hex("320a") + "10.0.26200" + oct_hex("3a0a") + "26200.1234" + oct_hex("4206") + "x86_64" + oct_hex("48015214") + "Intel(R) Core(TM) i7" + oct_hex("5808600c688080808040708080808020") + oct_hex("7a190a03") + "C:\\" + oct_hex("1204") + "NTFS" + oct_hex("1880c095e1f30e2080e0caf0b907") + oct_hex("82013a0a08") + "Ethernet" + oct_hex("1211") + "aa:bb:cc:dd:ee:ff" + oct_hex("1a0f") + "192.168.1.10/24" + oct_hex("1a0a") + "fe80::1/64" + oct_hex("8a0108") + "ACME\\ana" + oct_hex("900180a3059a0105") + "0.1.0" + oct_hex("a20118180120b0afd4c8062a0e") + "Windows Update" + oct_hex("aa010c") + "explorer.exe" + oct_hex("aa010b") + "svchost.exe" + oct_hex("b20108") + "Dnscache"
+
+fn ctl_inventory_env() = ctl_ld("a206", ctl_inventory_bytes())
+
+fn ctl_result_ex() = {run_id: 42, script_id: "limpeza", exit_code: 0 - 1, stdout: "ok\n", stderr: "", started_at_unix_secs: 1763000100, duration_ms: 1500, timed_out: true, failed_to_start: false, error: ""}
+
+# ScriptResult (38 bytes = 0x26): 08 2a run_id | 12 07 "limpeza" | 18 ff×9 01 exit_code -1 (int32 em 10 bytes) |
+# 22 03 "ok\n" | (stderr vazio omitido) | 30 a4 fe d4 c8 06 = 1763000100 | 38 dc 0b = 1500 | 40 01 timed_out |
+# (failed_to_start false e error vazio omitidos)
+fn ctl_result_bytes() = oct_hex("082a1207") + "limpeza" + oct_hex("18ffffffffffffffffff012203") + "ok\n" + oct_hex("30a4fed4c80638dc0b4001")
+
+fn ctl_result_env() = oct_hex("b20626") + ctl_result_bytes()
+
+# Keepalive: 3a 0b | 08 ff×9 01 (u64::MAX em 10 bytes)
+fn ctl_keepalive_env() = oct_hex("3a0b08ffffffffffffffffff01")
+
+# QuickSupportLookupResponse sem dono: 52 0b | 0a 09 "000000000" | (node ausente omitido)
+fn ctl_qs_missing_env() = oct_hex("520b0a09") + "000000000"
+
+fn test_ctl_vector_empty() = ctl_check(0, "", "") and (ctl_open("")).n == 0
+
+fn test_ctl_vector_enroll_request() = ctl_check(ctl_enroll_request(), ctl_e_enroll_request(ctl_enroll_req_ex()), ctl_enroll_req_env())
+
+fn test_ctl_vector_enroll_link() = ctl_check(ctl_enroll_request(), ctl_e_enroll_request({protocol_version: 1, preauth_key: "", hostname: "pc", endpoints: Nil, quicksupport_id: "987654321", deployment_token: ctl_token_ex()}), ctl_enroll_link_env())
+
+fn test_ctl_vector_enroll_response() = ctl_check(ctl_enroll_response(), ctl_e_enroll_response(ctl_enroll_resp_ex()), ctl_enroll_resp_env())
+
+fn test_ctl_vector_netmap_batch() = ctl_check(ctl_netmap_batch(), ctl_e_netmap_batch(ctl_batch_ex()), ctl_batch_env())
+
+# 22 22 | (signing_key vazio omitido) | 12 0e "10.0.0.5:41641" | 12 10 "203.0.113.7:3478"
+fn test_ctl_vector_endpoint_update() = ctl_check(ctl_endpoint_update(), ctl_e_endpoint_update({signing_key: "", endpoints: ["10.0.0.5:41641", "203.0.113.7:3478"]}), oct_hex("2222120e") + "10.0.0.5:41641" + oct_hex("1210") + "203.0.113.7:3478")
+
+# Pedido: 2a 00 (variante presente, corpo vazio). Resposta: 32 82 01 (130) | 0a 54 relay | 0a 2a [0a 06 "r2:443", 12 20 chave,
+# (ticket e stun_address vazios omitidos)]
+fn test_ctl_vector_relay_tickets() = ctl_check(ctl_relay_ticket_request(), ctl_e_relay_ticket_request({}), oct_hex("2a00")) and ctl_check(ctl_relay_ticket_response(), ctl_e_relay_ticket_response({relays: [ctl_relay_ex(), {host_port: "r2:443", exchange_key: ctl_k(8), ticket: "", stun_address: ""}]}), oct_hex("3282010a54") + ctl_relay_bytes() + oct_hex("0a2a0a06") + "r2:443" + oct_hex("1220") + ctl_k(8))
+
+fn test_ctl_vector_keepalive() = ctl_check(ctl_keepalive(), ctl_e_keepalive({sequence: 0 - 1}), ctl_keepalive_env())
+
+# 42 12 | 08 64 code INVALID_DEPLOYMENT_TOKEN = 100 | 12 0e "Link not found"
+fn test_ctl_vector_error() = ctl_check(ctl_error(), ctl_e_error({code: ctl_error_invalid_deployment_token(), message: "Link not found"}), oct_hex("42120864120e") + "Link not found")
+
+# Pedido: 4a 0b | 0a 09 id. Achou: 52 82 01 (130) | 0a 09 id | 12 75 node.
+fn test_ctl_vector_quicksupport() = ctl_check(ctl_qs_lookup_request(), ctl_e_qs_req({quicksupport_id: "123456789"}), oct_hex("4a0b0a09") + "123456789") and ctl_check(ctl_qs_lookup_response(), ctl_e_qs_resp({quicksupport_id: "123456789", has_node: true, node_info: ctl_node_no_session()}), oct_hex("5282010a09") + "123456789" + oct_hex("1275") + ctl_node_no_session_bytes()) and ctl_check(ctl_qs_lookup_response(), ctl_e_qs_resp({quicksupport_id: "000000000", has_node: false, node_info: ctl_node_empty()}), ctl_qs_missing_env())
+
+fn test_ctl_vector_inventory() = ctl_check(ctl_inventory_report(), ctl_e_inventory(ctl_inventory_ex()), ctl_inventory_env())
+
+# aa 06 3b (59) | 08 2a run_id | 12 07 "limpeza" | 1a 07 "Limpeza" | 20 01 POWERSHELL | 2a 20 content (32 bytes) | 30 ac 02 = 300
+fn test_ctl_vector_script_dispatch() = ctl_check(ctl_script_dispatch(), ctl_e_dispatch({run_id: 42, script_id: "limpeza", name: "Limpeza", shell: ctl_shell_powershell(), content: "Remove-Item $env:TEMP\\* -Recurse", timeout_secs: 300}), oct_hex("aa063b082a1207") + "limpeza" + oct_hex("1a07") + "Limpeza" + oct_hex("20012a20") + "Remove-Item $env:TEMP\\* -Recurse" + oct_hex("30ac02"))
+
+fn test_ctl_vector_script_result() = ctl_check(ctl_script_result(), ctl_e_script_result(ctl_result_ex()), ctl_result_env())
+
+# Decodificação dos bytes derivados da especificação e reconstrução idêntica.
+
+fn test_ctl_decode_enroll_response() =
+    let v = ctl_open(ctl_enroll_resp_env()) in
+    v.ok and v.n == ctl_enroll_response() and ctl_d_enroll_response(v.m) == ctl_enroll_resp_ex()
+
+# SessionGrant: optional presente com 0 é distinto de ausente; session vazia é distinta de ausente.
+fn test_ctl_decode_grant_optional() =
+    let r = ctl_d_enroll_response((ctl_open(ctl_enroll_resp_env())).m) in
+    r.self_node.session_grant.has_max_copy and r.self_node.session_grant.max_clipboard_copy_bytes == 0 and (r.peers)[0].has_session == false and (r.peers)[1].has_session
+
+fn test_ctl_decode_netmap() = let v = ctl_open(ctl_batch_env()) in ctl_d_netmap_batch(v.m) == ctl_batch_ex()
+
+# peer_removed vazio continua sendo a variante 3 (presença do oneof).
+fn test_ctl_removed_empty_present() =
+    let d = (ctl_d_netmap_batch((ctl_open(ctl_batch_env())).m)).deltas in
+    (d[3]).n == 3 and (d[3]).removed == ""
+
+fn test_ctl_decode_inventory() = let v = ctl_open(ctl_inventory_env()) in ctl_d_inventory(v.m) == ctl_inventory_ex()
+
+fn test_ctl_decode_script_result_negative() =
+    let v = ctl_open(ctl_result_env()) in
+    ctl_d_script_result(v.m) == ctl_result_ex()
+
+fn test_ctl_decode_qs_absent() =
+    let v = ctl_open(ctl_qs_missing_env()) in
+    v.ok and not (ctl_d_qs_resp(v.m)).has_node
+
+fn test_ctl_decode_enroll_request() =
+    let v = ctl_open(ctl_enroll_req_env()) in
+    ctl_d_enroll_request(v.m) == ctl_enroll_req_ex()
+
+fn test_ctl_decode_keepalive_max() = (ctl_d_keepalive((ctl_open(ctl_keepalive_env())).m)).sequence == 0 - 1
+
+# Campo 200 (inexistente, chave c20c) com corpo vazio: nenhuma variante.
+# Field 299 is not a known variant (200-202 are the self-update extension since 22/11/2026).
+fn test_ctl_unknown_variant() = let e = ctl_d_envelope(oct_hex("da1200")) in e.ok and e.n == 0
+
+fn test_ctl_malformed_submessage() = not (ctl_d_envelope(oct_hex("12020a05"))).ok
+
+fn test_ctl_hostname_invalid_utf8() = (ctl_d_envelope(oct_hex("0a031a01ff"))).err == "utf8_invalido"
+
+# ---- API admin
+
+fn ctl_admin_req_ex() = {token: "segredo-admin", n: ctl_req_add_check(), msg_body: ctl_e_add_check({has_check: true, check: ctl_check_ex()})}
+
+fn ctl_check_ex() = {check_id: "disco-c", name: "Disco C", kind: ctl_check_disk(), max_percent: 85, target: "C:\\", expected_exit_code: 0 - 2, max_offline_secs: 0, severity: ctl_sev_critical(), failures_before_alert: 3, tenant: "acme", site_id: "matriz", device_id: ""}
+
+# CheckInfo (56 bytes = 0x38): 0a 07 "disco-c" | 12 07 "Disco C" | 18 03 DISK | 20 55 = 85 | 2a 03 "C:\" |
+# 30 fe ff×8 01 expected_exit_code -2 (int32 em 10 bytes) | (max_offline_secs 0 omitido) | 40 03 CRITICAL | 48 03 |
+# 52 04 "acme" | 5a 06 "matriz" | (device_id vazio omitido)
+fn ctl_check_bytes() = oct_hex("0a07") + "disco-c" + oct_hex("1207") + "Disco C" + oct_hex("180320552a03") + "C:\\" + oct_hex("30feffffffffffffffff01400348035204") + "acme" + oct_hex("5a06") + "matriz"
+
+# AdminRequest (76 bytes = 0x4c): 0a 0d "segredo-admin" | a2 01 3a add_check (campo 20) [0a 38 check]
+fn ctl_admin_req_bytes() = oct_hex("0a0d") + "segredo-admin" + oct_hex("a2013a0a38") + ctl_check_bytes()
+
+fn ctl_summary_ex() = {device_id: "d1", tenant: "acme", site_id: "matriz", hostname: "pc-01", alias: "Recepção", platform: "Windows", os_description: "Windows 11 Pro", status: ctl_status_overdue(), last_seen_unix_secs: 1763000000, cpu_pct: 12, memory_pct: 50, storage_pct: 93, open_alerts: 1, agent_version: "0.1.0", current_user: "ana"}
+
+# DeviceSummary: 0a 02 "d1" | 12 04 "acme" | 1a 06 "matriz" | 22 05 "pc-01" | 2a 0a "Recepção" (UTF-8) | 32 07 "Windows" |
+# 3a 0e "Windows 11 Pro" | 40 03 OVERDUE | 48 c0 fd d4 c8 06 = 1763000000 | 50 0c | 58 32 | 60 5d | 68 01 | 72 05 "0.1.0" | 7a 03 "ana"
+fn ctl_summary_bytes() = oct_hex("0a02") + "d1" + oct_hex("1204") + "acme" + oct_hex("1a06") + "matriz" + oct_hex("2205") + "pc-01" + oct_hex("2a0a") + "Recepção" + oct_hex("3207") + "Windows" + oct_hex("3a0e") + "Windows 11 Pro" + oct_hex("400348c0fdd4c806500c5832605d68017205") + "0.1.0" + oct_hex("7a03") + "ana"
+
+# AlertInfo: 0a 02 "a1" | 12 02 "d1" | 1a 05 "pc-01" | 22 07 "disco-c" | 2a 07 "Disco C" | 32 08 "critical" | 3a 04 "open" |
+# 40 03 | 48 d8 f5 d4 c8 06 = 1762999000 | (resolved 0 omitido) | 5a 12 detail (18 bytes) | 62 07 "limpeza"
+fn ctl_alert_bytes() = oct_hex("0a02") + "a1" + oct_hex("1202") + "d1" + oct_hex("1a05") + "pc-01" + oct_hex("2207") + "disco-c" + oct_hex("2a07") + "Disco C" + oct_hex("3208") + "critical" + oct_hex("3a04") + "open" + oct_hex("400348d8f5d4c8065a12") + "disk C:\\ 93% > 85%" + oct_hex("6207") + "limpeza"
+
+# ScriptResultInfo: 0a 02 "d1" | 12 05 "pc-01" | 1a 26 result | 20 a6 fe d4 c8 06 = 1763000102
+fn ctl_result_info_bytes() = oct_hex("0a02") + "d1" + oct_hex("1205") + "pc-01" + oct_hex("1a26") + ctl_result_bytes() + oct_hex("20a6fed4c806")
+
+fn ctl_detail_ex() = {has_summary: true, summary: ctl_summary_ex(), has_inventory: true, inventory: ctl_inventory_ex(), alerts: [{alert_id: "a1", device_id: "d1", hostname: "pc-01", check_id: "disco-c", check_name: "Disco C", severity: "critical", cur_state: "open", consecutive_failures: 3, opened_at_unix_secs: 1762999000, resolved_at_unix_secs: 0, detail: "disk C:\\ 93% > 85%", actions: ["limpeza"]}], recent_results: [{device_id: "d1", hostname: "pc-01", has_result: true, result: ctl_result_ex(), received_at_unix_secs: 1763000102}], queued_scripts: ["inventario"]}
+
+# AdminResponse.device (campo 11 -> 5a) | DeviceDetail: 0a summary | 12 inventory | 1a alert | 22 result | 2a 0a "inventario"
+fn ctl_admin_resp_device_bytes() = ctl_ld("5a", ctl_ld("0a", ctl_summary_bytes()) + ctl_ld("12", ctl_inventory_bytes()) + ctl_ld("1a", ctl_alert_bytes()) + ctl_ld("22", ctl_result_info_bytes()) + oct_hex("2a0a") + "inventario")
+
+fn test_ctl_vector_admin_req() = ctl_e_admin_req(ctl_admin_req_ex()) == ctl_admin_req_bytes()
+
+# Sem pedido: 0a 01 "t" (oneof ausente). list_scripts (campo 14): 0a 01 "t" | 72 00.
+fn test_ctl_vector_admin_req_empty() = ctl_e_admin_req({token: "t", n: 0, msg_body: ""}) == oct_hex("0a0174") and ctl_e_admin_req({token: "t", n: ctl_req_list_scripts(), msg_body: ""}) == oct_hex("0a01747200")
+
+fn test_ctl_vector_admin_resp_detail() = ctl_e_admin_resp(ctl_resp_device(), ctl_e_device_detail(ctl_detail_ex())) == ctl_admin_resp_device_bytes()
+
+# 0a 15 error (campo 1) [0a 13 "invalid admin token"]
+fn test_ctl_vector_admin_resp_error() = ctl_e_admin_resp(ctl_resp_error(), ctl_e_text1("invalid admin token")) == oct_hex("0a150a13") + "invalid admin token"
+
+# b2 01 75 deployment_link (campo 22, 117 bytes) | 0a 0c link_id | 12 51 token (81 bytes) | 1a 04 "acme" | 22 06 "matriz" |
+# 28 80 cd f9 c8 06 = 1763600000 | (max_uses 0 omitido)
+fn test_ctl_vector_admin_resp_link() = ctl_e_admin_resp(ctl_resp_deployment_link(), ctl_e_link({link_id: "a1b2c3d4e5f6", token: ctl_token_ex(), tenant: "acme", site_id: "matriz", expires_at_unix_secs: 1763600000, max_uses: 0})) == oct_hex("b201750a0c") + "a1b2c3d4e5f6" + oct_hex("1251") + ctl_token_ex() + oct_hex("1a04") + "acme" + oct_hex("2206") + "matriz" + oct_hex("2880cdf9c806")
+
+# Moldura admin: u32 big-endian do tamanho (00 00 00 4c = 76) || AdminRequest
+fn test_ctl_vector_admin_frame() = (ctl_admin_encode(ctl_e_admin_req(ctl_admin_req_ex()))).frame == oct_hex("0000004c") + ctl_admin_req_bytes()
+
+fn test_ctl_decode_admin_req() =
+    let r = ctl_d_admin_req(ctl_admin_req_bytes()) in
+    r.ok and r.token == "segredo-admin" and r.n == ctl_req_add_check() and ctl_d_add_check(pb_open(r.msg_body)) == {has_check: true, check: ctl_check_ex()}
+
+fn test_ctl_decode_admin_no_request() =
+    let r = ctl_d_admin_req(oct_hex("0a0174")) in
+    r.ok and r.n == 0 and r.token == "t"
+
+fn test_ctl_decode_admin_detail() =
+    let r = ctl_d_admin_resp(ctl_admin_resp_device_bytes()) in
+    r.ok and r.n == ctl_resp_device() and ctl_d_device_detail(pb_open(r.msg_body)) == ctl_detail_ex()
+
+# Moldura admin: limite 4 MiB checado com só os 4 bytes do prefixo.
+fn test_ctl_admin_too_large() = (ctl_admin_read(oct_u32be(4194305))).err == "grande_demais" and (ctl_admin_read(oct_hex("ffffffff"))).type_tag == "erro"
+
+fn test_ctl_admin_exact_limit_waits() = (ctl_admin_read(oct_u32be(4194304))).type_tag == "faltam"
+
+fn test_ctl_admin_partial() =
+    let f = (ctl_admin_encode("abc")).frame in
+    (ctl_admin_read(slice(f, 0, 3))).type_tag == "faltam" and (ctl_admin_read(slice(f, 0, 6))).type_tag == "faltam" and (ctl_admin_read(f + "x")).msg == "abc" and (ctl_admin_read(f + "x")).resto == "x"
+
+fn test_ctl_admin_large_send() = not (ctl_admin_encode(oct_repeat(0, 4194305))).ok
+
+fn test_ctl_admin_empty() =
+    let r = ctl_admin_read((ctl_admin_encode("")).frame) in
+    r.type_tag == "frame" and r.msg == ""
+
+# ---- Tests of the vpn/1 extension (15 §8 item 6)
+
+priv fn ctl_vpn_ex() = {capabilities: [ctl_cap_vpn()], primary_routes: ["192.168.1.0/24", "0.0.0.0/0"], packet_filter: [{srcs: ["100.64.0.2/32"], dsts: [{cidr: "100.64.0.4/32", first: 22, last: 22}, {cidr: "192.168.1.0/24", first: 0, last: 65535}], protos: [6, 17]}], resources: ["ERP|10.0.0.5|443"], split_dns: ["corp.local|10.0.0.53"], pq_key: oct_repeat(7, 1184)}
+
+priv fn ctl_vpn_node() = {(ctl_node_ex()) with vpn: ctl_vpn_ex()}
+
+# Round trip inside NodeInfo; the bytes of a node without the extension are the same as before (the vectors above).
+fn test_ctl_vpn_node_round_trip() =
+    let b = ctl_e_node(ctl_vpn_node()) in
+    let d = ctl_d_node(pb_open(b)) in
+    d == ctl_vpn_node() and ctl_vpn_capable(d.vpn.capabilities) and ctl_e_node(ctl_node_ex()) == ctl_node_bytes() and count(b) > count(ctl_node_bytes()) and slice(b, 0, count(ctl_node_bytes())) == ctl_node_bytes()
+
+# A decoder that only knows fields 1-13 (Rust) skips 200-202: here, the extension of a Rust NodeInfo reads empty.
+fn test_ctl_vpn_absent_and_ports() =
+    let d = ctl_d_node(pb_open(ctl_node_bytes())) in
+    let x = ctl_vpn_d_dst(pb_open(ctl_vpn_e_dst({cidr: "a", first: 70000, last: 99999}))) in
+    d.vpn == ctl_vpn_empty() and not ctl_vpn_capable(d.vpn.capabilities) and x.first == 65535 and x.last == 65535
+
+fn test_ctl_vpn_enroll_round_trip() =
+    let b = ctl_e_enroll_request(ctl_enroll_req_ex()) + ctl_vpn_e_enroll({capabilities: [ctl_cap_vpn()], advertised_routes: ["10.0.0.0/8"], pq_key: oct_repeat(9, 1184)}) in
+    let old = ctl_d_enroll_request(pb_open(b)) in
+    let x = ctl_vpn_d_enroll(pb_open(b)) in
+    let short = ctl_vpn_d_enroll(pb_open(ctl_vpn_e_enroll({capabilities: Nil, advertised_routes: Nil, pq_key: oct_repeat(9, 1183)}))) in
+    old == ctl_d_enroll_request(pb_open(ctl_e_enroll_request(ctl_enroll_req_ex()))) and x.advertised_routes == ["10.0.0.0/8"] and ctl_vpn_capable(x.capabilities) and x.pq_key == oct_repeat(9, 1184) and short.pq_key == ""
+
+# ---- Admin routes (15 §6)
+
+fn ctl_e_route_change(r) = pb_msg_of([pb_e_str(1, r.device), pb_e_str(2, r.cidr)])
+
+fn ctl_d_route_change(m) = {device: pb_str(m, 1), cidr: pb_str(m, 2)}
+
+# ---- Agent self-update (16 §9)
+
+fn ctl_e_update_offer(o) = pb_msg_of([pb_e_str(1, o.product), pb_e_str(2, o.platform), pb_e_str(3, o.version), pb_e_u64(4, o.size), pb_e_bytes(5, o.sha256), pb_e_bytes(6, o.signature)])
+
+fn ctl_d_update_offer(m) = {product: pb_str(m, 1), platform: pb_str(m, 2), version: pb_str(m, 3), size: pb_u64(m, 4), sha256: pb_bytes(m, 5), signature: pb_bytes(m, 6)}
+
+fn ctl_e_update_chunk_request(r) = pb_msg_of([pb_e_str(1, r.version), pb_e_u64(2, r.offset)])
+
+fn ctl_d_update_chunk_request(m) = {version: pb_str(m, 1), offset: pb_u64(m, 2)}
+
+fn ctl_e_update_chunk(c) = pb_msg_of([pb_e_str(1, c.version), pb_e_u64(2, c.offset), pb_e_bytes(3, c.data)])
+
+fn ctl_d_update_chunk(m) = {version: pb_str(m, 1), offset: pb_u64(m, 2), data: pb_bytes(m, 3)}
+
+fn ctl_e_publish_update(p) = pb_msg_of([pb_e_str(1, p.product), pb_e_str(2, p.platform), pb_e_str(3, p.version), pb_e_u64(4, p.size), pb_e_bytes(5, p.sha256), pb_e_bytes(6, p.signature), pb_e_str(7, p.path)])
+
+fn ctl_d_publish_update(m) = {product: pb_str(m, 1), platform: pb_str(m, 2), version: pb_str(m, 3), size: pb_u64(m, 4), sha256: pb_bytes(m, 5), signature: pb_bytes(m, 6), path: pb_str(m, 7)}
+
+fn ctl_e_request_create(r) = pb_msg_of([pb_e_str(1, r.requester), pb_e_str(2, r.device), pb_e_str(3, r.reason), pb_e_u32(4, r.levels), pb_e_u32(5, r.ttl_secs)])
+
+# Request 124 (LumeDesk addition, field 6, optional): the permission starts start_secs after it is made; 0 or absent =
+# at once. A server that does not know the field starts it at once, as before.
+fn ctl_e_request_create_at(r, start_secs) = ctl_e_request_create(r) + pb_msg_of([pb_e_u32(6, start_secs)])
+
+fn ctl_d_request_create(m) = {requester: pb_str(m, 1), device: pb_str(m, 2), reason: pb_str(m, 3), levels: pb_u32(m, 4), ttl_secs: pb_u32(m, 5), start_secs: pb_u32(m, 6)}
+
+fn ctl_e_request_decision(d) = pb_msg_of([pb_e_u64(1, d.id), pb_e_str(2, d.who)])
+
+fn ctl_d_request_decision(m) = {id: pb_u64(m, 1), who: pb_str(m, 2)}
+
+fn ctl_e_request_entry(e) = pb_msg_of([pb_e_u64(1, e.id), pb_e_str(2, e.requester), pb_e_str(3, e.device), pb_e_str(4, e.reason), pb_e_u32(5, e.levels), pb_e_rep_str(6, e.approvers), pb_e_bool(7, e.denied), pb_e_u64(8, e.expires_unix)])
+
+fn ctl_d_request_entry(m) = {id: pb_u64(m, 1), requester: pb_str(m, 2), device: pb_str(m, 3), reason: pb_str(m, 4), levels: pb_u32(m, 5), approvers: pb_rep_str(m, 6), denied: pb_bool(m, 7), expires_unix: pb_u64(m, 8)}
+
+fn ctl_e_request_list(xs) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_request_entry, xs))])
+
+fn ctl_d_request_list(m) = ctl_table_map(ctl_d_request_entry, pb_rep_msg(m, 1))
+
+fn ctl_e_route_entry(e) = pb_msg_of([pb_e_str(1, e.fqdn), pb_e_rep_str(2, e.advertised), pb_e_rep_str(3, e.approved)])
+
+fn ctl_d_route_entry(m) = {fqdn: pb_str(m, 1), advertised: pb_rep_str(m, 2), approved: pb_rep_str(m, 3)}
+
+fn ctl_e_routes(xs) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_route_entry, xs))])
+
+fn ctl_d_routes(m) = ctl_table_map(ctl_d_route_entry, pb_rep_msg(m, 1))
+
+fn test_ctl_admin_routes() =
+    let rq = ctl_d_admin_req(ctl_e_admin_req({token: "t", n: ctl_req_approve_route(), msg_body: ctl_e_route_change({device: "router.lume", cidr: "192.168.1.0/24"})})) in
+    let rs = ctl_d_admin_resp(ctl_e_admin_resp(ctl_resp_routes(), ctl_e_routes([{fqdn: "router.lume", advertised: ["192.168.1.0/24"], approved: Nil}]))) in
+    rq.ok and rq.n == 201 and (ctl_d_route_change(pb_open(rq.msg_body))).cidr == "192.168.1.0/24" and rs.ok and rs.n == 200 and ctl_d_routes(pb_open(rs.msg_body)) == [{fqdn: "router.lume", advertised: ["192.168.1.0/24"], approved: Nil}]
+
+# 16 §9: the three update messages go through the envelope and come back equal; the admin publish request too.
+fn test_ctl_update_messages() =
+    let o = {product: "lumedesk-agent", platform: "windows-x86_64", version: "1.2.3", size: 1000, sha256: oct_repeat(7, 32), signature: oct_repeat(8, 64)} in
+    let e1 = ctl_d_envelope(ctl_e_envelope(ctl_update_offer(), ctl_e_update_offer(o))) in
+    let e2 = ctl_d_envelope(ctl_e_envelope(ctl_update_chunk_request(), ctl_e_update_chunk_request({version: "1.2.3", offset: 65536}))) in
+    let e3 = ctl_d_envelope(ctl_e_envelope(ctl_update_chunk(), ctl_e_update_chunk({version: "1.2.3", offset: 0, data: "\x00\x01\xff"}))) in
+    let p = ctl_d_publish_update(pb_open(ctl_e_publish_update({product: o.product, platform: o.platform, version: o.version, size: o.size, sha256: o.sha256, signature: o.signature, path: "/srv/agent.exe"}))) in
+    e1.ok and e1.n == 200 and ctl_d_update_offer(pb_open(e1.msg_body)) == o and e2.n == 201 and (ctl_d_update_chunk_request(pb_open(e2.msg_body))).offset == 65536 and e3.n == 202 and (ctl_d_update_chunk(pb_open(e3.msg_body))).data == "\x00\x01\xff" and p.path == "/srv/agent.exe" and p.signature == oct_repeat(8, 64)
+
+# The capability messages ride in the same envelope and their bodies are validated by it (wrong wire type refused).
+fn test_ctl_ext_envelopes() =
+    let d = ctl_d_envelope(ctl_e_envelope(310, pb_e_str(1, "s1") + pb_e_enum(2, 1))) in
+    d.ok and d.n == 310 and (ctl_d_envelope(ctl_e_envelope(300, pb_e_msg(1, pb_e_u64(3, 7))))).n == 300 and (ctl_d_envelope(ctl_e_envelope(311, pb_e_str(1, "s1")))).n == 311 and not (ctl_d_envelope(ctl_e_envelope(310, pb_e_u64(1, 5)))).ok
+
+# ---- Sessions in the admin API (16 §5, proposal of 22/11/2026)
+
+fn ctl_e_list_sessions(q) = pb_msg_of([pb_e_str(1, q.device), pb_e_str(2, q.operator), pb_e_bool(3, q.live_only), pb_e_u32(4, q.limit), pb_e_bool(5, q.recordings)])
+
+fn ctl_d_list_sessions(m) = {device: pb_str(m, 1), operator: pb_str(m, 2), live_only: pb_bool(m, 3), limit: pb_u32(m, 4), recordings: pb_bool(m, 5)}
+
+fn ctl_e_terminate_session(q) = pb_msg_of([pb_e_str(1, q.device), pb_e_str(2, q.session_id), pb_e_str(3, q.reason)])
+
+fn ctl_d_terminate_session(m) = {device: pb_str(m, 1), session_id: pb_str(m, 2), reason: pb_str(m, 3)}
+
+fn ctl_e_session_entry(s) = pb_msg_of([pb_e_str(1, s.device), pb_e_str(2, s.session_id), pb_e_str(3, s.operator), pb_e_str(4, s.transport), pb_e_u64(5, s.at_unix), pb_e_bool(6, s.live), pb_e_enum(7, s.kind), pb_e_str(8, s.reason), pb_e_u32(9, s.guests), pb_e_str(10, s.recording_name), pb_e_u64(11, s.recording_size), pb_e_bytes(12, s.recording_sha256)])
+
+fn ctl_d_session_entry(m) = {device: pb_str(m, 1), session_id: pb_str(m, 2), operator: pb_str(m, 3), transport: pb_str(m, 4), at_unix: pb_u64(m, 5), live: pb_bool(m, 6), kind: pb_enum(m, 7), reason: pb_str(m, 8), guests: pb_u32(m, 9), recording_name: pb_str(m, 10), recording_size: pb_u64(m, 11), recording_sha256: pb_bytes(m, 12)}
+
+fn ctl_e_session_list(xs) = pb_msg_of([pb_e_rep(1, ctl_table_map(ctl_e_session_entry, xs))])
+
+fn ctl_d_session_list(m) = ctl_table_map(ctl_d_session_entry, pb_rep_msg(m, 1))
+
+fn test_ctl_sessions_admin() =
+    let e = {device: "pc1.lume", session_id: "a1", operator: "bob", transport: "mesh", at_unix: 99, live: true, kind: 1, reason: "", guests: 2, recording_name: "", recording_size: 0, recording_sha256: ""} in
+    let rq = ctl_d_admin_req(ctl_e_admin_req({token: "t", n: ctl_req_list_sessions(), msg_body: ctl_e_list_sessions({device: "pc1", operator: "", live_only: true, limit: 5, recordings: false})})) in
+    let rs = ctl_d_admin_resp(ctl_e_admin_resp(ctl_resp_sessions(), ctl_e_session_list([e]))) in
+    rq.ok and rq.n == ctl_req_list_sessions() and (ctl_d_list_sessions(pb_open(rq.msg_body))).live_only and rs.ok and ctl_d_session_list(pb_open(rs.msg_body)) == [e] and (ctl_d_terminate_session(pb_open(ctl_e_terminate_session({device: "d", session_id: "s", reason: "r"})))).session_id == "s"
+
+# Field 30 survives a round trip; the fixed vectors above keep it empty.
+fn test_ctl_inventory_security() = let i = {ctl_inventory_ex() with security: "firewall=on"} in ctl_d_inventory(pb_open(ctl_e_inventory(i))) == i

@@ -1,0 +1,253 @@
+# mfa.src — MFA por conexão, sem I/O
+#
+# Verificador (um por processo agente, como o Rust):
+#   verificador() -> v; emitir(v, id, usuario, alvo, agora_ms); remover(v, id)
+#   verificar_e_consumir(v, id, chave, codigo, agora_ms) -> {ok, err, v}
+#       err "desafio_desconhecido" | "desafio_expirado" | "codigo_invalido" | "codigo_ja_usado"
+# Guarda de força bruta: guarda(max, duracao_ms); checar(g, s, agora) -> {ok, ate}; falha(g, s, agora) ->
+#   {bloqueou, falhas, ate, g}; sucesso(g, s)
+# Step-up no agente (a máquina de §4.10):
+#   iniciar(ctx, g, v, agora_ms, id) / responder(st, g, v, n, corpo, chave, agora_ms) / vencer(st, g, v, agora_ms) /
+#   fechou(st, g, v) -> {st, g, v, fim ("" | "ok" | "falhou"), enviar (registros MfaRequired), erro {code, message},
+#   auditoria (registros {kind, outcome, detail}), atraso_ms}
+#   ctx: {sujeito (DeviceId do cliente em texto), alvo, tem_segredo}
+#
+# Diferenças do Rust:
+#   - 9.2-2: o histórico anti-replay é do agente (um segredo por agente, RFC 6238 §5.2), não do DeviceId do
+#     cliente: um código observado não serve para outro dispositivo na mesma janela.
+#   - 9.2-3: o desafio pendente sai do verificador em toda saída do step-up (erro, 3 erros, prazo, desconexão).
+#   - 9.2-9: toda rejeição de MFA também gera session_denied, além do mfa_failed.
+
+use seq
+use map
+use ../codec/session
+use totp
+
+fn attempts_per_challenge() = 3
+
+fn failures_to_lockout() = 5
+
+fn lockout_ms() = 300000
+
+fn validity_challenge_ms() = 120000
+
+fn delay_wrong_code_ms() = 500
+
+# ---- Verificador
+
+fn verifier() = {pending: map_new(), accepted_items: Nil}
+
+priv fn do_emit(v, id, user_name, goal, now_ms) = {v with pending: map_put(v.pending, id, {user_name: user_name, goal: goal, expires: now_ms + validity_challenge_ms()})}
+
+priv fn remove(v, id) = if map_has(v.pending, id) == 1 then {v with pending: map_remove(v.pending, id)} else v
+
+fn challenge_empty() = {user_name: "", goal: "", expires: 0}
+
+fn prune(cs, minimum) = seq_filter(cs, fn(c) => c >= minimum)
+
+fn verify_e_consume(v, id, key, code_num, now_ms) =
+    if map_has(v.pending, id) == 0 then
+        {ok: false, err: "desafio_desconhecido", v: v}
+    else
+        let d = map_get_or(v.pending, id, challenge_empty()) in
+        if now_ms > d.expires then
+            {ok: false, err: "desafio_expirado", v: remove(v, id)}
+        else
+            let s = now_ms / 1000 in
+            let cs = totp.counters_matched(key, code_num, s) in
+            if cs == Nil then
+                {ok: false, err: "codigo_invalido", v: v}
+            else
+                let current = totp.counter(s) in
+                let acc = prune(v.accepted_items, if current >= 1 then current - 1 else 0) in
+                if seq_any(cs, fn(c) => seq_any(acc, fn(a) => a == c) == 1) == 1 then
+                    {ok: false, err: "codigo_ja_usado", v: {v with accepted_items: acc}}
+                else
+                    {ok: true, err: "", v: {pending: map_remove(v.pending, id), accepted_items: seq_concat(acc, cs)}}
+
+# ---- Guarda de força bruta
+
+fn keeps(max, duration) = {max: if max < 1 then 1 else max, duration: duration, subjects: map_new()}
+
+fn keeps_agent() = keeps(failures_to_lockout(), lockout_ms())
+
+fn mfa_state(g, s) = map_get_or(g.subjects, s, {failures: 0, until: 0})
+
+priv fn do_check(g, s, now) =
+    let e = mfa_state(g, s) in
+    if e.until > now then
+        {ok: false, until: e.until}
+    else
+        {ok: true, until: 0}
+
+priv fn fail(g, s, now) =
+    let e0 = mfa_state(g, s) in
+    let e = if e0.until > 0 and e0.until <= now then {failures: 0, until: 0} else e0 in
+    let f = e.failures + 1 in
+    if f >= g.max then
+        let until = now + g.duration in
+        {got_blocked: true, failures: f, until: until, g: {g with subjects: map_put(g.subjects, s, {failures: f, until: until})}}
+    else
+        {got_blocked: false, failures: f, until: 0, g: {g with subjects: map_put(g.subjects, s, {failures: f, until: e.until})}}
+
+priv fn success(g, s) = if map_has(g.subjects, s) == 1 then {g with subjects: map_remove(g.subjects, s)} else g
+
+law lockout_at_most(f: int, m: int) = if m >= 1 and f >= m then f + 1 > m else 1 == 1
+
+# ---- Step-up
+
+priv fn aud(kind, outcome, detail) = {kind: kind, outcome: outcome, actor: "", detail: detail}
+
+fn error_empty() = {code: 0, message: ""}
+
+fn st_empty() = {id: "", subj: "", attempt: 0, deadline: 0}
+
+priv fn request(id, remaining) = {challenge_id: id, method: "totp", attempts_left: remaining}
+
+fn r(st, g, v, end, send, error_info, audit, delay) = {st: st, g: g, v: v, end: end, send: send, error_info: error_info, audit: audit, delay_ms: delay}
+
+fn msg_lockout(s, until) = "subject '" + s + "' is locked out until " + str(until) + " ms"
+
+# Rejeição: remove o desafio (§9.2-3) e audita mfa_failed + session_denied (§9.2-9).
+priv fn reject(st, g, v, code, msg, audit) =
+    r(st, g, remove(v, st.id), "falhou", Nil, {code: code, message: msg}, seq_concat(audit, [aud("mfa_failed", "denied", msg), aud("session_denied", "denied", msg)]), 0)
+
+fn mfa_begin(ctx, g, v, now, id) =
+    let c = do_check(g, ctx.subj, now) in
+    let st = {id: id, subj: ctx.subj, attempt: 0, deadline: now + validity_challenge_ms()} in
+    if not c.ok then
+        reject({st with id: ""}, g, v, session.ses_error_mfa_failed(), msg_lockout(ctx.subj, c.until), Nil)
+    else if not ctx.has_key_material then
+        r(st, g, v, "falhou", Nil, {code: session.ses_error_internal(), message: "policy requires MFA but the agent has no --totp-secret"}, [aud("session_denied", "failed", "policy requires MFA but the agent has no --totp-secret")], 0)
+    else
+        r(st, g, do_emit(v, id, ctx.subj, ctx.goal, now), "", [request(id, attempts_per_challenge())], error_empty(), [aud("mfa_challenged", "ok", "challenge " + id)], 0)
+
+fn text_error(e) =
+    if e == "desafio_expirado" then
+        "the MFA challenge expired"
+    else if e == "desafio_desconhecido" then
+        "unknown MFA challenge"
+    else
+        "invalid MFA code"
+
+fn respond(st, g, v, n, msg_body, key, now) =
+    if n != session.ses_mfa_response() then
+        reject(st, g, v, session.ses_error_mfa_failed(), "expected an MfaResponse to the pending challenge", Nil)
+    else if msg_body.challenge_id != st.id then
+        reject(st, g, v, session.ses_error_mfa_failed(), "MfaResponse does not answer the pending challenge", Nil)
+    else
+        let c = totp.read_code(msg_body.code) in
+        let vr = if c.ok then verify_e_consume(v, st.id, key, c.n, now) else {ok: false, err: "codigo_invalido", v: v} in
+        if vr.ok then
+            r(st, success(g, st.subj), vr.v, "ok", Nil, error_empty(), [aud("mfa_ok", "ok", "challenge " + st.id)], 0)
+        else if vr.err == "codigo_invalido" or vr.err == "codigo_ja_usado" then
+            let f = fail(g, st.subj, now) in
+            let a1 = aud("mfa_failed", "denied", text_error(vr.err)) in
+            let t = st.attempt + 1 in
+            if f.got_blocked then
+                (let x = reject(st, f.g, vr.v, session.ses_error_mfa_failed(), msg_lockout(st.subj, f.until), [a1]) in {x with delay_ms: delay_wrong_code_ms()})
+            else if t >= attempts_per_challenge() then
+                (let x = reject(st, f.g, vr.v, session.ses_error_mfa_failed(), "too many wrong MFA codes for this connection", [a1]) in {x with delay_ms: delay_wrong_code_ms()})
+            else
+                r({st with attempt: t}, f.g, vr.v, "", [request(st.id, attempts_per_challenge() - t)], error_empty(), [a1], delay_wrong_code_ms())
+        else
+            reject(st, g, vr.v, session.ses_error_mfa_failed(), text_error(vr.err), Nil)
+
+fn beat(st, g, v, now) =
+    if now < st.deadline then
+        r(st, g, v, "", Nil, error_empty(), Nil, 0)
+    else
+        reject(st, g, v, session.ses_error_mfa_failed(), "no MFA code received in time", Nil)
+
+fn was_closed(st, g, v) = reject(st, g, v, session.ses_error_mfa_failed(), "client closed the control stream during MFA", Nil)
+
+# ---- Testes
+
+fn mfa_key() = "12345678901234567890123456789012"
+
+fn t0() = 1744070490000
+
+fn ctx() = {subj: "ID abc", goal: "agente", has_key_material: true}
+
+fn resp(id, code_num) = {challenge_id: id, code: code_num}
+
+fn six(n) = let s = str(n) in seq_fold(seq_range(count(s), 6), "", fn(a, i) => a + "0") + s
+
+fn code_ok(ms) = six(totp.code_n(mfa_key(), ms / 1000))
+
+priv fn wrong(ms) = six((totp.code_n(mfa_key(), ms / 1000) + 1) % 1000000)
+
+# 14: guarda 3/300 000: falhas 1, 2, 3ª bloqueia; bloqueado em +5 s; liberado em +305 s.
+fn test_mfa_guard() =
+    let g0 = keeps(3, 300000) in
+    let a = fail(g0, "s", 0) in
+    let b = fail(a.g, "s", 0) in
+    let c = fail(b.g, "s", 0) in
+    a.failures == 1 and not a.got_blocked and b.failures == 2 and c.got_blocked and not (do_check(c.g, "s", 5000)).ok and (do_check(c.g, "s", 305000)).ok and (fail(c.g, "s", 305000)).failures == 1 and (do_check(success(c.g, "s"), "s", 0)).ok
+
+# 16: errado mantém pendente; certo consome; replay do desafio -> desconhecido; mesmo código em outro desafio -> já usado
+# (e segue pendente); próximo passo aceita; expirado -> removido.
+fn test_mfa_verifier() =
+    let v0 = do_emit(verifier(), "d1", "u1", "a", t0()) in
+    let e = verify_e_consume(v0, "d1", mfa_key(), (totp.code_n(mfa_key(), t0() / 1000) + 1) % 1000000, t0()) in
+    let ok = verify_e_consume(e.v, "d1", mfa_key(), totp.code_n(mfa_key(), t0() / 1000), t0()) in
+    let rep = verify_e_consume(ok.v, "d1", mfa_key(), totp.code_n(mfa_key(), t0() / 1000), t0()) in
+    let v2 = do_emit(ok.v, "d2", "u1", "a", t0()) in
+    let used = verify_e_consume(v2, "d2", mfa_key(), totp.code_n(mfa_key(), t0() / 1000), t0()) in
+    let next = verify_e_consume(used.v, "d2", mfa_key(), totp.code_n(mfa_key(), t0() / 1000 + 60), t0() + 60000) in
+    let v3 = do_emit(verifier(), "d3", "u1", "a", t0()) in
+    let exp = verify_e_consume(v3, "d3", mfa_key(), 0, t0() + 120001) in
+    e.err == "codigo_invalido" and map_has(e.v.pending, "d1") == 1 and ok.ok and rep.err == "desafio_desconhecido" and used.err == "codigo_ja_usado" and map_has(used.v.pending, "d2") == 1 and next.ok and exp.err == "desafio_expirado" and map_has(exp.v.pending, "d3") == 0
+
+# §9.2-2: o código aceito de um dispositivo não serve para outro dispositivo na mesma janela.
+fn test_mfa_replay_across_devices() =
+    let v0 = do_emit(do_emit(verifier(), "a", "dispositivo-1", "x", t0()), "b", "dispositivo-2", "x", t0()) in
+    let c = totp.code_n(mfa_key(), t0() / 1000) in
+    let one = verify_e_consume(v0, "a", mfa_key(), c, t0()) in
+    let other = verify_e_consume(one.v, "b", mfa_key(), c, t0()) in
+    one.ok and other.err == "codigo_ja_usado"
+
+# 17: o código que casa dois contadores; depois do grant, o mesmo código um passo depois -> já usado.
+fn test_mfa_collision() =
+    let k = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" in
+    let v0 = do_emit(do_emit(verifier(), "a", "u", "x", t0()), "b", "u", "x", t0()) in
+    let one = verify_e_consume(v0, "a", k, 777880, t0()) in
+    let two = verify_e_consume(one.v, "b", k, 777880, t0() + 30000) in
+    one.ok and two.err == "codigo_ja_usado"
+
+# 18: MfaRequired(3); errado -> mesmo id com 2; certo -> ok; auditoria mfa_challenged, mfa_failed, mfa_ok.
+fn test_mfa_step_up_ok() =
+    let a = mfa_begin(ctx(), keeps_agent(), verifier(), t0(), "c1") in
+    let b = respond(a.st, a.g, a.v, session.ses_mfa_response(), resp("c1", wrong(t0())), mfa_key(), t0()) in
+    let c = respond(b.st, b.g, b.v, session.ses_mfa_response(), resp("c1", code_ok(t0())), mfa_key(), t0()) in
+    let p1 = seq_nth(a.send, 0) in
+    let p2 = seq_nth(b.send, 0) in
+    p1.attempts_left == 3 and p1.method == "totp" and p2.challenge_id == "c1" and p2.attempts_left == 2 and b.delay_ms == 500 and c.end == "ok" and (seq_nth(a.audit, 0)).kind == "mfa_challenged" and (seq_nth(b.audit, 0)).kind == "mfa_failed" and (seq_nth(c.audit, 0)).kind == "mfa_ok"
+
+fn err_out(x, ms) = respond(x.st, x.g, x.v, session.ses_mfa_response(), resp(x.st.id, wrong(ms)), mfa_key(), ms)
+
+# 19: 3 errados -> "too many"; com +2 -> bloqueio; nova conexão bloqueada antes do desafio; o desafio sai do verificador.
+fn test_mfa_step_up_rejections() =
+    let a = mfa_begin(ctx(), keeps_agent(), verifier(), t0(), "c1") in
+    let three = err_out(err_out(err_out(a, t0()), t0()), t0()) in
+    let b = mfa_begin(ctx(), three.g, three.v, t0(), "c2") in
+    let five = err_out(err_out(b, t0()), t0()) in
+    let c = mfa_begin(ctx(), five.g, five.v, t0() + 1000, "c3") in
+    three.end == "falhou" and three.error_info.message == "too many wrong MFA codes for this connection" and map_has(three.v.pending, "c1") == 0 and five.end == "falhou" and slice(five.error_info.message, 0, 18) == "subject 'ID abc' i" and c.end == "falhou" and c.send == Nil and map_has(c.v.pending, "c3") == 0
+
+# Sem segredo: INTERNAL e session_denied failed; outra mensagem, id errado, prazo e desconexão encerram e removem o desafio.
+fn test_mfa_step_up_edges() =
+    let s = mfa_begin({ctx() with has_key_material: false}, keeps_agent(), verifier(), t0(), "x") in
+    let a = mfa_begin(ctx(), keeps_agent(), verifier(), t0(), "c1") in
+    let another = respond(a.st, a.g, a.v, session.ses_ping(), resp("c1", ""), mfa_key(), t0()) in
+    let id = respond(a.st, a.g, a.v, session.ses_mfa_response(), resp("zz", code_ok(t0())), mfa_key(), t0()) in
+    let too_early = beat(a.st, a.g, a.v, t0() + 1000) in
+    let late = beat(a.st, a.g, a.v, t0() + 120000) in
+    let end = was_closed(a.st, a.g, a.v) in
+    s.error_info.code == session.ses_error_internal() and (seq_nth(s.audit, 0)).outcome == "failed" and another.error_info.message == "expected an MfaResponse to the pending challenge" and id.error_info.message == "MfaResponse does not answer the pending challenge" and too_early.end == "" and late.error_info.message == "no MFA code received in time" and end.end == "falhou" and map_has(late.v.pending, "c1") == 0 and map_has(end.v.pending, "c1") == 0 and seq_any(late.audit, fn(x) => x.kind == "session_denied") == 1
+
+# Código com formato errado gasta tentativa e conta falha.
+fn test_mfa_format_counts_failure() =
+    let a = mfa_begin(ctx(), keeps_agent(), verifier(), t0(), "c1") in
+    let b = respond(a.st, a.g, a.v, session.ses_mfa_response(), resp("c1", "12a456"), mfa_key(), t0()) in
+    b.st.attempt == 1 and (mfa_state(b.g, "ID abc")).failures == 1

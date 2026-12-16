@@ -1,0 +1,54 @@
+# diario.src — arquivo de auditoria (--audit-log), a camada de I/O de auditoria.src
+#
+#   abrir(caminho) -> {ok, err, d}        cria só o dono podendo ler (0600) se não existe; nunca trunca
+#   registrar(d, evento) -> d             uma linha por evento, fsync por evento (fs_append_sync)
+#   d.falhas: escritas que falharam. Erro de auditoria nunca derruba a operação auditada (§4.18): quem
+#   chama só olha d.falhas para avisar no log.
+
+use seq
+use audit
+
+fn journal_open(path) =
+    if path == "" then
+        {ok: false, err: "caminho_vazio", d: {path: "", failures: 0, written: 0}}
+    else
+        let c = if fs_path_exists(path) == 1 then 1 else fs_create_private(path, "") in
+        if fs_path_exists(path) == 1 then
+            {ok: true, err: "", d: {path: path, failures: 0, written: 0}}
+        else
+            {ok: false, err: "nao_abriu", d: {path: path, failures: 0, written: 0}}
+
+# A rotated (renamed) file is created again owner-only before the append, which would make it 0644.
+fn journal_register(d, e) =
+    let c = if fs_path_exists(d.path) == 0 then fs_create_private(d.path, "") else 1 in
+    if fs_append_sync(d.path, audit.line(e)) == 1 then
+        {d with written: d.written + 1}
+    else
+        {d with failures: d.failures + 1}
+
+law written_grow(n: int) = if n >= 0 then n + 1 > n else 1 == 1
+
+# ---- Testes (em .tmp, um arquivo por processo)
+
+priv fn dir_test() = ".tmp/t_diario_" + str(os_getpid())
+
+priv fn prep() = let x = fs_mkdir_private(dir_test()) in dir_test() + "/audit.jsonl"
+
+priv fn ev(k) = audit.with_session(audit.event(1000, "agent", k, "ok"), "s1")
+
+# 31: três eventos em três linhas; reabrir anexa e não trunca.
+fn test_dia_three_lines_and_reopen() =
+    let c = prep() in
+    let r = fs_remove(c) in
+    let a = journal_open(c) in
+    let d = journal_register(journal_register(journal_register(a.d, ev("session_connected")), ev("mfa_ok")), ev("session_disconnected")) in
+    let b = journal_open(c) in
+    let d2 = journal_register(b.d, ev("dlp_blocked")) in
+    let t = fs_read_file(c) in
+    a.ok and d.written == 3 and d2.written == 1 and count(seq_filter(seq_range(0, count(t)), fn(i) => at(t, i) == "\n")) == 4 and slice(t, 0, 20) == "{\"timestamp_ms\":1000"
+
+# Falha de escrita conta e não derruba nada.
+fn test_dia_failure_counted() =
+    let d = {path: dir_test() + "/nao/existe/audit.jsonl", failures: 0, written: 0} in
+    let d2 = journal_register(d, ev("mfa_ok")) in
+    d2.failures == 1 and d2.written == 0 and not (journal_open("")).ok

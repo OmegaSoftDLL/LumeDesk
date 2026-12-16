@@ -1,0 +1,369 @@
+# account_app.src — `lumedesk account ...`: accounts on the person's side
+#
+#   lumedesk account register <e-mail> (--invite <ldi_...> | --server <host:port> --server-key <128 hex>)
+#   lumedesk account verify <e-mail> <code>           the 6-digit code that came by e-mail
+#   lumedesk account login <e-mail>                   saves the login (30 days, renewed on use) owner-only
+#   lumedesk account login --qr  /  approve <code>    login by QR: approved from an app already logged in (item 82)
+#   lumedesk account join [--remote-only]             adds this computer to the account (UAC); remote-only: no network
+#   lumedesk account find <9-digit ID>                a machine of another account: prints the address to connect to
+#   lumedesk account recover <e-mail>  /  reset <e-mail> <code>  /  logout  /  status
+#
+# The password is read from the keyboard with the echo off, never from the command line. It never leaves this
+# computer: register and reset send the SRP record made here, login is SRP-6a bound to this computer's account key.
+# The login file holds the token; it is never printed, and neither is the key `join` gets (security rules of CONTRIBUTING.md).
+
+use sysinfo
+use seq
+use winsys
+use ../codec/octets
+use ../codec/strings
+use ../codec/wire
+use ../codec/invite
+use ../codec/qr
+use ../crypto/crypto
+use ../identity/identity
+use ../identity/storage
+use ../control/connection
+use ../coordinator/accounts
+use ../session/srp_flow
+use ../service/selfexe
+use installer
+
+priv fn say(t) = con_out(t + chr(10))
+
+priv fn dir() = let b = storage.base_config() in storage.join_path(if b.ok then b.base else ".", wire.dir_config())
+
+fn acct_login_file() = storage.join_path(dir(), "account.txt")
+
+priv fn key_file() = storage.join_path(dir(), "account-key.bin")
+
+# ---- The keyboard, echo off (Windows: SetConsoleMode without ENABLE_ECHO_INPUT = 4)
+
+priv fn line_in(acc) =
+    let r = os_fd_read_some(0, 1) in
+    if r.n == 0 - 2 then (let z = os_sleep_ms(20) in line_in(acc))
+    else if r.n <= 0 or r.data == chr(10) then acc
+    else if r.data == chr(13) then line_in(acc)
+    else if count(acc) >= 1024 then line_in(acc)
+    else line_in(acc + r.data)
+
+priv fn echo(on) =
+    if os_platform() != "windows" then 0 else
+    let h = ws_callq("kernel32.dll", "GetStdHandle", [0 - 10]) in
+    let b = buf_new(8) in
+    let g = ws_call("kernel32.dll", "GetConsoleMode", [h, buf_addr(b)]) in
+    if g == 0 then 0 else
+    let m = ws_u32(b, 0) in
+    ws_call("kernel32.dll", "SetConsoleMode", [h, if on then bit_or(m, 4) else bit_and(m, 4294967291)])
+
+priv fn secret_line(q) =
+    let a = con_out(q + " ") in
+    let off = echo(false) in
+    let t = line_in("") in
+    let on = echo(true) in
+    let n = con_out(chr(10)) in
+    t
+
+priv fn new_password() =
+    let a = secret_line("New password (at least 10 characters):") in
+    let b = secret_line("Type it again:") in
+    if count(a) < 10 then {ok: false, v: "", err: "the password needs at least 10 characters"}
+    else if a != b then {ok: false, v: "", err: "the two passwords are different"}
+    else {ok: true, v: a, err: ""}
+
+# ---- Options and the saved login: "server=", "server_key=" (hex), "email=", "token="
+
+priv fn opt(xs, name) = seq_fold(seq_range(0, count(xs)), "", fn(acc, i) => if seq_nth(xs, i) == name and i + 1 < count(xs) then seq_nth(xs, i + 1) else acc)
+
+priv fn flag(xs, name) = seq_any(xs, fn(x) => x == name) == 1
+
+priv fn words(xs) = seq_filter(xs, fn(x) => count(x) > 0 and at(x, 0) != "-")
+
+priv fn kv(text, k) = seq_fold(acct_lines(text), "", fn(acc, l) => if count(l) > count(k) + 1 and slice(l, 0, count(k) + 1) == k + "=" then slice(l, count(k) + 1, count(l)) else acc)
+
+fn acct_lines(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: Cons(acc.cur, acc.xs), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in seq_rev(Cons(r.cur, r.xs))
+
+priv fn saved() = let p = acct_login_file() in if fs_path_exists(p) == 1 and fs_size(p) <= 8192 then fs_read_file(p) else ""
+
+# The server: --invite, else --server/--server-key, else the one of the saved login. {ok, err, host, key}
+fn acct_server(xs, text) =
+    let inv = opt(xs, "--invite") in
+    let d = if inv != "" then invite.invite_decode(inv) else {ok: false, err: "", server: "", server_key: "", token: ""} in
+    let hx = if inv != "" then "" else if opt(xs, "--server-key") != "" then opt(xs, "--server-key") else kv(text, "server_key") in
+    let k = oct_of_hex(hx) in
+    let host = if inv != "" then d.server else if opt(xs, "--server") != "" then opt(xs, "--server") else kv(text, "server") in
+    if inv != "" and not d.ok then {ok: false, err: d.err, host: "", key: ""}
+    else if inv != "" then {ok: true, err: "", host: host, key: d.server_key}
+    else if host == "" or not k.ok or count(k.v) != 64 then {ok: false, err: "say which server: --invite <ldi_...> (from the Network page) or --server <host:port> --server-key <128 hex>", host: "", key: ""}
+    else {ok: true, err: "", host: host, key: k.v}
+
+fn test_acct_server() =
+    let a = acct_server(["--server", "x.com:7000", "--server-key", oct_to_hex(oct_repeat(1, 64))], "") in
+    let b = acct_server(Nil, "server=y.com:1\nserver_key=" + oct_to_hex(oct_repeat(2, 64)) + "\nemail=a@b\n") in
+    a.ok and a.host == "x.com:7000" and b.ok and b.host == "y.com:1" and not (acct_server(Nil, "")).ok and not (acct_server(["--invite", "nope"], "")).ok
+
+# This computer's account key (a separate identity, owner-only), so the user's login does not need the service's
+# key, which only the service can read.
+priv fn my_id() =
+    let p = key_file() in
+    let mk = fs_mkdir_private(dir()) in
+    let old = if fs_path_exists(p) == 1 and fs_size(p) == identity.size_key_material() then identity.of_key_material(fs_read_file(p)) else identity.fail("") in
+    if old.ok then old
+    else (let g = identity.generate() in if g.ok and fs_write_private(p, identity.key_material(g.id)) == 1 then g else identity.fail("cannot keep the account key in " + p))
+
+priv fn req(op, email) = {op: op, email: email, record: "", a_pub: "", m1: "", code: "", token: "", target: "", remote_only: false}
+
+# Every step inside a channel answers this one shape.
+priv fn bad(e) = {ok: false, err: e, resp: connection.con_account_none(), token: "", email: ""}
+
+priv fn good(resp, token, email) = {ok: true, err: "", resp: resp, token: token, email: email}
+
+# What the operations below answer (the command line and the app's Account page).
+priv fn res(ok, err, address) = {ok: ok, err: err, address: address}
+
+# One channel, the requests in order; f(ch, id) answers bad(...) or good(...).
+priv fn with_channel(s, f) =
+    let id = my_id() in
+    let pk = identity.public_of_bytes(slice(s.key, 0, 32), slice(s.key, 32, 64)) in
+    if not id.ok then bad(id.err)
+    else if not pk.ok then bad("the server key is not valid")
+    else
+        let o = connection.con_account_open(id.id, pk.pub, s.host) in
+        if not o.ok then bad(o.err)
+        else (let r = f(o.ch, id.id) in let z = connection.con_account_close(o.ch) in r)
+
+priv fn answer_of(a) = if not a.ok then bad(a.err) else if not a.resp.ok then bad(a.resp.err) else good(a.resp, "", "")
+
+priv fn ask1(s, q) = with_channel(s, fn(ch, id) => answer_of(connection.con_account_ask(ch, q)))
+
+priv fn done(r, msg) = if r.ok then (let z = say(msg) in 0) else (let z = say("error: " + r.err) in 1)
+
+priv fn record_of(pw) =
+    let salt = crypto.random(16) in
+    if not salt.ok then "" else srp_flow.record_text(srp_flow.record_new(pw, salt.data_bytes, srp_flow.srp_min_iterations()))
+
+priv fn remember(s, email, token) =
+    let mk = fs_mkdir_private(dir()) in
+    fs_write_private(acct_login_file(), "server=" + s.host + chr(10) + "server_key=" + oct_to_hex(s.key) + chr(10) + "email=" + email + chr(10) + "token=" + token + chr(10)) == 1
+
+priv fn need_login() = let t = saved() in if kv(t, "token") == "" then {ok: false, err: "log in first: lumedesk account login <e-mail>", t: t} else {ok: true, err: "", t: t}
+
+# ---- The operations with explicit values. xs: the server options (["--invite", "ldi_..."], or Nil for the saved
+# login). Each answers {ok, err, address}; address is only for acct_find.
+fn acct_register(xs, email0, password) =
+    let s = acct_server(xs, saved()) in
+    let email = accounts.acc_email(email0) in
+    if email == "" then res(false, "give a valid e-mail address", "")
+    else if not s.ok then res(false, s.err, "")
+    else if count(password) < 10 then res(false, "the password needs at least 10 characters", "")
+    else (let r = ask1(s, {(req("register", email)) with record: record_of(password)}) in let k = if r.ok then remember(s, email, "") else true in res(r.ok, r.err, ""))
+
+fn acct_verify(xs, email, code) =
+    let s = acct_server(xs, saved()) in
+    if not s.ok then res(false, s.err, "") else (let r = ask1(s, {(req("verify", accounts.acc_email(email))) with code: code}) in res(r.ok, r.err, ""))
+
+fn acct_recover(xs, email) =
+    let s = acct_server(xs, saved()) in
+    if not s.ok then res(false, s.err, "") else (let r = ask1(s, req("recover", accounts.acc_email(email))) in res(r.ok, r.err, ""))
+
+fn acct_reset(xs, email, code, password) =
+    let s = acct_server(xs, saved()) in
+    if not s.ok then res(false, s.err, "")
+    else if count(password) < 10 then res(false, "the new password needs at least 10 characters", "")
+    else (let r = ask1(s, {(req("reset", accounts.acc_email(email))) with code: code, record: record_of(password)}) in res(r.ok, r.err, ""))
+
+priv fn login_steps(ch, id, email, pw, second, rnd) =
+    let cs = srp_flow.client_srp(pw, accounts.acc_binding(id.pub_sig), rnd) in
+    let a = connection.con_account_ask(ch, {(req("login_start", email)) with a_pub: srp_flow.client_a(cs)}) in
+    if not a.ok or not a.resp.ok then answer_of(a)
+    else
+        let c = srp_flow.client_challenge(cs, a.resp.salt, a.resp.b_pub, a.resp.iterations) in
+        if not c.ok then bad("the e-mail or the password is wrong")
+        else
+            let b = connection.con_account_ask(a.ch, {(req("login_proof", email)) with m1: c.m1, code: second}) in
+            if not b.ok or not b.resp.ok then answer_of(b)
+            else if not (srp_flow.client_confirm(c.st, b.resp.m2)).ok then bad("the server could not prove it holds this account (wrong server?)")
+            else good(b.resp, b.resp.token, email)
+
+fn acct_login(xs, email0, pw, second) =
+    let s = acct_server(xs, saved()) in
+    let email = accounts.acc_email(email0) in
+    let rnd = crypto.random(32) in
+    if email == "" then res(false, "give a valid e-mail address", "")
+    else if not s.ok then res(false, s.err, "")
+    else if not rnd.ok then res(false, "no randomness", "")
+    else
+        let r = with_channel(s, fn(ch, id) => login_steps(ch, id, email, pw, second, rnd.data_bytes)) in
+        if not r.ok then res(false, r.err, "")
+        else if not remember(s, email, r.token) then res(false, "cannot write " + acct_login_file(), "")
+        else res(true, "", "")
+
+fn acct_join(remote_only) =
+    let l = need_login() in
+    let s = acct_server(Nil, l.t) in
+    if not l.ok or not s.ok then res(false, if l.ok then s.err else l.err, "")
+    else
+        let r = ask1(s, {(req("key", kv(l.t, "email"))) with token: kv(l.t, "token"), remote_only: remote_only}) in
+        if not r.ok then res(false, r.err, "")
+        else
+            # the key goes straight into the installer's command line of the elevated process, never on the screen
+            let inv = invite.invite_encode(s.host, s.key, r.resp.preauth) in
+            let e = win_run_elevated(selfexe.sxe_path(), "install --join " + inv + installer.ins_user_dir_arg()) in
+            if e.ok == 1 then res(true, "", "") else res(false, "the installer did not start (administrator rights are needed)", "")
+
+fn acct_find(id) =
+    let l = need_login() in
+    let s = acct_server(Nil, l.t) in
+    if not l.ok or not s.ok then res(false, if l.ok then s.err else l.err, "")
+    else (let r = ask1(s, {(req("resolve", kv(l.t, "email"))) with token: kv(l.t, "token"), target: id}) in res(r.ok, r.err, if r.ok then r.resp.address else ""))
+
+fn acct_approve(code) =
+    let l = need_login() in
+    let s = acct_server(Nil, l.t) in
+    if not l.ok or not s.ok then res(false, if l.ok then s.err else l.err, "")
+    else (let r = ask1(s, {(req("qr_approve", kv(l.t, "email"))) with token: kv(l.t, "token"), code: code}) in res(r.ok, r.err, ""))
+
+# totp_on answers the otpauth:// address in address.
+fn acct_totp(op, code) =
+    let l = need_login() in
+    let s = acct_server(Nil, l.t) in
+    if not l.ok or not s.ok then res(false, if l.ok then s.err else l.err, "")
+    else (let r = ask1(s, {(req(op, kv(l.t, "email"))) with token: kv(l.t, "token"), code: code}) in res(r.ok, r.err, if r.ok then r.resp.address else ""))
+
+# The e-mail of the saved login, "" when there is none.
+fn acct_who() = let t = saved() in if kv(t, "token") == "" then "" else kv(t, "email")
+
+fn acct_logout() =
+    let l = need_login() in
+    let s = acct_server(Nil, l.t) in
+    let r = if l.ok and s.ok then ask1(s, {(req("logout", kv(l.t, "email"))) with token: kv(l.t, "token")}) else good(connection.con_account_none(), "", "") in
+    let z = if fs_path_exists(acct_login_file()) == 1 then fs_remove(acct_login_file()) else 0 in
+    res(true, if r.ok then "" else r.err, "")
+
+# ---- The command line
+
+priv fn register_cmd(xs) =
+    let w = words(xs) in
+    let s = acct_server(xs, saved()) in
+    let email = accounts.acc_email(if count(w) >= 1 then seq_nth(w, 0) else "") in
+    if email == "" then (let z = say("usage: lumedesk account register <e-mail> --invite <ldi_...>") in 2)
+    else if not s.ok then (let z = say("error: " + s.err) in 2)
+    else
+        let p = new_password() in
+        if not p.ok then (let z = say("error: " + p.err) in 1)
+        else done(acct_register(xs, email, p.v), "A 6-digit code was sent to " + email + ". Then: lumedesk account verify " + email + " <code>")
+
+priv fn verify_cmd(xs) =
+    let w = words(xs) in
+    if count(w) < 2 then (let z = say("usage: lumedesk account verify <e-mail> <code>") in 2)
+    else done(acct_verify(xs, seq_nth(w, 0), seq_nth(w, 1)), "The account is ready. Now: lumedesk account login " + seq_nth(w, 0))
+
+# Item 82: `login --qr` shows a pairing code (QR and text) and waits up to 5 minutes for an app already logged in to
+# the account to approve it (`lumedesk account approve <code>`, or the Account page). No password is typed here.
+priv fn qr_steps(ch) =
+    let a = connection.con_account_ask(ch, req("qr_start", "")) in
+    if not a.ok or not a.resp.ok then answer_of(a)
+    else
+        let q = qr.qr_encode("lumedesk-login:" + a.resp.address) in
+        let z = say((if q.ok then qr.qr_text(q) + chr(10) else "") + "On a computer already logged in to the account, approve this code:" + chr(10) + chr(10) + "    " + slice(a.resp.address, 0, 5) + " " + slice(a.resp.address, 5, 10) + chr(10) + chr(10) + "(lumedesk account approve " + a.resp.address + "). Waiting up to 5 minutes...") in
+        qr_wait(a.ch, a.resp.address, os_monotonic_ns() / 1000000 + accounts.acc_qr_ttl_s() * 1000)
+
+priv fn qr_wait(ch, code, deadline) =
+    let p = connection.con_account_ask(ch, {(req("qr_poll", "")) with code: code}) in
+    if not p.ok then bad(p.err)
+    else if p.resp.ok then good(p.resp, p.resp.token, p.resp.address)
+    else if p.resp.err != "waiting" then bad(p.resp.err)
+    else if os_monotonic_ns() / 1000000 >= deadline then bad("nobody approved the code in 5 minutes")
+    else (let z = os_sleep_ms(2000) in qr_wait(p.ch, code, deadline))
+
+priv fn login_qr_cmd(xs) =
+    let s = acct_server(xs, saved()) in
+    if not s.ok then (let z = say("error: " + s.err) in 2)
+    else
+        let r = with_channel(s, fn(ch, id) => qr_steps(ch)) in
+        if not r.ok then (let z = say("error: " + r.err) in 1)
+        else if not remember(s, r.email, r.token) then (let z = say("error: cannot write " + acct_login_file()) in 1)
+        else (let z = say("Logged in as " + r.email + " (saved for 30 days on this computer).") in 0)
+
+# The account's second factor: `totp on` prints the otpauth:// address for the authenticator app,
+# `totp confirm <code>` turns it on, `totp off <code>` turns it off.
+priv fn totp_cmd(xs) =
+    let w = words(xs) in
+    let sub = if count(w) >= 1 then seq_nth(w, 0) else "" in
+    let code = if count(w) >= 2 then seq_nth(w, 1) else "" in
+    if sub == "on" then
+        (let r = acct_totp("totp_on", "") in
+         if not r.ok then (let z = say("error: " + r.err) in 1)
+         else (let z = say("Add this to the authenticator app (it is shown only now), then: lumedesk account totp confirm <code>" + chr(10) + chr(10) + r.address) in 0))
+    else if sub == "confirm" then done(acct_totp("totp_confirm", code), "The second factor is on: every login now asks for the code.")
+    else if sub == "off" then done(acct_totp("totp_off", code), "The second factor is off.")
+    else (let z = say("usage: lumedesk account totp on | confirm <code> | off <code>") in 2)
+
+priv fn digits_of(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let o = ord(at(t, i)) in if o >= 48 and o <= 57 then acc + at(t, i) else acc)
+
+fn acct_digits(t) = digits_of(t)
+
+priv fn approve_cmd(xs) =
+    let w = words(xs) in
+    let code = if count(w) < 1 then "" else digits_of(seq_nth(w, 0)) in
+    if count(code) != 10 then (let z = say("usage: lumedesk account approve <10-digit code shown on the other computer>") in 2)
+    else done(acct_approve(code), "Approved: the other computer is now logged in to " + acct_who() + ".")
+
+priv fn login_cmd(xs) =
+    let w = words(xs) in
+    let email = accounts.acc_email(if count(w) >= 1 then seq_nth(w, 0) else kv(saved(), "email")) in
+    if email == "" then (let z = say("usage: lumedesk account login <e-mail>") in 2)
+    else
+        let pw = secret_line("Password:") in
+        let second = secret_line("Code of the authenticator app (Enter if the account has none):") in
+        done(acct_login(xs, email, pw, second), "Logged in as " + email + " (saved for 30 days on this computer).")
+
+priv fn join_cmd(xs) = done(acct_join(flag(xs, "--remote-only")), "Adding this computer to the account (accept the Windows prompt). Mode: " + (if flag(xs, "--remote-only") then "remote access only" else "remote access and network"))
+
+priv fn find_cmd(xs) =
+    let w = words(xs) in
+    if count(w) < 1 then (let z = say("usage: lumedesk account find <9-digit ID>") in 2)
+    else
+        let r = acct_find(seq_nth(w, 0)) in
+        if not r.ok then (let z = say("error: " + r.err) in 1)
+        else (let z = say("Found. For the next 10 minutes: lumedesk connect " + r.address + "  (the machine's own password is still asked)") in 0)
+
+priv fn recover_cmd(xs) =
+    let w = words(xs) in
+    if count(w) < 1 then (let z = say("usage: lumedesk account recover <e-mail>") in 2)
+    else done(acct_recover(xs, seq_nth(w, 0)), "If that account exists, a code was sent. Then: lumedesk account reset " + seq_nth(w, 0) + " <code>")
+
+priv fn reset_cmd(xs) =
+    let w = words(xs) in
+    if count(w) < 2 then (let z = say("usage: lumedesk account reset <e-mail> <code>") in 2)
+    else
+        let p = new_password() in
+        if not p.ok then (let z = say("error: " + p.err) in 1)
+        else done(acct_reset(xs, seq_nth(w, 0), seq_nth(w, 1), p.v), "Password changed; every saved login of this account was ended. Log in again.")
+
+priv fn logout_cmd() = let r = acct_logout() in let y = say(if r.err == "" then "Logged out." else "Logged out on this computer (the server said: " + r.err + ").") in 0
+
+priv fn status_cmd() = let t = saved() in let z = say(if kv(t, "token") != "" then "Logged in as " + kv(t, "email") + " on " + kv(t, "server") else "Not logged in.") in 0
+
+fn acct_help() = "lumedesk account register <e-mail> --invite <ldi_...> | verify <e-mail> <code> | login <e-mail> | login --qr | approve <code> | totp on|confirm|off | join [--remote-only] | find <ID> | recover <e-mail> | reset <e-mail> <code> | logout | status"
+
+fn acct_main(args) =
+    let op = if args == Nil then "" else seq_nth(args, 0) in
+    let xs = seq_drop(args, 1) in
+    if op == "register" then register_cmd(xs)
+    else if op == "verify" then verify_cmd(xs)
+    else if op == "login" and flag(xs, "--qr") then login_qr_cmd(xs)
+    else if op == "login" then login_cmd(xs)
+    else if op == "approve" then approve_cmd(xs)
+    else if op == "totp" then totp_cmd(xs)
+    else if op == "join" then join_cmd(xs)
+    else if op == "find" then find_cmd(xs)
+    else if op == "recover" then recover_cmd(xs)
+    else if op == "reset" then reset_cmd(xs)
+    else if op == "logout" then logout_cmd()
+    else if op == "status" then status_cmd()
+    else (let z = say(acct_help()) in if op == "" or op == "help" or op == "--help" then 0 else 2)
+
+fn test_acct_digits() = acct_digits("12345 67890") == "1234567890" and acct_digits("") == "" and (res(true, "", "x")).address == "x"
+
+law acct_login_kept() = accounts.acc_token_ttl_s() == 2592000

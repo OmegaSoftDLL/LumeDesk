@@ -1,0 +1,123 @@
+# update.src — agent self-update, without I/O
+#
+#   manifest_text(m) / manifest_sign(m, release_seed) -> signature
+#   manifest_check(m, signature, release_key, current_version) -> {ok, err}
+#       m = {product: "lumedesk-agent", platform, version, size, sha256}; the signature is Ed25519 over the text
+#       "lumedesk-update-v1\n<product>\n<platform>\n<version>\n<size>\n<sha256 hex>\n"
+#   download_new(m) -> d ; download_chunk(d, offset, data) -> {ok, err, d, done}
+#   download_finish(d, digest) -> {ok, err}         digest = SHA-256 of the whole file (hashed while writing)
+#   version_newer(a, b) -> bool                     "1.2.10" > "1.2.9"; anything not dotted digits is never newer
+#   rollback_due(started_ms, enrolled, now_ms) -> bool    the new binary must enroll within rollback_ms()
+#
+# The release key is not the coordinator key: a stolen coordinator cannot push code to the agents. The manifest is
+# checked before the first byte is accepted; chunks must come in order, never past the announced size, at most
+# max_chunk() bytes; the file is only swapped after size, hash and signature all match; an older or equal version is
+# refused (no downgrade to a vulnerable build). The swap itself and the service restart are the caller's I/O.
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+
+fn max_size() = 268435456
+
+fn max_chunk() = 65536
+
+fn rollback_ms() = 120000
+
+fn domain() = "lumedesk-update-v1"
+
+law chunk_limited(n: int) = if n > 65536 then n > max_chunk() else 1 == 1
+
+fn manifest_text(m) = domain() + "\n" + m.product + "\n" + m.platform + "\n" + m.version + "\n" + str(m.size) + "\n" + oct_to_hex(m.sha256) + "\n"
+
+fn manifest_sign(m, release_seed) = (crypto.ed25519_sign(release_seed, manifest_text(m))).signature
+
+priv fn digits(t) = count(t) > 0 and count(t) <= 9 and seq_all(seq_range(0, count(t)), fn(i) => let c = ord(at(t, i)) in c >= 48 and c <= 57) == 1
+
+priv fn parts(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == "." then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs
+
+priv fn version_ok(v) = let p = parts(v) in count(p) >= 1 and count(p) <= 4 and seq_all(p, fn(x) => digits(x)) == 1
+
+fn version_valid(v) = version_ok(v)
+
+# The coordinator keeps a published release in memory to serve its chunks: at most 64 MiB.
+fn max_publish() = 67108864
+
+# SHA-256 of a release file and the release public key of a seed (for tools and tests).
+fn update_digest(b) = crypto.crypto_sha256(b)
+
+fn update_public(seed) = (crypto.ed25519_public(seed)).key
+
+priv fn cmp_parts(a, b) =
+    if a == Nil and b == Nil then
+        0
+    else
+        let x = if a == Nil then 0 else toint(seq_nth(a, 0)) in
+        let y = if b == Nil then 0 else toint(seq_nth(b, 0)) in
+        if x > y then
+            1
+        else if x < y then
+            0 - 1
+        else
+            cmp_parts(if a == Nil then Nil else seq_drop(a, 1), if b == Nil then Nil else seq_drop(b, 1))
+
+fn version_newer(a, b) = version_ok(a) and version_ok(b) and cmp_parts(parts(a), parts(b)) > 0
+
+fn manifest_check(m, signature, release_key, current) =
+    if m.product != "lumedesk-agent" then
+        {ok: false, err: "update for another product"}
+    else if m.size <= 0 or m.size > max_size() then
+        {ok: false, err: "update size out of range"}
+    else if count(m.sha256) != 32 then
+        {ok: false, err: "update hash missing"}
+    else if not version_ok(m.version) then
+        {ok: false, err: "update version malformed"}
+    else if not version_newer(m.version, current) then
+        {ok: false, err: "update is not newer than " + current}
+    else if not crypto.ed25519_verify(release_key, manifest_text(m), signature) then
+        {ok: false, err: "update signature invalid"}
+    else
+        {ok: true, err: ""}
+
+fn download_new(m) = {m: m, received: 0}
+
+fn download_chunk(d, offset, data_bytes) =
+    if offset != d.received then
+        {ok: false, err: "chunk out of order", d: d, done: false}
+    else if count(data_bytes) == 0 or count(data_bytes) > max_chunk() then
+        {ok: false, err: "chunk size out of range", d: d, done: false}
+    else if d.received + count(data_bytes) > d.m.size then
+        {ok: false, err: "chunk past the announced size", d: d, done: false}
+    else
+        let r = d.received + count(data_bytes) in
+        {ok: true, err: "", d: {d with received: r}, done: r == d.m.size}
+
+fn download_finish(d, digest) =
+    if d.received != d.m.size then {ok: false, err: "update incomplete"} else if not oct_equal_ct(digest, d.m.sha256) then {ok: false, err: "update hash mismatch"} else {ok: true, err: ""}
+
+fn rollback_due(started, enrolled, now) = not enrolled and now - started >= rollback_ms()
+
+# ---- Tests
+
+priv fn seed() = oct_repeat(42, 32)
+
+priv fn rkey() = (crypto.ed25519_public(seed())).key
+
+priv fn body() = oct_repeat(7, 150000)
+
+priv fn m() = {product: "lumedesk-agent", platform: "windows-x86_64", version: "1.3.0", size: count(body()), sha256: crypto.crypto_sha256(body())}
+
+fn test_upd_manifest() =
+    let s = manifest_sign(m(), seed()) in
+    (manifest_check(m(), s, rkey(), "1.2.9")).ok and (manifest_check(m(), s, rkey(), "1.3.0")).err == "update is not newer than 1.3.0" and (manifest_check({(m()) with size: count(body()) + 1}, s, rkey(), "1.0")).err == "update signature invalid" and (manifest_check(m(), s, (crypto.ed25519_public(oct_repeat(1, 32))).key, "1.0")).err == "update signature invalid" and (manifest_check({(m()) with product: "x"}, s, rkey(), "1.0")).err == "update for another product"
+
+fn test_upd_versions() = version_newer("1.2.10", "1.2.9") and not version_newer("1.2", "1.2.0") and version_newer("2", "1.99.99") and not version_newer("1.2.x", "1.0") and not version_newer("1.0", "1.0-beta")
+
+fn test_upd_download() =
+    let d0 = download_new(m()) in
+    let a = download_chunk(d0, 0, slice(body(), 0, 65536)) in
+    let skip = download_chunk(a.d, 70000, "x") in
+    let b = download_chunk(a.d, 65536, slice(body(), 65536, 131072)) in
+    let c = download_chunk(b.d, 131072, slice(body(), 131072, 150000)) in
+    let over = download_chunk(c.d, 150000, "x") in
+    a.ok and not a.done and not skip.ok and b.ok and c.ok and c.done and not over.ok and (download_finish(c.d, crypto.crypto_sha256(body()))).ok and not (download_finish(c.d, crypto.crypto_sha256("x"))).ok and not (download_finish(b.d, crypto.crypto_sha256(body()))).ok and rollback_due(0, false, 120000) and not rollback_due(0, true, 999999)

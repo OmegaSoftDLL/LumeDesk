@@ -1,0 +1,202 @@
+# rfc.src — lê vetores de teste direto do texto oficial das RFCs (só testes)
+#
+# Os textos ficam em vetores/cripto/rfcNNNN.txt, baixados de rfc-editor.org sem
+# alteração. Cada teste aponta o intervalo de linhas (a contar de 1, inclusivo)
+# onde o valor está impresso na RFC, e este módulo extrai os bytes. Não há
+# transcrição à mão nem gerador externo.
+#
+# Formatos reconhecidos em cada linha:
+#   - hexdump do RFC 8439: "000  4c 61 ...  Ladies and Gentl" (deslocamento de
+#     3 dígitos, os bytes nas 47 colunas seguintes e depois o ASCII);
+#   - hex corrido ou separado por ':' (RFC 7748, RFC 8032, tags do RFC 8439);
+#   - coluna fixa, com col (RFC 4231: colunas 18 a 50);
+#   - literais C com \xHH, com cadeias e c (RFC 6234).
+# Linhas que não são hex (rótulos, rodapés e cabeçalhos de página) são ignoradas.
+#
+# Uso: use rfc e rfc.hex(8032, 1307, 1308).
+
+use seq
+use ../codec/octets
+
+priv fn file(n) = "vectors/crypto/rfc" + str(n) + ".txt"
+
+priv fn lines_go(s, i, end, acc) =
+    if i < 0 then
+        Cons(slice(s, 0, end), acc)
+    else if at(s, i) == "\n" then
+        lines_go(s, i - 1, i, Cons(slice(s, i + 1, end), acc))
+    else
+        lines_go(s, i - 1, end, acc)
+
+priv fn lines(s) = lines_go(s, count(s) - 1, count(s), Nil)
+
+# Quantas linhas um intervalo ini..fim tem.
+fn size_stretch(ini, end)
+  requires ini >= 1 and end >= ini - 1
+  ensures result >= 0
+= end - ini + 1
+
+law stretch_non_negative(ini: int, end: int) = if ini >= 1 and end >= ini - 1 then end - ini + 1 >= 0 else 1 == 1
+
+fn stretch(n, ini, end) = seq_take(seq_drop(lines(fs_read_file(file(n))), ini - 1), size_stretch(ini, end))
+
+# ---- Uma linha
+
+priv fn white(c) = c == " " or c == "\x0c" or c == "\r" or c == "\t"
+
+fn ini_txt(s, i) = if i < count(s) and white(at(s, i)) then ini_txt(s, i + 1) else i
+
+fn end_txt(s, i) = if i > 0 and white(at(s, i - 1)) then end_txt(s, i - 1) else i
+
+priv fn trim(s) = let a = ini_txt(s, 0) in let b = end_txt(s, count(s)) in if b <= a then "" else slice(s, a, b)
+
+fn rfc_no(s, c) = seq_loop(0, count(s), "", fn(i, acc) => if at(s, i) == c then acc else acc + at(s, i))
+
+fn is_hex(c) = c >= "0" and c <= "9" or c >= "a" and c <= "f" or c >= "A" and c <= "F"
+
+priv fn digit(c) = c >= "0" and c <= "9"
+
+fn everything_hex(s) = seq_loop(0, count(s), true, fn(i, ok) => ok and is_hex(at(s, i)))
+
+fn valid(h) = if count(h) > 0 and count(h) % 2 == 0 and everything_hex(h) then h else ""
+
+fn is_dump(t) = count(t) >= 6 and digit(at(t, 0)) and digit(at(t, 1)) and digit(at(t, 2)) and slice(t, 3, 5) == "  "
+
+fn hex_line(l) =
+    let t = trim(l) in
+    valid(if is_dump(t) then rfc_no(oct_slice_part(t, 5, 52), " ") else rfc_no(rfc_no(t, " "), ":"))
+
+fn hex_col(l, a, b) = valid(rfc_no(trim(oct_slice_part(l, a, b)), " "))
+
+# ---- API
+
+fn hex(n, ini, end) = oct_hex(seq_fold(stretch(n, ini, end), "", fn(acc, l) => acc + hex_line(l)))
+
+fn col(n, ini, end, a, b) = oct_hex(seq_fold(stretch(n, ini, end), "", fn(acc, l) => acc + hex_col(l, a, b)))
+
+# Literais "..." de uma linha, decodificando \xHH; devolve acc com os novos na frente.
+fn lits(l, i, within, cur, acc) =
+    if i >= count(l) then
+        acc
+    else
+        let c = at(l, i) in
+        if not within then
+            lits(l, i + 1, c == "\"", "", acc)
+        else if c == "\"" then
+            lits(l, i + 1, false, "", Cons(cur, acc))
+        else if c == "\\" and at(l, i + 1) == "x" then
+            lits(l, i + 4, true, cur + chr(16 * oct_value_hex(at(l, i + 2)) + oct_value_hex(at(l, i + 3))), acc)
+        else
+            lits(l, i + 1, true, cur + c, acc)
+
+fn chains(n, ini, end) = seq_rev(seq_fold(stretch(n, ini, end), Nil, fn(acc, l) => lits(l, 0, false, "", acc)))
+
+fn c(n, ini, end) = seq_fold(chains(n, ini, end), "", fn(a, s) => a + s)
+
+# s repetida n vezes, por duplicação (profundidade log n).
+fn repeat(s, n) = if n <= 0 then "" else if n % 2 == 0 then let h = repeat(s, n / 2) in h + h else s + repeat(s, n - 1)
+
+# ---- Valores por rótulo, sem contar colunas
+#
+# depois(n, linha, rotulo): os bytes do hex que vem depois do rótulo na linha
+# (espaços e ":" entre os dígitos são ignorados; para no primeiro outro caractere).
+# hex_0x(n, linha, k): o k-ésimo número "0x..." da linha (k a partir de 0), em bytes.
+
+fn line_of(n, l) = seq_fold(stretch(n, l, l), "", fn(acc, x) => x)
+
+fn rfc_find(s, sub, i) =
+    if i + count(sub) > count(s) then
+        0 - 1
+    else if slice(s, i, i + count(sub)) == sub then
+        i
+    else
+        rfc_find(s, sub, i + 1)
+
+fn hex_followed(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = at(s, i) in
+        if is_hex(c) then
+            hex_followed(s, i + 1, acc + c)
+        else if c == " " or c == ":" then
+            hex_followed(s, i + 1, acc)
+        else
+            acc
+
+fn after(n, l, label) =
+    let t = line_of(n, l) in
+    let i = rfc_find(t, label, 0) in
+    if i < 0 then
+        ""
+    else
+        oct_hex(valid(hex_followed(t, i + count(label), "")))
+
+# octetos(n, linha): formato do RFC 8448, "rótulo (N octets):  hex ..." e as
+# linhas seguintes só de hex, até juntar N bytes (rodapés de página são pulados).
+fn number_before(t, end, i, acc) =
+    if i >= end then
+        acc
+    else
+        let c = ord_at(t, i) in
+        if c >= 48 and c <= 57 then
+            number_before(t, end, i + 1, acc * 10 + c - 48)
+        else
+            number_before(t, end, i + 1, acc)
+
+fn line_hex(l) = let a = trim(l) in if count(a) > 0 and everything_hex(rfc_no(a, " ")) then rfc_no(a, " ") else ""
+
+fn join_hex(ls, n2, acc) = if count(acc) >= n2 then acc else match ls
+    Nil        => acc
+    Cons(h, t) => join_hex(t, n2, acc + line_hex(h))
+
+fn rfc_octets(n, l) = let ls = stretch(n, l, l + 60) in match ls
+    Nil            => ""
+    Cons(t, resto) => let i = rfc_find(t, " octets):", 0) in
+        let j = rfc_find(t, "(", 0) in
+        if i < 0 or j < 0 or j > i then
+            ""
+        else
+            let k = number_before(t, i, j, 0) in
+            let h = join_hex(resto, 2 * k, hex_followed(t, i + 9, "")) in
+            if count(h) < 2 * k then
+                ""
+            else
+                oct_hex(slice(h, 0, 2 * k))
+
+fn only_hex_followed(s, i, acc) =
+    if i < count(s) and is_hex(at(s, i)) then
+        only_hex_followed(s, i + 1, acc + at(s, i))
+    else
+        acc
+
+fn n_0x(s, i, k) =
+    let j = rfc_find(s, "0x", i) in
+    if j < 0 then
+        ""
+    else if k == 0 then
+        only_hex_followed(s, j + 2, "")
+    else
+        n_0x(s, j + 2, k - 1)
+
+fn hex_0x(n, l, k) = let h = n_0x(line_of(n, l), 0, k) in oct_hex(if count(h) % 2 == 1 then "0" + h else h)
+
+# ---- Testes do próprio leitor
+
+fn test_rfc_dump() = hex_line("  112  74 2e                                            t.") == "742e" and hex_line("   000  50 51 52 53 c0 c1 c2 c3 c4 c5 c6 c7              PQRS........") == "50515253c0c1c2c3c4c5c6c7"
+
+fn test_rfc_two_dots() = hex_line("   1a:e1:0b:59") == "1ae10b59"
+
+fn test_rfc_ignores_text() = hex_line("Nir & Langley                 Informational                    [Page 23]") == "" and hex_line("\x0c") == "" and hex_line("   SIGNATURE:") == ""
+
+fn test_rfc_column() = hex_col("   Data =         4869205468657265                  (\"Hi There\")", 18, 50) == "4869205468657265"
+
+fn test_rfc_literals() = seq_rev(lits("  /* 6 */ { \"\\x19\", 1, 1, 0, 0, \"68AA\"", 0, false, "", Nil)) == ["\x19", "68AA"]
+
+fn test_rfc_repeat() = count(repeat("ab", 1000001)) == 2000002 and repeat("ab", 3) == "ababab"
+
+fn test_rfc_le_file() = hex(8032, 1307, 1308) == oct_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+
+fn test_rfc_after_e_0x() = after(9001, 2338, "quic key:") == oct_hex("00100e746c7331332071756963206b657900") and after(9001, 2338, "nao existe") == "" and hex_0x(9000, 8295, 0) == oct_hex("c2197c5eff14e88c") and hex_0x(9000, 8297, 1) == oct_hex("7bbd") and hex_0x(9000, 8298, 0) == oct_hex("25") and hex_0x(9000, 8298, 5) == ""
+
+fn test_rfc_octets_8448() = count(rfc_octets(8448, 177)) == 196 and oct_take(rfc_octets(8448, 177), 4) == "\x01\x00\x00\xc0" and rfc_octets(8448, 162) == oct_hex("49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005") and count(rfc_octets(8448, 241)) == 90 and rfc_octets(8448, 160) == ""

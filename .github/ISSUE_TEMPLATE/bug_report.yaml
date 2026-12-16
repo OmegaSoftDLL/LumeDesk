@@ -1,0 +1,69 @@
+name: 🐞 Bug report
+description: Something in LumeDesk does not work as it should. Please write in English or Portuguese.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problems must not be reported here.** Use the private channel described in SECURITY.md (Security tab → Report a vulnerability).
+        Never paste passwords, invite codes (`ldi_...`), keys (`ldk_...`, `ldl_...`) or other secrets in an issue.
+  - type: textarea
+    id: desc
+    attributes:
+      label: Bug description
+      description: A clear and short description of the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The steps that make the problem happen.
+      placeholder: |
+        1. Run `lumedesk connect ...`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating systems (local → remote)
+      description: The OS of the controlling side and of the controlled side.
+      placeholder: Windows 11 24H2 → Windows 10 22H2
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LumeDesk versions (local → remote)
+      description: Shown by `lumedesk --version` or in the About page.
+      placeholder: 0.4.3 → 0.4.3
+    validations:
+      required: true
+  - type: dropdown
+    id: path
+    attributes:
+      label: Connection path
+      options:
+        - Direct (peer to peer)
+        - Through a relay
+        - Local network (no server)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and screenshots
+      description: The diagnostic file from the About page helps a lot (it contains no passwords). Remove anything private before attaching.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context

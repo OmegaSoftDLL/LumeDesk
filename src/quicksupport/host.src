@@ -1,0 +1,612 @@
+# host.src — o host do QuickSupport, com I/O
+#
+#   entrar(cfg) -> {ok, err, code, message, h}
+#       identidade efêmera, inscrição com a proposta de ID (nó efêmero) e QUIC sobre a mesh
+#       cfg: {servidor_pub {ass, troca}, servidor ("host:porta"), credencial, nome, bind (sock), relay_only,
+#             tamanho_senha, consentimento_s, view_only, bitrate_bps, max_fps,
+#             source {st, displays, frame: fn(st, monitor, now_ms) -> {st, tem, bgra, w, h}},
+#             user_state: fn() -> {user_logged_in, session_frozen} (read at every prompt)}
+#   passo(h, espera_ms) -> h        um giro: mesh, QUIC, handshakes, sessão, prompts e vigia do ID
+#   linha_console(h, linha) -> h    cada linha que o usuário digitou
+#   console_fechado(h) -> h         stdin fechou: todo prompt é recusado
+#   saida(h) -> {xs (textos para o stdout), entradas (ações "entrada" de laco.src para o injetor), h}
+#   id_atual(h) -> {tem, qs}; senha_atual(h); sair(h)
+#
+# Uma sessão ativa por vez; outros técnicos podem fazer o handshake (senha), mas recebem recusa em vez de
+# ficarem pendurados até a sessão atual acabar. Prompts são um por vez e linhas digitadas
+# antes do prompt são descartadas (10 §4.6). Clipboard e arquivos ficam desligados no QuickSupport (10 §3.5).
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../codec/protobuf
+use ../codec/session
+use ../codec/framing
+use ../crypto/crypto
+use ../identity/identity
+use ../identity/quicksupport
+use ../mesh/node
+use ../mesh/socket
+use ../control/client
+use ../quic/connection
+use ../quic/over_mesh
+use ../session/handshake
+use ../session/srp_flow
+use ../session/srp_limit
+use ../session/loop
+use ../session/picture
+use ../session/encoders
+use ../session/dlp
+use ../policy/mfa
+use ../media/h264
+use ../media/capture
+use ../coordinator/server
+use ../coordinator/coordinator
+use ../coordinator/keys
+use ../codec/test_ports
+use password
+use consent
+use console
+
+fn watchdog_ms() = 2000
+
+fn tick_qos_ms() = 1000
+
+priv fn grace_rejection_ms() = 2000
+
+fn msg_busy() = "another technician is already connected to this computer"
+
+law watchdog_2s(x: int) = watchdog_ms() == 2000
+
+law tick_qos_1s(x: int) = tick_qos_ms() == 1000
+
+fn random_password() = (crypto.random(64)).data_bytes
+
+priv fn now_ms() = node.now_ms()
+
+fn unix_ms() = os_unix_time() * 1000
+
+# The node is always ephemeral for the coordinator (released when support ends); the identity behind it is kept
+# between runs when cfg.keep_id.has, so the 9-digit ID stays the same (10 §9 item 2: it changed every run).
+fn enter(cfg) =
+    let g = if cfg.keep_id.has then {ok: true, err: "", id: cfg.keep_id.id} else identity.generate() in
+    if not g.ok then
+        {ok: false, err: "no entropy for the ephemeral identity", code: 0, message: "", h: 0}
+    else
+        let id = g.id in
+        let prop = quicksupport.proposal(identity.device_id((identity.public(id)).sgn)) in
+        let cc = {(client.config(cfg.credential, cfg.display_name, Nil)) with has_qs: true, qs: prop, caps: ["session/2"]} in
+        let a = node.open_mesh(id, cfg.server_pub, cfg.server, cc, cfg.bind, cfg.relay_only) in
+        if not a.ok then
+            {ok: false, err: a.err, code: a.code, message: a.message, h: 0}
+        else
+            let q = over_mesh.over_mesh_new(id) in
+            let s = password.password_fresh(cfg.size_password, random_password()) in
+            if not q.ok or not s.ok then
+                let z = node.node_shut(a.node) in
+                {ok: false, err: if q.ok then "no entropy for the temporary password" else "certificate", code: 0, message: "", h: 0}
+            else
+                let mq = node.my_qs(a.node) in
+                if not mq.has then
+                    let z = node.node_shut(a.node) in
+                    {ok: false, err: "the coordinator did not assign a QuickSupport ID", code: 0, message: "", h: 0}
+                else
+                    {ok: true, err: "", code: 0, message: "", h: {cfg: cfg, id: id, node: a.node, qm: q.qm, g: s.g, srp: srp_of(s.g.password), m: consent.consent_new(consent.consent_policy_default(cfg.consent_s)), amb: {g: mfa.keeps_agent(), v: mfa.verifier(), srp_lim: srp_limit.srp_limit_new(), trust: map_new()}, conns: Nil, prompts: Nil, prompt: {has: false, key: "", until: 0, t: 0}, console_ok: true, rotate_at: 0, shown: mq.qs, next_watchdog: now_ms() + watchdog_ms(), xs: [console.banner(mq.qs, s.g.password)], inputs: Nil, source: cfg.source.st, last: Nil, encs: encoders.enc_pool(), chat_n: 0}}
+
+fn id_current(h) = node.my_qs(h.node)
+
+fn password_current(h) = h.g.password
+
+# Protocol v2 (16 §1): the SRP record of the current session password, made at start and when the password rotates
+# (never per connection: a stranger opening connections must not make the host run PBKDF2 each time).
+priv fn srp_of(pw) =
+    let s = crypto.random(16) in
+    if s.ok then
+        {has: true, r: srp_flow.record_new(pw, s.data_bytes, srp_flow.srp_min_iterations())}
+    else
+        srp_flow.srp_off()
+
+fn exit(h) = node.node_shut(h.node)
+
+fn host_output(h) = {xs: h.xs, inputs: h.inputs, h: {h with xs: Nil, inputs: Nil}}
+
+priv fn say(h, t) = {h with xs: socket.snoc(h.xs, t)}
+
+priv fn banner(h) = say(h, console.banner(h.shown, h.g.password) + console.banner_qr(h.shown))
+
+# ---- Conexões
+
+priv fn conn_new(h, key, remote, now) = {key: key, remote: remote, ap: handshake.handshake_new(cfg_handshake(h, remote), now), phase: "aperto", ctrl: 0 - 1, video: 0 - 1, lac: loop.loop_agent(cfg_loop(h)), fr: fra_new(), deadline_end: 0, enc: {ok: false, w: 0, h: 0, st: 0, bps: 0}, next_frame: 0, seq: 0, last_size: 0, shown: 0, next_tick: 0, did: "", display_name: ""}
+
+fn cfg_loop(h) = {displays: seq_concat(h.cfg.source.displays, (h.cfg.source.windows)()), preferred: 0, bitrate_bps: h.cfg.bitrate_bps, max_fps: h.cfg.max_fps, pol: dlp.policy_default(), clipboard: false}
+
+fn peer_ctx(p) =
+    if not p.found then
+        {has: false, signing_key: "", fqdn: "", id: "", user: "", has_session: false, grant: 0}
+    else
+        {has: true, signing_key: p.mesh_peer.pub.sgn, fqdn: p.mesh_peer.fqdn, id: identity.id_text(p.mesh_peer.id), user: p.mesh_peer.user, has_session: p.mesh_peer.has_session, grant: p.mesh_peer.session_grant}
+
+fn cfg_handshake(h, remote) =
+    let p = over_mesh.peer_of(h.node, remote) in
+    {password: h.g.password, display_name: h.cfg.display_name, key: (identity.public(h.id)).sgn, encoders: [ses_codec_h264()], gate: true, deadline_gate_ms: (h.cfg.consent_s + 600) * 1000, access: {mode: "mesh", policy_active: p.found and p.mesh_peer.has_session, peer: peer_ctx(p), remote_ip: remote.ip, remote_txt: address.socket_text(remote), has_dir_recording: false}, mfa: {has_key_material: false, key: "", goal: h.cfg.display_name}, session_id: "", skew_unix_ms: unix_ms() - now_ms(), srp: h.srp}
+
+fn find_conn(h, key) = seq_fold(h.conns, {found: false, x: 0}, fn(acc, x) => if not acc.found and x.key == key then {found: true, x: x} else acc)
+
+fn swap_conn(h, x) = {h with conns: seq_map(h.conns, fn(y) => if y.key == x.key then x else y)}
+
+# Removes a connection; the worker processes of its encoder stop.
+fn pop_conn(h, key) =
+    let w = find_conn(h, key) in
+    let p = if w.found then encoders.enc_give(h.encs, w.x.enc) else h.encs in
+    {h with encs: p, conns: seq_filter(h.conns, fn(y) => y.key != key), prompts: seq_filter(h.prompts, fn(p) => p.key != key), prompt: if h.prompt.has and h.prompt.key == key then {has: false, key: "", until: 0, t: 0} else h.prompt}
+
+fn session_active(h) = seq_any(h.conns, fn(x) => x.phase == "sessao") == 1
+
+fn qcon(h, x) = over_mesh.cxn(h.qm, x.key)
+
+fn qswap(h, x, c) = {h with qm: over_mesh.swap(h.qm, x.key, c)}
+
+fn write_ctrl(h, x, frames) =
+    if frames == Nil or x.ctrl < 0 then
+        h
+    else
+        qswap(h, x, (connection.connection_write(qcon(h, x), x.ctrl, oct_unite(frames), false)).c)
+
+# ---- Handshake
+
+fn apply_handshake(h, x, r, now) =
+    let h1 = write_ctrl({h with amb: r.amb}, x, r.send) in
+    let x1 = {x with ap: r.st} in
+    seq_fold(r.action_list, {h: swap_conn(h1, x1), key: x.key}, fn(acc, a) => {h: action_handshake(acc.h, acc.key, a, now), key: acc.key}).h
+
+fn action_handshake(h, key, a, now) =
+    let w = find_conn(h, key) in
+    if not w.found then
+        h
+    else
+        let x = w.x in
+        if a.k == "perguntar" then
+            ask_user(h, x, a, now)
+        else if a.k == "rejeitar" then
+            rejected(h, x, a, now)
+        else if a.k == "aceito" then
+            accepts(h, x, now)
+        else
+            h
+
+fn ask_user(h, x, a, now) =
+    if session_active(h) then
+        apply_handshake(h, x, handshake.gate(x.ap, h.amb, false, msg_busy(), now), now)
+    else
+        let op = consent.operator_of(a.device_id) in
+        let v = consent.evaluate(h.m, op.id, "desktop", (h.cfg.user_state)(), now / 1000) in
+        let h1 = swap_conn({h with m: v.m}, {x with did: a.device_id, display_name: a.display_name}) in
+        if v.decision.k == "imediato" then
+            decide(h1, x.key, "imediato", false, 0, now)
+        else if not h1.console_ok then
+            decide(h1, x.key, "sem_console", false, v.decision.timeout_s, now)
+        else
+            {h1 with prompts: socket.snoc(h1.prompts, {key: x.key, t: v.decision.timeout_s})}
+
+priv fn decide(h, key, k, auto, t, now) =
+    let w = find_conn(h, key) in
+    if not w.found then
+        h
+    else
+        let mo = console.cause(k, auto, t) in
+        apply_handshake(h, w.x, handshake.gate(w.x.ap, h.amb, mo.ok, mo.cause, now), now)
+
+fn rejected(h, x, a, now) =
+    let h1 = if x.ctrl >= 0 then qswap(h, x, (connection.connection_write(qcon(h, x), x.ctrl, "", true)).c) else h in
+    let h2 = swap_conn(h1, {x with phase: "rejeitando", deadline_end: now + grace_rejection_ms()}) in
+    if a.password_wrong then
+        let f = password.password_fail(h2.g, random_password()) in
+        if f.rotated then banner(say({h2 with g: f.g, srp: srp_of(f.g.password)}, console.warning_rotation())) else {h2 with g: f.g}
+    else
+        banner(say(h2, console.warning_fail(a.cause)))
+
+priv fn label(x) =
+    if x.did == "" then
+        "\"" + x.display_name + "\" (unverified)"
+    else
+        "\"" + x.display_name + "\" (ID " + x.did + ")"
+
+fn accepts(h, x, now) =
+    let c0 = qcon(h, x) in
+    let u = connection.open(c0, false) in
+    if not u.ok then
+        rejected(qswap(h, x, connection.connection_shut(u.c, 0, "error")), x, {k: "rejeitar", cause: "the video stream could not be opened", password_wrong: false}, now)
+    else
+        let x1 = {x with phase: "sessao", video: u.id, fr: x.ap.fr, lac: loop.loop_agent(cfg_loop(h)), next_frame: now, next_tick: now + tick_qos_ms()} in
+        let h1 = qswap(h, x1, u.c) in
+        let h2 = write_ctrl(swap_conn({h1 with g: password.success(h1.g)}, x1), x1, [(fra_encode(loop.agt_start(x1.lac))).frame]) in
+        say(h2, "Technician " + label(x1) + " connected.\n")
+
+# ---- Sessão ativa (02 §4.5)
+
+priv fn envelopes(h, x, es) = write_ctrl(h, x, seq_map(es, fn(e) => (fra_encode(e)).frame))
+
+fn inputs(h, action_list) =
+    if h.cfg.view_only then
+        h
+    else
+        {h with inputs: seq_concat(h.inputs, seq_filter(action_list, fn(a) => a.type_tag == "entrada"))}
+
+priv fn host_control(h, x, now) =
+    let p = fra_raw(x.fr) in
+    if p.type_tag == "faltam" then
+        swap_conn(h, {x with fr: p.d})
+    else if p.type_tag == "erro" then
+        shutdown(swap_conn(h, {x with fr: p.d}), x, "error", now)
+    else
+        let lac0 = if loop.agt_is_select(p.msg) then loop.agt_with_windows(x.lac, (h.cfg.source.windows)()) else x.lac in
+        let r = loop.agt_envelope(lac0, p.msg, now, now * 1000) in
+        let x1 = {x with fr: p.d, lac: r.st} in
+        let h1 = chat_shown(inputs(envelopes(swap_conn(h, x1), x1, r.send), r.action_list), x1, r.action_list) in
+        if r.st.end != "" then shutdown(h1, x1, "error", now) else host_control(h1, x1, now)
+
+priv fn shutdown(h, x, ratio, now) =
+    let h1 = qswap(h, x, connection.connection_shut(qcon(h, x), 0, ratio)) in
+    banner(say(swap_conn(h1, {x with phase: "fechando", deadline_end: now + grace_rejection_ms()}), "Session with " + label(x) + " ended.\n"))
+
+priv fn period(fps) = if fps <= 0 then 1000 else 1000 / fps
+
+fn video(h, x, now) =
+    if now < x.next_frame then
+        h
+    else
+        let c = qcon(h, x) in
+        let x0 = {x with next_frame: now + period(x.lac.qos.fps)} in
+        if connection.pending(c, x.video) > x.last_size then
+            swap_conn(h, x0)
+        else
+            let g = (h.cfg.source.frame)(h.source, x.lac.monitor, now) in
+            let ps = picture.pic_put(h.last, g, x.lac.monitor) in
+            let f = picture.pic_for(ps, x.lac.monitor) in
+            let h0 = {h with source: g.st, last: ps} in
+            if not picture.pic_due(f, x.shown, x.lac.keyframe, x.lac.monitor) then
+                swap_conn(h0, x0)
+            else
+                let et = encoders.enc_take(h0.encs, x0.enc, f.w, f.h, x.lac.qos.bitrate_bps, x.lac.qos.fps) in
+                let e0 = et.e in
+                let h1 = {h0 with encs: et.p} in
+                let xe = {x0 with enc: encoders.enc_none()} in
+                if not e0.ok then
+                    shutdown(swap_conn(h1, xe), xe, "error", now)
+                else
+                    let e1 = if e0.bps != x.lac.qos.bitrate_bps then {e0 with st: h264.with_bitrate(e0.st, x.lac.qos.bitrate_bps), bps: x.lac.qos.bitrate_bps} else e0 in
+                    let s0 = if x.lac.keyframe then h264.ask_idr(e1.st) else e1.st in
+                    let t0 = os_monotonic_ns() / 1000 in
+                    let k = encoders.enc_encode(e1, s0, f.bgra, f.stride_px, f.w, f.h, t0) in
+                    if not k.ok then
+                        shutdown(swap_conn(h1, xe), xe, "error", now)
+                    else if k.data_bytes == "" then
+                        swap_conn(h1, {x0 with enc: {e1 with st: k.st}, shown: f.n})
+                    else
+                        let sq = x.seq + 1 in
+                        let vf = (fra_encode(ses_e_envelope(ses_video_frame(), ses_e_video_frame({sequence: sq, captured_at_micros: unix_ms() * 1000, host_processing_micros: os_monotonic_ns() / 1000 - t0, codec: ses_codec_h264(), keyframe: k.key, display_index: x.lac.monitor, width: f.w, height: f.h, data: k.data_bytes})))).frame in
+                        let w = connection.connection_write(c, x.video, vf, false) in
+                        let lac = if k.key then loop.agt_probe_sent(loop.agt_keyframe_emitted(x.lac, now), sq, count(vf), unix_ms() * 1000) else x.lac in
+                        let x1 = {x0 with enc: {e1 with st: k.st}, seq: sq, shown: f.n, last_size: count(vf), lac: lac} in
+                        qswap(swap_conn(h1, x1), x1, w.c)
+
+fn tick_session(h, x, now) =
+    if now < x.next_tick then
+        h
+    else
+        swap_conn(h, {x with lac: loop.agt_tick(x.lac, now, x.seq), next_tick: now + tick_qos_ms()})
+
+# ---- Eventos de uma conexão QUIC
+
+fn read_ctrl(h, x, now) =
+    let l = connection.parse(qcon(h, x), x.ctrl) in
+    let h1 = qswap(h, x, l.c) in
+    let h2 = if x.phase == "aperto" then apply_handshake(h1, x, handshake.feed(x.ap, h1.amb, l.data_bytes, now), now) else if x.phase == "sessao" then host_control(h1, {x with fr: fra_extend(x.fr, l.data_bytes)}, now) else h1 in
+    if not l.fin then
+        h2
+    else
+        let w = find_conn(h2, x.key) in
+        if not w.found then h2
+        else if w.x.phase == "aperto" then apply_handshake(h2, w.x, handshake.handshake_was_closed(w.x.ap, h2.amb), now)
+        else if w.x.phase == "sessao" then shutdown(h2, w.x, "done", now)
+        else qswap(h2, w.x, connection.connection_shut(qcon(h2, w.x), 1, "rejected"))
+
+fn event_quic(h, key, e, now) =
+    let w = find_conn(h, key) in
+    if not w.found then
+        h
+    else
+        let x = w.x in
+        if e.type_tag == "stream" and x.ctrl < 0 and bit_and(e.id, 3) == 0 then
+            read_ctrl(swap_conn(h, {x with ctrl: e.id}), {x with ctrl: e.id}, now)
+        else if (e.type_tag == "legivel" or e.type_tag == "stream") and e.id == x.ctrl then
+            read_ctrl(h, x, now)
+        else
+            h
+
+fn events_conn(h, x, now) =
+    let e = connection.event_list(qcon(h, x)) in
+    let h1 = qswap(h, x, e.c) in
+    seq_fold(e.xs, h1, fn(acc, ev) => event_quic(acc, x.key, ev, now))
+
+fn time_conn(h, x, now) =
+    if x.phase == "aperto" then
+        let p = handshake.next_deadline(x.ap) in
+        if p >= 0 and now >= p then apply_handshake(h, x, handshake.handshake_tick(x.ap, h.amb, now), now) else h
+    else if x.phase == "sessao" then
+        let h1 = tick_session(h, x, now) in
+        let w = find_conn(h1, x.key) in
+        if w.found and w.x.phase == "sessao" then video(h1, w.x, now) else h1
+    else if now >= x.deadline_end then
+        qswap(h, x, connection.connection_shut(qcon(h, x), if x.phase == "rejeitando" then 1 else 0, if x.phase == "rejeitando" then "rejected" else "done"))
+    else
+        h
+
+fn single_conn(h, key, now) =
+    let w = find_conn(h, key) in
+    if not w.found then
+        h
+    else
+        let h1 = events_conn(h, w.x, now) in
+        let w2 = find_conn(h1, key) in
+        if w2.found then time_conn(h1, w2.x, now) else h1
+
+fn events_qm(h, now) =
+    let e = over_mesh.over_mesh_event_list(h.qm) in
+    seq_fold(e.xs, {h with qm: e.qm}, fn(acc, ev) => if ev.type_tag == "aceita" then {acc with conns: socket.snoc(acc.conns, conn_new(acc, ev.key, ev.remote, now))} else (let w = find_conn(acc, ev.key) in if w.found and w.x.phase == "sessao" then banner(say(pop_conn(acc, ev.key), "Session with " + label(w.x) + " ended.\n")) else pop_conn(acc, ev.key)))
+
+# ---- Prompts e console
+
+fn prompts(h, now) =
+    if h.prompt.has then
+        if now >= h.prompt.until then
+            let ch = h.prompt.key in
+            let t = h.prompt.t in
+            let pe = consent.deadline_exhausted(h.m) in
+            decide(say({h with prompt: {has: false, key: "", until: 0, t: 0}}, "\n"), ch, "esgotado", pe.auto_accepted, t, now)
+        else
+            h
+    else
+        match h.prompts
+            Nil        => h
+            Cons(p, t) => let w = find_conn(h, p.key) in
+                if not w.found then
+                    prompts({h with prompts: t}, now)
+                else
+                    say({h with prompts: t, prompt: {has: true, key: p.key, until: now + 1000 * p.t, t: p.t}}, console.asks(w.x.display_name, w.x.did, p.t))
+
+# Chat (16 §3): a line typed while no question is pending goes to the technician of the active session.
+priv fn chat_reply(h, line) =
+    let xs = seq_filter(h.conns, fn(x) => x.phase == "sessao") in
+    if xs == Nil or line == "" then
+        h
+    else
+        let x = seq_nth(xs, 0) in
+        let n = h.chat_n + 1 in
+        envelopes({h with chat_n: n}, x, loop.chat_send(n, h.cfg.display_name, now_ms() * 1000, line))
+
+priv fn chat_shown(h, x, action_list) = seq_fold(seq_filter(action_list, fn(a) => a.type_tag == "chat"), h, fn(acc, a) => say(acc, "Technician " + label(x) + ": " + a.text + "\n"))
+
+fn line_console(h, line) =
+    if not h.prompt.has and console.console_mode_of(line) != "" then
+        set_mode(h, console.console_mode_of(line) == "view")
+    else if not h.prompt.has then
+        chat_reply(h, line)
+    else
+        let now = now_ms() in
+        let ch = h.prompt.key in
+        let w = find_conn(h, ch) in
+        let h0 = {h with prompt: {has: false, key: "", until: 0, t: 0}} in
+        if not w.found then
+            h0
+        else
+            let resp = console.console_read_reply(line) in
+            let op = consent.operator_of(w.x.did) in
+            let r = consent.consent_respond(h0.m, op.id, resp != "recusado", resp == "sempre", now / 1000) in
+            decide({h0 with m: r.m}, ch, r.decision.k, false, h.prompt.t, now)
+
+fn console_closed(h) =
+    let now = now_ms() in
+    let pend = seq_concat(if h.prompt.has then [{key: h.prompt.key, t: h.prompt.t}] else Nil, h.prompts) in
+    seq_fold(pend, {h with console_ok: false, prompt: {has: false, key: "", until: 0, t: 0}, prompts: Nil}, fn(acc, p) => decide(acc, p.key, "sem_console", false, p.t, now))
+
+# ---- Vigia do ID (10 §4.7 passo 4)
+
+fn watchdog(h, now) =
+    if now < h.next_watchdog then
+        h
+    else
+        let q = node.my_qs(h.node) in
+        let h1 = {h with next_watchdog: now + watchdog_ms()} in
+        time_rotation(if q.has and q.qs != h.shown then banner(say({h1 with shown: q.qs}, console.id_changed(h.shown, q.qs) + "\n")) else h1, now)
+
+# Request 90: 15 minutes after the last connection or question, a new temporary password (and its SRP record). While
+# someone is connecting, connected or being asked about, the count starts again.
+priv fn busy(h) = seq_any(h.conns, fn(x) => x.phase == "aperto" or x.phase == "sessao") == 1 or h.prompt.has
+
+# Request 38: /view or /full makes a new one-time password for that kind of access (the old one stops working). Not
+# during a session: the person ends it first.
+priv fn set_mode(h, view) =
+    if busy(h) then
+        say(h, "  Finish the current session first.\n")
+    else
+        let g = password.rotate(h.g, random_password()) in
+        let c = h.cfg in
+        banner(say({h with g: g, srp: srp_of(g.password), cfg: {c with view_only: view}, rotate_at: now_ms() + console.rotate_every_ms()}, console.console_mode_text(view)))
+
+priv fn time_rotation(h, now) =
+    if h.rotate_at == 0 or busy(h) then
+        {h with rotate_at: now + console.rotate_every_ms()}
+    else if console.rotate_due(now, h.rotate_at, false) then
+        let g = password.rotate(h.g, random_password()) in
+        banner(say({h with g: g, srp: srp_of(g.password), rotate_at: now + console.rotate_every_ms()}, console.warning_time_rotation()))
+    else
+        h
+
+# ---- Laço
+
+fn wait_of(h, wait, now) =
+    let ps = seq_concat(seq_map(h.conns, fn(x) => if x.phase == "aperto" then handshake.next_deadline(x.ap) else if x.phase == "sessao" then (if x.next_frame < x.next_tick then x.next_frame else x.next_tick) else x.deadline_end), [if h.prompt.has then h.prompt.until else 0 - 1, h.next_watchdog]) in
+    let p = seq_fold(ps, 0 - 1, fn(acc, v) => node.smaller_def(acc, v)) in
+    if p < 0 then wait else if p <= now then 0 else if p - now < wait then p - now else wait
+
+fn host_step(h, wait) =
+    let p = over_mesh.over_mesh_step(h.qm, h.node, wait_of(h, wait, now_ms())) in
+    let now = now_ms() in
+    let h1 = events_qm({h with qm: p.qm, node: p.node}, now) in
+    let h2 = seq_fold(seq_map(h1.conns, fn(x) => x.key), h1, fn(acc, ch) => single_conn(acc, ch, now)) in
+    let t = over_mesh.over_mesh_transmit(h2.qm, h2.node, now) in
+    watchdog(prompts({h2 with qm: t.qm, node: t.node}, now), now)
+
+# ---- End-to-end test: relay, real coordinator, host and technician in four
+# processes on the loopback interface.
+
+fn qs_port(p) = p + 5
+
+fn tech_token() = (keys.create("acme", "", true, false, ["tag:default"], 0 - 1, oct_repeat(1, 32))).token
+
+fn qs_token() = (keys.create("acme", "", true, true, ["tag:quicksupport"], 0 - 1, oct_repeat(2, 32))).token
+
+fn coord_qs(p) =
+    let c0 = coordinator.add_relay(coordinator.coordinator_new(node.node_key_material()), "127.0.0.1:" + str(p), node.rel().pub, "") in
+    let c1 = (coordinator.create_key(c0, "acme", "", true, false, ["tag:default"], 0 - 1, oct_repeat(1, 32))).c in
+    (coordinator.create_key(c1, "acme", "", true, true, ["tag:quicksupport"], 0 - 1, oct_repeat(2, 32))).c
+
+fn coord_proc(p, ms) =
+    let a = server.coord_srv_open(server.coord_srv_config(client.srv_id(), "127.0.0.1", qs_port(p), node.node_key_material()), coord_qs(p)) in
+    if not a.ok then 9 else let s = server.serve_until(a.srv, now_ms() + ms) in let z = server.coord_srv_shut(s) in 0
+
+# A 64x48 gradient that changes every frame.
+priv fn test_frame(st, monitor, now) =
+    let b = buf_new(64 * 48 * 4) in
+    let z = seq_loop(0, 64 * 48, 0, fn(i, acc) => let o = 4 * i in let a = buf_set(b, o, bit_and(i + st, 255)) in let c = buf_set(b, o + 1, bit_and(i / 64 * 5, 255)) in let d = buf_set(b, o + 2, 128) in let e = buf_set(b, o + 3, 255) in acc) in
+    {st: st + 1, has: true, bgra: buf_to_str(b, 0, buf_len(b)), w: 64, h: 48, stride_px: 64}
+
+priv fn cfg_test(p) = {server_pub: identity.public(client.srv_id()), server: "127.0.0.1:" + str(qs_port(p)), credential: qs_token(), display_name: "Reception PC", bind: node.node_sk("127.0.0.1:0"), relay_only: false, size_password: 8, consent_s: 30, view_only: false, bitrate_bps: 1000000, max_fps: 30, source: {st: 0, displays: Nil, frame: test_frame, windows: fn() => Nil}, user_state: fn() => {user_logged_in: true, session_frozen: false}, keep_id: {has: false, id: (identity.fail("")).id}}
+
+fn handoff_file(p) = ".tmp/t_qs_handoff_" + str(p) + ".txt"
+
+priv fn contains_text(s, k) = seq_any(seq_range(0, count(s) - count(k) + 1), fn(i) => slice(s, i, i + count(k)) == k) == 1
+
+fn says_ask(xs) = seq_any(xs, fn(t) => contains_text(t, "Allow?")) == 1
+
+# The host answers "y" to every prompt and counts the sessions that started.
+fn host_loop(h, deadline, served) =
+    if now_ms() >= deadline then
+        {h: h, served: served}
+    else
+        let o = host_output(host_step(h, 20)) in
+        let h1 = if says_ask(o.xs) then line_console(o.h, "y") else o.h in
+        host_loop(h1, deadline, served + seq_len(seq_filter(o.xs, fn(t) => contains_text(t, "connected."))))
+
+fn host_proc(p, ms) =
+    let s = os_sleep_ms(700) in
+    let e = enter(cfg_test(p)) in
+    if not e.ok then
+        7
+    else
+        let w = fs_write_sync(handoff_file(p), str(e.h.shown) + "\n" + e.h.g.password) in
+        let r = host_loop(e.h, now_ms() + ms, 0) in
+        let z = exit(r.h) in
+        if r.served >= 1 then 0 else 6
+
+fn read_handoff(p, deadline) =
+    let t = fs_read_file(handoff_file(p)) in
+    let i = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, k) => if acc < 0 and at(t, k) == "\n" then k else acc) in
+    if i > 0 then {ok: true, qs: toint(slice(t, 0, i)), password: slice(t, i + 1, count(t))}
+    else if now_ms() >= deadline then {ok: false, qs: 0, password: ""}
+    else let z = os_sleep_ms(100) in read_handoff(p, deadline)
+
+fn wait_qs_peer(n, qs, deadline) =
+    let f = socket.by_qs(n.ms, qs) in
+    if f.found or now_ms() >= deadline then {node: n, found: f.found, peer: f.mesh_peer} else wait_qs_peer(node.step(n, 20), qs, deadline)
+
+fn wait_lookup(n, deadline) =
+    let e = node.events_app(n) in
+    let hit = seq_fold(e.xs, {found: false, has: false, fqdn: ""}, fn(acc, x) => if x.type_tag == "consulta" and x.tag == 1 then {found: true, has: x.has, fqdn: x.peer.fqdn} else acc) in
+    if hit.found or now_ms() >= deadline then {node: e.node, r: hit} else wait_lookup(node.step(e.node, 20), deadline)
+
+fn hello_frame(pw) = (fra_encode(ses_e_envelope(ses_hello(), ses_e_hello({protocol_version: 1, device_public_key: (identity.public(socket.ide(31))).sgn, device_name: "tech-client", has_capabilities: true, capabilities: {decoders: [1], encoders: Nil}, access_password: pw, has_posture: false, posture: ses_d_posture(pb_open(""))})))).frame
+
+# Reads control frames (and the video stream) until `enough` says so or the deadline passes.
+priv fn collect(qm, n, key, ctrl, fr, got, deadline, enough) =
+    if enough(got) or now_ms() >= deadline then
+        {qm: qm, node: n, got: got}
+    else
+        let p = over_mesh.over_mesh_step(qm, n, 20) in
+        let ev = connection.event_list(over_mesh.cxn(p.qm, key)) in
+        let q1 = over_mesh.swap(p.qm, key, ev.c) in
+        let unis = seq_map(seq_filter(ev.xs, fn(e) => (e.type_tag == "stream" or e.type_tag == "legivel") and bit_and(e.id, 3) == 3), fn(e) => e.id) in
+        let v = seq_fold(unis, {qm: q1, video: got.video}, fn(acc, id) => let l = connection.parse(over_mesh.cxn(acc.qm, key), id) in {qm: over_mesh.swap(acc.qm, key, l.c), video: acc.video + l.data_bytes}) in
+        let l = connection.parse(over_mesh.cxn(v.qm, key), ctrl) in
+        let q2 = over_mesh.swap(v.qm, key, l.c) in
+        let fa = fra_all(fra_extend(fr, l.data_bytes)) in
+        collect(q2, p.node, key, ctrl, fa.d, {frames: seq_concat(got.frames, fa.frames), video: v.video}, deadline, enough)
+
+fn has_kind(fs, k) = seq_any(fs, fn(f) => f.n == k) == 1
+
+fn first_of(fs, k) = seq_fold(fs, {n: 0, msg_body: ""}, fn(acc, f) => if acc.n == 0 and f.n == k then f else acc)
+
+# One QUIC connection to the host: Hello with `pw`, then collect until `enough`.
+fn attempt(n, goal, pw, enough, ms) =
+    let q = over_mesh.over_mesh_new(socket.ide(31)) in
+    let c = over_mesh.over_mesh_connect(q.qm, n, goal, now_ms()) in
+    if not c.ok then
+        {ok: false, node: n, got: {frames: Nil, video: ""}}
+    else
+        let e = over_mesh.wait_for(c.qm, n, c.key, fn(x) => x.ready, now_ms() + 5000) in
+        let a = connection.open(over_mesh.cxn(e.qm, c.key), true) in
+        let w = connection.connection_write(a.c, a.id, hello_frame(pw), false) in
+        let r = collect(over_mesh.swap(e.qm, c.key, w.c), e.node, c.key, a.id, fra_new(), {frames: Nil, video: ""}, now_ms() + ms, enough) in
+        let f = over_mesh.mesh_run_until(over_mesh.swap(r.qm, c.key, connection.connection_shut(over_mesh.cxn(r.qm, c.key), 0, "done")), r.node, now_ms() + 300) in
+        {ok: e.ok and a.ok, node: f.node, got: r.got}
+
+fn video_frame_of(bytes) =
+    let fa = fra_all(fra_extend(fra_new(), bytes)) in
+    let f = first_of(fa.frames, ses_video_frame()) in
+    if f.n == 0 then
+        {ok: false, v: ses_d_video_frame(pb_open(""))}
+    else
+        {ok: true, v: ses_d_video_frame(pb_open(f.msg_body))}
+
+fn tech_flow(p) =
+    let m = node.open_mesh(socket.ide(31), identity.public(client.srv_id()), "127.0.0.1:" + str(qs_port(p)), client.config(tech_token(), "tech-client", Nil), node.node_sk("127.0.0.1:0"), false) in
+    if not m.ok then
+        false
+    else
+        let hd = read_handoff(p, now_ms() + 8000) in
+        let a = wait_qs_peer(m.node, hd.qs, now_ms() + 6000) in
+        let lk0 = node.node_lookup_qs(a.node, 1, hd.qs) in
+        let lk = wait_lookup(lk0.node, now_ms() + 3000) in
+        let goal = address.address_socket(a.peer.ipv4, 7070) in
+        let bad = attempt(lk.node, goal, slice(hd.password, 1, count(hd.password)) + "z", fn(g) => has_kind(g.frames, ses_error()), 6000) in
+        let good = attempt(bad.node, goal, hd.password, fn(g) => has_kind(g.frames, ses_display_list()) and count(g.video) > 0, 12000) in
+        let z = node.node_shut(good.node) in
+        let err = ses_d_error(pb_open((first_of(bad.got.frames, ses_error())).msg_body)) in
+        let ack = ses_d_hello_ack(pb_open((first_of(good.got.frames, ses_hello_ack())).msg_body)) in
+        let vf = video_frame_of(good.got.video) in
+        hd.ok and a.found and a.peer.ephemeral and lk.r.found and lk.r.has and lk.r.fqdn == a.peer.fqdn and err.message == "invalid password" and ack.device_name == "Reception PC" and ack.selected_codec == 1 and has_kind(good.got.frames, ses_display_list()) and vf.ok and vf.v.keyframe and vf.v.sequence == 1 and vf.v.width == 64 and cap_has_sps(vf.v.data)
+
+fn four_qs(ms) =
+    let p = test_ports.range(18) in
+    let z0 = fs_remove(handoff_file(p)) in
+    let pr = os_fork() in
+    if pr == 0 then
+        os_exit(test_ports.guarded(fn() => node.relay_alive(p, ms + 2000)))
+    else
+        let pc = os_fork() in
+        if pc == 0 then
+            os_exit(test_ports.guarded(fn() => coord_proc(p, ms + 2000)))
+        else
+            let ph = os_fork() in
+            if ph == 0 then
+                os_exit(test_ports.guarded(fn() => host_proc(p, ms)))
+            else
+                let r = tech_flow(p) in
+                let wh = os_waitpid_status(ph) in
+                let wc = os_waitpid(pc) in
+                let wr = os_waitpid(pr) in
+                let z = fs_remove(handoff_file(p)) in
+                r and wh == 0
+
+fn test_qsh_end_to_end() = four_qs(20000)

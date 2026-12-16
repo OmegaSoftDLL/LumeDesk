@@ -1,0 +1,201 @@
+# alertas.src — checks, alertas e política RMM por camadas, sem I/O
+#
+#   check(id, nome, tipo, severidade, falhas) ; tipos: cpu{max}, memoria{max}, disco{ponto, max}, processo{nome},
+#       servico{nome}, script{id, codigo}, offline{max_s} — registro {tipo, max, alvo, codigo}
+#   avaliar(check, amostra) -> {decidido, passou, detalhe}         (amostra: cpu, mem, discos, processos, servicos,
+#       online, offline_s)
+#   avaliar_script(check, script_id, codigo) -> o mesmo
+#   avaliador() -> a; registrar(a, dispositivo, check, passou, agora_ms, template) -> {a, alerta, tem, acoes}
+#   efetivos(camadas, tenant, site, dispositivo) -> {checks (ordenados por id), template}
+# Alerta: {alert_id "<dispositivo>:<check>", dispositivo, check_id, severidade, estado "open" | "resolved",
+#   falhas, aberto_ms, resolvido_ms (-1 = nenhum)}.
+
+use seq
+use map
+use ../codec/strings
+
+fn check(id, display_name, type_tag, sev, failures) = {id: id, display_name: if display_name == "" then id else display_name, type_tag: type_tag, sev: sev, failures: if failures < 1 then 1 else failures}
+
+fn t_cpu(max) = {k: "cpu", max: max, goal: "", code_n: 0}
+
+fn t_memory(max) = {k: "memory", max: max, goal: "", code_n: 0}
+
+fn t_disco(dot, max) = {k: "disk", max: max, goal: dot, code_n: 0}
+
+fn t_process(n) = {k: "process", max: 0, goal: n, code_n: 0}
+
+fn t_service(n) = {k: "service", max: 0, goal: n, code_n: 0}
+
+fn t_script(id, code_n) = {k: "script", max: 0, goal: id, code_n: code_n}
+
+fn t_offline(max_s) = {k: "offline", max: max_s, goal: "", code_n: 0}
+
+# ---- Casamento (§4.7)
+
+fn no_slashes_end(s) =
+    if count(s) > 0 and (at(s, count(s) - 1) == "/" or at(s, count(s) - 1) == "\\") then
+        no_slashes_end(slice(s, 0, count(s) - 1))
+    else
+        s
+
+fn normalizar_dot(raw) =
+    let t = strings.trim(raw) in
+    let s = no_slashes_end(t) in
+    strings.lowercase(if s == "" then t else s)
+
+fn no_exe(s) = if count(s) >= 4 and slice(s, count(s) - 4, count(s)) == ".exe" then slice(s, 0, count(s) - 4) else s
+
+fn process_matches(display_name, want) =
+    let q = strings.trim(want) in
+    q != "" and no_exe(strings.lowercase(display_name)) == no_exe(strings.lowercase(q))
+
+fn service_matches(display_name, want) = strings.lowercase(display_name) == strings.lowercase(strings.trim(want))
+
+fn decides(passed, det) = {decided: true, passed: passed, detail_item: det}
+
+priv fn on() = {decided: false, passed: true, detail_item: ""}
+
+# Limites estritos: 85% com máximo 85 passa.
+fn passes_limit(obs, max)
+  requires obs >= 0 and max >= 0
+  ensures result == (obs <= max)
+= obs <= max
+
+law limit_strict(m: int) = if m >= 0 then passes_limit(m, m) else 1 == 1
+
+fn alerting_evaluate(c, a) =
+    let t = c.type_tag in
+    if t.k == "cpu" then
+        decides(passes_limit(a.cpu, t.max), "cpu " + str(a.cpu) + "% (max " + str(t.max) + "%)")
+    else if t.k == "memory" then
+        decides(passes_limit(a.mem, t.max), "memory " + str(a.mem) + "% (max " + str(t.max) + "%)")
+    else if t.k == "disk" then
+        let q = normalizar_dot(t.goal) in
+        let d = seq_filter(a.disks, fn(x) => normalizar_dot(x.display_name) == q) in
+        (match d
+            Cons(x, r) => decides(passes_limit(x.used, t.max), "disk " + x.display_name + " " + str(x.used) + "% (max " + str(t.max) + "%)")
+            Nil        => on())
+    else if t.k == "process" then
+        let ok = seq_any(a.processes, fn(p) => process_matches(p, t.goal)) == 1 in
+        decides(ok, "process " + t.goal + (if ok then " running" else " not running"))
+    else if t.k == "service" then
+        let ok = seq_any(a.services, fn(p) => service_matches(p, t.goal)) == 1 in
+        decides(ok, "service " + t.goal + (if ok then " running" else " not running"))
+    else if t.k == "offline" then
+        (if a.online then decides(true, "online") else decides(a.offline_s <= t.max, "offline for " + str(a.offline_s) + "s (max " + str(t.max) + "s)"))
+    else
+        on()
+
+fn evaluate_script(c, script_id, code_n) =
+    if c.type_tag.k != "script" or c.type_tag.goal != script_id then
+        on()
+    else
+        decides(code_n == c.type_tag.code_n, "script " + script_id + " exited " + str(code_n) + " (expected " + str(c.type_tag.code_n) + ")")
+
+# ---- Máquina do alerta (§4.8)
+
+fn evaluator() = {failures: map_new(), alerting: map_new()}
+
+fn key(d, c) = d + ":" + c
+
+fn alert_empty() = {alert_id: "", dev: "", check_id: "", sev: "", state: "", failures: 0, open_ms: 0, resolved_ms: 0 - 1}
+
+fn no_action(a, k) = {a: a, alert: map_get_or(a.alerting, k, alert_empty()), has: map_has(a.alerting, k) == 1, action_list: Nil}
+
+# template: {tem, falha: [ações], resolucao: [ações]}
+fn alerting_register(a, d, c, passed, now, template) =
+    let k = key(d, c.id) in
+    let before = map_get_or(a.alerting, k, alert_empty()) in
+    let opened = map_has(a.alerting, k) == 1 and before.state == "open" in
+    if passed then
+        let a1 = if map_has(a.failures, k) == 1 then {a with failures: map_remove(a.failures, k)} else a in
+        if opened then
+            let new = {before with state: "resolved", failures: 0, resolved_ms: now} in
+            {a: {a1 with alerting: map_put(a1.alerting, k, new)}, alert: new, has: true, action_list: if template.has then template.resolution else Nil}
+        else
+            no_action(a1, k)
+    else
+        let n = map_get_or(a.failures, k, 0) + 1 in
+        let a1 = {a with failures: map_put(a.failures, k, n)} in
+        if n >= c.failures then
+            let new = {alert_id: k, dev: d, check_id: c.id, sev: c.sev, state: "open", failures: n, open_ms: if opened then before.open_ms else now, resolved_ms: 0 - 1} in
+            {a: {a1 with alerting: map_put(a1.alerting, k, new)}, alert: new, has: true, action_list: if not opened and template.has then template.fail else Nil}
+        else
+            {a: a1, alert: alert_empty(), has: false, action_list: Nil}
+
+# ---- Camadas (§3.2): tenant, site, dispositivo; a mais específica vence por check_id
+
+fn layers() = {tenants: map_new(), sites: map_new(), devs: map_new(), templates: map_new()}
+
+fn layer_empty() = {checks: map_new(), template: ""}
+
+fn with_check(m, k, c) =
+    let l = map_get_or(m, k, layer_empty()) in
+    map_put(m, k, {l with checks: map_put(l.checks, c.id, c)})
+
+fn per_tenant(cs, tenant, c) = {cs with tenants: with_check(cs.tenants, tenant, c)}
+
+fn per_site(cs, tenant, site, c) = {cs with sites: with_check(cs.sites, tenant + "\0" + site, c)}
+
+fn per_device(cs, d, c) = {cs with devs: with_check(cs.devs, d, c)}
+
+fn template_tenant(cs, tenant, id) =
+    let l = map_get_or(cs.tenants, tenant, layer_empty()) in
+    {cs with tenants: map_put(cs.tenants, tenant, {l with template: id})}
+
+fn effective(cs, tenant, site, d) =
+    let ls = seq_filter([{has: map_has(cs.tenants, tenant) == 1, l: map_get_or(cs.tenants, tenant, layer_empty())}, {has: site != "" and map_has(cs.sites, tenant + "\0" + site) == 1, l: map_get_or(cs.sites, tenant + "\0" + site, layer_empty())}, {has: map_has(cs.devs, d) == 1, l: map_get_or(cs.devs, d, layer_empty())}], fn(x) => x.has) in
+    let checks = seq_fold(ls, map_new(), fn(m, x) => map_fold(x.l.checks, m, fn(acc, id, c) => map_put(acc, id, c))) in
+    let tpl = seq_fold(ls, "", fn(acc, x) => if x.l.template != "" then x.l.template else acc) in
+    {checks: seq_map(sort(map_keys(checks)), fn(id) => map_get_or(checks, id, check("", "", t_cpu(0), "", 1))), template: tpl}
+
+priv fn insert(x, xs) = match xs
+    Nil        => [x]
+    Cons(h, t) => if text_smaller(x, h) then Cons(x, xs) else Cons(h, insert(x, t))
+
+fn sort(xs) = seq_fold(xs, Nil, fn(acc, x) => insert(x, acc))
+
+fn text_smaller(a, b) = smaller_go(a, b, 0)
+
+priv fn smaller_go(a, b, i) =
+    if i >= count(a) then
+        i < count(b)
+    else if i >= count(b) then
+        false
+    else if ord(at(a, i)) != ord(at(b, i)) then
+        ord(at(a, i)) < ord(at(b, i))
+    else
+        smaller_go(a, b, i + 1)
+
+# ---- Testes
+
+priv fn sample() = {cpu: 40, mem: 50, disks: [{display_name: "/", used: 93}, {display_name: "C:\\", used: 85}], processes: ["sshd", "Explorer.EXE"], services: ["RpcEptMapper"], online: true, offline_s: 0}
+
+fn test_alr_evaluation() =
+    let a = sample() in
+    (alerting_evaluate(check("d", "", t_disco("/", 85), "warning", 1), a)).detail_item == "disk / 93% (max 85%)" and not (alerting_evaluate(check("d", "", t_disco("/", 85), "warning", 1), a)).passed and (alerting_evaluate(check("c", "", t_disco("c:", 85), "warning", 1), a)).passed and not (alerting_evaluate(check("x", "", t_disco("/data", 1), "w", 1), a)).decided and (alerting_evaluate(check("p", "", t_process("explorer"), "w", 1), a)).passed and (alerting_evaluate(check("p", "", t_process("ghost"), "w", 1), a)).detail_item == "process ghost not running" and (alerting_evaluate(check("s", "", t_service(" rpceptmapper "), "w", 1), a)).passed and (alerting_evaluate(check("m", "", t_memory(50), "w", 1), a)).passed and not (alerting_evaluate(check("m", "", t_cpu(39), "w", 1), a)).passed
+
+fn test_alr_offline_e_script() =
+    let off = {sample() with online: false, offline_s: 700} in
+    (alerting_evaluate(check("o", "", t_offline(600), "w", 1), off)).detail_item == "offline for 700s (max 600s)" and (alerting_evaluate(check("o", "", t_offline(600), "w", 1), sample())).detail_item == "online" and (evaluate_script(check("s", "", t_script("diag", 0), "w", 1), "diag", 3)).detail_item == "script diag exited 3 (expected 0)" and not (evaluate_script(check("s", "", t_script("diag", 0), "w", 1), "Diag", 0)).decided
+
+fn tpl() = {has: true, fail: ["run-script clean-tmp"], resolution: ["webhook https://hooks.example/ok"]}
+
+# 12: failures_before_alert = 2; falha repetida não repete ação; recuperação resolve com a ação de resolução.
+fn test_alr_machine() =
+    let c = check("disk", "Disco", t_disco("/", 85), "critical", 2) in
+    let a1 = alerting_register(evaluator(), "dev", c, false, 1000, tpl()) in
+    let a2 = alerting_register(a1.a, "dev", c, false, 2000, tpl()) in
+    let a3 = alerting_register(a2.a, "dev", c, false, 3000, tpl()) in
+    let a4 = alerting_register(a3.a, "dev", c, true, 4000, tpl()) in
+    let a5 = alerting_register(a4.a, "dev", c, false, 5000, tpl()) in
+    let a6 = alerting_register(a5.a, "dev", c, false, 6000, tpl()) in
+    not a1.has and a2.alert.state == "open" and a2.action_list == ["run-script clean-tmp"] and a3.action_list == Nil and a3.alert.open_ms == 2000 and a3.alert.failures == 3 and a4.alert.state == "resolved" and a4.action_list == ["webhook https://hooks.example/ok"] and not a5.has and a6.alert.state == "open" and a6.alert.open_ms == 6000 and a2.alert.alert_id == "dev:disk"
+
+# Camadas: site sobrescreve tenant, dispositivo sobrescreve site; ordem por id; template do tenant.
+fn test_alr_layers() =
+    let cs = template_tenant(per_device(per_site(per_tenant(per_tenant(layers(), "acme", check("b", "", t_cpu(90), "w", 1)), "acme", check("a", "", t_cpu(80), "w", 1)), "acme", "hq", check("a", "", t_cpu(70), "w", 1)), "dev", check("a", "", t_cpu(60), "w", 1)), "acme", "tpl1") in
+    let e = effective(cs, "acme", "hq", "dev") in
+    let s = effective(cs, "acme", "hq", "outro") in
+    let t = effective(cs, "acme", "", "outro") in
+    (seq_nth(e.checks, 0)).id == "a" and (seq_nth(e.checks, 0)).type_tag.max == 60 and (seq_nth(s.checks, 0)).type_tag.max == 70 and (seq_nth(t.checks, 0)).type_tag.max == 80 and count(e.checks) == 2 and e.template == "tpl1"

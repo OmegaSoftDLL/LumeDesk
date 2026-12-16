@@ -1,0 +1,117 @@
+# consent_ask.src — the "ask" consent: the person at the computer accepts or refuses a session
+# within cas_timeout_s() seconds; no answer is a refusal.
+#
+#   cas_text(label, remote) -> the question shown (no control characters, at most 256 bytes)
+#   cas_start(exe, text, now_ms) -> {ok, err, a}    starts `<exe> __consent-ask <timeout> <text>` (a child of the agent)
+#   cas_poll(a, now_ms) -> {done, yes, a}           never blocks: the child's exit code says the answer
+#   cas_cancel(a) -> 0                              the connection went away: the child is ended
+#   cas_child_main(args) -> exit code               the child: winsys.win_session_ask in the console session
+#   cas_exe() -> this program's own path
+#
+# win_session_ask waits until the person answers or the time runs out. Called in the agent's loop it would freeze every
+# other session for up to 30 s, so it runs in a child process of the same program and the agent only looks at the
+# child's exit code each turn: 0 = yes, 1 = no or no answer, anything else (a crash, a kill) = no. The agent also gives
+# up and ends the child cas_grace_ms() after the time limit, so a stuck child can never keep a session waiting. The
+# question is passed as one argument (no shell); off Windows there is nobody to ask and the session is refused, as
+# before. The handshake's gate deadline is raised for these sessions (agent_host) so it does not expire first.
+
+use seq
+use process
+use winsys
+use loop
+use ../service/selfexe
+
+fn cas_timeout_s() = 30
+
+fn cas_grace_ms() = 5000
+
+fn cas_max_text() = 256
+
+law cas_wait_bounded(x: int) = cas_timeout_s() * 1000 + cas_grace_ms() <= 35000
+
+fn cas_arg() = "__consent-ask"
+
+fn cas_text(label, remote) = loop.chat_clean((if label != "" then label + " (" + remote + ")" else remote) + " wants to start a remote session on this computer. Allow it?", cas_max_text())
+
+# Request 23: the question also says how long the person has and what happens without an answer, so the countdown is
+# visible in the text itself (win_session_ask shows the dialog and closes it when the time runs out). allow = the owner
+# chose "ask, and allow if nobody answers" in the window (consent ask_allow); a "no" is always a refusal.
+fn cas_question(label, remote, allow) =
+    let head = (if label != "" then label + " (" + remote + ")" else remote) + " wants to start a remote session on this computer. Allow it?" in
+    let tail = " Without an answer in " + str(cas_timeout_s()) + " seconds, it is " + (if allow then "allowed." else "refused.") in
+    loop.chat_clean(head + tail, cas_max_text())
+
+# Item 129: a second person while a session is open; the one in front of the computer decides, and silence refuses.
+fn cas_join_question(label, remote) =
+    let head = (if label != "" then label + " (" + remote + ")" else remote) + " wants to join the remote session already open on this computer. Allow it?" in
+    loop.chat_clean(head + " Without an answer in " + str(cas_timeout_s()) + " seconds, it is refused.", cas_max_text())
+
+fn test_cas_join_question() = cas_join_question("bob", "198.19.0.7:7070") == "bob (198.19.0.7:7070) wants to join the remote session already open on this computer. Allow it? Without an answer in 30 seconds, it is refused."
+
+fn cas_exe() =
+    let p = selfexe.sxe_path() in
+    if count(p) > 2 and (at(p, 1) == ":" or at(p, 0) == "/" or at(p, 0) == chr(92)) then
+        p
+    else
+        fs_current_dir() + "/" + p
+
+fn cas_none() = {pid: 0 - 1, out: 0 - 1, err: 0 - 1, until: 0}
+
+fn cas_start(exe, text, now) =
+    if os_platform() != "windows" then
+        {ok: false, err: "nobody can be asked on this computer", a: cas_none()}
+    else
+        let s = os_spawn_pipes(exe, [cas_arg(), str(cas_timeout_s()), text], true) in
+        if s.ok != 1 then {ok: false, err: "the question could not be shown", a: cas_none()} else {ok: true, err: "", a: {pid: s.pid, out: s.out_fd, err: s.err_fd, until: now + cas_timeout_s() * 1000 + cas_grace_ms()}}
+
+priv fn closed(a) = os_fd_close(a.out) + os_fd_close(a.err)
+
+# The answer from a finished child's wait status (exit code x 256): only exit code 0 is a yes.
+fn cas_yes_of(status) = status == 0
+
+# Exit code 2 (wait status 512): the time ran out without an answer. A child that had to be killed (stuck) is a refusal, never "no answer".
+fn cas_unanswered_of(status) = status == 512
+
+fn cas_poll(a, now) =
+    if a.pid < 0 then
+        {done: true, yes: false, unanswered: false, a: a}
+    else
+        let w = os_wait_nohang(a.pid) in
+        if w.done == 1 or w.done == true then
+            let z = closed(a) in
+            {done: true, yes: cas_yes_of(w.status), unanswered: cas_unanswered_of(w.status), a: cas_none()}
+        else if now >= a.until then
+            let z = os_kill_tree(a.pid) + closed(a) in
+            {done: true, yes: false, unanswered: false, a: cas_none()}
+        else
+            {done: false, yes: false, unanswered: false, a: a}
+
+fn cas_cancel(a) = if a.pid < 0 then 0 else os_kill_tree(a.pid) + closed(a)
+
+# The child: args = [timeout seconds, text]; asks in the active console session (-1) and exits 0 only for a yes.
+fn cas_child_main(args) =
+    if count(args) != 2 then
+        1
+    else
+        let t = toint(seq_nth(args, 0)) in
+        let secs = if t < 1 or t > cas_timeout_s() then cas_timeout_s() else t in
+        let r = win_session_ask(0 - 1, "LumeDesk", loop.chat_clean(seq_nth(args, 1), cas_max_text()), secs) in
+        if r.answered == 1 and r.yes == 1 then 0 else if r.answered == 1 then 1 else 2
+
+fn test_cas_text() = cas_text("ana@example.com", "100.64.0.2:7070") == "ana@example.com (100.64.0.2:7070) wants to start a remote session on this computer. Allow it?" and cas_text("a" + chr(10) + "b", "x") == "a?b (x) wants to start a remote session on this computer. Allow it?" and count(cas_text(oct_fill(400), "x")) == 256
+
+priv fn oct_fill(n) = seq_fold(seq_range(0, n), "", fn(acc, i) => acc + "a")
+
+# Only a clean exit 0 is a yes: exit 1, a kill (signal), a crash or an error status are refusals.
+fn test_cas_answers() = cas_yes_of(0) and not cas_yes_of(256) and not cas_yes_of(9) and not cas_yes_of(0 - 10) and (cas_poll(cas_none(), 0)).done and not (cas_poll(cas_none(), 0)).yes
+
+# Bad child arguments never ask anything; off Windows nobody is asked and the start says why. The test never starts a
+# child on Windows: cas_exe() there is the test program itself, which would run every test again (and open windows).
+fn test_cas_child_and_start() =
+    cas_child_main(Nil) == 1 and cas_child_main(["30"]) == 1 and (os_platform() == "windows" or (let s = cas_start(cas_exe(), "x", 0) in not s.ok and s.err == "nobody can be asked on this computer"))
+
+# Request 23: the question states the time limit and the action taken without an answer; only exit 2 is "no answer".
+fn test_cas_question() =
+    let q = cas_question("ana", "100.64.0.2:7070", false) in
+    let a = cas_question("", "x", true) in
+    q == "ana (100.64.0.2:7070) wants to start a remote session on this computer. Allow it? Without an answer in 30 seconds, it is refused." and a == "x wants to start a remote session on this computer. Allow it? Without an answer in 30 seconds, it is allowed." and cas_unanswered_of(512) and not cas_unanswered_of(256) and not cas_unanswered_of(0) and not (cas_poll(cas_none(), 0)).unanswered

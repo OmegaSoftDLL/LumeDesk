@@ -1,0 +1,179 @@
+# agent_task.src — the agent's RMM task
+#
+#   fresh(minutes, dir, now_ms) -> t
+#   on_enrolled(t, enrollment_events) -> t       ENROLLMENT report; scripts that came with the enrollment
+#   turn(t, ops, l, events) -> {t, l}            one turn after the link's events: scripts, clocks, reports, results
+#   task_step(t, cxn, wait_ms) -> {t, l}            a turn over the agent's own control connection
+#   run_until(t, cxn, deadline_ms) -> {t, l}
+#
+# A link is where reports and results go; ops = {closed(l), send(l, make) -> {ok, l}}, where make(est) is a
+# client.send_* call over the link's control state:
+#   ops_connection()  the agent's own control connection (connection.src), l = cxn
+#   ops_node()        the mesh node's control session (node.node_control), l = node: the mesh agent needs no
+#                     second connection to the coordinator
+#
+# Scripts run without blocking (execution.src): the agent keeps reading the link and sending keepalives while a
+# script runs for minutes. Results go to agent.src's queue and leave only while the link is up; with no link they
+# wait (no time-based drop, improvement on §9 item 11). At most max_scripts() run at once; the others wait their
+# turn in arrival order. The inventory comes from proc_linux.src on Linux and windows_inventory.src on Windows.
+
+use seq
+use ../crypto/crypto
+use ../control/client
+use ../control/connection
+use ../mesh/node
+use agent
+use execution
+use proc_linux
+use windows_inventory
+use agent_update
+use update
+use ../codec/octets
+
+fn max_scripts() = 8
+
+law scripts_limited(n: int) = if n >= 0 and n < 8 then n + 1 <= 8 else 1 == 1
+
+fn fresh(minutes, dir, now) = {agt: agent.rmm_agent_new(agent.agent_config(minutes), now), cpu: {idle: 0, total: 0 - 1}, dir: dir, jobs: Nil, wait: Nil, collects: Nil, upd: agent_update.au_new("", "", ""), upd_path: "", upd_ready: false, upd_log: Nil}
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn windows() = os_platform() == "windows"
+
+fn scripts_of(es) = seq_map(seq_filter(es, fn(e) => e.type_tag == "script"), fn(e) => e.script)
+
+fn on_enrolled(t, es) = {t with collects: seq_concat(t.collects, (agent.enrolled(t.agt)).collect), wait: seq_concat(t.wait, scripts_of(es))}
+
+# ---- Links
+
+fn ops_connection() = {closed: fn(c) => c.est.closed, send: fn(c, make) => let e = connection.send(c, make(c.est)) in {ok: e.ok, l: e.cxn}}
+
+fn ops_node() = {closed: fn(n) => not node.node_control_ready(n), send: fn(n, make) => let e = node.node_control(n, make) in {ok: e.ok, l: e.node}}
+
+# ---- Scripts
+
+fn start_one(t, d) =
+    let al = crypto.random(8) in
+    let i = execution.execution_begin(d, t.agt.cfg.timeout_default_s, t.dir, if al.ok then al.data_bytes else "", now_ms(), os_unix_time(), windows(), os_getenv("PATH")) in
+    if i.running then {t with jobs: seq_concat(t.jobs, [i.job])} else {t with agt: agent.store(t.agt, i.res)}
+
+fn start_wait(t) =
+    if t.wait == Nil or count(t.jobs) >= max_scripts() then
+        t
+    else
+        start_wait(start_one({t with wait: seq_drop(t.wait, 1)}, seq_nth(t.wait, 0)))
+
+fn rotate_jobs(t) =
+    let r = seq_fold(t.jobs, {jobs: Nil, agt: t.agt}, fn(acc, j) => let p = execution.execution_step(j, now_ms()) in if p.end then {acc with agt: agent.store(acc.agt, p.res)} else {acc with jobs: seq_concat(acc.jobs, [p.job])}) in
+    {t with jobs: r.jobs, agt: r.agt}
+
+# ---- Reports
+
+priv fn report(cause, version, cpu) =
+    if windows() then
+        windows_inventory.inventory_with(cause, version, cpu)
+    else
+        proc_linux.collect(cause, version, cpu)
+
+fn collect_and_send(t, ops, l, cause) =
+    let c = report(cause, t.agt.cfg.version, t.cpu) in
+    let d = agent.decide(t.agt, c.rel, cause) in
+    if (ops.closed)(l) or not d.send then
+        {t: {t with cpu: c.sample}, l: l}
+    else
+        let e = (ops.send)(l, fn(est) => client.send_inventory(est, c.rel)) in
+        {t: {t with cpu: c.sample, agt: if e.ok then agent.sent(t.agt, d.fp) else t.agt}, l: e.l}
+
+fn collects(t, ops, l) = seq_fold(t.collects, {t: {t with collects: Nil}, l: l}, fn(acc, m) => collect_and_send(acc.t, ops, acc.l, m))
+
+# Pending results, in order; stops at the first one that does not leave.
+priv fn deliver(t, ops, l) =
+    let p = agent.upcoming(t.agt) in
+    if (ops.closed)(l) or not p.has then
+        {t: t, l: l}
+    else
+        let e = (ops.send)(l, fn(est) => client.send_result_value(est, p.res)) in
+        if e.ok then deliver({t with agt: agent.delivered(t.agt)}, ops, e.l) else {t: t, l: e.l}
+
+# ---- Self-update (16 §9)
+
+# Turns updates on: release_key (32 bytes, "" = off), the running version and platform, and the download file.
+fn with_update(t, key, version, platform, path) = {t with upd: agent_update.au_new(key, version, platform), upd_path: path}
+
+fn take_update_log(t) = {xs: t.upd_log, t: {t with upd_log: Nil}}
+
+priv fn ask_chunk(t, ops, l, q) =
+    if not q.has or (ops.closed)(l) then
+        {t: t, l: l}
+    else
+        (let e = (ops.send)(l, fn(est) => client.send_update_chunk_request(est, q.version, q.offset)) in {t: t, l: e.l})
+
+priv fn upd_event(acc, ops, e) =
+    let t = acc.t in
+    if e.type_tag == "update_offer" and t.upd_path != "" and not t.upd_ready then
+        let o = agent_update.au_offer(t.upd, e.update.offer, now_ms()) in
+        let w = if o.start then fs_write_sync(t.upd_path, "") else 1 in
+        ask_chunk({t with upd: o.u, upd_log: seq_concat(t.upd_log, o.log)}, ops, acc.l, o.request)
+    else if e.type_tag == "update_chunk" and t.upd_path != "" then
+        let c = agent_update.au_chunk(t.upd, e.update.chunk, now_ms()) in
+        let w = if c.write != "" then fs_append_sync(t.upd_path, c.write) else 1 in
+        let t1 = {t with upd: c.u, upd_log: seq_concat(t.upd_log, c.log)} in
+        if w != 1 then
+            {t: {t1 with upd: {c.u with phase: "idle"}, upd_log: seq_concat(t1.upd_log, ["update dropped: cannot write " + t.upd_path])}, l: acc.l}
+        else if c.done then
+            (let f = agent_update.au_finish(c.u, crypto.crypto_sha256(fs_read_file(t.upd_path))) in {t: {t1 with upd: f.u, upd_ready: f.ok, upd_log: seq_concat(t1.upd_log, [if f.ok then "update " + c.u.m.version + " ready" else "update dropped: " + f.err])}, l: acc.l})
+        else
+            ask_chunk(t1, ops, acc.l, c.request)
+    else
+        acc
+
+fn update_turn(t, ops, l, es) =
+    let r = seq_fold(es, {t: t, l: l}, fn(acc, e) => upd_event(acc, ops, e)) in
+    let k = agent_update.au_tick(r.t.upd, now_ms()) in
+    ask_chunk({r.t with upd: k.u}, ops, r.l, k.request)
+
+# ---- Turn
+
+# An "inscrito" event (the mesh node enrolled again after losing the coordinator) asks for a new ENROLLMENT report.
+fn turn(t0, ops, l, es) =
+    let again = seq_any(es, fn(e) => e.type_tag == "inscrito") == 1 in
+    let t1 = {t0 with wait: seq_concat(t0.wait, scripts_of(es)), collects: if again then seq_concat(t0.collects, (agent.enrolled(t0.agt)).collect) else t0.collects} in
+    let tk = agent.agent_tick(t1.agt, now_ms()) in
+    let t2 = start_wait(rotate_jobs({t1 with agt: tk.st, collects: seq_concat(t1.collects, tk.collect)})) in
+    let c = collects(t2, ops, l) in
+    let d = deliver(c.t, ops, c.l) in
+    update_turn(d.t, ops, d.l, es)
+
+# The own connection reports its enrollment through on_enrolled; only its scripts enter the turn.
+fn task_step(t0, cxn0, wait) =
+    let p = connection.connection_step(cxn0, if t0.jobs != Nil then 20 else wait) in
+    turn(t0, ops_connection(), p.cxn, seq_filter(p.event_list, fn(e) => e.type_tag == "script" or e.type_tag == "update_offer" or e.type_tag == "update_chunk"))
+
+fn run_until(t, cxn, deadline) =
+    if now_ms() >= deadline then
+        {t: t, l: cxn}
+    else
+        let p = task_step(t, cxn, 50) in
+        run_until(p.t, p.l, deadline)
+
+fn test_tag_turn_without_link() =
+    let t = fresh(15, ".tmp", now_ms()) in
+    let r = turn(on_enrolled(t, Nil), {closed: fn(l) => true, send: fn(l, make) => {ok: false, l: l}}, 7, Nil) in
+    r.l == 7 and r.t.collects == Nil and r.t.jobs == Nil and not r.t.agt.has_fp
+
+# 16 §9: an offer signed by the release key empties the download file and asks for offset 0; the only chunk is
+# appended, its SHA-256 matches and the task is ready to swap; nothing happens with updates off.
+fn test_tag_update_turn() =
+    let seed = oct_repeat(42, 32) in
+    let data_bytes = "agent v2 binary" in
+    let m = {product: "lumedesk-agent", platform: "linux-x86_64", version: "1.1.0", size: count(data_bytes), sha256: update.update_digest(data_bytes)} in
+    let o = {product: m.product, platform: m.platform, version: m.version, size: m.size, sha256: m.sha256, signature: update.manifest_sign(m, seed)} in
+    let path = ".tmp/t_update_" + str(os_getpid()) + ".bin" in
+    let ops = {closed: fn(l) => false, send: fn(l, make) => {ok: true, l: l + 1}} in
+    let t0 = with_update(fresh(15, ".tmp", 0), update.update_public(seed), "1.0.0", "linux-x86_64", path) in
+    let a = update_turn(t0, ops, 0, [client.ev_update_offer(o)]) in
+    let b = update_turn(a.t, ops, a.l, [client.ev_update_chunk({version: "1.1.0", offset: 0, data: data_bytes})]) in
+    let written = fs_read_file(path) in
+    let off = update_turn(fresh(15, ".tmp", 0), ops, 0, [client.ev_update_offer(o)]) in
+    let z = fs_remove(path) in
+    a.l == 1 and not a.t.upd_ready and b.t.upd_ready and written == data_bytes and off.l == 0 and not off.t.upd_ready

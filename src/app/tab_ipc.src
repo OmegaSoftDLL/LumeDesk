@@ -1,0 +1,197 @@
+# tab_ipc.src — a new `connect --tabs` hands its connection to the client already open with tabs (items 16 and 56)
+#
+# The first client started with --tabs becomes the tab host: it binds UDP on 127.0.0.1 (a port chosen by the system)
+# and writes the port, with the time it was last renewed (every 2 s), to tabs-host.txt in the person's own folder.
+# A later `connect --tabs` reads that file and sends its arguments there; when the host answers, it exits and the
+# session opens as a tab of the host. Without an answer in tip_wait_ms() it opens its own window, as before.
+#
+# The arguments carry the password, so every datagram is sealed with ChaCha20-Poly1305 under 32 random bytes kept in
+# tabs.key, a private file of the person's folder: another account of the computer can neither read nor forge them.
+# A request carries the time; one older than tip_max_age_ms(), or a nonce already seen, is dropped (no replay). The
+# answer seals the request's nonce, so a client only trusts the host that read its request.
+#
+#   tip_host_open(dir, now_wall) -> h          h.on false when it could not bind (the client then runs alone)
+#   tip_host_turn(h, now_wall) -> {h, reqs}    reqs: the argument lists received (at most 8 a turn)
+#   tip_host_close(h) -> 0
+#   tip_send(dir, args, now_wall) -> bool      true when a live host took the arguments
+#   tip_encode(args) / tip_decode(t) -> {ok, args}
+
+use sysinfo
+use netctl
+use seq
+use map
+use ../codec/octets
+use ../crypto/crypto
+
+fn tip_max_args() = 64
+
+fn tip_max_bytes() = 8192
+
+fn tip_max_age_ms() = 5000
+
+fn tip_wait_ms() = 1500
+
+fn tip_aad() = "lumedesk-tabs-v1"
+
+fn tip_aad_ack() = "lumedesk-tabs-ack-v1"
+
+law tip_limits() = tip_max_bytes() <= 8192 and tip_max_args() <= 64 and tip_max_age_ms() > 0 and tip_wait_ms() < tip_max_age_ms()
+
+fn tip_host_file() = "tabs-host.txt"
+
+priv fn wall_ms() = os_unix_time() * 1000
+
+fn tip_key_file() = "tabs.key"
+
+# ---- Arguments: joined by byte 0 (an argument never holds it: the command line cannot carry it)
+
+fn tip_encode(args) = match args
+    Nil        => ""
+    Cons(h, t) => seq_fold(t, h, fn(acc, a) => acc + "\0" + a)
+
+priv fn split0(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => let c = at(t, i) in if c == "\0" then {xs: Cons(acc.cur, acc.xs), cur: ""} else {acc with cur: acc.cur + c}) in
+    seq_rev(Cons(r.cur, r.xs))
+
+fn tip_decode(t) =
+    if t == "" or count(t) > tip_max_bytes() then
+        {ok: false, args: Nil}
+    else
+        let xs = split0(t) in
+        if count(xs) > tip_max_args() then
+            {ok: false, args: Nil}
+        else
+            {ok: true, args: xs}
+
+# ---- Sealing
+
+fn tip_seal(key, nonce, now_wall, body) = nonce + (crypto.aead_seal(key, nonce, tip_aad(), oct_u64be(now_wall) + body)).data_bytes
+
+fn tip_open(key, d) =
+    let bad = {ok: false, nonce: "", at: 0, body: ""} in
+    if count(d) < 12 + 8 + 16 or count(d) > 12 + 8 + tip_max_bytes() + 16 then bad
+    else
+        let o = crypto.aead_open(key, slice(d, 0, 12), tip_aad(), slice(d, 12, count(d))) in
+        if not o.ok then bad else {ok: true, nonce: slice(d, 0, 12), at: oct_read_be(o.text, 0, 8), body: slice(o.text, 8, count(o.text))}
+
+fn tip_ack(key, nonce, req_nonce) = nonce + (crypto.aead_seal(key, nonce, tip_aad_ack(), req_nonce)).data_bytes
+
+fn tip_ack_ok(key, d, req_nonce) =
+    count(d) == 12 + 12 + 16 and (let o = crypto.aead_open(key, slice(d, 0, 12), tip_aad_ack(), slice(d, 12, count(d))) in o.ok and o.text == req_nonce)
+
+# A request is taken when it opens, is recent and its nonce was not seen in the last tip_max_age_ms().
+fn tip_fresh(seen, m, now_wall) = m.ok and now_wall - m.at <= tip_max_age_ms() and m.at - now_wall <= tip_max_age_ms() and map_get_or(seen, oct_to_hex(m.nonce), 0) == 0
+
+# ---- Files
+
+priv fn path(dir, name) = dir + "/" + name
+
+priv fn key_of(dir, make) =
+    let f = path(dir, tip_key_file()) in
+    let old = if fs_path_exists(f) == 1 and fs_size(f) == 64 then oct_of_hex(fs_read_file(f)) else {ok: false, v: ""} in
+    if old.ok and count(old.v) == 32 then old.v
+    else if not make then ""
+    else
+        let mk = if fs_path_exists(dir) == 1 then 1 else fs_mkdir_private(dir) in
+        let r = crypto.random(32) in
+        if r.ok and fs_write_private(f, oct_to_hex(r.data_bytes)) == 1 then r.data_bytes else ""
+
+# "<port> <unix ms>", renewed every 2 s; older than 10 s = the host is gone.
+fn tip_parse_host(t, now_wall) =
+    let sp = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == " " then i else acc) in
+    let port = if sp > 0 and sp <= 5 then toint(slice(t, 0, sp)) else 0 in
+    let stamp = if sp > 0 and count(t) - sp <= 20 then toint(slice(t, sp + 1, count(t))) else 0 in
+    if port > 0 and port < 65536 and now_wall - stamp <= 10000 and stamp - now_wall <= 10000 then port else 0
+
+# ---- Host
+
+fn tip_off() = {on: false, fd: 0 - 1, port: 0, dir: "", key: "", seen: map_new(), seen_at: 0, beat_at: 0}
+
+fn tip_host_open(dir, now_wall) =
+    let key = key_of(dir, true) in
+    let fd = if key != "" then net_udp_bind_addr("127.0.0.1", 0) else 0 - 1 in
+    let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+    let port = if fd >= 0 then net_local_port(fd) else 0 in
+    if fd < 0 or port <= 0 or fs_write_private(path(dir, tip_host_file()), str(port) + " " + str(now_wall)) != 1 then
+        (let z = if fd >= 0 then net_close(fd) else 0 in tip_off())
+    else {(tip_off()) with on: true, fd: fd, port: port, dir: dir, key: key, beat_at: now_wall + 2000, seen_at: now_wall + tip_max_age_ms()}
+
+fn tip_host_close(h) =
+    if not h.on then 0
+    else
+        let mine = tip_parse_host(fs_read_file(path(h.dir, tip_host_file())), wall_ms()) == h.port in
+        let z = if mine then fs_remove(path(h.dir, tip_host_file())) else 0 in
+        net_close(h.fd)
+
+priv fn recv_go(h, now, k, reqs) =
+    if k >= 8 then {h: h, reqs: reqs}
+    else
+        let d = net_udp_recv_from(h.fd, 12 + 8 + tip_max_bytes() + 16) in
+        if d == "" then {h: h, reqs: reqs}
+        else if net_last_peer_ip() != "127.0.0.1" then recv_go(h, now, k + 1, reqs)
+        else
+            let m = tip_open(h.key, d) in
+            let a = if tip_fresh(h.seen, m, now) then tip_decode(m.body) else {ok: false, args: Nil} in
+            if not a.ok then recv_go(h, now, k + 1, reqs)
+            else
+                let n = crypto.random(12) in
+                let s = if n.ok then net_udp_send_to(h.fd, "127.0.0.1", net_last_peer_port(), tip_ack(h.key, n.data_bytes, m.nonce)) else 0 in
+                recv_go({h with seen: map_put(h.seen, oct_to_hex(m.nonce), 1)}, now, k + 1, seq_concat(reqs, [a.args]))
+
+fn tip_host_turn(h, now_wall) =
+    if not h.on then {h: h, reqs: Nil}
+    else
+        let b = if now_wall >= h.beat_at then fs_write_private(path(h.dir, tip_host_file()), str(h.port) + " " + str(now_wall)) else 1 in
+        let h1 = {h with beat_at: if now_wall >= h.beat_at then now_wall + 2000 else h.beat_at, seen: if now_wall >= h.seen_at then map_new() else h.seen, seen_at: if now_wall >= h.seen_at then now_wall + 2 * tip_max_age_ms() else h.seen_at} in
+        recv_go(h1, now_wall, 0, Nil)
+
+# ---- Client
+
+priv fn wait_ack(fd, key, req_nonce, until) =
+    if os_monotonic_ns() / 1000000 >= until then
+        false
+    else
+        let d = net_udp_recv_from(fd, 64) in
+        if d != "" and net_last_peer_ip() == "127.0.0.1" and tip_ack_ok(key, d, req_nonce) then
+            true
+        else if d != "" then
+            wait_ack(fd, key, req_nonce, until)
+        else
+            let z = os_sleep_ms(20) in
+            wait_ack(fd, key, req_nonce, until)
+
+fn tip_send(dir, args, now_wall) =
+    let port = if fs_path_exists(path(dir, tip_host_file())) == 1 and fs_size(path(dir, tip_host_file())) <= 32 then tip_parse_host(fs_read_file(path(dir, tip_host_file())), now_wall) else 0 in
+    let key = if port > 0 then key_of(dir, false) else "" in
+    let body = tip_encode(args) in
+    if port == 0 or key == "" or count(body) > tip_max_bytes() or count(args) > tip_max_args() then false
+    else
+        let n = crypto.random(12) in
+        let fd = if n.ok then net_udp_bind_addr("127.0.0.1", 0) else 0 - 1 in
+        if fd < 0 then false
+        else
+            let nb = net_set_nonblocking(fd, 1) in
+            let s = net_udp_send_to(fd, "127.0.0.1", port, tip_seal(key, n.data_bytes, now_wall, body)) in
+            let ok = s > 0 and wait_ack(fd, key, n.data_bytes, os_monotonic_ns() / 1000000 + tip_wait_ms()) in
+            let z = net_close(fd) in
+            ok
+
+# ---- Tests
+
+fn test_tip_args() =
+    let a = ["pc.lume", "--password", "p w", "", "--tabs"] in
+    let d = tip_decode(tip_encode(a)) in
+    d.ok and d.args == a and not (tip_decode("")).ok and not (tip_decode(oct_repeat(65, tip_max_bytes() + 1))).ok and not (tip_decode(seq_fold(seq_range(0, 65), "x", fn(acc, i) => acc + "\0x"))).ok
+
+fn test_tip_seal_and_replay() =
+    let key = oct_repeat(7, 32) in
+    let nonce = oct_repeat(3, 12) in
+    let d = tip_seal(key, nonce, 100000, tip_encode(["a", "b"])) in
+    let m = tip_open(key, d) in
+    let seen = map_put(map_new(), oct_to_hex(nonce), 1) in
+    let ack = tip_ack(key, oct_repeat(4, 12), nonce) in
+    m.ok and m.at == 100000 and (tip_decode(m.body)).args == ["a", "b"] and tip_fresh(map_new(), m, 102000) and not tip_fresh(map_new(), m, 100000 + tip_max_age_ms() + 1) and not tip_fresh(seen, m, 100500)
+        and not (tip_open(oct_repeat(8, 32), d)).ok and tip_ack_ok(key, ack, nonce) and not tip_ack_ok(key, ack, oct_repeat(5, 12)) and not tip_ack_ok(oct_repeat(8, 32), ack, nonce)
+        and not (tip_open(key, slice(d, 0, count(d) - 1) + "x")).ok
+
+fn test_tip_host_file() = tip_parse_host("50123 100000", 105000) == 50123 and tip_parse_host("50123 100000", 111000) == 0 and tip_parse_host("70000 100000", 100000) == 0 and tip_parse_host("x", 0) == 0 and tip_parse_host("", 0) == 0

@@ -1,0 +1,248 @@
+# monitor_virtual.src — partes puras do monitor virtual
+#
+#   mvi_modo(w, h, hz) -> {ok, err, w, h, hz}          DisplayMode validado (640..16384 x 480..16384 a 1..240 Hz)
+#   mvi_pedido(texto) -> {ok, err, w, h, hz}           parse_request de "WxH[@hz]" (--virtual-display)
+#   mvi_alocador_novo() / mvi_alocar(a) / mvi_liberar(a, i) / mvi_ativos(a)   ConnectorAllocator (4 conectores)
+#   mvi_guid(uid) -> 16 bytes                          GUID determinístico do monitor virtual
+#   mvi_gerente(ok, fisicos) / mvi_criar(g, uid, nome, w, h, hz, hdr) -> {ok, g, x, y}   VirtualDisplayManager
+#
+# Retângulos {x, y, w, h} em coordenadas do desktop virtual; right/bottom saturam em 2^31 - 1.
+
+use ../codec/wire
+use ../codec/octets
+use ../crypto/crypto
+use seq
+
+fn vmon_max_connectors() = 4
+
+fn vmon_hz_default() = 60
+
+# ---- DisplayMode (§5.7)
+
+fn vmon_mode(w, h, hz) =
+    if w < 640 or w > 16384 then
+        {ok: false, err: "width out of range", w: 0, h: 0, hz: 0}
+    else if h < 480 or h > 16384 then
+        {ok: false, err: "height out of range", w: 0, h: 0, hz: 0}
+    else if hz < 1 or hz > 240 then
+        {ok: false, err: "refresh rate out of range", w: 0, h: 0, hz: 0}
+    else
+        {ok: true, err: "", w: w, h: h, hz: hz}
+
+# ---- parse_request (§4.19): divide em "@" (sem "@" = 60 Hz); a resolução divide no primeiro "x" ou "X"; tira os
+# espaços de cada parte; número decimal sem sinal de até 10 dígitos e <= 2^32 - 1; depois o DisplayMode.
+
+fn vmon_space(c) = c == " " or c == "\t"
+
+fn vmon_trim_ini(s, i) = if i < count(s) and vmon_space(at(s, i)) then vmon_trim_ini(s, i + 1) else i
+
+fn vmon_trim_end(s, j) = if j > 0 and vmon_space(at(s, j - 1)) then vmon_trim_end(s, j - 1) else j
+
+fn vmon_trim(s) =
+    let i = vmon_trim_ini(s, 0) in
+    let j = vmon_trim_end(s, count(s)) in
+    if j <= i then
+        ""
+    else
+        slice(s, i, j)
+
+fn vmon_find(s, i, a, b) =
+    if i >= count(s) then
+        0 - 1
+    else if at(s, i) == a or at(s, i) == b then
+        i
+    else
+        vmon_find(s, i + 1, a, b)
+
+fn vmon_digits(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = ord(at(s, i)) in
+        if c < 48 or c > 57 then
+            0 - 1
+        else
+            vmon_digits(s, i + 1, acc * 10 + c - 48)
+
+fn vmon_u32(s) =
+    if count(s) == 0 or count(s) > 10 then
+        {ok: false, v: 0}
+    else
+        let v = vmon_digits(s, 0, 0) in
+        {ok: v >= 0 and v <= 4294967295, v: v}
+
+fn vmon_request(text) =
+    let at_sign = vmon_find(text, 0, "@", "@") in
+    let res = if at_sign < 0 then text else slice(text, 0, at_sign) in
+    let hz_txt = if at_sign < 0 then "" else vmon_trim(slice(text, at_sign + 1, count(text))) in
+    let hz = if at_sign < 0 then {ok: true, v: vmon_hz_default()} else vmon_u32(hz_txt) in
+    let xi = vmon_find(res, 0, "x", "X") in
+    let fail = fn(e) => {ok: false, err: e, w: 0, h: 0, hz: 0} in
+    if not hz.ok then
+        fail("invalid refresh rate in `" + text + "`; expected WxH@hz")
+    else if xi < 0 then
+        fail("expected WxH[@hz], got `" + text + "`")
+    else
+        let w = vmon_u32(vmon_trim(slice(res, 0, xi))) in
+        let h = vmon_u32(vmon_trim(slice(res, xi + 1, count(res)))) in
+        if not w.ok then fail("invalid width in `" + text + "`") else if not h.ok then fail("invalid height in `" + text + "`") else vmon_mode(w.v, h.v, hz.v)
+
+# ---- ConnectorAllocator (§3.6): máscara de 4 bits; reserva o menor livre; liberar fora da faixa ou já livre não faz
+# nada.
+
+fn vmon_allocator_new() = {mask: 0}
+
+fn vmon_free(a, i) =
+    if i >= vmon_max_connectors() then
+        0 - 1
+    else if bit_and(a.mask, bit_shl(1, i)) == 0 then
+        i
+    else
+        vmon_free(a, i + 1)
+
+fn vmon_allocate(a) =
+    let i = vmon_free(a, 0) in
+    if i < 0 then
+        {ok: false, err: "no free connector (max 4)", a: a, i: 0 - 1}
+    else
+        {ok: true, err: "", a: {mask: bit_or(a.mask, bit_shl(1, i))}, i: i}
+
+fn vmon_release(a, i) =
+    if i < 0 or i >= vmon_max_connectors() then
+        a
+    else
+        {mask: bit_and(a.mask, bit_xor(bit_shl(1, i), 15))}
+
+fn vmon_active_list(a) = seq_fold(seq_range(0, vmon_max_connectors()), 0, fn(n, i) => if bit_and(a.mask, bit_shl(1, i)) != 0 then n + 1 else n)
+
+# ---- GUID (§4.19): primeiros 16 bytes do SHA-256(domínio + uid), com versão 5 (byte 6) e variante RFC 4122 (byte 8).
+
+fn vmon_exchange_byte(s, i, v) = slice(s, 0, i) + chr(v) + slice(s, i + 1, count(s))
+
+fn vmon_guid(uid) =
+    let h = slice(crypto_sha256(domain_guid_iddcx() + uid), 0, 16) in
+    let a = vmon_exchange_byte(h, 6, bit_or(bit_and(ord(at(h, 6)), 15), 80)) in
+    vmon_exchange_byte(a, 8, bit_or(bit_and(ord(at(a, 8)), 63), 128))
+
+# ---- VirtualDisplayManager (§4.19): posicionamento estilo Apollo. Um monitor novo vai para o canto inferior direito
+# (o maior right e o maior bottom, independentes, entre físicos e virtuais); um existente mantém a origem; quem passar
+# a se sobrepor a ele (sobreposição estrita: bordas encostadas não contam) é movido, em ordem de GUID, para um novo
+# canto. Diferente da referência (§9 item 14), as faixas são as do DisplayMode (a referência prendia a taxa em
+# 24..240 no gerente e aceitava 1..240 no driver).
+
+fn vmon_sat() = 2147483647
+
+fn vmon_right(r) = if r.x > vmon_sat() - r.w then vmon_sat() else r.x + r.w
+
+fn vmon_bottom(r) = if r.y > vmon_sat() - r.h then vmon_sat() else r.y + r.h
+
+fn vmon_overlays(a, b) = a.x < vmon_right(b) and b.x < vmon_right(a) and a.y < vmon_bottom(b) and b.y < vmon_bottom(a)
+
+fn vmon_manager(ok, physical) = {ok: ok, physical: physical, virtual_list: []}
+
+fn vmon_lim(v, lo, hi) = if v < lo then lo else if v > hi then hi else v
+
+fn vmon_corner(g, except) =
+    let all = seq_concat(g.physical, seq_filter(g.virtual_list, fn(v) => v.guid != except)) in
+    match all
+        Nil => {x: 0, y: 0}
+        Cons(_, _) => {x: seq_fold(all, 0 - 2147483648, fn(m, r) => if vmon_right(r) > m then vmon_right(r) else m), y: seq_fold(all, 0 - 2147483648, fn(m, r) => if vmon_bottom(r) > m then vmon_bottom(r) else m)}
+
+# Ordem de GUID: comparação byte a byte.
+fn vmon_smaller(a, b, i) =
+    if i >= count(a) then
+        false
+    else if ord(at(a, i)) != ord(at(b, i)) then
+        ord(at(a, i)) < ord(at(b, i))
+    else
+        vmon_smaller(a, b, i + 1)
+
+fn vmon_inserts(l, v) = match l
+    Nil => [v]
+    Cons(h, r) => if vmon_smaller(v.guid, h.guid, 0) then Cons(v, l) else Cons(h, vmon_inserts(r, v))
+
+fn vmon_having(g, v) = {g with virtual_list: vmon_inserts(seq_filter(g.virtual_list, fn(x) => x.guid != v.guid), v)}
+
+fn vmon_reflows(g, updated, l) = match l
+    Nil => g
+    Cons(v, r) =>
+        let current = seq_filter(g.virtual_list, fn(x) => x.guid == updated) in
+        let goal = match current
+            Nil => v
+            Cons(a, _) => a
+        in
+        if v.guid != updated and vmon_overlays(v, goal) then (let c = vmon_corner(g, v.guid) in vmon_reflows(vmon_having(g, {v with x: c.x, y: c.y}), updated, r)) else vmon_reflows(g, updated, r)
+
+fn vmon_create(g, uid, display_name, w, h, hz, hdr) =
+    if not g.ok then
+        {ok: false, g: g, x: 0, y: 0}
+    else
+        let guid = vmon_guid(uid) in
+        let previous = seq_filter(g.virtual_list, fn(v) => v.guid == guid) in
+        let pos = match previous
+            Nil => vmon_corner(g, guid)
+            Cons(a, _) => {x: a.x, y: a.y}
+        in
+        let v = {guid: guid, uid: uid, display_name: display_name, x: pos.x, y: pos.y, w: vmon_lim(w, 640, 16384), h: vmon_lim(h, 480, 16384), hz: vmon_lim(hz, 1, 240), hdr: hdr} in
+        let g2 = vmon_having(g, v) in
+        let g3 = vmon_reflows(g2, guid, g2.virtual_list) in
+        {ok: true, g: g3, x: pos.x, y: pos.y}
+
+fn vmon_position(g, uid) =
+    let l = seq_filter(g.virtual_list, fn(v) => v.guid == vmon_guid(uid)) in
+    match l
+        Nil => {ok: false, x: 0, y: 0}
+        Cons(v, _) => {ok: true, x: v.x, y: v.y}
+
+law vmon_lim_range(v: int, lo: int, hi: int) = if lo <= hi then vmon_lim(v, lo, hi) >= lo and vmon_lim(v, lo, hi) <= hi else 1 == 1
+
+# ---- Testes (critérios da §8)
+
+fn test_vmon_mode() = (vmon_mode(1920, 1080, 60)).ok and (vmon_mode(640, 480, 1)).ok and (vmon_mode(3840, 2160, 240)).ok and (vmon_mode(320, 240, 60)).err == "width out of range" and (vmon_mode(1920, 1080, 0)).err == "refresh rate out of range" and (vmon_mode(1920, 1080, 300)).err == "refresh rate out of range" and (vmon_mode(20000, 1080, 60)).err == "width out of range" and (vmon_mode(1920, 400, 60)).err == "height out of range"
+
+fn test_vmon_request() =
+    let a = vmon_request("1920x1080") in
+    let b = vmon_request("2560x1440@120") in
+    let c = vmon_request(" 3840X2160 @ 60 ") in
+    a.ok and a.hz == 60 and a.w == 1920 and b.ok and b.hz == 120 and b.h == 1440 and c.ok and c.w == 3840 and c.h == 2160 and c.hz == 60 and (vmon_request("1920")).err == "expected WxH[@hz], got `1920`" and not (vmon_request("1920x")).ok and (vmon_request("axb")).err == "invalid width in `axb`" and (vmon_request("1920x1080@xx")).err == "invalid refresh rate in `1920x1080@xx`; expected WxH@hz" and (vmon_request("320x240")).err == "width out of range" and (vmon_request("1920x1080@0")).err == "refresh rate out of range" and not (vmon_request("99999999999x1080")).ok and not (vmon_request("-1920x1080")).ok
+
+fn test_vmon_allocator() =
+    let a = vmon_allocate(vmon_allocator_new()) in
+    let b = vmon_allocate(a.a) in
+    let c = vmon_allocate(b.a) in
+    let d = vmon_allocate(c.a) in
+    let e = vmon_allocate(d.a) in
+    let f = vmon_release(d.a, 1) in
+    let g = vmon_release(f, 1) in
+    let h = vmon_allocate(g) in
+    [a.i, b.i, c.i, d.i] == [0, 1, 2, 3] and not e.ok and vmon_active_list(d.a) == 4 and vmon_active_list(g) == 3 and h.i == 1 and vmon_release(d.a, 7) == d.a and vmon_release(d.a, 0 - 1) == d.a
+
+# GUID: determinístico, 16 bytes, versão 5 e variante RFC 4122, e o mesmo SHA-256 truncado nos outros bytes.
+fn test_vmon_guid() =
+    let g = vmon_guid("cliente-1") in
+    let h = crypto_sha256(domain_guid_iddcx() + "cliente-1") in
+    count(g) == 16 and g == vmon_guid("cliente-1") and g != vmon_guid("cliente-2") and bit_and(ord(at(g, 6)), 240) == 80 and bit_and(ord(at(g, 8)), 192) == 128 and slice(g, 0, 6) == slice(h, 0, 6) and at(g, 7) == at(h, 7) and slice(g, 9, 16) == slice(h, 9, 16)
+
+# Sem monitor físico: o primeiro fica em (0, 0) e o segundo, 2560x1440, no canto (2560, 1440). Gerente sem driver:
+# nada.
+fn test_vmon_headless() =
+    let a = vmon_create(vmon_manager(true, []), "a", "a", 2560, 1440, 60, false) in
+    let b = vmon_create(a.g, "b", "b", 1920, 1080, 60, false) in
+    a.ok and a.x == 0 and a.y == 0 and b.x == 2560 and b.y == 1440 and not (vmon_create(vmon_manager(false, []), "a", "a", 1920, 1080, 60, false)).ok
+
+# Atualizar mantém a origem; só se move quem passa a se sobrepor. "a" em (0, 0) cresce até 3000x2000 e passa a
+# cobrir "b" em (2560, 1440): "b" vai para o novo canto (3000, 2000).
+fn test_vmon_update() =
+    let a = vmon_create(vmon_manager(true, []), "a", "a", 2560, 1440, 60, false) in
+    let b = vmon_create(a.g, "b", "b", 1920, 1080, 60, false) in
+    let a2 = vmon_create(b.g, "a", "a", 2560, 1440, 120, false) in
+    let a3 = vmon_create(a2.g, "a", "a", 3000, 2000, 60, false) in
+    a2.x == 0 and a2.y == 0 and (vmon_position(a2.g, "b")).x == 2560 and a3.x == 0 and vmon_position(a3.g, "b") == {ok: true, x: 3000, y: 2000}
+
+# Físicos: um 4K -> (3840, 2160); dois 1080p lado a lado -> (3840, 1080); um monitor à esquerda (x negativo) não
+# puxa o canto; bordas encostadas não são sobreposição; right() satura.
+fn test_vmon_physical() =
+    let k4 = vmon_create(vmon_manager(true, [{x: 0, y: 0, w: 3840, h: 2160}]), "v", "v", 1920, 1080, 60, false) in
+    let two = vmon_create(vmon_manager(true, [{x: 0, y: 0, w: 1920, h: 1080}, {x: 1920, y: 0, w: 1920, h: 1080}]), "v", "v", 1920, 1080, 60, false) in
+    let left = vmon_create(vmon_manager(true, [{x: 0 - 1920, y: 0, w: 1920, h: 1080}, {x: 0, y: 0, w: 1920, h: 1080}]), "v", "v", 1920, 1080, 60, false) in
+    k4.x == 3840 and k4.y == 2160 and two.x == 3840 and two.y == 1080 and left.x == 1920 and left.y == 1080 and not vmon_overlays({x: 0, y: 0, w: 10, h: 10}, {x: 10, y: 0, w: 10, h: 10}) and vmon_overlays({x: 0, y: 0, w: 10, h: 10}, {x: 9, y: 9, w: 10, h: 10}) and vmon_right({x: 2147483000, y: 0, w: 5000, h: 1}) == 2147483647

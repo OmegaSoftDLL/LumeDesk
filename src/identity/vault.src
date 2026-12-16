@@ -1,0 +1,113 @@
+# cofre.src — cofre de credenciais em envelope
+#
+# KEK = PBKDF2-HMAC-SHA256(material, sal[16], 100 000, 32).
+# Para cada entrada:
+#   - DEK aleatória de 32 bytes;
+#   - texto cifrado = ChaCha20-Poly1305(DEK, nonce_dados[12], AAD = id, texto);
+#   - DEK embrulhada = ChaCha20-Poly1305(KEK, nonce_dek[12], AAD = id, DEK), 48 bytes.
+# Os nonces são aleatórios, e cada selagem tem DEK nova, então nenhum par
+# (chave, nonce) se repete.
+#
+# É 🧩 no Rust: nenhum binário usa, e o formato em disco não existe (01 §4.7,
+# "Em aberto"). Aqui o cofre é um valor: {sal, kek, entradas}, e selar devolve
+# o cofre novo. Uma selagem com um id já presente substitui a entrada, como o
+# HashMap do Rust.
+#
+# Erros: "autenticacao_falhou", "entrada_nao_encontrada", "entropia_indisponivel".
+#
+# Uso: use ../identidade/cofre e cofre.novo(material).
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+
+fn iterations() = 100000
+
+priv fn size_salt() = 16
+
+fn derive_kek(material, salt) = (crypto.crypto_pbkdf2_sha256(material, salt, iterations(), 32)).key
+
+priv fn fail(e) = {ok: false, err: e, vault: {salt: "", kek: "", inputs: Nil}}
+
+# {ok, err, cofre}
+fn of_salt(material, salt) =
+    if count(salt) != size_salt() then
+        fail("sal_invalido")
+    else
+        {ok: true, err: "", vault: {salt: salt, kek: derive_kek(material, salt), inputs: Nil}}
+
+priv fn new(material) =
+    let s = crypto.random(size_salt()) in
+    if s.ok then
+        of_salt(material, s.data_bytes)
+    else
+        fail("entropia_indisponivel")
+
+priv fn no_id(xs, id) = seq_filter(xs, fn(r) => r.id != id)
+
+# {ok, err, cofre, registro}
+priv fn seal(cf, id, text) =
+    let dek = crypto.random(32) in
+    let n1 = crypto.random(12) in
+    let n2 = crypto.random(12) in
+    if not (dek.ok and n1.ok and n2.ok) then
+        {ok: false, err: "entropia_indisponivel", vault: cf, registration: reg_empty()}
+    else
+        let c = crypto.aead_seal(dek.data_bytes, n1.data_bytes, id, text) in
+        let w = crypto.aead_seal(cf.kek, n2.data_bytes, id, dek.data_bytes) in
+        if not (c.ok and w.ok) then
+            {ok: false, err: "tamanho_invalido", vault: cf, registration: reg_empty()}
+        else
+            let r = {id: id, nonce_data: n1.data_bytes, encrypted: c.data_bytes, nonce_dek: n2.data_bytes, dek_wrapped: w.data_bytes} in
+            {ok: true, err: "", vault: {cf with inputs: Cons(r, no_id(cf.inputs, id))}, registration: r}
+
+fn reg_empty() = {id: "", nonce_data: "", encrypted: "", nonce_dek: "", dek_wrapped: ""}
+
+# {ok, err, texto}
+fn open_record(cf, r) =
+    let d = crypto.aead_open(cf.kek, r.nonce_dek, r.id, r.dek_wrapped) in
+    if not d.ok or count(d.text) != 32 then
+        {ok: false, err: "autenticacao_falhou", text: ""}
+    else
+        let p = crypto.aead_open(d.text, r.nonce_data, r.id, r.encrypted) in
+        if p.ok then
+            {ok: true, err: "", text: p.text}
+        else
+            {ok: false, err: "autenticacao_falhou", text: ""}
+
+priv fn find(xs, id) = match xs
+    Nil        => {ok: false, r: reg_empty()}
+    Cons(r, t) => if r.id == id then {ok: true, r: r} else find(t, id)
+
+priv fn open(cf, id) =
+    let a = find(cf.inputs, id) in
+    if a.ok then
+        open_record(cf, a.r)
+    else
+        {ok: false, err: "entrada_nao_encontrada", text: ""}
+
+# DEK embrulhada: 32 bytes + tag.
+fn size_dek_wrapped(n)
+  requires n == 32
+  ensures result == 48
+= n + 16
+
+law dek_wrapped_48(n: int) = if n == 32 then n + 16 == 48 else 1 == 1
+
+# ---- Testes: A11 (envelope_vault_seals_and_opens_with_per_entry_dek)
+
+fn test_vlt_a11_envelope() =
+    let c0 = new("material mestre") in
+    let a = seal(c0.vault, "srv-1", "senha um") in
+    let b = seal(a.vault, "srv-2", "senha dois") in
+    let reopened = of_salt("material mestre", c0.vault.salt) in
+    let wrong = of_salt("outro material", c0.vault.salt) in
+    c0.ok and count(c0.vault.salt) == 16 and a.ok and b.ok and count(a.registration.dek_wrapped) == size_dek_wrapped(32) and a.registration.dek_wrapped != b.registration.dek_wrapped and (open(b.vault, "srv-1")).text == "senha um" and (open(b.vault, "srv-2")).text == "senha dois" and (open_record(reopened.vault, b.registration)).text == "senha dois" and (open_record(wrong.vault, b.registration)).err == "autenticacao_falhou" and (open(b.vault, "srv-3")).err == "entrada_nao_encontrada"
+
+# Registro adulterado, ou com o id trocado (a AAD), não abre; o mesmo id substitui.
+fn test_cof_tampered_and_substitution() =
+    let c0 = of_salt("m", oct_repeat(7, 16)) in
+    let a = seal(c0.vault, "x", "um") in
+    let r = a.registration in
+    let b = seal(a.vault, "x", "dois") in
+    not (open_record(a.vault, {r with id: "y"})).ok and not (open_record(a.vault, {r with encrypted: oct_one(bit_xor(oct_on(r.encrypted, 0), 1)) + oct_drop(r.encrypted, 1)})).ok and not (open_record(a.vault, {r with dek_wrapped: oct_take(r.dek_wrapped, 47)})).ok and count(b.vault.inputs) == 1 and (open(b.vault, "x")).text == "dois" and not (of_salt("m", oct_repeat(7, 15))).ok

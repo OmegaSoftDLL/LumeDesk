@@ -1,0 +1,6 @@
+# lumedesk-server — coordenador do plano de controle.
+# A lógica e os testes estão em src/coordenador/principal.src; aqui só a entrada do programa.
+
+use ../coordinator/main_prog
+
+print str(os_exit(main_prog.execute()))

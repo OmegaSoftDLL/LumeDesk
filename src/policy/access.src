@@ -1,0 +1,139 @@
+# acesso.src — autorização da sessão no handshake do agente, sem I/O
+#
+#   autorizar(ctx) -> {etapa ("rejeitar" | "mfa" | "abrir"), erro {code, message}, auditoria, quem, decisao}
+#       ctx: {modo ("mesh" | "lan"), politica_ativa, peer {tem, signing_key, fqdn, id, user, tem_session, grant},
+#             chave_hello, so {tem, familia, v}, remoto_ip, remoto_txt, tem_dir_gravacao}
+#   abrir(r, ctx, sessao_id, mfa_feito) -> {auditoria, dlp, marca, gravar}
+#   descrever(chave)  "ID <DeviceId>" ou "no identity"
+# Depois de "mfa", quem chama roda o step-up (mfa.src) e, com sucesso, chama abrir.
+#
+# Diferenças do Rust:
+#   - 9.2-4: no modo mesh com política ativa, conexão de endereço fora do netmap é recusada (UNAUTHORIZED);
+#     no Rust ela caía no "modo LAN" e valia só a senha.
+#   - 9.2-6: "record" sem --recordings-dir é recusado antes do MFA, sem gastar um código.
+
+use seq
+use ../codec/session
+use ../identity/identity
+use policy
+
+fn opacity_mark() = 96
+
+fn no_limit() = 4611686018427387904
+
+priv fn aud(kind, outcome, actor, detail) = {kind: kind, outcome: outcome, actor: actor, detail: detail}
+
+fn describe(key) =
+    if count(key) == 32 then
+        "ID " + identity.id_text(identity.device_id(key))
+    else
+        "no identity"
+
+fn reject(code, msg, who, extra) = {stage: "rejeitar", error_info: {code: code, message: msg}, audit: [aud("session_denied", "denied", who.label, msg)], who: who, decision: policy.denied(), has_decision: false}
+
+fn txt_version(v) = str(seq_nth(v, 0)) + "." + str(seq_nth(v, 1)) + "." + str(seq_nth(v, 2))
+
+fn txt_violation(x) =
+    if x.type_tag == "so_antigo" then
+        "OutdatedOs { family: " + x.family_name + ", required: " + txt_version(x.required) + ", actual: " + txt_version(x.current) + " }"
+    else
+        "DisallowedNetwork(" + str(x.ip / 16777216) + "." + str(x.ip / 65536 % 256) + "." + str(x.ip / 256 % 256) + "." + str(x.ip % 256) + ")"
+
+priv fn join(xs) = seq_fold(xs, "", fn(acc, s) => if acc == "" then s else acc + ", " + s)
+
+fn authorize(ctx) =
+    if not ctx.peer.has then
+        let who = {label: describe(ctx.key_hello), user: describe(ctx.key_hello), subject: describe(ctx.key_hello)} in
+        if ctx.mode == "mesh" and ctx.policy_active then
+            reject(session.ses_error_unauthorized(), "the connection does not come from a peer in the netmap", who, Nil)
+        else
+            {stage: "abrir", error_info: {code: 0, message: ""}, audit: Nil, who: who, decision: policy.denied(), has_decision: false}
+    else
+        let who = {label: ctx.peer.fqdn + " (" + ctx.peer.id + ")", user: if ctx.peer.user != "" then ctx.peer.user else ctx.peer.id, subject: ctx.peer.id} in
+        if count(ctx.key_hello) != 32 or ctx.key_hello != ctx.peer.signing_key then
+            reject(session.ses_error_unauthorized(), "the device key in Hello does not match the mesh identity of the connection", {who with label: describe(ctx.key_hello)}, Nil)
+        else if not ctx.peer.has_session then
+            {stage: "abrir", error_info: {code: 0, message: ""}, audit: Nil, who: who, decision: policy.denied(), has_decision: false}
+        else
+            let d = policy.of_grant(ctx.peer.grant) in
+            if not d.allowed then
+                reject(session.ses_error_policy_denied(), "policy: no session rule allows this peer", who, Nil)
+            else if not policy.pol_hours_ok(d.hours, os_unix_time()) then
+                # Request 69: the rule that allows this peer only holds on its days and hours.
+                reject(session.ses_error_policy_denied(), "policy: outside the hours of the session rule (" + d.hours + ")", who, Nil)
+            else
+                let vs = policy.evaluate_posture(d.posture, ctx.host_os, ctx.remote_ip) in
+                if vs != Nil then
+                    reject(session.ses_error_posture_rejected(), "device posture rejected by policy: [" + join(seq_map(vs, fn(x) => txt_violation(x))) + "]", who, Nil)
+                else if d.record and not ctx.has_dir_recording then
+                    reject(session.ses_error_internal(), "policy requires session recording but the agent has no --recordings-dir", who, Nil)
+                else
+                    {stage: if d.require_mfa then "mfa" else "abrir", error_info: {code: 0, message: ""}, audit: Nil, who: who, decision: d, has_decision: true}
+
+priv fn opc(has, v) = if has then "Some(" + str(v) + ")" else "None"
+
+fn yes_no(b) = if b then "true" else "false"
+
+# Sessão aberta: auditoria, DLP (só se copy ou paste definido; ausente = sem limite) e marca d'água.
+fn access_open(r, ctx, session_id, mfa_done) =
+    let d = r.decision in
+    let save = r.has_decision and d.record and ctx.has_dir_recording in
+    let has_dlp = r.has_decision and (d.has_max_copy or d.has_max_paste) in
+    let det = "mfa=" + yes_no(mfa_done) + " record=" + yes_no(save) + " watermark=" + yes_no(r.has_decision and d.watermark) + " clipboard_copy=" + opc(d.has_max_copy and r.has_decision, d.max_clipboard_copy_bytes) + " clipboard_paste=" + opc(d.has_max_paste and r.has_decision, d.max_clipboard_paste_bytes) in
+    {audit: [aud("session_connected", "ok", r.who.label, det)], save: save, has_dlp: has_dlp, dlp: {max_copy_of_host: if d.has_max_copy then d.max_clipboard_copy_bytes else no_limit(), max_paste_node_host: if d.has_max_paste then d.max_clipboard_paste_bytes else no_limit(), max_keypresses_per_s: 0}, mask: if r.has_decision then seq_map(seq_filter(seq_map(d.mask, fn(t) => policy.pol_mask_parse(t)), fn(m) => m.ok), fn(m) => {x: m.x, y: m.y, w: m.w, h: m.h}) else Nil, mark: {has: r.has_decision and d.watermark, user_name: r.who.user, ip: ctx.remote_txt, session: session_id, opacity: opacity_mark()}, perms: if r.has_decision and d.has_perms then d.perms else policy.default_permissions(), by_policy: r.has_decision and d.has_perms}
+
+law opacity_96(x: int) = opacity_mark() == 96
+
+# ---- Testes
+
+fn access_key() = identity.public(identity.fixed())
+
+fn access_grant_of(t) = policy.to_grant((policy.evaluate_session((policy.policy_parse(t)).p, {id: "c", user: "alice@example.com", ips: [ip4()], tags: Nil, country: ""}, {id: "s", user: "", ips: Nil, tags: ["tag:prod"], country: ""})).d)
+
+priv fn ip4() = {v: 4, b: "\x64\x40\x00\x09"}
+
+fn ctx_having(g) = {mode: "mesh", policy_active: true, peer: {has: true, signing_key: (access_key()).sgn, fqdn: "pc.acme.lume", id: "abcde-fghij", user: "alice@example.com", has_session: true, grant: g}, key_hello: (access_key()).sgn, host_os: {has: true, family_name: "windows", v: [10, 0, 19045]}, remote_ip: ip4(), remote_txt: "100.64.0.9:7070", has_dir_recording: true}
+
+fn rule(extra) = "{\"sessions\":[{\"action\":\"check\",\"src\":[\"alice@example.com\"],\"dst\":[\"tag:prod\"]" + extra + "}]}"
+
+# 19: DENIED -> POLICY_DENIED; minOs 10.0.22000 vs 10.0.19045 -> POSTURE_REJECTED com OutdatedOs; chave impostora -> UNAUTHORIZED.
+fn test_acs_rejections() =
+    let deny = authorize(ctx_having(policy.to_grant(policy.denied()))) in
+    let pos = authorize(ctx_having(access_grant_of(rule(",\"posture\":{\"minOs\":{\"windows\":\"10.0.22000\"}" + "}")))) in
+    let imp = authorize({ctx_having(access_grant_of(rule(""))) with key_hello: oct_rep(9)}) in
+    deny.stage == "rejeitar" and deny.error_info.code == session.ses_error_policy_denied() and (seq_nth(deny.audit, 0)).kind == "session_denied" and pos.error_info.code == session.ses_error_posture_rejected() and has_text(pos.error_info.message, "OutdatedOs") and imp.error_info.code == session.ses_error_unauthorized()
+
+fn oct_rep(b) = seq_fold(seq_range(0, 32), "", fn(a, i) => a + chr(b))
+
+priv fn has_text(s, k) = seq_any(seq_range(0, count(s) - count(k) + 1), fn(i) => slice(s, i, i + count(k)) == k) == 1
+
+# check pede MFA; accept abre direto; sem session (coordenador sem política) abre só com a senha.
+fn test_acs_stages() =
+    let m = authorize(ctx_having(access_grant_of(rule("")))) in
+    let a = authorize(ctx_having(access_grant_of("{\"sessions\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"*\"]}]}"))) in
+    let semp = authorize({ctx_having(policy.to_grant(policy.denied())) with peer: {(ctx_having(policy.to_grant(policy.denied()))).peer with has_session: false}}) in
+    m.stage == "mfa" and a.stage == "abrir" and semp.stage == "abrir" and not semp.has_decision
+
+# §9.2-4: no mesh com política, conexão fora do netmap é recusada; em LAN (ou mesh sem política) só a senha vale.
+fn test_acs_outside_of_netmap() =
+    let base = ctx_having(access_grant_of(rule(""))) in
+    let no_peer = {base with peer: {base.peer with has: false}} in
+    let mesh = authorize(no_peer) in
+    let lan = authorize({no_peer with mode: "lan"}) in
+    let mesh_free = authorize({no_peer with policy_active: false}) in
+    mesh.stage == "rejeitar" and mesh.error_info.code == session.ses_error_unauthorized() and lan.stage == "abrir" and mesh_free.stage == "abrir" and slice(lan.who.label, 0, 3) == "ID "
+
+# §9.2-6: "record" sem pasta de gravação é recusado antes do MFA.
+fn test_acs_recording_before_of_mfa() =
+    let r = authorize({ctx_having(access_grant_of(rule(",\"record\":true"))) with has_dir_recording: false}) in
+    r.stage == "rejeitar" and r.error_info.code == session.ses_error_internal() and r.error_info.message == "policy requires session recording but the agent has no --recordings-dir"
+
+# Abertura: DLP só com copy/paste definido (ausente = sem limite), marca d'água com opacidade 96 e detalhe da auditoria.
+fn test_acs_open() =
+    let c = ctx_having(access_grant_of(rule(",\"record\":true,\"watermark\":true,\"clipboard\":{\"paste\":4}"))) in
+    let r = authorize(c) in
+    let a = access_open(r, c, "0011223344556677", true) in
+    let d = (seq_nth(a.audit, 0)).detail in
+    a.save and a.has_dlp and a.dlp.max_paste_node_host == 4 and a.dlp.max_copy_of_host == no_limit() and a.mark.has and a.mark.opacity == 96 and a.mark.user_name == "alice@example.com" and d == "mfa=true record=true watermark=true clipboard_copy=None clipboard_paste=Some(4)"
+
+fn test_acs_describe() = describe("abc") == "no identity" and slice(describe((access_key()).sgn), 0, 3) == "ID "

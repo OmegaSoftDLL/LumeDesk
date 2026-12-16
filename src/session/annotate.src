@@ -1,0 +1,71 @@
+# annotate.src — drawing over the other computer's screen
+#
+# The viewer, in drawing mode (Ctrl+Alt+D), sends each stretch of a stroke as Annotation (envelope 74): points as
+# u16 x ‖ u16 y big-endian, normalized 0..65535 on the display being shown, a BGRA color and "clear". The agent keeps
+# one transparent window over that display (always on top, never takes focus, the click goes through), paints the
+# strokes into its picture and shows it at most 15 times a second. Clear, the end of the session or another display
+# removes everything. Only a session that may control the computer can draw.
+#
+#   ann_off(), ann_points(bytes) -> [{x, y}], ann_e_points(ps) -> bytes
+#   ann_apply(a, d, msg, now) -> a          d = the catalog entry of the display shown ({origin_x, origin_y, width, height})
+#   ann_flush(a, now) -> a,  ann_close(a) -> a
+
+use seq
+use winsys
+
+fn ann_points_max() = 512
+
+fn ann_canvas_max() = 8294400
+
+law ann_limits() = ann_points_max() * 4 <= 2048 and ann_canvas_max() == 3840 * 2160
+
+fn ann_off() = {on: false, hwnd: 0, canvas: buf_new(0), w: 0, h: 0, x: 0, y: 0, dirty: false, at: 0}
+
+fn ann_points(b) =
+    let n = count(b) / 4 in
+    if n > ann_points_max() then Nil else seq_map(seq_range(0, n), fn(i) => {x: ord(at(b, 4 * i)) * 256 + ord(at(b, 4 * i + 1)), y: ord(at(b, 4 * i + 2)) * 256 + ord(at(b, 4 * i + 3))})
+
+fn ann_e_points(ps) = seq_fold(ps, "", fn(acc, p) => acc + chr(p.x / 256 % 256) + chr(p.x % 256) + chr(p.y / 256 % 256) + chr(p.y % 256))
+
+fn ann_close(a) = let z = if a.hwnd != 0 then win_overlay_close(a.hwnd) else 0 in ann_off()
+
+priv fn open_on(d) =
+    let pixels = d.width * d.height in
+    if d.width <= 0 or d.height <= 0 or pixels > ann_canvas_max() then ann_off()
+    else
+        let o = win_overlay_open() in
+        if o.ok != 1 then ann_off()
+        else (let m = win_overlay_move(o.hwnd, d.origin_x, d.origin_y) in {on: true, hwnd: o.hwnd, canvas: buf_new(4 * pixels), w: d.width, h: d.height, x: d.origin_x, y: d.origin_y, dirty: false, at: 0})
+
+# msg = {points, color, clear}
+fn ann_apply(a0, d, msg, now) =
+    let a = if a0.on and (a0.w != d.width or a0.h != d.height or a0.x != d.origin_x or a0.y != d.origin_y) then ann_close(a0) else a0 in
+    if msg.clear then (if a.on then ann_close(a) else a)
+    else
+        let b = if a.on then a else open_on(d) in
+        if not b.on then b
+        else
+            let ps = seq_map(ann_points(msg.points), fn(p) => {x: p.x * b.w / 65536, y: p.y * b.h / 65536}) in
+            let c = if msg.color == 0 then 4294901760 else msg.color in
+            let z = seq_fold(seq_range(1, count(ps)), 0, fn(acc, i) => line(b, seq_nth(ps, i - 1), seq_nth(ps, i), c)) in
+            let z1 = if count(ps) == 1 then (let p0 = seq_nth(ps, 0) in dot(b, p0.x, p0.y, c)) else 0 in
+            {b with dirty: true}
+
+fn ann_flush(a, now) =
+    if not a.on or not a.dirty or now - a.at < 66 then a
+    else (let z = win_overlay_draw(a.hwnd, a.canvas, a.w, a.h, 4 * a.w) in {a with dirty: false, at: now})
+
+# A 3 x 3 dot of color c (0xAARRGGBB) at (x, y).
+priv fn dot(a, x, y, c) =
+    seq_fold(seq_range(0, 9), 0, fn(acc, k) => let px = x + k % 3 - 1 in let py = y + k / 3 - 1 in if px < 0 or py < 0 or px >= a.w or py >= a.h then acc else (let o = 4 * (py * a.w + px) in let s = buf_set(a.canvas, o, c % 256) in let g = buf_set(a.canvas, o + 1, c / 256 % 256) in let r = buf_set(a.canvas, o + 2, c / 65536 % 256) in let al = buf_set(a.canvas, o + 3, c / 16777216 % 256) in acc + 1))
+
+priv fn line(a, p, q, c) =
+    let dx = q.x - p.x in
+    let dy = q.y - p.y in
+    let n0 = if (if dx < 0 then 0 - dx else dx) > (if dy < 0 then 0 - dy else dy) then (if dx < 0 then 0 - dx else dx) else (if dy < 0 then 0 - dy else dy) in
+    let n = if n0 > 8192 then 8192 else n0 in
+    seq_fold(seq_range(0, n + 1), 0, fn(acc, i) => acc + dot(a, p.x + (if n == 0 then 0 else dx * i / n), p.y + (if n == 0 then 0 else dy * i / n), c))
+
+fn test_ann_points() =
+    let ps = [{x: 0, y: 65535}, {x: 300, y: 7}] in
+    ann_points(ann_e_points(ps)) == ps and ann_points("abc") == Nil and count(ann_e_points(ps)) == 8

@@ -1,0 +1,120 @@
+# windows_session_test.src — the real Windows test of a remote session (capture, input, files); run only with the
+# owner's authorization, on a desktop session (not over SSH), from the project folder, with the native Windows Lume:
+#   C:\Lume\bin\lume.exe run scripts/windows_session_test.src
+# Steps: build lumedesk-agent; start it on 127.0.0.1:7171 with a random password and read the certificate fingerprint
+# it prints; connect a test client (viewer_io, protocol v2 / SRP); count decoded pictures for 10 s and report the
+# resolution and the frame rate; move the pointer to the middle of the screen (watch it move); send a file and check
+# that it arrives in the agent's receive folder; stop the agent. Every step reports ok / FAIL; nothing is left running.
+
+use seq
+use process
+use winsys
+use ../src/codec/octets
+use ../src/codec/address
+use ../src/crypto/crypto
+use ../src/identity/identity
+use ../src/quic/x509
+use ../src/session/viewer
+use ../src/session/viewer_io
+
+priv fn says(x) = emit(x + chr(10))
+
+priv fn dir_test() = ".tmp/session_windows"
+
+priv fn exe() = dir_test() + "/lumedesk-agent.exe"
+
+priv fn lume() = "C:" + chr(92) + "Lume" + chr(92) + "bin" + chr(92) + "lume.exe"
+
+priv fn port() = 7171
+
+law port_fixed(x: int) = port() == 7171
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn has(s, x) = seq_any(seq_range(0, count(s) - count(x) + 1), fn(i) => slice(s, i, i + count(x)) == x) == 1
+
+priv fn after(s, x) =
+    let k = seq_fold(seq_range(0, count(s) - count(x) + 1), 0 - 1, fn(acc, i) => if acc < 0 and slice(s, i, i + count(x)) == x then i + count(x) else acc) in
+    if k < 0 then
+        ""
+    else
+        slice(s, k, count(s))
+
+# Reads the agent's output until the fingerprint line appears or the deadline passes.
+priv fn read_fingerprint(fd, buf, deadline) =
+    let r = os_fd_read_some(fd, 65536) in
+    let b = if r.n > 0 then buf + r.data else buf in
+    let t = after(b, "certificate fingerprint: ") in
+    if count(t) >= 95 then
+        slice(t, 0, 95)
+    else if now_ms() >= deadline then
+        ""
+    else
+        let z = if r.n <= 0 then os_sleep_ms(50) else 0 in
+        read_fingerprint(fd, b, deadline)
+
+priv fn view_cfg(pw, id) = {password: pw, totp: "", view_only: false, clipboard: false, device_key: (identity.public(id)).sgn, device_name: "lumedesk-session-test", posture: {os_family: "windows", os_major: 10, os_minor: 0, os_patch: 0}, max_w: 16384, max_h: 16384, srp: true, srp_rnd: (crypto.random(32)).data_bytes}
+
+priv fn note(got, e) =
+    if e.type_tag == "connected" then
+        {got with connected: e.text}
+    else if e.type_tag == "picture" then
+        {got with pictures: got.pictures + 1, w: e.frame.w, h: e.frame.h}
+    else if e.type_tag == "ended" then
+        {got with ended: e.text}
+    else if e.type_tag == "log" then
+        {got with logs: seq_concat(got.logs, [e.text])}
+    else
+        got
+
+priv fn run(s, deadline, got) =
+    if got.ended != "" or now_ms() >= deadline then
+        {s: s, got: got}
+    else
+        let t = viewer_io.io_turn(s, viewer_io.io_ops_lan(), 10, now_ms(), fn() => os_monotonic_ns() / 1000) in
+        run(t.s, deadline, seq_fold(t.ev, got, fn(acc, e) => note(acc, e)))
+
+priv fn line(ok, what) = says((if ok then "ok    " else "FAIL  ") + what)
+
+priv fn session(pw, fp) =
+    let id = (identity.of_keys(oct_repeat(41, 32), oct_repeat(42, 32))).id in
+    let o = viewer_io.io_open_lan((address.read_socket("127.0.0.1:" + str(port()))).sock, fp, now_ms()) in
+    if not o.ok then
+        (let z = line(false, "connect: " + o.err) in 1)
+    else
+        let w = fs_write_sync(dir_test() + "/probe.txt", "lumedesk session test " + str(os_unix_time())) in
+        let st = viewer_io.io_start(o.t, viewer_io.io_ops_lan(), viewer.viewer_new(view_cfg(pw, id), now_ms())) in
+        let t0 = now_ms() in
+        let r = run(viewer_io.io_files(st.s, dir_test() + "/client_in", [dir_test() + "/probe.txt"]), now_ms() + 10000, {connected: "", pictures: 0, w: 0, h: 0, ended: "", logs: Nil}) in
+        let secs = (now_ms() - t0) / 1000 in
+        let mv = if r.got.w > 0 then viewer_io.io_input(r.s, viewer_io.io_ops_lan(), viewer.viewer_move(r.s.vw, r.got.w / 2, r.got.h / 2, r.got.w, r.got.h)) else r.s in
+        let r2 = run(mv, now_ms() + 2000, r.got) in
+        let z = viewer_io.io_close(r2.s, viewer_io.io_ops_lan()) in
+        let a = line(r.got.connected != "", "session with SRP: connected to \"" + r.got.connected + "\"") in
+        let b = line(r.got.pictures >= 10, "capture: " + str(r.got.pictures) + " pictures of " + str(r.got.w) + "x" + str(r.got.h) + " in " + str(secs) + " s") in
+        let c = line(r.got.w > 0, "input: pointer moved to the middle of the screen (check it on the screen)") in
+        let d = line(seq_any(r2.got.logs, fn(x) => has(x, "sent probe.txt")) == 1, "file: probe.txt sent to the agent") in
+        if r.got.connected != "" and r.got.pictures >= 10 and seq_any(r2.got.logs, fn(x) => has(x, "sent probe.txt")) == 1 then 0 else 1
+
+fn main_prog() =
+    let z0 = fs_mkdir_private(".tmp") + fs_mkdir_private(dir_test()) + fs_mkdir(dir_test() + "/client_in") + fs_mkdir(dir_test() + "/agent_in") in
+    let b = os_run_capture_limit(lume(), ["build", "src/bin/lumedesk-agent.src", "-o", exe()], 1048576, 900000) in
+    let pw = oct_to_hex((crypto.random(8)).data_bytes) in
+    if b.exit_code != 0 then
+        (let e = line(false, "build lumedesk-agent") in 1)
+    else
+        let s = os_spawn_pipes(fs_native_path(exe()), ["--listen", "127.0.0.1:" + str(port()), "--password", pw, "--receive-dir", dir_test() + "/agent_in"], true) in
+        if s.ok != 1 then
+            (let e = line(false, "start lumedesk-agent") in 1)
+        else
+            let fp_text = read_fingerprint(s.out_fd, "", now_ms() + 20000) in
+            let fp = x509.read_fingerprint(fp_text) in
+            let r = if fp.ok then session(pw, fp.fp) else (let e = line(false, "agent fingerprint not printed") in 1) in
+            let k = os_kill_tree(s.pid) in
+            let c = os_fd_close(s.out_fd) + os_fd_close(s.err_fd) in
+            let f = line(fs_path_exists(dir_test() + "/agent_in/probe.txt") == 1, "file: probe.txt arrived in the agent's receive folder") in
+            if r == 0 and fs_path_exists(dir_test() + "/agent_in/probe.txt") == 1 then (let o = says("RESULT = OK") in 0) else (let o = says("RESULT = FAIL") in 1)
+
+fn test_tws_helpers() = after("x certificate fingerprint: ab", "certificate fingerprint: ") == "ab" and has("abc", "bc") and not has("abc", "cd")
+
+print str(os_exit(main_prog()))

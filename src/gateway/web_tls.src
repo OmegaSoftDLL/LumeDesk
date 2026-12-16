@@ -1,0 +1,515 @@
+# tls_web.src — servidor TLS 1.3 sobre TCP para navegadores, sem I/O (RFC 8446; o gateway só fala HTTPS)
+#
+#   novo(cert_der, p256_privada, aleatorio32, x25519_privada) -> st
+#   receber(st, bytes) -> {st, saida, dados, alerta}   saida: bytes para o socket; dados: texto de aplicação;
+#       alerta: 0, ou o código do alerta fatal enviado (a conexão termina); st.fase "fechado" depois de close_notify
+#   enviar(st, dados) -> {st, saida}                    em registros de até 16 KiB
+#   fechar(st) -> {st, saida}                           close_notify
+#
+# O que o servidor aceita (o resto falha fechado com o alerta do RFC 8446 §6):
+#   versão 0x0304 (supported_versions); suítes TLS_CHACHA20_POLY1305_SHA256 (preferida) e TLS_AES_128_GCM_SHA256;
+#   grupo x25519 com key_share (sem HelloRetryRequest); assinatura ecdsa_secp256r1_sha256 (certificado P-256, o que os
+#   navegadores aceitam); ALPN, se oferecido, tem de incluir "http/1.1"; compressão nula; session id ecoado e
+#   ChangeCipherSpec de compatibilidade (§D.4).
+# Camada de registros: tipo e versão conferidos; registro em claro até 16384 bytes e cifrado até 16384 + 256,
+# decididos pelo cabeçalho antes de esperar o corpo (record_overflow); um único CCS (0x01) aceito no handshake;
+# nonce = iv XOR número de sequência (nunca reutilizado; KeyUpdate troca a chave); conteúdo interno sem padding
+# vazio aceito, com o tipo no último byte não nulo.
+# Texto em claro (ex.: "GET / HTTP/1.1") não é um registro TLS válido: alerta e fim, sem resposta HTTP.
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+use ../quic/tls
+use ../quic/x509
+use ../crypto/rfc
+use ../codec/wire
+use ../crypto/mlkem
+
+fn suite_chacha() = 4867
+
+fn suite_aes() = 4865
+
+priv fn scheme_p256() = 1027
+
+fn max_clear() = 16384
+
+priv fn max_ciphertext() = 16640
+
+fn max_handshake() = 65536
+
+fn ct_ccs() = 20
+
+fn ct_alert() = 21
+
+fn ct_handshake() = 22
+
+fn ct_data() = 23
+
+# Alertas (RFC 8446 §6)
+fn a_close() = 0
+
+priv fn a_unexpected() = 10
+
+fn a_bad_mac() = 20
+
+fn a_overflow() = 22
+
+priv fn a_handshake() = 40
+
+priv fn a_illegal() = 47
+
+priv fn a_decode() = 50
+
+priv fn a_decrypt() = 51
+
+priv fn a_version() = 70
+
+priv fn a_internal() = 80
+
+priv fn a_alpn() = 120
+
+law registration_limited(n: int) = if n >= 0 and n <= 16640 then n + 5 <= 16645 else 1 == 1
+
+# ---- Chaves de tráfego e proteção de registros
+
+priv fn size_key(suite) = if suite == suite_aes() then 16 else 32
+
+priv fn web_tls_keys(suite, key_material) = {suite: suite, key_material: key_material, key: crypto.hkdf_expand_label(key_material, "key", "", size_key(suite)), iv: crypto.hkdf_expand_label(key_material, "iv", "", 12), seq: 0}
+
+# Record keys for a traffic secret (the relay's TLS client uses the same record layer, relay/relay_tls.src).
+fn web_tls_traffic_keys(suite, secret) = web_tls_keys(suite, secret)
+
+fn web_tls_no_keys() = no_keys()
+
+priv fn no_keys() = {suite: 0, key_material: "", key: "", iv: "", seq: 0}
+
+priv fn xor_bytes(a, b) = buf_to_str(seq_fold(seq_range(0, count(a)), buf_new(count(a)), fn(bf, i) => buf_set(bf, i, bit_xor(ord(at(a, i)), ord(at(b, i))))), 0, count(a))
+
+priv fn nonce(c) = xor_bytes(c.iv, oct_repeat(0, 4) + oct_u64be(c.seq))
+
+priv fn upcoming(c) = {c with seq: c.seq + 1}
+
+priv fn header(ct, n) = chr(ct) + "\x03\x03" + oct_u16be(n)
+
+priv fn aead_seal(c, aad, text) =
+    if c.suite == suite_aes() then
+        crypto.aes128_gcm_seal(c.key, nonce(c), aad, text)
+    else
+        crypto.aead_seal(c.key, nonce(c), aad, text)
+
+priv fn aead_open(c, aad, sealed) =
+    if c.suite == suite_aes() then
+        crypto.aes128_gcm_open(c.key, nonce(c), aad, sealed)
+    else
+        crypto.aead_open(c.key, nonce(c), aad, sealed)
+
+# Um registro cifrado (TLSCiphertext) com o tipo interno.
+fn web_tls_seal(c, type_tag, data_bytes) =
+    let internal = data_bytes + chr(type_tag) in
+    let aad = header(ct_data(), count(internal) + 16) in
+    let s = aead_seal(c, aad, internal) in
+    {c: upcoming(c), registration: aad + s.data_bytes}
+
+fn last_non_null(t, i) = if i < 0 then 0 - 1 else if ord(at(t, i)) != 0 then i else last_non_null(t, i - 1)
+
+# {ok, c, tipo, dados}
+fn web_tls_open(c, aad, msg_body) =
+    let a = aead_open(c, aad, msg_body) in
+    let k = if a.ok then last_non_null(a.text, count(a.text) - 1) else 0 - 1 in
+    if not a.ok or k < 0 then {ok: false, c: c, type_tag: 0, data_bytes: ""} else {ok: true, c: upcoming(c), type_tag: ord(at(a.text, k)), data_bytes: slice(a.text, 0, k)}
+
+# Um registro do fio: {tipo: "faltam" | "erro" | "reg", alerta, ct, cab, corpo, resto}
+fn read_registration(b) =
+    if count(b) < 5 then
+        {type_tag: "faltam", alert: 0, ct: 0, head: "", msg_body: "", resto: b}
+    else
+        let ct = ord(at(b, 0)) in
+        let v = oct_read_be(b, 1, 2) in
+        let n = oct_read_be(b, 3, 2) in
+        if ct < 20 or ct > 23 or v != 769 and v != 771 then
+            {type_tag: "erro", alert: a_decode(), ct: 0, head: "", msg_body: "", resto: ""}
+        else if ct == ct_data() and n > max_ciphertext() or ct != ct_data() and n > max_clear() then
+            {type_tag: "erro", alert: a_overflow(), ct: 0, head: "", msg_body: "", resto: ""}
+        else if count(b) < 5 + n then
+            {type_tag: "faltam", alert: 0, ct: 0, head: "", msg_body: "", resto: b}
+        else
+            {type_tag: "reg", alert: 0, ct: ct, head: slice(b, 0, 5), msg_body: slice(b, 5, 5 + n), resto: slice(b, 5 + n, count(b))}
+
+# ---- Handshake
+
+priv fn st_new(chain, p256, rnd, priv, pub) = {phase: "ch", chain: chain, p256: p256, rnd: rnd, priv: priv, pub: pub, buf: "", hs: "", rx: no_keys(), tx: no_keys(), transcribed: "", c_hs: "", s_hs: "", master: "", c_ap: "", s_ap: "", ccs: false, alpn: "", alts: Nil}
+
+fn web_tls_new(chain, p256, rnd, priv) = st_new(chain, p256, rnd, priv, (crypto.x25519_public(priv)).key)
+
+# A state that never handshakes (connections without TLS keep the same record shape), with no key work.
+fn web_tls_blank() = {(st_new(Nil, "", "", "", "")) with phase: "fechado"}
+
+# ---- SNI (RFC 6066 §3): several domains, each with its own certificate (14 §3.7, one per tenant)
+#   web_tls_with_names(st, alts)   alts = [{names: ["panel.a.example", "*.b.example"], chain, p256}]
+# The ClientHello's host_name picks the first alt with a matching name (exact, or "*." for exactly one label);
+# without SNI or without a match the default chain answers, so one-certificate setups do not change.
+fn web_tls_with_names(st, alts) = {st with alts: alts}
+
+priv fn lower_ascii(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else at(s, i)))
+
+# server_name extension body: list<2> of {type 0 = host_name, name<2>}; only the first entry is read.
+fn web_tls_sni_host(d) =
+    let n = oct_read_be(d, 0, 2) in
+    let k = oct_read_be(d, 3, 2) in
+    if count(d) < 5 or n != count(d) - 2 or oct_on(d, 2) != 0 or k < 1 or k > 255 or 5 + k > count(d) then
+        ""
+    else
+        lower_ascii(slice(d, 5, 5 + k))
+
+fn web_tls_name_match(pattern, host) =
+    let p = lower_ascii(pattern) in
+    if host == "" or p == "" then false
+    else if p == host then true
+    else if count(p) > 2 and slice(p, 0, 2) == "*." and count(host) > count(p) - 1 then
+        (let tail = slice(p, 1, count(p)) in let head = slice(host, 0, count(host) - count(tail)) in slice(host, count(host) - count(tail), count(host)) == tail and head != "" and seq_all(seq_range(0, count(head)), fn(i) => at(head, i) != ".") == 1)
+    else false
+
+fn web_tls_pick(st, sni) = seq_fold(st.alts, {found: false, chain: st.chain, p256: st.p256}, fn(acc, a) => if not acc.found and seq_any(a.names, fn(n) => web_tls_name_match(n, sni)) == 1 then {found: true, chain: a.chain, p256: a.p256} else acc)
+
+fn ch_bad(a) = {ok: false, alert: a, rnd: "", sid: "", pub: "", kem: "", suite: 0, alpn: "", sni: ""}
+
+priv fn read_client_hello(b) =
+    let v = tls.rd_n(b, 0, 2) in
+    let sid = if v.ok and count(b) >= 34 then tls.rd_vec(b, 34, 1) else {ok: false, v: "", i: 0} in
+    let su = if sid.ok then tls.rd_vec(b, sid.i, 2) else {ok: false, v: "", i: 0} in
+    let co = if su.ok then tls.rd_vec(b, su.i, 1) else {ok: false, v: "", i: 0} in
+    let ex = if co.ok then tls.rd_vec(b, co.i, 2) else {ok: false, v: "", i: 0} in
+    if not ex.ok or ex.i != count(b) or count(sid.v) > 32 then
+        ch_bad(a_decode())
+    else
+        let es = tls.read_exts(ex.v) in
+        let sv = tls.find_ext(es.xs, 43) in
+        let ks = tls.find_ext(es.xs, 51) in
+        let sa = tls.find_ext(es.xs, 13) in
+        let al = tls.find_ext(es.xs, 16) in
+        let sn = tls.find_ext(es.xs, 0) in
+        # X25519MLKEM768 (item 96) when the client offers it, else plain x25519: share = ML-KEM key + x25519 key.
+        let hy = if ks.has then tls.share_of(oct_drop(ks.d, 2), 0, tls.group_hybrid(), tls.hybrid_client_len()) else "" in
+        let pub = if hy != "" then oct_drop(hy, mlkem.mlk_ek_bytes()) else if ks.has then tls.share_x25519(oct_drop(ks.d, 2), 0) else "" in
+        if not es.ok then ch_bad(a_illegal())
+        else if not sv.has or not tls.has_u16(oct_drop(sv.d, 1), 772) then ch_bad(a_version())
+        else if co.v != "\x00" then ch_bad(a_illegal())
+        else if not tls.has_u16(su.v, suite_chacha()) and not tls.has_u16(su.v, suite_aes()) then ch_bad(a_handshake())
+        else if not sa.has or not tls.has_u16(oct_drop(sa.d, 2), scheme_p256()) then ch_bad(a_handshake())
+        else if al.has and not tls.alpn_has(al.d, "http/1.1") and not tls.alpn_has(al.d, wire.alpn_control()) then ch_bad(a_alpn())
+        else if pub == "" then ch_bad(a_handshake())
+        else {ok: true, alert: 0, rnd: oct_slice_part(b, 2, 34), sid: sid.v, pub: pub, kem: if hy != "" then oct_take(hy, mlkem.mlk_ek_bytes()) else "", suite: if tls.has_u16(su.v, suite_chacha()) then suite_chacha() else suite_aes(), alpn: if not al.has then "" else if tls.alpn_has(al.d, wire.alpn_control()) then wire.alpn_control() else "http/1.1", sni: if sn.has then web_tls_sni_host(sn.d) else ""}
+
+priv fn server_hello(rnd, sid, suite, grp, share) = tls.msg(2, tls.u16(771) + rnd + tls.v8(sid) + tls.u16(suite) + "\x00" + tls.v16(tls.ext(43, tls.u16(772)) + tls.ext(51, tls.u16(grp) + tls.v16(share))))
+
+priv fn encrypted_extensions(alpn) = tls.msg(8, tls.v16(if alpn != "" then tls.ext(16, tls.v16(tls.v8(alpn))) else ""))
+
+# Certificate (RFC 8446 §4.4.2): a folha primeiro e depois os intermediários, cada um sem extensões.
+fn certificate_chain(chain) = tls.msg(11, tls.v8("") + tls.v24(seq_fold(chain, "", fn(acc, der) => acc + tls.v24(der) + tls.v16(""))))
+
+priv fn certificate_verify(p256, transcribed) = tls.msg(15, tls.u16(scheme_p256()) + tls.v16(crypto.p256_sign(p256, tls.contents_cv(tls.label_cv_server(), transcribed))))
+
+# Fatia em registros de até 16 KiB, cifrados com c.
+fn seal_everything(c, type_tag, data_bytes) =
+    if count(data_bytes) <= max_clear() then
+        let s = web_tls_seal(c, type_tag, data_bytes) in
+        {c: s.c, output: s.registration}
+    else
+        let a = web_tls_seal(c, type_tag, slice(data_bytes, 0, max_clear())) in
+        let b = seal_everything(a.c, type_tag, slice(data_bytes, max_clear(), count(data_bytes))) in
+        {c: b.c, output: a.registration + b.output}
+
+priv fn r_empty(st) = {st: st, output: "", data_bytes: "", alert: 0}
+
+# Alerta fatal: cifrado se já há chave de envio; a conexão termina.
+priv fn fail(r, a) =
+    let st = r.st in
+    let reg = if st.tx.suite != 0 then (web_tls_seal(st.tx, ct_alert(), "\x02" + chr(a))).registration else header(ct_alert(), 2) + "\x02" + chr(a) in
+    {r with st: {st with phase: "erro"}, output: r.output + reg, alert: a}
+
+priv fn srv_ch(r, m) =
+    let st = r.st in
+    let c = read_client_hello(m.msg_body) in
+    if not c.ok then
+        fail(r, c.alert)
+    else
+        let d = crypto.x25519(st.priv, c.pub) in
+        let q = if c.kem == "" then {ok: true, key: "", ct: ""} else mlkem.mlk_encaps(c.kem) in
+        if not d.ok or not q.ok then
+            fail(r, a_illegal())
+        else
+            # Hybrid: ServerHello carries ciphertext + x25519 key; the secret is ML-KEM key + x25519 secret.
+            let shm = if c.kem == "" then server_hello(st.rnd, c.sid, c.suite, tls.group(), st.pub) else server_hello(st.rnd, c.sid, c.suite, tls.group_hybrid(), q.ct + st.pub) in
+            let t1 = m.entire + shm in
+            let agt = tls.tls_schedule(q.key + d.key, t1) in
+            let eem = encrypted_extensions(c.alpn) in
+            let k = web_tls_pick(st, c.sni) in
+            let cm = certificate_chain(k.chain) in
+            let t2 = t1 + eem + cm in
+            let cvm = certificate_verify(k.p256, t2) in
+            let t3 = t2 + cvm in
+            let fm = tls.finished(agt.s_hs, t3) in
+            let t4 = t3 + fm in
+            let ap = tls.application(agt.master, t4) in
+            let in_flight = seal_everything(web_tls_keys(c.suite, agt.s_hs), ct_handshake(), eem + cm + cvm + fm) in
+            let ccs = if c.sid != "" then header(ct_ccs(), 1) + "\x01" else "" in
+            {r with st: {st with phase: "fin", alpn: c.alpn, rx: web_tls_keys(c.suite, agt.c_hs), tx: web_tls_keys(c.suite, ap.s_ap), transcribed: t4, c_hs: agt.c_hs, s_hs: agt.s_hs, master: agt.master, c_ap: ap.c_ap, s_ap: ap.s_ap}, output: r.output + header(ct_handshake(), count(shm)) + shm + ccs + in_flight.output}
+
+priv fn srv_fin(r, m) =
+    let st = r.st in
+    if not oct_equal_ct(m.msg_body, tls.verify_data(st.c_hs, st.transcribed)) then
+        fail(r, a_decrypt())
+    else
+        {r with st: {st with phase: "app", rx: web_tls_keys(st.rx.suite, st.c_ap), transcribed: st.transcribed + m.entire}}
+
+# KeyUpdate (RFC 8446 §4.6.3): troca a chave de recepção; com update_requested, responde e troca a de envio.
+fn key_update(r, m) =
+    let st = r.st in
+    let new_rx = crypto.hkdf_expand_label(st.rx.key_material, "traffic upd", "", 32) in
+    if count(m.msg_body) != 1 or ord(at(m.msg_body, 0)) > 1 then
+        fail(r, a_illegal())
+    else if ord(at(m.msg_body, 0)) == 1 then
+        let s = web_tls_seal(st.tx, ct_handshake(), tls.msg(24, "\x00")) in
+        let new_tx = crypto.hkdf_expand_label(st.tx.key_material, "traffic upd", "", 32) in
+        {r with st: {st with rx: web_tls_keys(st.rx.suite, new_rx), tx: web_tls_keys(st.tx.suite, new_tx)}, output: r.output + s.registration}
+    else
+        {r with st: {st with rx: web_tls_keys(st.rx.suite, new_rx)}}
+
+# Mensagens de handshake inteiras no buffer de handshake.
+fn msgs(r) =
+    let m = tls.extract_msg(r.st.hs) in
+    if r.st.phase == "erro" or m.st == 0 then
+        r
+    else if m.st == 2 then
+        fail(r, a_decode())
+    else
+        let st = r.st in
+        let r1 = {r with st: {st with hs: m.resto}} in
+        let r2 = if st.phase == "ch" and m.type_tag == 1 then srv_ch(r1, m) else if st.phase == "fin" and m.type_tag == 20 then srv_fin(r1, m) else if st.phase == "app" and m.type_tag == 24 then key_update(r1, m) else fail(r1, a_unexpected()) in
+        if r2.st.phase == "ch" or (st.phase == "ch" and r2.st.hs != "") then fail(r2, a_unexpected()) else msgs(r2)
+
+fn alert_received(r, d) =
+    let st = r.st in
+    if count(d) == 2 and ord(at(d, 1)) == a_close() then
+        let s = web_tls_seal(st.tx, ct_alert(), "\x01\x00") in
+        {r with st: {st with phase: "fechado"}, output: r.output + (if st.tx.suite != 0 then s.registration else "")}
+    else
+        {r with st: {st with phase: "erro"}, alert: if count(d) == 2 then ord(at(d, 1)) else a_decode()}
+
+fn with_hs(r, data_bytes) =
+    let st = r.st in
+    if count(st.hs) + count(data_bytes) > max_handshake() then fail(r, a_overflow()) else msgs({r with st: {st with hs: st.hs + data_bytes}})
+
+priv fn registration(r, g) =
+    let st = r.st in
+    if st.phase == "ch" then
+        (if g.ct == ct_handshake() then with_hs(r, g.msg_body) else fail(r, a_unexpected()))
+    else if g.ct == ct_ccs() then
+        (if st.phase == "fin" and not st.ccs and g.msg_body == "\x01" then {r with st: {st with ccs: true}} else fail(r, a_unexpected()))
+    else if g.ct != ct_data() then
+        fail(r, a_unexpected())
+    else
+        let a = web_tls_open(st.rx, g.head, g.msg_body) in
+        if not a.ok then
+            fail(r, a_bad_mac())
+        else
+            let r1 = {r with st: {st with rx: a.c}} in
+            if a.type_tag == ct_handshake() then with_hs(r1, a.data_bytes)
+            else if a.type_tag == ct_alert() then alert_received(r1, a.data_bytes)
+            else if a.type_tag == ct_data() and st.phase == "app" then {r1 with data_bytes: r1.data_bytes + a.data_bytes}
+            else fail(r1, a_unexpected())
+
+priv fn process_input(r) =
+    if r.st.phase == "erro" or r.st.phase == "fechado" then
+        r
+    else
+        let g = read_registration(r.st.buf) in
+        if g.type_tag == "faltam" then r
+        else if g.type_tag == "erro" then fail(r, g.alert)
+        else let st = r.st in process_input(registration({r with st: {st with buf: g.resto}}, g))
+
+fn web_tls_recv(st, bytes) =
+    if st.phase == "erro" or st.phase == "fechado" then
+        r_empty(st)
+    else
+        process_input(r_empty({st with buf: st.buf + bytes}))
+
+fn web_tls_send(st, data_bytes) =
+    if st.phase != "app" then
+        {st: st, output: ""}
+    else
+        let s = seal_everything(st.tx, ct_data(), data_bytes) in
+        {st: {st with tx: s.c}, output: s.output}
+
+fn web_tls_shut(st) =
+    if st.tx.suite == 0 or st.phase == "erro" then
+        {st: {st with phase: "fechado"}, output: ""}
+    else
+        let s = web_tls_seal(st.tx, ct_alert(), "\x01\x00") in
+        {st: {st with tx: s.c, phase: "fechado"}, output: s.registration}
+
+# ---- Testes: RFC 8448 §3 (AES-128-GCM)
+
+priv fn o(l) = rfc.rfc_octets(8448, l)
+
+fn with_key(key_material, seq) = {(web_tls_keys(suite_aes(), key_material)) with seq: seq}
+
+# Chaves e IV derivados dos segredos de tráfego; o voo cifrado do servidor e o Finished do cliente byte a byte.
+fn test_tlw_rfc8448_handshake() =
+    let s = web_tls_keys(suite_aes(), o(362)) in
+    let in_flight = web_tls_seal(s, ct_handshake(), o(457)) in
+    let cfin = web_tls_open(web_tls_keys(suite_aes(), o(668)), slice(o(701), 0, 5), slice(o(701), 5, count(o(701)))) in
+    s.key == o(367) and s.iv == o(372) and in_flight.registration == o(490) and cfin.ok and cfin.type_tag == ct_handshake() and cfin.data_bytes == o(698)
+
+# Dados de aplicação nos dois sentidos e os alertas, com o número de sequência certo (o servidor já mandou o ticket).
+fn test_tlw_rfc8448_application() =
+    let c = with_key(o(708), 0) in
+    let s = with_key(o(587), 1) in
+    let cd = web_tls_seal(c, ct_data(), o(816)) in
+    let sd = web_tls_seal(s, ct_data(), o(827)) in
+    let ca = web_tls_seal(cd.c, ct_alert(), o(838)) in
+    let sa = web_tls_seal(sd.c, ct_alert(), o(852)) in
+    c.key == o(713) and c.iv == o(718) and s.key == o(592) and s.iv == o(597) and cd.registration == o(820) and sd.registration == o(831) and ca.registration == o(847) and sa.registration == o(854)
+
+# ---- Testes: handshake completo com um cliente de teste em Lume
+
+fn priv_p256() = crypto.crypto_sha256("chave p256 do teste do gateway")
+
+fn cert_test() = x509.certificate_p256_with(priv_p256(), oct_repeat(7, 16))
+
+fn ch_test(suites, alpn, pub, sigs) =
+    let exts = tls.ext(43, tls.v8(tls.u16(772))) + tls.ext(10, tls.v16(tls.u16(29))) + tls.ext(13, tls.v16(sigs)) + tls.ext(51, tls.v16(tls.u16(29) + tls.v16(pub))) + (if alpn == "" then "" else tls.ext(16, tls.v16(tls.v8(alpn)))) in
+    tls.msg(1, tls.u16(771) + oct_repeat(3, 32) + tls.v8(oct_repeat(4, 32)) + tls.v16(suites) + "\x01\x00" + tls.v16(exts))
+
+fn cli_priv() = oct_repeat(5, 32)
+
+fn cli_pub() = (crypto.x25519_public(cli_priv())).key
+
+fn ch_default() = ch_test(tls.u16(suite_aes()) + tls.u16(suite_chacha()), "http/1.1", cli_pub(), tls.u16(2052) + tls.u16(scheme_p256()))
+
+priv fn srv_test() = web_tls_new([cert_test()], priv_p256(), oct_repeat(6, 32), oct_repeat(8, 32))
+
+fn reg_clear(ct, d) = header(ct, count(d)) + d
+
+fn regs(b) = let g = read_registration(b) in if g.type_tag != "reg" then Nil else Cons(g, regs(g.resto))
+
+# O cliente: lê o ServerHello, deriva as chaves, abre o voo, confere CertificateVerify e Finished, manda o Finished.
+fn client_handshake(ch, output) = client_handshake_kem(ch, output, "")
+
+# dk != "": the client offered X25519MLKEM768 with that ML-KEM key; the share ends with ciphertext + x25519 key.
+fn client_handshake_kem(ch, output, dk) =
+    let rs = regs(output) in
+    let sh = seq_nth(rs, 0) in
+    let suite = oct_read_be(sh.msg_body, 4 + 2 + 32 + 1 + 32, 2) in
+    let spub = oct_drop(sh.msg_body, count(sh.msg_body) - 32) in
+    let d = crypto.x25519(cli_priv(), spub) in
+    let ct = slice(sh.msg_body, count(sh.msg_body) - 32 - mlkem.mlk_ct_bytes(), count(sh.msg_body) - 32) in
+    let kk = if dk == "" then "" else (mlkem.mlk_decaps(dk, ct)).key in
+    let t1 = ch + sh.msg_body in
+    let agt = tls.tls_schedule(kk + d.key, t1) in
+    let encrypted_list = seq_filter(rs, fn(g) => g.ct == ct_data()) in
+    let in_flight = seq_fold(encrypted_list, {c: web_tls_keys(suite, agt.s_hs), d: ""}, fn(acc, g) => let a = web_tls_open(acc.c, g.head, g.msg_body) in {c: a.c, d: acc.d + a.data_bytes}) in
+    let ee = tls.extract_msg(in_flight.d) in
+    let ce = tls.extract_msg(ee.resto) in
+    let cv = tls.extract_msg(ce.resto) in
+    let fi = tls.extract_msg(cv.resto) in
+    let t3 = t1 + ee.entire + ce.entire in
+    let pub_cert = x509.key_p256_of_certificate(oct_drop(oct_drop(ce.msg_body, 1), 6)) in
+    let cv_ok = pub_cert.ok and oct_read_be(cv.msg_body, 0, 2) == scheme_p256() and crypto.p256_verify(pub_cert.key, tls.contents_cv(tls.label_cv_server(), t3), oct_drop(cv.msg_body, 4)) in
+    let t4 = t3 + cv.entire in
+    let fin_ok = fi.msg_body == tls.verify_data(agt.s_hs, t4) in
+    let t5 = t4 + fi.entire in
+    let ap = tls.application(agt.master, t5) in
+    let cfin = web_tls_seal(web_tls_keys(suite, agt.c_hs), ct_handshake(), tls.finished(agt.c_hs, t5)) in
+    {suite: suite, cv_ok: cv_ok, fin_ok: fin_ok, ccs: seq_any(rs, fn(g) => g.ct == ct_ccs()) == 1, ee: ee.msg_body, fin_registration: cfin.registration, tx: web_tls_keys(suite, ap.c_ap), rx: web_tls_keys(suite, ap.s_ap), c_ap: ap.c_ap}
+
+# Handshake completo: AES-128-GCM pedido primeiro mas ChaCha20 escolhido; ALPN http/1.1; CCS de compatibilidade;
+# CertificateVerify P-256 e Finished conferidos; dados nos dois sentidos; close_notify.
+fn test_tlw_handshake_complete() =
+    let ch = ch_default() in
+    let a = web_tls_recv(srv_test(), reg_clear(ct_handshake(), ch)) in
+    let c = client_handshake(ch, a.output) in
+    let b = web_tls_recv(a.st, reg_clear(ct_ccs(), "\x01") + c.fin_registration) in
+    let request = web_tls_seal(c.tx, ct_data(), "GET / HTTP/1.1\r\n\r\n") in
+    let d = web_tls_recv(b.st, request.registration) in
+    let e = web_tls_send(d.st, "HTTP/1.1 200 OK\r\n\r\n") in
+    let reply = web_tls_open(c.rx, slice(e.output, 0, 5), slice(e.output, 5, count(e.output))) in
+    let f = web_tls_recv(e.st, (web_tls_seal(request.c, ct_alert(), "\x01\x00")).registration) in
+    c.suite == suite_chacha() and c.cv_ok and c.fin_ok and c.ccs and c.ee == tls.v16(tls.ext(16, tls.v16(tls.v8("http/1.1")))) and b.st.phase == "app" and b.alert == 0 and d.data_bytes == "GET / HTTP/1.1\r\n\r\n" and reply.ok and reply.data_bytes == "HTTP/1.1 200 OK\r\n\r\n" and f.st.phase == "fechado" and f.output != ""
+
+# Item 96 on the TCP TLS of the relay and gateway: a client that offers X25519MLKEM768 (as OpenSSL 3.5 does) gets
+# the hybrid group back, and the handshake ends with the secret ML-KEM key + x25519 secret on both sides.
+fn test_tlw_hybrid() =
+    let k = mlkem.mlk_keygen_from(oct_repeat(1, 32), oct_repeat(2, 32)) in
+    let exts = tls.ext(43, tls.v8(tls.u16(772))) + tls.ext(10, tls.v16(tls.u16(tls.group_hybrid()) + tls.u16(29))) + tls.ext(13, tls.v16(tls.u16(scheme_p256()))) + tls.ext(51, tls.v16(tls.u16(tls.group_hybrid()) + tls.v16(k.ek + cli_pub()) + tls.u16(29) + tls.v16(cli_pub()))) in
+    let ch = tls.msg(1, tls.u16(771) + oct_repeat(3, 32) + tls.v8(oct_repeat(4, 32)) + tls.v16(tls.u16(suite_chacha())) + "\x01\x00" + tls.v16(exts)) in
+    let a = web_tls_recv(srv_test(), reg_clear(ct_handshake(), ch)) in
+    let sh = seq_nth(regs(a.output), 0) in
+    let grp = oct_read_be(sh.msg_body, count(sh.msg_body) - 32 - mlkem.mlk_ct_bytes() - 4, 2) in
+    let c = client_handshake_kem(ch, a.output, k.dk) in
+    let b = web_tls_recv(a.st, reg_clear(ct_ccs(), "\x01") + c.fin_registration) in
+    let plain = web_tls_recv(srv_test(), reg_clear(ct_handshake(), ch_default())) in
+    let sh0 = seq_nth(regs(plain.output), 0) in
+    k.ok and grp == tls.group_hybrid() and c.cv_ok and c.fin_ok and b.st.phase == "app" and b.alert == 0 and oct_read_be(sh0.msg_body, count(sh0.msg_body) - 32 - 4, 2) == 29
+
+# AES-128-GCM quando o cliente não oferece ChaCha20; KeyUpdate com pedido de resposta troca as duas chaves.
+fn test_tlw_aes_e_key_update() =
+    let ch = ch_test(tls.u16(suite_aes()), "", cli_pub(), tls.u16(scheme_p256())) in
+    let a = web_tls_recv(srv_test(), reg_clear(ct_handshake(), ch)) in
+    let c = client_handshake(ch, a.output) in
+    let b = web_tls_recv(a.st, c.fin_registration) in
+    let ku = web_tls_seal(c.tx, ct_handshake(), tls.msg(24, "\x01")) in
+    let k = web_tls_recv(b.st, ku.registration) in
+    let new_tx_cli = web_tls_keys(c.suite, crypto.hkdf_expand_label(c.c_ap, "traffic upd", "", 32)) in
+    let data_bytes = web_tls_seal(new_tx_cli, ct_data(), "depois") in
+    let z = web_tls_recv(k.st, data_bytes.registration) in
+    c.suite == suite_aes() and c.ee == tls.v16("") and b.st.phase == "app" and k.output != "" and k.alert == 0 and z.data_bytes == "depois"
+
+fn alert_of(r) = r.alert
+
+# Recusas: HTTP em claro, TLS 1.2, sem x25519, sem P-256, ALPN só h2, registro grande demais (pelo cabeçalho),
+# registro adulterado, mensagem fora de ordem, segundo CCS.
+fn test_tlw_rejections() =
+    let http = web_tls_recv(srv_test(), "GET / HTTP/1.1\r\nHost: x\r\n\r\n") in
+    let no_sv = web_tls_recv(srv_test(), reg_clear(ct_handshake(), tls.msg(1, tls.u16(771) + oct_repeat(3, 32) + tls.v8("") + tls.v16(tls.u16(49199)) + "\x01\x00" + tls.v16("")))) in
+    let no_x = web_tls_recv(srv_test(), reg_clear(ct_handshake(), ch_test(tls.u16(suite_chacha()), "", "", tls.u16(scheme_p256())))) in
+    let no_p256 = web_tls_recv(srv_test(), reg_clear(ct_handshake(), ch_test(tls.u16(suite_chacha()), "", cli_pub(), tls.u16(2052)))) in
+    let h2 = web_tls_recv(srv_test(), reg_clear(ct_handshake(), ch_test(tls.u16(suite_chacha()), "h2", cli_pub(), tls.u16(scheme_p256())))) in
+    let large = web_tls_recv(srv_test(), "\x16\x03\x03\x40\x01") in
+    let ch = ch_default() in
+    let a = web_tls_recv(srv_test(), reg_clear(ct_handshake(), ch)) in
+    let c = client_handshake(ch, a.output) in
+    let bad = c.fin_registration in
+    let tampered = web_tls_recv(a.st, slice(bad, 0, count(bad) - 1) + chr(bit_xor(ord(at(bad, count(bad) - 1)), 1))) in
+    let two_ccs = web_tls_recv(a.st, reg_clear(ct_ccs(), "\x01") + reg_clear(ct_ccs(), "\x01")) in
+    let outside = web_tls_recv(srv_test(), reg_clear(ct_handshake(), tls.msg(20, oct_repeat(0, 32)))) in
+    alert_of(http) == a_decode() and http.data_bytes == "" and count(http.output) == 7 and alert_of(no_sv) == a_version() and alert_of(no_x) == a_handshake() and alert_of(no_p256) == a_handshake() and alert_of(h2) == a_alpn() and alert_of(large) == a_overflow() and alert_of(tampered) == a_bad_mac() and alert_of(two_ccs) == a_unexpected() and alert_of(outside) == a_unexpected() and tampered.st.phase == "erro"
+
+# Cadeia de um só certificado é idêntica à mensagem de um certificado; com intermediário, os dois vão em ordem.
+fn test_tlw_chain() =
+    let a = cert_test() in
+    let b = x509.certificate_p256_with(crypto.crypto_sha256("intermediario"), oct_repeat(2, 16)) in
+    certificate_chain([a]) == tls.tls_certificate(a) and certificate_chain([a, b]) == tls.msg(11, "\x00" + tls.v24(tls.v24(a) + "\x00\x00" + tls.v24(b) + "\x00\x00"))
+
+# Mensagens em pedaços (byte a byte) chegam inteiras; registros grandes saem em fatias de 16 KiB.
+fn test_tlw_chunks_e_slices() =
+    let ch = ch_default() in
+    let bytes = reg_clear(ct_handshake(), ch) in
+    let a = seq_fold(seq_range(0, count(bytes)), {st: srv_test(), output: ""}, fn(acc, i) => let r = web_tls_recv(acc.st, at(bytes, i)) in {st: r.st, output: acc.output + r.output}) in
+    let c = client_handshake(ch, a.output) in
+    let b = web_tls_recv(a.st, c.fin_registration) in
+    let e = web_tls_send(b.st, oct_repeat(65, 40000)) in
+    c.fin_ok and b.st.phase == "app" and count(regs(e.output)) == 3 and seq_all(regs(e.output), fn(g) => count(g.msg_body) <= max_ciphertext()) == 1
+
+# SNI: the host name picks the tenant's certificate (wildcard covers one label only); no SNI keeps the default.
+fn test_tlw_sni_picks_certificate() =
+    let p2 = crypto.crypto_sha256("second tenant key") in
+    let c2 = x509.certificate_p256_with(p2, oct_repeat(9, 16)) in
+    let st = web_tls_with_names(srv_test(), [{names: ["*.tenant.example"], chain: [c2], p256: p2}]) in
+    let ext = tls.ext(0, tls.v16("\x00" + tls.v16("Panel.Tenant.Example"))) in
+    let exts = tls.ext(43, tls.v8(tls.u16(772))) + tls.ext(10, tls.v16(tls.u16(29))) + tls.ext(13, tls.v16(tls.u16(scheme_p256()))) + tls.ext(51, tls.v16(tls.u16(29) + tls.v16(cli_pub()))) + ext in
+    let ch = tls.msg(1, tls.u16(771) + oct_repeat(3, 32) + tls.v8(oct_repeat(4, 32)) + tls.v16(tls.u16(suite_chacha())) + "\x01\x00" + tls.v16(exts)) in
+    let a = web_tls_recv(st, reg_clear(ct_handshake(), ch)) in
+    let c = client_handshake(ch, a.output) in
+    c.cv_ok and c.fin_ok and (web_tls_pick(st, "panel.tenant.example")).chain == [c2] and (web_tls_pick(st, "a.b.tenant.example")).chain == [cert_test()] and (web_tls_pick(st, "")).chain == [cert_test()] and web_tls_sni_host("\x00\x05\x00\x00\x01x") == "" and web_tls_sni_host("\x00\x04\x00\x00\x01X") == "x" and not web_tls_name_match("*.tenant.example", "tenant.example")

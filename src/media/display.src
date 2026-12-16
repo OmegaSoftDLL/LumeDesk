@@ -1,0 +1,183 @@
+# exibicao.src — partes puras da apresentação no cliente
+#
+#   exi_viewport(sw, sh, dw, dh) -> {x, y, w, h}       maior retângulo centrado que preserva o aspecto
+#   exi_cursor_remoto(cx, cy, dw, dh, sw, sh) -> {x, y}  posição na janela -> 0..65535 da imagem remota
+#   exi_escalar(src, sw, sh, dst, dw, dh) -> dst        scale_bilinear (pixels de 4 bytes; barras pretas)
+#   exi_medidor_novo(agora) / exi_registrar(m, host, decode, render) / exi_resumo(m, agora, rtt)   Meter (µs, ms)
+#   exi_dec_novo() / exi_dec_quadro(d, seq, chave, agora) / exi_dec_erro(d, agora) / exi_dec_fila_cheia(d, agora)
+#   exi_ack(seq, capturado_us, decode_us, fila) -> registro do FrameAck (codec/sessao.src)
+
+use seq
+
+fn dsp_min(a, b) = if a < b then a else b
+
+fn dsp_max(a, b) = if a > b then a else b
+
+fn dsp_lim(v, lo, hi) = if v < lo then lo else if v > hi then hi else v
+
+# ---- Viewport::fit (§4.17)
+
+fn dsp_viewport(sw, sh, dw, dh) =
+    if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0 then
+        {x: 0, y: 0, w: dsp_max(dw, 0), h: dsp_max(dh, 0)}
+    else if dw * sh <= dh * sw then
+        let h = dsp_min(dsp_max(dw * sh / sw, 1), dh) in
+        {x: 0, y: (dh - h) / 2, w: dw, h: h}
+    else
+        let w = dsp_min(dsp_max(dh * sw / sh, 1), dw) in
+        {x: (dw - w) / 2, y: 0, w: w, h: dh}
+
+# cursor_to_remote: por eixo, round(clamp((pos - início) / extensão, 0, 1) * 65535), em inteiros com arredondamento
+# para o mais próximo. A faixa preta prende em 0 ou 65535.
+fn dsp_axis(pos, ini, ext) = if ext <= 0 then 0 else (dsp_lim(pos - ini, 0, ext) * 65535 * 2 + ext) / (2 * ext)
+
+fn dsp_cursor_remote(cx, cy, dw, dh, sw, sh) =
+    let vp = dsp_viewport(sw, sh, dw, dh) in
+    {x: dsp_axis(cx, vp.x, vp.w), y: dsp_axis(cy, vp.y, vp.h)}
+
+# ---- scale_bilinear (§4.18): tamanhos iguais copiam; viewport menor que a janela pinta tudo de preto antes;
+# viewport do tamanho da imagem copia linha a linha no deslocamento; senão bilinear em ponto fixo de 8 bits.
+
+fn dsp_copy_lines(dst, dw, vx, vy, src, sw, sh, y) =
+    if y >= sh then
+        dst
+    else
+        let q = buf_copy(dst, 4 * ((vy + y) * dw + vx), src, 4 * y * sw, 4 * sw) in
+        dsp_copy_lines(dst, dw, vx, vy, src, sw, sh, y + 1)
+
+fn dsp_zeroes(dst, i, n) = if i >= n then dst else let q = buf_set(dst, i, 0) in dsp_zeroes(dst, i + 1, n)
+
+# Amostra de um eixo: pos = ((d * 2 + 1) * src * 128) / vp; centro = pos - 128 (sem passar de 0).
+fn dsp_sample(d, src, vp) =
+    let pos = (d * 2 + 1) * src * 128 / vp in
+    let c = dsp_max(pos - 128, 0) in
+    let i0 = dsp_min(bit_shr(c, 8), src - 1) in
+    {i0: i0, i1: dsp_min(i0 + 1, src - 1), w: bit_and(c, 255)}
+
+fn dsp_channel(src, sw, ax, ay, k) =
+    let p00 = buf_get(src, 4 * (ay.i0 * sw + ax.i0) + k) in
+    let p10 = buf_get(src, 4 * (ay.i0 * sw + ax.i1) + k) in
+    let p01 = buf_get(src, 4 * (ay.i1 * sw + ax.i0) + k) in
+    let p11 = buf_get(src, 4 * (ay.i1 * sw + ax.i1) + k) in
+    bit_shr(p00 * (256 - ax.w) * (256 - ay.w) + p10 * ax.w * (256 - ay.w) + p01 * (256 - ax.w) * ay.w + p11 * ax.w * ay.w, 16)
+
+fn dsp_bilinear(dst, dw, vp, src, sw, sh, i, n) =
+    if i >= n then
+        dst
+    else
+        let dx = i % vp.w in
+        let dy = i / vp.w in
+        let ax = dsp_sample(dx, sw, vp.w) in
+        let ay = dsp_sample(dy, sh, vp.h) in
+        let o = 4 * ((vp.y + dy) * dw + vp.x + dx) in
+        let q0 = buf_set(dst, o, dsp_channel(src, sw, ax, ay, 0)) in
+        let q1 = buf_set(dst, o + 1, dsp_channel(src, sw, ax, ay, 1)) in
+        let q2 = buf_set(dst, o + 2, dsp_channel(src, sw, ax, ay, 2)) in
+        let q3 = buf_set(dst, o + 3, dsp_channel(src, sw, ax, ay, 3)) in
+        dsp_bilinear(dst, dw, vp, src, sw, sh, i + 1, n)
+
+fn dsp_scalar(src, sw, sh, dst, dw, dh) =
+    if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0 or buf_len(src) < 4 * sw * sh or buf_len(dst) < 4 * dw * dh then
+        dst
+    else if sw == dw and sh == dh then
+        let q = buf_copy(dst, 0, src, 0, 4 * sw * sh) in
+        dst
+    else
+        let vp = dsp_viewport(sw, sh, dw, dh) in
+        let z = if vp.w != dw or vp.h != dh then dsp_zeroes(dst, 0, 4 * dw * dh) else dst in
+        if vp.w == sw and vp.h == sh then
+            dsp_copy_lines(dst, dw, vp.x, vp.y, src, sw, sh, 0)
+        else
+            dsp_bilinear(dst, dw, vp, src, sw, sh, 0, vp.w * vp.h)
+
+# ---- Meter (§4.18): médias de host, decode e render em µs; rede = RTT / 2; total = soma; resumo a cada janela de
+# pelo menos 500 ms com ao menos um quadro, que então recomeça.
+
+fn dsp_period_title() = 500
+
+fn dsp_meter_new(now) = {start: now, n: 0, host: 0, decode: 0, render: 0}
+
+fn dsp_register(m, host, decode, render) = {m with n: m.n + 1, host: m.host + host, decode: m.decode + decode, render: m.render + render}
+
+fn dsp_summary(m, now, rtt) =
+    let dt = now - m.start in
+    if dt < dsp_period_title() or m.n < 1 then
+        {ready: false, m: m, fps: 0, host: 0, network: 0, decode: 0, render: 0, total: 0}
+    else
+        let host = m.host / m.n in
+        let dec = m.decode / m.n in
+        let ren = m.render / m.n in
+        let network = dsp_max(rtt, 0) / 2 in
+        {ready: true, m: dsp_meter_new(now), fps: (m.n * 1000 + dt / 2) / dt, host: host, network: network, decode: dec, render: ren, total: host + network + dec + ren}
+
+# ---- Laço de decodificação (§4.18): espera um IDR no começo, depois de uma lacuna de sequência e depois de um erro;
+# enquanto espera, descarta P e pede keyframe no máximo a cada 250 ms. Diferente da referência (§9 item 19), a fila
+# cheia também respeita esse limite (a referência mandava um pedido por quadro descartado).
+
+fn dsp_interval_idr() = 250
+
+fn dsp_dec_new() = {waiting: true, expected: 0 - 1, last_request: 0 - 1000000}
+
+fn dsp_asks(d, now) =
+    if now - d.last_request >= dsp_interval_idr() then
+        {d: {d with last_request: now}, ask: true}
+    else
+        {d: d, ask: false}
+
+fn dsp_dec_relay_frame(d0, sq, key, now) =
+    let gap = d0.expected >= 0 and sq != d0.expected and not key in
+    let waiting = if key then false else d0.waiting or gap in
+    let d = {d0 with waiting: waiting, expected: sq + 1} in
+    if waiting then
+        (let p = dsp_asks(d, now) in {d: p.d, decode_msg: false, ask: p.ask})
+    else
+        {d: d, decode_msg: true, ask: false}
+
+fn dsp_dec_error(d, now) = let p = dsp_asks({d with waiting: true}, now) in {d: p.d, ask: p.ask}
+
+fn dsp_dec_queue_full(d, now) = let p = dsp_asks({d with waiting: true}, now) in {d: p.d, ask: p.ask}
+
+# FrameAck: ecoa a captura do host e mede decode e fila (u32 nos campos de 32 bits).
+fn dsp_ack(sq, captured, decode_us, queue) = {frame_sequence: sq, captured_at_micros: captured, decode_micros: dsp_lim(decode_us, 0, 4294967295), queue_depth: dsp_lim(queue, 0, 4294967295)}
+
+law dsp_lim_range(v: int, lo: int, hi: int) = if lo <= hi then dsp_lim(v, lo, hi) >= lo and dsp_lim(v, lo, hi) <= hi else 1 == 1
+
+# ---- Testes (critérios da §8; valores derivados à mão das fórmulas da §4.17/§4.18)
+
+# 1920x1080 numa janela 1920x1200 -> {0, 60, 1920, 1080}; faixa de cima -> 0, de baixo -> 65535; meio -> 32768.
+fn test_dsp_viewport() =
+    let vp = dsp_viewport(1920, 1080, 1920, 1200) in
+    vp == {x: 0, y: 60, w: 1920, h: 1080} and (dsp_cursor_remote(10, 30, 1920, 1200, 1920, 1080)).y == 0 and (dsp_cursor_remote(10, 1150, 1920, 1200, 1920, 1080)).y == 65535 and (dsp_cursor_remote(960, 600, 1920, 1200, 1920, 1080)).x == 32768 and dsp_viewport(0, 1080, 800, 600) == {x: 0, y: 0, w: 800, h: 600} and dsp_viewport(1080, 1920, 1920, 1080) == {x: 656, y: 0, w: 607, h: 1080}
+
+fn img(n, vals) = seq_fold(seq_range(0, n), buf_new(4 * n), fn(q, i) => let v = seq_nth(vals, i) in let a = buf_set(q, 4 * i, v) in let b = buf_set(q, 4 * i + 1, v) in let c = buf_set(q, 4 * i + 2, v) in buf_set(q, 4 * i + 3, 0))
+
+fn channel0(q, n) = seq_map(seq_range(0, n), fn(i) => buf_get(q, 4 * i))
+
+# 2x2 numa janela 4x2: viewport 2x2 em x = 1 -> barras pretas nas colunas 0 e 3 e cópia direta. 2x2 (0, 200 / 0, 200)
+# em 4x4: x = 0 -> pos 64, centro 0 -> 0; x = 1 -> pos 192, centro 64 -> 200 * 64 / 256 = 50; x = 2 -> 150; x = 3 -> 200.
+fn test_dsp_scale() =
+    let a = dsp_scalar(img(4, [10, 20, 30, 40]), 2, 2, img(8, [9, 9, 9, 9, 9, 9, 9, 9]), 4, 2) in
+    let b = dsp_scalar(img(4, [0, 200, 0, 200]), 2, 2, buf_new(64), 4, 4) in
+    channel0(a, 8) == [0, 10, 20, 0, 0, 30, 40, 0] and seq_take(channel0(b, 16), 4) == [0, 50, 150, 200] and seq_take(seq_drop(channel0(b, 16), 12), 4) == [0, 50, 150, 200]
+
+# Médias 5/3/2 ms, rede = RTT / 2 = 1 ms, total 11 ms; antes de 500 ms não há resumo; depois do resumo recomeça.
+fn test_dsp_meter() =
+    let m = dsp_register(dsp_register(dsp_meter_new(0), 4000, 2000, 1000), 6000, 4000, 3000) in
+    let too_early = dsp_summary(m, 499, 2000) in
+    let r = dsp_summary(m, 500, 2000) in
+    not too_early.ready and r.ready and r.host == 5000 and r.decode == 3000 and r.render == 2000 and r.network == 1000 and r.total == 11000 and r.fps == 4 and r.m.n == 0 and r.m.start == 500 and not (dsp_summary(dsp_meter_new(0), 900, 2000)).ready
+
+# P antes do IDR -> descarta e pede; outro P 100 ms depois -> descarta sem pedir; IDR -> decodifica; P seguinte ->
+# decodifica; lacuna -> espera e pede; erro e fila cheia respeitam os 250 ms.
+fn test_dsp_decoding() =
+    let a = dsp_dec_relay_frame(dsp_dec_new(), 5, false, 1000) in
+    let b = dsp_dec_relay_frame(a.d, 6, false, 1100) in
+    let c = dsp_dec_relay_frame(b.d, 7, true, 1200) in
+    let d = dsp_dec_relay_frame(c.d, 8, false, 1210) in
+    let e = dsp_dec_relay_frame(d.d, 10, false, 1300) in
+    let f = dsp_dec_queue_full(e.d, 1400) in
+    let g = dsp_dec_queue_full(f.d, 1560) in
+    let h = dsp_dec_error((dsp_dec_relay_frame(g.d, 11, true, 1600)).d, 1700) in
+    not a.decode_msg and a.ask and not b.decode_msg and not b.ask and c.decode_msg and d.decode_msg and not e.decode_msg and e.ask and not f.ask and g.ask and not h.ask and h.d.waiting
+
+fn test_dsp_ack() = dsp_ack(300, 1700000000000000, 9999999999, 2) == {frame_sequence: 300, captured_at_micros: 1700000000000000, decode_micros: 4294967295, queue_depth: 2}

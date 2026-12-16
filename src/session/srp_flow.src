@@ -1,0 +1,137 @@
+# srp_flow.src — the SRP-6a exchange of session protocol v2, both sides, without I/O
+#
+#   record_new(password, salt, iterations) -> {salt, iterations, v}     what the agent stores (0600), never the password
+#   record_text(r) / record_parse(text) -> {ok, err, r}                 "srp1:<iterations>:<salt hex>:<v hex>"
+#   Agent:  agent_srp(r, binding, rnd32) ; agent_start(st, a_pub) -> {ok, err, st, salt, b_pub, iterations}
+#           agent_proof(st, m1) -> {ok, err, m2}
+#   Client: client_srp(password, binding, rnd32) -> st ; client_a(st) -> a_pub bytes
+#           client_challenge(st, salt, b_pub, iterations) -> {ok, err, st, m1} ; client_confirm(st, m2) -> {ok, err}
+#
+# binding = bytes both sides know from the authenticated channel (the agent certificate fingerprint and the
+# client device key); it enters both proofs, so a proof made for one channel is useless on another. The user name
+# is fixed ("lumedesk-agent"): the access password belongs to the computer, not to a person. Iterations are taken
+# from the agent but never below srp_min_iterations() on the client (an impostor cannot make the client weaken x).
+# Every comparison of proofs is in constant time.
+
+use seq
+use std/bignum
+use ../codec/octets
+use ../crypto/crypto
+use ../crypto/srp
+
+fn user() = "lumedesk-agent"
+
+fn srp_min_iterations() = 100000
+
+fn max_iterations() = 10000000
+
+law iterations_floor(i: int) = if i >= 100000 then i >= srp_min_iterations() else 1 == 1
+
+priv fn h(b) = crypto.crypto_sha256(b)
+
+priv fn grp() = srp.group_3072()
+
+fn record_new(password, salt, iterations) = {salt: salt, iterations: iterations, v: srp.srp_verifier(grp(), srp.srp_x_stretched(salt, user(), password, iterations))}
+
+fn record_text(r) = "srp1:" + str(r.iterations) + ":" + oct_to_hex(r.salt) + ":" + oct_to_hex(bn_to_bytes(r.v, (grp()).len))
+
+priv fn parts(t) = (seq_fold(seq_range(0, count(t) + 1), {xs: Nil, start: 0}, fn(acc, i) => if i == count(t) or at(t, i) == ":" then {xs: seq_concat(acc.xs, [slice(t, acc.start, i)]), start: i + 1} else acc)).xs
+
+priv fn digits(t) = count(t) > 0 and count(t) <= 9 and seq_all(seq_range(0, count(t)), fn(i) => let c = ord(at(t, i)) in c >= 48 and c <= 57) == 1
+
+fn record_parse(text) =
+    let p = parts(text) in
+    let bad = {ok: false, err: "invalid SRP record", r: {salt: "", iterations: 0, v: bn_small(0)}} in
+    if count(p) != 4 or seq_nth(p, 0) != "srp1" or not digits(seq_nth(p, 1)) then
+        bad
+    else
+        let s = oct_of_hex(seq_nth(p, 2)) in
+        let v = oct_of_hex(seq_nth(p, 3)) in
+        let it = toint(seq_nth(p, 1)) in
+        if not s.ok or not v.ok or count(s.v) < 16 or count(v.v) != (grp()).len or it < srp_min_iterations() or it > max_iterations() then bad else {ok: true, err: "", r: {salt: s.v, iterations: it, v: bn_from_bytes(v.v)}}
+
+priv fn proof_pair(a_pub, b_pub, s, binding) =
+    let p = srp.srp_proofs(fn(b) => h(b), grp(), a_pub, b_pub, s) in
+    {m1: h(p.m1 + binding), m2: h(p.m2 + binding)}
+
+# ---- Agent
+
+fn agent_srp(r, binding, rnd32) = {r: r, binding: binding, b: bn_from_bytes(rnd32), a_pub: bn_small(0), b_pub: bn_small(0), started: false, ok_rnd: count(rnd32) == 32}
+
+fn agent_start(st, a_bytes) =
+    let a_pub = bn_from_bytes(a_bytes) in
+    if not st.ok_rnd or count(a_bytes) != (grp()).len or st.started then
+        {ok: false, err: "srp_protocol", st: st, salt: "", b_pub: "", iterations: 0}
+    else
+        let b_pub = srp.srp_server_pub(fn(b) => h(b), grp(), st.r.v, st.b) in
+        {ok: true, err: "", st: {st with a_pub: a_pub, b_pub: b_pub, started: true}, salt: st.r.salt, b_pub: bn_to_bytes(b_pub, (grp()).len), iterations: st.r.iterations}
+
+fn agent_proof(st, m1) =
+    if not st.started then
+        {ok: false, err: "srp_protocol", m2: ""}
+    else
+        let u = srp.srp_u(fn(b) => h(b), grp(), st.a_pub, st.b_pub) in
+        let s = srp.srp_server_s(grp(), st.r.v, st.a_pub, st.b, u) in
+        let p = proof_pair(st.a_pub, st.b_pub, s.s, st.binding) in
+        if not s.ok or count(m1) != 32 or not oct_equal_ct(m1, p.m1) then {ok: false, err: "invalid password", m2: ""} else {ok: true, err: "", m2: p.m2}
+
+# ---- Client
+
+fn client_srp(password, binding, rnd32) = {password: password, binding: binding, a: bn_from_bytes(rnd32), m2: "", ok_rnd: count(rnd32) == 32}
+
+fn client_a(st) = bn_to_bytes(srp.srp_client_pub(grp(), st.a), (grp()).len)
+
+fn client_challenge(st, salt, b_bytes, iterations) =
+    if not st.ok_rnd or count(salt) < 16 or count(b_bytes) != (grp()).len or iterations < srp_min_iterations() or iterations > max_iterations() then
+        {ok: false, err: "srp_protocol", st: st, m1: ""}
+    else
+        let a_pub = srp.srp_client_pub(grp(), st.a) in
+        let b_pub = bn_from_bytes(b_bytes) in
+        let u = srp.srp_u(fn(b) => h(b), grp(), a_pub, b_pub) in
+        let s = srp.srp_client_s(fn(b) => h(b), grp(), srp.srp_x_stretched(salt, user(), st.password, iterations), st.a, b_pub, u) in
+        if not s.ok then {ok: false, err: "srp_protocol", st: st, m1: ""} else let p = proof_pair(a_pub, b_pub, s.s, st.binding) in {ok: true, err: "", st: {st with m2: p.m2, password: ""}, m1: p.m1}
+
+fn client_confirm(st, m2) =
+    if st.m2 != "" and count(m2) == 32 and oct_equal_ct(m2, st.m2) then
+        {ok: true, err: ""}
+    else
+        {ok: false, err: "the agent could not prove it knows the password record"}
+
+# ---- Tests
+
+priv fn rec() = record_new("correct horse battery", oct_repeat(5, 16), 100000)
+
+fn test_srpf_record_text() =
+    let r = rec() in
+    let p = record_parse(record_text(r)) in
+    p.ok and bn_cmp(p.r.v, r.v) == 0 and p.r.iterations == 100000 and not (record_parse("srp1:10:" + oct_to_hex(oct_repeat(1, 16)) + ":00")).ok and not (record_parse("x")).ok
+
+fn test_srpf_exchange() =
+    let bind = oct_repeat(9, 32) in
+    let ag = agent_srp(rec(), bind, oct_repeat(13, 32)) in
+    let cl = client_srp("correct horse battery", bind, oct_repeat(11, 32)) in
+    let s = agent_start(ag, client_a(cl)) in
+    let c = client_challenge(cl, s.salt, s.b_pub, s.iterations) in
+    let p = agent_proof(s.st, c.m1) in
+    s.ok and c.ok and p.ok and (client_confirm(c.st, p.m2)).ok and c.st.password == ""
+
+# Wrong password, other channel binding, weakened iterations and a replayed start all fail closed.
+fn test_srpf_failures() =
+    let bind = oct_repeat(9, 32) in
+    let ag = agent_srp(rec(), bind, oct_repeat(13, 32)) in
+    let s = agent_start(ag, client_a(client_srp("x", bind, oct_repeat(11, 32)))) in
+    let wrong = client_challenge(client_srp("wrong horse battery", bind, oct_repeat(11, 32)), s.salt, s.b_pub, s.iterations) in
+    let other = client_challenge(client_srp("correct horse battery", oct_repeat(8, 32), oct_repeat(11, 32)), s.salt, s.b_pub, s.iterations) in
+    let weak = client_challenge(client_srp("correct horse battery", bind, oct_repeat(11, 32)), s.salt, s.b_pub, 1000) in
+    not (agent_proof(s.st, wrong.m1)).ok and not (agent_proof(s.st, other.m1)).ok and not weak.ok and not (agent_start(s.st, client_a(client_srp("x", bind, oct_repeat(11, 32))))).ok and not (client_confirm(client_srp("p", bind, oct_repeat(1, 32)), oct_repeat(0, 32))).ok
+
+# An agent state that answers nothing (no SRP record configured): agent_start always refuses.
+fn agent_none() = agent_srp({salt: "", iterations: 0, v: bn_small(0)}, "", "")
+
+# What both sides bind into the proofs: a label and the client device key (Hello.device_public_key).
+fn binding_of(device_key) = "lumedesk-srp-v2" + device_key
+
+# No SRP record: the agent answers only protocol v1 (the password in Hello).
+fn record_none() = {salt: "", iterations: 0, v: bn_small(0)}
+
+fn srp_off() = {has: false, r: record_none()}

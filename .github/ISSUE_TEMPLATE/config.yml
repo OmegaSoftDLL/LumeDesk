@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Feature request
+    url: https://github.com/OmegaSoftDLL/lumedesk/discussions/categories/ideas
+    about: Discuss ideas for new features first. They become issues once a maintainer agrees to build them.
+  - name: Ask a question
+    url: https://github.com/OmegaSoftDLL/lumedesk/discussions/categories/q-a
+    about: Questions about installing, self-hosting or using LumeDesk.
+  - name: Report a security vulnerability
+    url: https://github.com/OmegaSoftDLL/lumedesk/security/advisories/new
+    about: Report security problems privately. Never in a public issue.

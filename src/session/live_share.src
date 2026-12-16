@@ -1,0 +1,90 @@
+# live_share.src — joining a live session with a code, read-only or not; lock and end (14 §3.9, 07 PAM), without I/O
+#
+#   ls_new(session_id) -> c
+#   ls_share(c, share_id, creator, code, expires_ms, allowed, writable) -> {ok, err, c}
+#   ls_join(c, share_id, joiner, code, now_ms) -> {ok, err, c, writable}
+#   ls_lock(c) / ls_unlock(c) / ls_end(c) -> c ; ls_locked(c), ls_ended(c), ls_joins(c)
+#
+# The JumpServer model (sharing.py) as the Rust LiveSessionController has it, made stricter:
+#   - the code is compared in constant time and must have at least min_code() characters;
+#   - max_failures() wrong codes revoke the link (the Rust and JumpServer allow unlimited guessing);
+#   - a link always expires (expires_ms > 0) and is read-only unless writable is asked for;
+#   - a link that names another session is refused (the Rust invariant), and ending the session revokes every link;
+#   - at most max_shares() links and max_joins() join records are kept.
+
+use seq
+use ../codec/octets
+
+fn min_code() = 8
+
+fn max_failures() = 5
+
+fn max_shares() = 64
+
+fn max_joins() = 1024
+
+law failures_bounded(n: int) = if n >= 0 and n < 5 then n + 1 <= max_failures() else 1 == 1
+
+fn ls_new(session_id) = {session: session_id, locked: false, ended: false, shares: Nil, joins: Nil}
+
+fn ls_locked(c) = c.locked
+
+fn ls_ended(c) = c.ended
+
+fn ls_joins(c) = c.joins
+
+fn ls_lock(c) = {c with locked: true}
+
+fn ls_unlock(c) = {c with locked: false}
+
+fn ls_end(c) = {c with ended: true, shares: seq_map(c.shares, fn(s) => {s with active: false})}
+
+priv fn bad(c, e) = {ok: false, err: e, c: c, writable: false}
+
+fn ls_share(c, share_id, creator, code, expires_ms, allowed, writable) =
+    if c.ended then {ok: false, err: "the session has ended", c: c}
+    else if share_id == "" or creator == "" then {ok: false, err: "a share needs an id and a creator", c: c}
+    else if count(code) < min_code() then {ok: false, err: "the code needs at least 8 characters", c: c}
+    else if expires_ms <= 0 then {ok: false, err: "a share must expire", c: c}
+    else if seq_any(c.shares, fn(s) => s.id == share_id) == 1 then {ok: false, err: "share id already used", c: c}
+    else if count(c.shares) >= max_shares() then {ok: false, err: "too many shares for this session", c: c}
+    else {ok: true, err: "", c: {c with shares: seq_concat(c.shares, [{id: share_id, session: c.session, creator: creator, code: code, active: true, expires: expires_ms, allowed: allowed, writable: writable, failures: 0}])}}
+
+priv fn swap(c, s) = {c with shares: seq_map(c.shares, fn(x) => if x.id == s.id then s else x)}
+
+fn ls_join(c, share_id, joiner, code, now) =
+    let f = seq_fold(c.shares, {has: false, s: {id: "", session: "", creator: "", code: "", active: false, expires: 0, allowed: Nil, writable: false, failures: 0}}, fn(acc, s) => if s.id == share_id then {has: true, s: s} else acc) in
+    let s = f.s in
+    if c.ended then bad(c, "the session has ended")
+    else if not f.has then bad(c, "share link not found")
+    else if s.session != c.session then bad(c, "the share link names another session")
+    else if joiner == "" or s.creator == "" then bad(c, "unknown user")
+    else if not s.active then bad(c, "link not active")
+    else if now > s.expires then bad(c, "link expired")
+    else if not oct_equal_ct(s.code, code) then
+        (let n = s.failures + 1 in bad(swap(c, {s with failures: n, active: n < max_failures()}), if n >= max_failures() then "invalid code; the link was revoked" else "invalid code"))
+    else if s.allowed != Nil and seq_any(s.allowed, fn(u) => u == joiner) == 0 then bad(c, "user not allowed to join")
+    else
+        let rec = {session: c.session, share: share_id, joiner: joiner, writable: s.writable, at: now} in
+        {ok: true, err: "", c: {(swap(c, {s with failures: 0})) with joins: if count(c.joins) >= max_joins() then seq_concat(seq_drop(c.joins, 1), [rec]) else seq_concat(c.joins, [rec])}, writable: s.writable}
+
+# ---- Tests (the Rust live_session_sharing_and_operator_termination, plus the hardening above)
+
+priv fn base() = (ls_share(ls_new("sess-99"), "sh1", "op", "k7Q2x9Lm", 10000, Nil, false)).c
+
+fn test_ls_join_read_only() =
+    let j = ls_join(base(), "sh1", "auditor", "k7Q2x9Lm", 5000) in
+    j.ok and not j.writable and count(ls_joins(j.c)) == 1 and (seq_nth(ls_joins(j.c), 0)).joiner == "auditor"
+
+fn test_ls_refusals() =
+    not (ls_join(base(), "sh1", "a", "k7Q2x9Lm", 10001)).ok and not (ls_join(base(), "nope", "a", "k7Q2x9Lm", 1)).ok and not (ls_join(base(), "sh1", "", "k7Q2x9Lm", 1)).ok and not (ls_share(ls_new("s"), "x", "op", "short", 10, Nil, false)).ok and not (ls_share(ls_new("s"), "x", "op", "longenough", 0, Nil, false)).ok and not (ls_join((ls_share(ls_new("s"), "x", "op", "longenough", 10, ["bob"], true)).c, "x", "eve", "longenough", 1)).ok
+
+fn test_ls_bruteforce_revokes() =
+    let c5 = seq_fold(seq_range(0, 5), base(), fn(c, i) => (ls_join(c, "sh1", "eve", "wrong-" + str(i) + "xx", 100)).c) in
+    let r = ls_join(c5, "sh1", "auditor", "k7Q2x9Lm", 200) in
+    not r.ok and r.err == "link not active"
+
+fn test_ls_end_and_lock() =
+    let c = ls_lock(base()) in
+    let e = ls_end(c) in
+    ls_locked(c) and not ls_locked(ls_unlock(c)) and ls_ended(e) and not (ls_join(e, "sh1", "auditor", "k7Q2x9Lm", 1)).ok and not (ls_share(e, "sh2", "op", "k7Q2x9Lm", 10, Nil, false)).ok

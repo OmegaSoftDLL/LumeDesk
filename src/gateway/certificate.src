@@ -1,0 +1,331 @@
+# certificado.src — certificado TLS do gateway web: do operador (PEM) ou autoassinado
+#
+#   carregar_operador(cert_arq, chave_arq) -> {ok, err, cadeia, p256, fp}
+#   carregar_ou_gerar(cfg) -> {ok, err, cadeia, p256, fp, origem}   origem: "operador" | "existente" | "novo"
+#     cfg = {cert_arq, chave_arq, pasta, nomes, agora}   (cert_arq vazio = autoassinado guardado em pasta)
+# cadeia: [DER], a folha primeiro (vai inteira na mensagem Certificate); p256: escalar privado de 32 bytes;
+# fp: impressão digital SHA-256 da folha ("ab:cd:..."), a única coisa que o chamador deve registrar no log.
+#
+# Segurança (falha fechada em tudo):
+# - tamanhos conferidos antes de ler: certificado até 1 MiB e até 10 certificados; chave até 64 KiB;
+# - PEM estrito: base64 do RFC 4648 sem lixo, marcadores BEGIN/END que casam; chave cifrada é recusada com a
+#   explicação (o serviço não tem como pedir a senha);
+# - chave: PKCS#8 (PRIVATE KEY) ou SEC1 (EC PRIVATE KEY), só P-256, escalar 1..n-1; a chave tem de ser a da folha;
+# - fora do Windows, o arquivo da chave do operador não pode ser legível por grupo ou outros (como o ssh);
+# - autoassinado: chave nova de 32 bytes do sistema (sem aleatoriedade, não gera), guardada com fs_write_private
+#   numa pasta privada; SAN com os nomes e IPs permitidos (dNSName / iPAddress), CN = primeiro nome; uso só de
+#   servidor (keyUsage digitalSignature, extKeyUsage serverAuth, basicConstraints CA:FALSE); validade de 397 dias
+#   (limite aceito pelos navegadores) e troca automática faltando 30 dias ou quando a lista de nomes muda.
+
+use sysinfo
+use seq
+use fs
+use ../codec/octets
+use ../codec/base64
+use ../codec/address
+use ../crypto/crypto
+use ../quic/x509
+
+fn max_cert() = 1048576
+
+fn max_key() = 65536
+
+fn max_chain() = 10
+
+fn day() = 86400
+
+fn validity_days() = 397
+
+fn renew_days() = 30
+
+law validity_within_of_limit(d: int) = if d >= 0 and d <= 397 then d * 86400 <= 397 * 86400 else 1 == 1
+
+priv fn fail(e) = {ok: false, err: e, chain: Nil, p256: "", fp: "", origin: ""}
+
+# ---- Texto e PEM
+
+priv fn find(t, x, i) =
+    if i + count(x) > count(t) then
+        0 - 1
+    else if slice(t, i, i + count(x)) == x then
+        i
+    else
+        find(t, x, i + 1)
+
+priv fn contains(t, x) = find(t, x, 0) >= 0
+
+fn no_spaces(t) = seq_fold(seq_bytes(t), "", fn(acc, c) => if c == 10 or c == 13 or c == 32 or c == 9 then acc else acc + chr(c))
+
+# Blocos "-----BEGIN <rotulo>-----" ... "-----END <rotulo>-----": {ok, ders}. Base64 inválido falha o arquivo todo.
+priv fn blocks(t, label, i, acc) =
+    let ini = "-----BEGIN " + label + "-----" in
+    let end = "-----END " + label + "-----" in
+    let a = find(t, ini, i) in
+    if a < 0 then
+        {ok: true, ders: seq_reverse_l(acc)}
+    else
+        let b = find(t, end, a + count(ini)) in
+        if b < 0 then
+            {ok: false, ders: Nil}
+        else
+            let d = b64_decode(no_spaces(slice(t, a + count(ini), b))) in
+            if not d.ok or d.data_bytes == "" then {ok: false, ders: Nil} else blocks(t, label, b + count(end), Cons(d.data_bytes, acc))
+
+fn seq_reverse_l(xs) = seq_fold(xs, Nil, fn(acc, x) => Cons(x, acc))
+
+# ---- Chave P-256
+
+fn order_n() = oct_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+
+fn smaller_be(a, b, i) =
+    if i >= count(a) then
+        false
+    else if oct_on(a, i) != oct_on(b, i) then
+        oct_on(a, i) < oct_on(b, i)
+    else
+        smaller_be(a, b, i + 1)
+
+# Escalar válido: 32 bytes, não nulo, menor que n.
+fn scalar_ok(k) = count(k) == 32 and k != oct_repeat(0, 32) and smaller_be(k, order_n(), 0)
+
+fn oid_ec() = "\x06\x07\x2a\x86\x48\xce\x3d\x02\x01"
+
+fn oid_p256() = "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+
+priv fn no_key(e) = {ok: false, err: e, k: ""}
+
+# SEC1 ECPrivateKey ::= SEQUENCE { INTEGER 1, OCTET STRING(32), [0] parâmetros OPCIONAL, [1] pública OPCIONAL }
+fn sec1(b, i, lim) =
+    let s = x509.read_tlv(b, i, lim) in
+    let v = if s.ok and s.tag == 48 then x509.read_tlv(b, s.ini, s.end) else s in
+    let o = if v.ok and v.tag == 2 and oct_slice_part(b, v.ini, v.end) == "\x01" then x509.read_tlv(b, v.end, s.end) else {ok: false, tag: 0, ini: 0, end: 0} in
+    let params_tlv = if o.ok and o.end < s.end then x509.read_tlv(b, o.end, s.end) else {ok: false, tag: 0, ini: 0, end: 0} in
+    let curve_ok = not params_tlv.ok or params_tlv.tag != 160 or oct_slice_part(b, params_tlv.ini, params_tlv.end) == oid_p256() in
+    if not s.ok or s.tag != 48 or not o.ok or o.tag != 4 or o.end - o.ini != 32 then
+        no_key("the private key is not a P-256 EC key")
+    else if not curve_ok then
+        no_key("the private key is not on the P-256 curve")
+    else
+        {ok: true, err: "", k: oct_slice_part(b, o.ini, o.end)}
+
+# PKCS#8 PrivateKeyInfo ::= SEQUENCE { INTEGER 0, SEQUENCE { ecPublicKey, prime256v1 }, OCTET STRING(SEC1) }
+fn pkcs8(b) =
+    let s = x509.read_tlv(b, 0, count(b)) in
+    let v = if s.ok and s.tag == 48 then x509.read_tlv(b, s.ini, s.end) else s in
+    let alg = if v.ok and v.tag == 2 and oct_slice_part(b, v.ini, v.end) == "\x00" then x509.read_tlv(b, v.end, s.end) else {ok: false, tag: 0, ini: 0, end: 0} in
+    let o = if alg.ok and alg.tag == 48 then x509.read_tlv(b, alg.end, s.end) else {ok: false, tag: 0, ini: 0, end: 0} in
+    if not s.ok or s.tag != 48 or s.end != count(b) or not alg.ok or alg.tag != 48 then
+        no_key("the private key is not valid PKCS#8")
+    else if oct_slice_part(b, alg.ini, alg.end) != oid_ec() + oid_p256() then
+        no_key("the private key is not a P-256 EC key (only ECDSA P-256 certificates are supported)")
+    else if not o.ok or o.tag != 4 then
+        no_key("the private key is not valid PKCS#8")
+    else
+        sec1(b, o.ini, o.end)
+
+fn key_pem(t) =
+    if contains(t, "ENCRYPTED") then
+        no_key("the private key is encrypted; provide it unencrypted in a file readable only by the service")
+    else
+        let p8 = blocks(t, "PRIVATE KEY", 0, Nil) in
+        let s1 = blocks(t, "EC PRIVATE KEY", 0, Nil) in
+        let r = if p8.ok and count(p8.ders) == 1 then pkcs8(seq_nth(p8.ders, 0)) else if s1.ok and count(s1.ders) == 1 then (let d = seq_nth(s1.ders, 0) in sec1(d, 0, count(d))) else no_key("the key file must contain exactly one unencrypted PRIVATE KEY or EC PRIVATE KEY block") in
+        if r.ok and not scalar_ok(r.k) then no_key("the private key is out of range") else r
+
+# ---- Arquivos
+
+priv fn length(afile) = if fs_path_exists(afile) == 0 then 0 - 1 else fs_size(afile)
+
+fn key_private_ok(afile) = let m = fs_mode(afile) in m < 0 or bit_and(m, 63) == 0
+
+priv fn result_value(chain, k, origin) = {ok: true, err: "", chain: chain, p256: k, fp: x509.fingerprint(seq_nth(chain, 0)), origin: origin}
+
+fn load_operator(cert_file, keyfile) =
+    let tc = length(cert_file) in
+    let tk = length(keyfile) in
+    if tc < 0 then
+        fail("cannot read the TLS certificate file " + cert_file)
+    else if tk < 0 then
+        fail("cannot read the TLS key file " + keyfile)
+    else if tc > max_cert() then
+        fail("the TLS certificate file is too large")
+    else if tk > max_key() then
+        fail("the TLS key file is too large")
+    else if not key_private_ok(keyfile) then
+        fail("the TLS key file " + keyfile + " is readable by other users; chmod 600 it")
+    else
+        let c = blocks(fs_read_file(cert_file), "CERTIFICATE", 0, Nil) in
+        let k = key_pem(fs_read_file(keyfile)) in
+        if not c.ok or c.ders == Nil then
+            fail("the TLS certificate file has no valid CERTIFICATE block")
+        else if count(c.ders) > max_chain() then
+            fail("the TLS certificate chain is too long")
+        else if not k.ok then
+            fail(k.err)
+        else
+            let pub = x509.key_p256_of_certificate(seq_nth(c.ders, 0)) in
+            if not pub.ok then
+                fail("the TLS certificate is not an ECDSA P-256 certificate")
+            else if not oct_equal_ct(pub.key, crypto.p256_public(k.k)) then
+                fail("the TLS certificate and key do not match")
+            else
+                result_value(c.ders, k.k, "operador")
+
+# ---- Autoassinado
+
+priv fn civil(days) =
+    let z = days + 719468 in
+    let era = z / 146097 in
+    let doe = z - era * 146097 in
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+    let mp = (5 * doy + 2) / 153 in
+    let m = if mp < 10 then mp + 3 else mp - 9 in
+    {a: if m <= 2 then yoe + era * 400 + 1 else yoe + era * 400, m: m, d: doy - (153 * mp + 2) / 5 + 1}
+
+priv fn two(n) = if n < 10 then "0" + str(n) else str(n)
+
+# Tempo X.509 (RFC 5280 §4.1.2.5): UTCTime até 2049, GeneralizedTime a partir de 2050.
+fn time(t) =
+    let c = civil(t / day()) in
+    let s = t % day() in
+    let hms = two(c.m) + two(c.d) + two(s / 3600) + two(s / 60 % 60) + two(s % 60) + "Z" in
+    if c.a < 2050 then x509.tlv(23, two(c.a % 100) + hms) else x509.tlv(24, str(c.a) + hms)
+
+fn name_general(n) = let ip = address.read_ip(n) in if ip.ok then x509.tlv(135, ip.ip.b) else x509.tlv(130, n)
+
+priv fn ext(oid, critical, value) = x509.seq_der(oid + (if critical then "\x01\x01\xff" else "") + x509.tlv(4, value))
+
+fn extensions(names) =
+    let bc = ext("\x06\x03\x55\x1d\x13", true, x509.seq_der("")) in
+    let ku = ext("\x06\x03\x55\x1d\x0f", true, "\x03\x02\x07\x80") in
+    let eku = ext("\x06\x03\x55\x1d\x25", false, x509.seq_der("\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01")) in
+    let san = ext("\x06\x03\x55\x1d\x11", false, x509.seq_der(seq_fold(names, "", fn(acc, n) => acc + name_general(n)))) in
+    x509.tlv(163, x509.seq_der(bc + ku + eku + san))
+
+fn subj(cn) = x509.seq_der(x509.tlv(49, x509.seq_der("\x06\x03\x55\x04\x03" + x509.tlv(12, cn))))
+
+fn self_signed(k, serial, names, now) =
+    let nm = subj(seq_nth(names, 0)) in
+    let val = x509.seq_der(time(now - day()) + time(now + validity_days() * day())) in
+    let spki = x509.seq_der(x509.alg_ec_p256() + x509.tlv(3, "\x00" + crypto.p256_public(k))) in
+    let t = x509.seq_der(x509.tlv(160, "\x02\x01\x02") + x509.serial(serial) + x509.alg_ecdsa_sha256() + nm + val + nm + spki + extensions(names)) in
+    x509.seq_der(t + x509.alg_ecdsa_sha256() + x509.tlv(3, "\x00" + crypto.p256_sign(k, t)))
+
+fn join_names(names) = seq_fold(names, "", fn(acc, n) => if acc == "" then n else acc + "," + n)
+
+fn file_cert(p) = p + "/gateway-cert.der"
+
+fn file_key(p) = p + "/gateway-key.p256"
+
+fn file_info(p) = p + "/gateway-cert.info"
+
+# info: "<nomes separados por vírgula>\n<validade final em segundos unix>"
+fn info_validates(p, names, now) =
+    let t = if fs_path_exists(file_info(p)) == 1 and length(file_info(p)) <= 65536 then fs_read_file(file_info(p)) else "" in
+    let k = find(t, "\n", 0) in
+    k > 0 and slice(t, 0, k) == join_names(names) and toint(slice(t, k + 1, count(t))) - now > renew_days() * day()
+
+fn existing(p, names, now) =
+    let ok_fil = length(file_cert(p)) > 0 and length(file_cert(p)) <= max_cert() and length(file_key(p)) == 32 and key_private_ok(file_key(p)) in
+    if not ok_fil or not info_validates(p, names, now) then
+        fail("")
+    else
+        let der = fs_read_file(file_cert(p)) in
+        let k = fs_read_file(file_key(p)) in
+        let pub = x509.key_p256_of_certificate(der) in
+        if scalar_ok(k) and pub.ok and oct_equal_ct(pub.key, crypto.p256_public(k)) then result_value([der], k, "existente") else fail("")
+
+priv fn generate(p, names, now) =
+    let al = crypto.random(48) in
+    let k = if al.ok and count(al.data_bytes) == 48 then slice(al.data_bytes, 0, 32) else "" in
+    if not scalar_ok(k) then
+        fail("no secure randomness available to create the gateway TLS key")
+    else
+        let der = self_signed(k, slice(al.data_bytes, 32, 48), names, now) in
+        let dir = fs_path_exists(p) == 1 or fs_mkdir_private(p) == 1 in
+        if not dir then
+            fail("could not create " + p)
+        else if fs_write_private(file_key(p), k) != 1 or fs_write_private(file_cert(p), der) != 1 or fs_write_private(file_info(p), join_names(names) + "\n" + str(now + validity_days() * day())) != 1 then
+            fail("could not write the gateway TLS certificate in " + p)
+        else
+            result_value([der], k, "novo")
+
+fn load_or_generate(cfg) =
+    if cfg.cert_file != "" or cfg.keyfile != "" then
+        (if cfg.cert_file == "" or cfg.keyfile == "" then fail("both the TLS certificate and the TLS key files are required") else load_operator(cfg.cert_file, cfg.keyfile))
+    else if cfg.names == Nil then
+        fail("the gateway needs at least one allowed host name for its certificate")
+    else
+        let e = existing(cfg.dir, cfg.names, cfg.now) in
+        if e.ok then
+            e
+        else
+            generate(cfg.dir, cfg.names, cfg.now)
+
+# ---- Testes
+
+priv fn root() = "/tmp/lumedesk-teste-cert-" + str(os_getpid())
+
+priv fn prep(d) = let a = fs_mkdir(root()) in let b = fs_mkdir(root() + "/" + d) in root() + "/" + d
+
+fn key_test() = crypto.crypto_sha256("chave do gateway de teste")
+
+fn pem(label, der) = "-----BEGIN " + label + "-----\n" + b64_encode(der) + "\n-----END " + label + "-----\n"
+
+fn sec1_test(k) = x509.seq_der("\x02\x01\x01" + x509.tlv(4, k) + x509.tlv(160, oid_p256()))
+
+fn pkcs8_test(k) = x509.seq_der("\x02\x01\x00" + x509.seq_der(oid_ec() + oid_p256()) + x509.tlv(4, sec1_test(k)))
+
+priv fn cfg_test(p, names, now) = {cert_file: "", keyfile: "", dir: p, names: names, now: now}
+
+# Datas: UTCTime até 2049, GeneralizedTime depois; 2026-11-17 00:00:00 = 1794873600.
+fn test_crt_time() = time(1794873600) == x509.tlv(23, "261117000000Z") and time(2556144000) == x509.tlv(24, "20510101000000Z") and time(951782400) == x509.tlv(23, "000229000000Z")
+
+# Chave: PKCS#8 e SEC1 lidos; cifrada, de outra curva, fora da faixa e com dois blocos recusadas.
+fn test_crt_key_pem() =
+    let k = key_test() in
+    let a = key_pem(pem("PRIVATE KEY", pkcs8_test(k))) in
+    let b = key_pem(pem("EC PRIVATE KEY", sec1_test(k))) in
+    let ciphered = key_pem("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n") in
+    let another = key_pem(pem("PRIVATE KEY", x509.seq_der("\x02\x01\x00" + x509.seq_der(oid_ec() + "\x06\x05\x2b\x81\x04\x00\x22") + x509.tlv(4, sec1_test(k))))) in
+    let zero = key_pem(pem("EC PRIVATE KEY", sec1_test(oct_repeat(0, 32)))) in
+    let above = key_pem(pem("EC PRIVATE KEY", sec1_test(order_n()))) in
+    let two_blocks = key_pem(pem("EC PRIVATE KEY", sec1_test(k)) + pem("EC PRIVATE KEY", sec1_test(k))) in
+    let garbage = key_pem("-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n") in
+    a.ok and a.k == k and b.ok and b.k == k and not ciphered.ok and contains(ciphered.err, "encrypted") and not another.ok and not zero.ok and not above.ok and not two_blocks.ok and not garbage.ok
+
+# Autoassinado: SAN com DNS e IP, CN, chave da folha, uso de servidor e validade de 397 dias.
+fn test_crt_self_signed() =
+    let der = self_signed(key_test(), oct_repeat(9, 16), ["desk.lume.local", "192.168.1.10", "::1"], 1794873600) in
+    let pub = x509.key_p256_of_certificate(der) in
+    pub.ok and pub.key == crypto.p256_public(key_test()) and contains(der, x509.tlv(130, "desk.lume.local")) and contains(der, x509.tlv(135, "\xc0\xa8\x01\x0a")) and contains(der, x509.tlv(135, oct_repeat(0, 15) + "\x01")) and contains(der, x509.tlv(12, "desk.lume.local")) and contains(der, "\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01") and contains(der, x509.tlv(23, "261116000000Z")) and contains(der, x509.tlv(23, "271219000000Z"))
+
+# Operador: cadeia de dois certificados e chave PKCS#8; folha com outra chave e chave legível por todos recusadas.
+fn test_crt_operator() =
+    let p = prep("op") in
+    let k = key_test() in
+    let leaf = self_signed(k, oct_repeat(1, 16), ["gw.example"], 1794873600) in
+    let inter = self_signed(crypto.crypto_sha256("outra"), oct_repeat(2, 16), ["ca.example"], 1794873600) in
+    let w1 = fs_write_sync(p + "/c.pem", pem("CERTIFICATE", leaf) + pem("CERTIFICATE", inter)) in
+    let w2 = fs_write_private(p + "/k.pem", pem("PRIVATE KEY", pkcs8_test(k))) in
+    let ok = load_operator(p + "/c.pem", p + "/k.pem") in
+    let w3 = fs_write_sync(p + "/c2.pem", pem("CERTIFICATE", inter)) in
+    let swapped = load_operator(p + "/c2.pem", p + "/k.pem") in
+    let w4 = fs_write_sync(p + "/k2.pem", pem("PRIVATE KEY", pkcs8_test(k))) in
+    let m = fs_chmod(p + "/k2.pem", 420) in
+    let open_one = load_operator(p + "/c.pem", p + "/k2.pem") in
+    let absent = load_operator(p + "/nada.pem", p + "/k.pem") in
+    ok.ok and ok.origin == "operador" and count(ok.chain) == 2 and ok.p256 == k and ok.fp == x509.fingerprint(leaf) and not swapped.ok and swapped.err == "the TLS certificate and key do not match" and (fs_mode(p + "/k2.pem") < 0 or (not open_one.ok and contains(open_one.err, "chmod 600"))) and not absent.ok
+
+# Autoassinado guardado: criado uma vez (chave 0600), reaproveitado, trocado quando os nomes mudam ou perto do fim.
+fn test_crt_persistence() =
+    let p = prep("auto") + "/gw" in
+    let a = load_or_generate(cfg_test(p, ["desk.lume.local"], 1794873600)) in
+    let b = load_or_generate(cfg_test(p, ["desk.lume.local"], 1794873600 + 10 * day())) in
+    let c = load_or_generate(cfg_test(p, ["desk.lume.local", "10.0.0.2"], 1794873600 + 10 * day())) in
+    let d = load_or_generate(cfg_test(p, ["desk.lume.local", "10.0.0.2"], 1794873600 + 390 * day())) in
+    let mode = fs_mode(file_key(p)) in
+    a.ok and a.origin == "novo" and b.ok and b.origin == "existente" and b.fp == a.fp and c.ok and c.origin == "novo" and c.fp != a.fp and d.ok and d.origin == "novo" and d.fp != c.fp and (mode < 0 or bit_and(mode, 63) == 0)
+
+fn test_crt_incomplete_config() = not (load_or_generate({cert_file: "a.pem", keyfile: "", dir: "", names: Nil, now: 0})).ok and not (load_or_generate(cfg_test(root(), Nil, 0))).ok

@@ -1,0 +1,573 @@
+# noise.src — Noise IK ligado à identidade
+#
+# Noise_IK_25519_ChaChaPoly_SHA256, com uma prova de identidade Ed25519 como
+# payload de cada mensagem do handshake:
+#     <- s
+#     ...
+#     -> e, es, s, ss, payload(prova do iniciador)
+#     <- e, ee, se, payload(prova do respondedor)
+# prova = pub_ass[32] || pub_troca[32] || Ed25519("lumedesk-noise-ik-v1:" || h)[64],
+# em que h é o hash do transcript logo antes de cifrar o payload.
+#
+# O módulo é sans-IO: recebe e devolve bytes, e o estado é um valor.
+#   iniciar(id, pub_resp, prologo) -> {ok, err, est, msg1}           (224 bytes)
+#   aceitar(id, prologo, msg1)     -> {ok, err, sessao, msg2, par}   (176 bytes)
+#   concluir(est, msg2)            -> {ok, err, sessao}
+#   escrever(sessao, texto)        -> {ok, err, sessao, frame}       u32_be(L) || cifrado
+#   ler(sessao, frame) e ler_corpo(sessao, corpo) -> {ok, err, sessao, texto}
+# As formas iniciar_com e aceitar_com recebem a chave efêmera de fora (testes).
+#
+# Defeito do Rust que não é replicado (01 §9): lá, o contador é incrementado
+# antes de decifrar, e uma falha consome o nonce. Aqui, uma falha não consome o
+# nonce e encerra a recepção: depois dela, todo ler devolve "sessao_encerrada".
+# Isso não muda o fio.
+#
+# Erros: "tamanho_handshake_invalido", "aead_falhou", "baixa_ordem",
+# "identidade_divergente", "chave_publica_invalida", "assinatura_invalida",
+# "frame_grande_demais", "nonce_esgotado", "sessao_encerrada",
+# "cabecalho_inicial_invalido", "entropia_indisponivel".
+#
+# Uso: use ../noise/noise e noise.iniciar(id, pub, fio.prologo_controle()).
+
+use seq
+use ../codec/octets
+use ../codec/wire
+use ../crypto/crypto
+use ../crypto/mlkem
+use ../identity/identity
+
+# ---- Constantes (01 §5.2)
+
+fn name_protocol() = "Noise_IK_25519_ChaChaPoly_SHA256"
+
+priv fn size_tag() = 16
+
+fn size_proof() = 128
+
+fn size_msg1() = 224
+
+fn size_msg2() = 176
+
+priv fn max_body() = 1048576
+
+priv fn max_ciphertext() = 1048592
+
+fn magic_initial() = "\xff\xff\xffOD"
+
+# 32 do efêmero + (32 + tag) da estática + (128 + tag) da prova.
+fn length_msg1(tag)
+  requires tag == 16
+  ensures result == 224
+= 32 + (32 + tag) + (128 + tag)
+
+law msg1_has_224(tag: int) = if tag == 16 then 32 + (32 + tag) + (128 + tag) == 224 else 1 == 1
+
+# 32 do efêmero + (128 + tag) da prova.
+fn length_msg2(tag)
+  requires tag == 16
+  ensures result == 176
+= 32 + (128 + tag)
+
+law msg2_has_176(tag: int) = if tag == 16 then 32 + (128 + tag) == 176 else 1 == 1
+
+# O corpo declarado é validado contra o teto antes de qualquer alocação.
+fn body_accepted(declared)
+  requires declared >= 0 and declared <= 1048592
+  ensures result >= 0 and result <= 1048592
+= declared
+
+law ceiling_of_ciphertext(n: int) = if n >= 0 and n <= 1048576 then n + 16 <= 1048592 else 1 == 1
+
+# O contador só avança, e o valor 2^64 - 1 (int -1) nunca é usado.
+law nonce_advances(n: int) = if n >= 0 and n < 9223372036854775807 then n + 1 > n else 1 == 1
+
+# ---- CipherState: {k, n}. n é um u64 com o padrão de bits do int.
+
+priv fn nonce(n) = "\0\0\0\0" + oct_u64le(n)
+
+fn exhausted(n) = n == 0 - 1
+
+# {ok, err, cs, c}
+fn cs_encrypt(cs, ad, p) =
+    if exhausted(cs.n) then
+        {ok: false, err: "nonce_esgotado", cs: cs, c: ""}
+    else
+        let r = crypto.aead_seal(cs.k, nonce(cs.n), ad, p) in
+        if r.ok then
+            {ok: true, err: "", cs: {cs with n: cs.n +% 1}, c: r.data_bytes}
+        else
+            {ok: false, err: "frame_grande_demais", cs: cs, c: ""}
+
+# {ok, err, cs, p}. A falha não consome o nonce.
+fn cs_decrypt(cs, ad, c) =
+    if exhausted(cs.n) then
+        {ok: false, err: "nonce_esgotado", cs: cs, p: ""}
+    else
+        let r = crypto.aead_open(cs.k, nonce(cs.n), ad, c) in
+        if r.ok then
+            {ok: true, err: "", cs: {cs with n: cs.n +% 1}, p: r.text}
+        else
+            {ok: false, err: "aead_falhou", cs: cs, p: ""}
+
+# ---- SymmetricState: {ck, h, cs, tem_k}
+
+fn symmetric(prologue) = let h = name_protocol() in mix_hash({ck: h, h: h, cs: {k: "", n: 0}, has_k: false}, prologue)
+
+fn mix_hash(ss, d) = {ss with h: crypto.crypto_sha256(ss.h + d)}
+
+# HKDF do Noise com HMAC-SHA256: dois blocos de saída.
+fn hkdf2(ck, ikm) =
+    let t = crypto.crypto_hmac_sha256(ck, ikm) in
+    let a = crypto.crypto_hmac_sha256(t, "\x01") in
+    {a: a, b: crypto.crypto_hmac_sha256(t, a + "\x02")}
+
+fn mix_key(ss, ikm) = let r = hkdf2(ss.ck, ikm) in {ss with ck: r.a, cs: {k: r.b, n: 0}, has_k: true}
+
+# {ok, err, ss, c}
+fn encrypt_and_hash(ss, p) =
+    if not ss.has_k then
+        {ok: true, err: "", ss: mix_hash(ss, p), c: p}
+    else
+        let r = cs_encrypt(ss.cs, ss.h, p) in
+        if r.ok then
+            {ok: true, err: "", ss: mix_hash({ss with cs: r.cs}, r.c), c: r.c}
+        else
+            {ok: false, err: r.err, ss: ss, c: ""}
+
+# {ok, err, ss, p}. O MixHash usa o cifrado.
+fn decrypt_e_hash(ss, c) =
+    if not ss.has_k then
+        {ok: true, err: "", ss: mix_hash(ss, c), p: c}
+    else
+        let r = cs_decrypt(ss.cs, ss.h, c) in
+        if r.ok then
+            {ok: true, err: "", ss: mix_hash({ss with cs: r.cs}, c), p: r.p}
+        else
+            {ok: false, err: r.err, ss: ss, p: ""}
+
+fn split_keys(ss) = let r = hkdf2(ss.ck, "") in {k1: r.a, k2: r.b}
+
+# DH com rejeição do resultado todo zero. {ok, err, k}
+fn dh(priv, pub) =
+    let r = crypto.x25519(priv, pub) in
+    if r.ok then
+        {ok: true, err: "", k: r.key}
+    else
+        {ok: false, err: "baixa_ordem", k: ""}
+
+# ---- Prova de identidade
+
+fn proof(id, h) = id.pub_sig + id.pub_exchange + identity.sign(id, wire.domain_signature_noise() + h)
+
+# {ok, err, pub}: tamanho exato, X25519 igual à já conhecida, Ed25519 válida, assinatura estrita.
+priv fn verify_proof(pr, exchange_expected, h) =
+    if count(pr) != size_proof() then
+        {ok: false, err: "identidade_divergente", pub: pub_empty()}
+    else if not oct_equal_ct(oct_slice_part(pr, 32, 64), exchange_expected) then
+        {ok: false, err: "identidade_divergente", pub: pub_empty()}
+    else
+        let p = identity.public_of_bytes(oct_slice_part(pr, 0, 32), oct_slice_part(pr, 32, 64)) in
+        if not p.ok then
+            {ok: false, err: "chave_publica_invalida", pub: pub_empty()}
+        else if identity.identity_verify(p.pub, wire.domain_signature_noise() + h, oct_slice_part(pr, 64, 128)) then
+            {ok: true, err: "", pub: p.pub}
+        else
+            {ok: false, err: "assinatura_invalida", pub: pub_empty()}
+
+fn pub_empty() = {sgn: "", exchange: ""}
+
+# ---- Sessão: {envio, recepcao, par, hash, encerrada}
+
+priv fn noise_session(sending, reception, mesh_peer, h) = {sending: {k: sending, n: 0}, reception: {k: reception, n: 0}, mesh_peer: mesh_peer, hash: h, ended: false}
+
+fn session_empty() = noise_session("", "", pub_empty(), "")
+
+fn id_peer(s) = identity.device_id(s.mesh_peer.sgn)
+
+# ---- Iniciador
+
+fn fail_ini(e) = {ok: false, err: e, est: {ss: symmetric(""), e: "", id: (identity.fail(e)).id, resp: pub_empty()}, msg1: ""}
+
+fn noise_begin(id, resp, prologue) =
+    let e = crypto.random(32) in
+    if e.ok then
+        start_having(id, resp, prologue, e.data_bytes)
+    else
+        fail_ini("entropia_indisponivel")
+
+fn start_having(id, resp, prologue, epriv) =
+    let e_pub = (crypto.x25519_public(epriv)).key in
+    let s1 = mix_hash(mix_hash(symmetric(prologue), resp.exchange), e_pub) in
+    let d1 = dh(epriv, resp.exchange) in
+    if not d1.ok then
+        fail_ini(d1.err)
+    else
+        let r1 = encrypt_and_hash(mix_key(s1, d1.k), id.pub_exchange) in
+        let d2 = dh(id.exchange, resp.exchange) in
+        if not d2.ok then
+            fail_ini(d2.err)
+        else
+            let s3 = mix_key(r1.ss, d2.k) in
+            let r2 = encrypt_and_hash(s3, proof(id, s3.h)) in
+            if not (r1.ok and r2.ok) then
+                fail_ini("aead_falhou")
+            else
+                {ok: true, err: "", est: {ss: r2.ss, e: epriv, id: id, resp: resp}, msg1: e_pub + r1.c + r2.c}
+
+fn fail_session(e) = {ok: false, err: e, session: session_empty()}
+
+# A identidade provada tem de ser exatamente a esperada (Ed25519 e X25519).
+fn noise_finish(est, msg2) =
+    if count(msg2) != size_msg2() then
+        fail_session("tamanho_handshake_invalido")
+    else
+        let re = oct_take(msg2, 32) in
+        let s1 = mix_hash(est.ss, re) in
+        let d1 = dh(est.e, re) in
+        if not d1.ok then
+            fail_session(d1.err)
+        else
+            let d2 = dh(est.id.exchange, re) in
+            if not d2.ok then
+                fail_session(d2.err)
+            else
+                let s3 = mix_key(mix_key(s1, d1.k), d2.k) in
+                let r = decrypt_e_hash(s3, oct_drop(msg2, 32)) in
+                if not r.ok then
+                    fail_session(r.err)
+                else
+                    let v = verify_proof(r.p, est.resp.exchange, s3.h) in
+                    if not v.ok then
+                        fail_session(v.err)
+                    else if v.pub != est.resp then
+                        fail_session("identidade_divergente")
+                    else
+                        let k = split_keys(r.ss) in
+                        {ok: true, err: "", session: noise_session(k.k1, k.k2, v.pub, r.ss.h)}
+
+# ---- Respondedor
+
+fn fail_resp(e) = {ok: false, err: e, session: session_empty(), msg2: "", mesh_peer: pub_empty()}
+
+fn accept(id, prologue, msg1) =
+    let e = crypto.random(32) in
+    if e.ok then
+        accept_with(id, prologue, msg1, e.data_bytes)
+    else
+        fail_resp("entropia_indisponivel")
+
+# Qualquer iniciador com prova válida é aceito; a autorização é da camada de cima.
+fn accept_with(id, prologue, msg1, epriv) =
+    if count(msg1) != size_msg1() then
+        fail_resp("tamanho_handshake_invalido")
+    else
+        let re = oct_take(msg1, 32) in
+        let s1 = mix_hash(mix_hash(symmetric(prologue), id.pub_exchange), re) in
+        let d1 = dh(id.exchange, re) in
+        if not d1.ok then
+            fail_resp(d1.err)
+        else
+            let r1 = decrypt_e_hash(mix_key(s1, d1.k), oct_slice_part(msg1, 32, 80)) in
+            if not r1.ok then
+                fail_resp(r1.err)
+            else
+                let d2 = dh(id.exchange, r1.p) in
+                if not d2.ok then
+                    fail_resp(d2.err)
+                else
+                    let s3 = mix_key(r1.ss, d2.k) in
+                    let r2 = decrypt_e_hash(s3, oct_slice_part(msg1, 80, 224)) in
+                    if not r2.ok then
+                        fail_resp(r2.err)
+                    else
+                        let v = verify_proof(r2.p, r1.p, s3.h) in
+                        if not v.ok then
+                            fail_resp(v.err)
+                        else
+                            respond(id, r2.ss, re, r1.p, v.pub, epriv)
+
+priv fn respond(id, ss, re, ris, mesh_peer, epriv) =
+    let e_pub = (crypto.x25519_public(epriv)).key in
+    let s1 = mix_hash(ss, e_pub) in
+    let d1 = dh(epriv, re) in
+    if not d1.ok then
+        fail_resp(d1.err)
+    else
+        let d2 = dh(epriv, ris) in
+        if not d2.ok then
+            fail_resp(d2.err)
+        else
+            let s3 = mix_key(mix_key(s1, d1.k), d2.k) in
+            let r = encrypt_and_hash(s3, proof(id, s3.h)) in
+            if not r.ok then
+                fail_resp(r.err)
+            else
+                let k = split_keys(r.ss) in
+                {ok: true, err: "", session: noise_session(k.k2, k.k1, mesh_peer, r.ss.h), msg2: e_pub + r.c, mesh_peer: mesh_peer}
+
+# ---- Transporte (01 §4.3): AD vazio
+
+# {ok, err, sessao, frame}
+fn noise_write(s, text) =
+    if count(text) > max_body() then
+        {ok: false, err: "frame_grande_demais", session: s, frame: ""}
+    else
+        let r = cs_encrypt(s.sending, "", text) in
+        if r.ok then
+            {ok: true, err: "", session: {s with sending: r.cs}, frame: oct_u32be(count(r.c)) + r.c}
+        else
+            {ok: false, err: r.err, session: s, frame: ""}
+
+fn fail_read(s, e) = {ok: false, err: e, session: s, text: ""}
+
+# Corpo sem o prefixo de tamanho (read_body). Uma falha de AEAD encerra a recepção.
+fn read_body(s, msg_body) =
+    if s.ended then
+        fail_read(s, "sessao_encerrada")
+    else if count(msg_body) > max_ciphertext() then
+        fail_read(s, "frame_grande_demais")
+    else
+        let r = cs_decrypt(s.reception, "", msg_body) in
+        if r.ok then
+            {ok: true, err: "", session: {s with reception: r.cs}, text: r.p}
+        else
+            fail_read((if r.err == "aead_falhou" then {s with ended: true} else s), r.err)
+
+# Prefixo u32_be: {ok, err, tam}. O teto é conferido antes de alocar o corpo.
+fn noise_header(b4) =
+    if count(b4) < 4 then
+        {ok: false, err: "aead_falhou", nbytes: 0}
+    else
+        let d = oct_read_be(b4, 0, 4) in
+        if d > max_ciphertext() then
+            {ok: false, err: "frame_grande_demais", nbytes: 0}
+        else
+            {ok: true, err: "", nbytes: body_accepted(d)}
+
+fn noise_parse(s, frame) =
+    let c = noise_header(frame) in
+    if s.ended then
+        fail_read(s, "sessao_encerrada")
+    else if not c.ok then
+        fail_read(s, c.err)
+    else if count(frame) - 4 != c.nbytes then
+        fail_read(s, "aead_falhou")
+    else
+        read_body(s, oct_drop(frame, 4))
+
+# Metades independentes (split): cada uma leva só o seu CipherState.
+priv fn sender(s) = {s with reception: {k: "", n: 0}}
+
+priv fn receiver(s) = {s with sending: {k: "", n: 0}}
+
+# ---- Early payload (01 §4.4; nenhum binário usa)
+
+fn encode_initial(p) =
+    if count(p) > max_body() then
+        {ok: false, err: "frame_grande_demais", data_bytes: ""}
+    else
+        {ok: true, err: "", data_bytes: magic_initial() + oct_u32be(count(p)) + p}
+
+fn decode_initial(b) =
+    if count(b) < 9 or oct_take(b, 5) != magic_initial() then
+        {ok: false, err: "cabecalho_inicial_invalido", data_bytes: ""}
+    else
+        let n = oct_read_be(b, 5, 4) in
+        if n > max_body() then
+            {ok: false, err: "frame_grande_demais", data_bytes: ""}
+        else if count(b) - 9 != n then
+            {ok: false, err: "cabecalho_inicial_invalido", data_bytes: ""}
+        else
+            {ok: true, err: "", data_bytes: oct_drop(b, 9)}
+
+# ---- Testes: A12 a A17 (01 §8) e casos-limite de 01 §7
+
+# ---- Item 96: post-quantum step (ML-KEM-768) right after the handshake
+#
+# Noise IK here uses X25519 only, and its messages have fixed sizes (224 and 176 bytes), so the post-quantum
+# exchange is the first message pair of the transport, before any data:
+#   initiator: noise_pq_offer()                 -> {ok, dk, text}   text = "LDPQ1" || ek (1189 bytes), sent with noise_write
+#   responder: noise_pq_answer(session, text)   -> {ok, err, session, frame}  frame = the reply "LDPQ1" || ct
+#              (1093 bytes) already written under the old keys; the session returned uses the new ones
+#   initiator: noise_pq_finish(session, dk, text) -> {ok, err, session}
+# Both sides then replace each transport key k by HKDF(k, "lumedesk-noise-pq-v1:" || ML-KEM key || handshake hash):
+# an attacker who records the traffic and later breaks X25519 still lacks the ML-KEM key. The messages travel
+# inside the Noise transport, so they are encrypted and bound to the authenticated peers; the nonces continue
+# (a new key with the same counter is still a fresh (key, nonce) pair). Which channels use it is versioned by the
+# caller: an older peer never receives an offer.
+fn noise_pq_offer() =
+    let k = mlkem.mlk_keygen() in
+    if not k.ok then {ok: false, dk: "", text: ""} else {ok: true, dk: k.dk, text: wire.magic_pq() + k.ek}
+
+priv fn pq_rekey(s, key) =
+    let mix = fn(k) => (hkdf2(k, wire.domain_pq_rekey() + key + s.hash)).a in
+    {s with sending: {s.sending with k: mix(s.sending.k)}, reception: {s.reception with k: mix(s.reception.k)}}
+
+priv fn pq_body(text, n) = count(text) == count(wire.magic_pq()) + n and slice(text, 0, count(wire.magic_pq())) == wire.magic_pq()
+
+fn noise_pq_answer_with(s, text, m) =
+    if not pq_body(text, mlkem.mlk_ek_bytes()) then {ok: false, err: "pq_invalido", session: s, frame: ""}
+    else
+        let e = mlkem.mlk_encaps_from(slice(text, count(wire.magic_pq()), count(text)), m) in
+        let w = if e.ok then noise_write(s, wire.magic_pq() + e.ct) else {ok: false, err: "pq_invalido", session: s, frame: ""} in
+        if not e.ok or not w.ok then {ok: false, err: "pq_invalido", session: s, frame: ""}
+        else {ok: true, err: "", session: pq_rekey(w.session, e.key), frame: w.frame}
+
+fn noise_pq_answer(s, text) =
+    let r = crypto.random(32) in
+    if not r.ok then {ok: false, err: "entropia_indisponivel", session: s, frame: ""} else noise_pq_answer_with(s, text, r.data_bytes)
+
+fn noise_pq_finish(s, dk, text) =
+    if not pq_body(text, mlkem.mlk_ct_bytes()) then {ok: false, err: "pq_invalido", session: s}
+    else
+        let d = mlkem.mlk_decaps(dk, slice(text, count(wire.magic_pq()), count(text))) in
+        if not d.ok then {ok: false, err: "pq_invalido", session: s} else {ok: true, err: "", session: pq_rekey(s, d.key)}
+
+priv fn ide(b) = (identity.of_keys(oct_repeat(b, 32), oct_repeat(b + 1, 32))).id
+
+fn peer_test() = {ini: ide(1), resp: ide(5)}
+
+fn pro() = wire.prologue_control()
+
+# Handshake completo com efêmeras fixas: {ok, m1, m2, si, sr, est}.
+priv fn noise_handshake(pi) =
+    let a = start_having(pi.ini, identity.public(pi.resp), pro(), oct_repeat(9, 32)) in
+    let b = accept_with(pi.resp, pro(), a.msg1, oct_repeat(10, 32)) in
+    let c = noise_finish(a.est, b.msg2) in
+    {ok: a.ok and b.ok and c.ok, m1: a.msg1, m2: b.msg2, si: c.session, sr: b.session, est: a.est}
+
+# A12: tamanhos, IDs mútuos, mesmo handshake_hash, transporte nos dois sentidos.
+fn test_noi_a12_handshake_and_transport() =
+    let p = peer_test() in
+    let h = noise_handshake(p) in
+    let w1 = noise_write(h.si, "ola coordenador") in
+    let r1 = noise_parse(h.sr, w1.frame) in
+    let w2 = noise_write(r1.session, "ola no") in
+    let r2 = noise_parse(h.si, w2.frame) in
+    h.ok and count(h.m1) == length_msg1(16) and count(h.m2) == length_msg2(16) and id_peer(h.sr) == identity.id_of(p.ini) and id_peer(h.si) == identity.id_of(p.resp) and h.si.hash == h.sr.hash and count(h.si.hash) == 32 and r1.ok and r1.text == "ola coordenador" and r2.ok and r2.text == "ola no" and count(w1.frame) == 4 + 15 + 16
+
+# Com efêmeras aleatórias (iniciar/aceitar) também fecha.
+fn test_noi_random_handshake() =
+    let p = peer_test() in
+    let a = noise_begin(p.ini, identity.public(p.resp), pro()) in
+    let b = accept(p.resp, pro(), a.msg1) in
+    let c = noise_finish(a.est, b.msg2) in
+    a.ok and b.ok and c.ok and c.session.hash == b.session.hash
+
+# Os nonces avançam: o mesmo texto dá frames diferentes, e a ordem importa.
+fn test_noi_nonces_advance() =
+    let h = noise_handshake(peer_test()) in
+    let w1 = noise_write(h.si, "x") in
+    let w2 = noise_write(w1.session, "x") in
+    w1.frame != w2.frame and not (noise_parse(h.sr, w2.frame)).ok and (noise_parse(h.sr, w1.frame)).ok
+
+# A13: metades independentes interoperam; ler_corpo aceita corpo sem prefixo.
+fn test_noi_a13_halves() =
+    let h = noise_handshake(peer_test()) in
+    let w = noise_write(sender(h.si), "metade") in
+    let r = read_body(receiver(h.sr), oct_drop(w.frame, 4)) in
+    let w2 = noise_write(sender(h.sr), "volta") in
+    r.ok and r.text == "metade" and (noise_parse(receiver(h.si), w2.frame)).text == "volta"
+
+# A14: o iniciador mira a chave estática errada: o respondedor falha no AEAD de s.
+fn test_noi_a14_wrong_key() =
+    let p = peer_test() in
+    let a = start_having(p.ini, identity.public(ide(20)), pro(), oct_repeat(9, 32)) in
+    let b = accept_with(p.resp, pro(), a.msg1, oct_repeat(10, 32)) in
+    a.ok and not b.ok and b.err == "aead_falhou"
+
+priv fn swap(s, i) = oct_slice_part(s, 0, i) + oct_one(bit_xor(oct_on(s, i), 1)) + oct_drop(s, i + 1)
+
+# A15: adulterar a msg1, a msg2 ou um frame falha; prólogo diferente também.
+fn test_noi_a15_tampering() =
+    let p = peer_test() in
+    let h = noise_handshake(p) in
+    let w = noise_write(h.si, "dados") in
+    not (accept_with(p.resp, pro(), swap(h.m1, 223), oct_repeat(10, 32))).ok and not (accept_with(p.resp, pro(), swap(h.m1, 40), oct_repeat(10, 32))).ok and not (noise_finish(h.est, swap(h.m2, 175))).ok and (noise_parse(h.sr, swap(w.frame, count(w.frame) - 1))).err == "aead_falhou" and not (accept_with(p.resp, "outro prologo", h.m1, oct_repeat(10, 32))).ok
+
+# A16: early payload ida e volta; curto e magia errada recusados; texto > 1 MiB recusado.
+fn test_noi_a16_initial_and_limit() =
+    let e = encode_initial("abc") in
+    let h = noise_handshake(peer_test()) in
+    e.ok and (decode_initial(e.data_bytes)).data_bytes == "abc" and (decode_initial(oct_take(e.data_bytes, 8))).err == "cabecalho_inicial_invalido" and not (decode_initial("\xff\xff\xffOE" + oct_u32be(0))).ok and (decode_initial(e.data_bytes + "x")).err == "cabecalho_inicial_invalido" and (decode_initial(magic_initial() + oct_u32be(0))).ok and (noise_write(h.si, oct_repeat(0, 1048577))).err == "frame_grande_demais" and (noise_write(h.si, oct_repeat(0, 1048576))).ok and not (encode_initial(oct_repeat(0, 1048577))).ok
+
+# Conteúdo pseudoaleatório determinístico de n bytes.
+priv fn contents(n, no) =
+    if n == 0 then
+        ""
+    else
+        buf_to_str(seq_loop(0, n, buf_new(n), fn(i, b) => buf_set(b, i, bit_and(i * 31 + no * 17 + i / 7, 255))), 0, n)
+
+# A17: payloads de 0 a 2048 bytes sobrevivem ao transporte, em sequência na mesma sessão.
+priv fn round(st, n) =
+    let w = noise_write(st.si, contents(n, st.k)) in
+    let r = noise_parse(st.sr, w.frame) in
+    {si: w.session, sr: r.session, ok: st.ok and w.ok and r.ok and r.text == contents(n, st.k), k: st.k + 1}
+
+fn sizes_a17() = seq_loop(0, 2049, [1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 511, 512, 1023, 1024, 1025, 2047, 2048], fn(n, acc) => if n % 97 == 0 then Cons(n, acc) else acc)
+
+fn test_noi_a17_payloads() =
+    let h = noise_handshake(peer_test()) in
+    let ts = sizes_a17() in
+    let end = seq_fold(ts, {si: h.si, sr: h.sr, ok: true, k: 0}, fn(st, n) => round(st, n)) in
+    end.ok and end.k == count(ts) and end.k == 44
+
+# 01 §7: tamanhos errados do handshake.
+fn test_noi_handshake_sizes() =
+    let p = peer_test() in
+    let h = noise_handshake(p) in
+    (accept_with(p.resp, pro(), oct_take(h.m1, 223), oct_repeat(10, 32))).err == "tamanho_handshake_invalido" and (accept_with(p.resp, pro(), h.m1 + "\0", oct_repeat(10, 32))).err == "tamanho_handshake_invalido" and (noise_finish(h.est, oct_take(h.m2, 175))).err == "tamanho_handshake_invalido"
+
+# 01 §7: ponto de ordem baixa (u = 0) dá LowOrderPoint nos dois lados.
+fn test_noi_low_order() =
+    let p = peer_test() in
+    let a = start_having(p.ini, {sgn: (identity.public(p.resp)).sgn, exchange: oct_repeat(0, 32)}, pro(), oct_repeat(9, 32)) in
+    let b = accept_with(p.resp, pro(), oct_repeat(0, 32) + oct_drop((noise_handshake(p)).m1, 32), oct_repeat(10, 32)) in
+    a.err == "baixa_ordem" and b.err == "baixa_ordem"
+
+# 01 §7: o respondedor prova outra identidade (mesma X25519, outra Ed25519): IdentityMismatch.
+fn test_noi_identity_mismatch() =
+    let p = peer_test() in
+    let fake = (identity.of_keys(oct_repeat(77, 32), oct_repeat(6, 32))).id in
+    let a = start_having(p.ini, identity.public(p.resp), pro(), oct_repeat(9, 32)) in
+    let b = accept_with(fake, pro(), a.msg1, oct_repeat(10, 32)) in
+    let c = noise_finish(a.est, b.msg2) in
+    b.ok and not c.ok and c.err == "identidade_divergente"
+
+# 01 §7: frame curto, corpo diferente do declarado, declarado acima do teto, cifrado curto.
+fn test_noi_invalid_frames() =
+    let h = noise_handshake(peer_test()) in
+    let w = noise_write(h.si, "abc") in
+    (noise_parse(h.sr, "\0\0\0")).err == "aead_falhou" and (noise_parse(h.sr, w.frame + "\0")).err == "aead_falhou" and (noise_parse(h.sr, oct_u32be(1048593) + "x")).err == "frame_grande_demais" and (noise_header(oct_u32be(1048592))).ok and (noise_parse(h.sr, oct_u32be(15) + oct_repeat(0, 15))).err == "aead_falhou"
+
+# 01 §7: contador em u64::MAX dá NonceExhausted; o penúltimo valor ainda serve.
+fn test_noi_nonce_exhausted() =
+    let h = noise_handshake(peer_test()) in
+    let si = h.si in
+    let s = {si with sending: {k: si.sending.k, n: 0 - 2}} in
+    let w = noise_write(s, "ultimo") in
+    w.ok and w.session.sending.n == 0 - 1 and (noise_write(w.session, "x")).err == "nonce_esgotado" and (cs_decrypt({k: h.si.sending.k, n: 0 - 1}, "", "")).err == "nonce_esgotado"
+
+# 01 §9: falha de AEAD encerra a recepção, sem consumir nonce.
+fn test_noi_failure_ends() =
+    let h = noise_handshake(peer_test()) in
+    let w = noise_write(h.si, "bom") in
+    let r = noise_parse(h.sr, swap(w.frame, 5)) in
+    r.err == "aead_falhou" and r.session.ended and r.session.reception.n == 0 and (noise_parse(r.session, w.frame)).err == "sessao_encerrada" and (noise_parse(h.sr, w.frame)).ok
+
+# Item 96: after the post-quantum step both sides talk with the new keys, and a frame under the old key no longer opens.
+fn test_noi_pq_step() =
+    let h = noise_handshake(peer_test()) in
+    let k = mlkem.mlk_keygen_from(oct_repeat(7, 32), oct_repeat(8, 32)) in
+    let w1 = noise_write(h.si, wire.magic_pq() + k.ek) in
+    let r1 = noise_parse(h.sr, w1.frame) in
+    let a = noise_pq_answer_with(r1.session, r1.text, oct_repeat(9, 32)) in
+    let r2 = noise_parse(w1.session, a.frame) in
+    let f = noise_pq_finish(r2.session, k.dk, r2.text) in
+    let w3 = noise_write(f.session, "after pq") in
+    let r3 = noise_parse(a.session, w3.frame) in
+    let w4 = noise_write(r3.session, "back") in
+    let r4 = noise_parse(f.session, w4.frame) in
+    let plain = noise_write(w1.session, "classic key") in
+    let stale = noise_parse(a.session, plain.frame) in
+    h.ok and r1.ok and a.ok and r2.ok and f.ok and r3.ok and r3.text == "after pq" and r4.ok and r4.text == "back" and not stale.ok and f.session.sending.k != w1.session.sending.k and not (noise_pq_answer_with(r1.session, "LDPQ1short", oct_repeat(9, 32))).ok and not (noise_pq_finish(r2.session, k.dk, "x")).ok

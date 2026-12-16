@@ -1,0 +1,143 @@
+# mp4.src — a session recording as an MP4 file, without any outside library
+#
+#   mp4_from_recording(bytes) -> {ok, err, data_bytes}
+#   mp4_nals(annexb) -> [nal]            the NAL units of an H.264 Annex B access unit (start codes 00 00 01 / 00 00 00 01)
+#
+# One H.264 video track, timescale 1000 (the recording times are milliseconds). Each VideoFrame of the recording is a
+# sample: its NAL units with a 4-byte length in front (ISO/IEC 14496-15), without SPS, PPS and access unit
+# delimiters, which go once into the avcC box (the first SPS and PPS of the file). Boxes, in order:
+#   ftyp ; moov (mvhd, trak (tkhd, mdia (mdhd, hdlr, minf (vmhd, dinf (dref (url)), stbl (stsd (avc1 (avcC)), stts,
+#   stss, stsz, stsc, stco))))) ; mdat
+# The samples are one chunk right after the mdat header; moov comes first, so the file plays while it downloads.
+# A recording above mp4_max_frames() frames is refused (the 32-bit sizes and offsets of this layout stay valid).
+
+use seq
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/session
+use ../policy/recording
+
+fn mp4_max_frames() = 1000000
+
+priv fn box(kind, payload) = oct_u32be(8 + count(payload)) + kind + payload
+
+priv fn full(kind, version, flags, payload) = box(kind, oct_one(version) + oct_be(flags, 3) + payload)
+
+priv fn zeros(n) = oct_repeat(0, n)
+
+# The unity matrix of mvhd and tkhd (16.16 and 2.30 fixed point).
+priv fn matrix() = oct_unite([oct_u32be(65536), zeros(12), oct_u32be(65536), zeros(12), oct_u32be(1073741824)])
+
+# ---- NAL units
+
+priv fn start_at(s, i) = i + 2 < count(s) and ord(at(s, i)) == 0 and ord(at(s, i + 1)) == 0 and ord(at(s, i + 2)) == 1
+
+# The offsets just after every start code.
+priv fn starts(s) = seq_rev(seq_fold(seq_range(0, if count(s) < 3 then 0 else count(s) - 2), Nil, fn(acc, i) => if start_at(s, i) then Cons(i + 3, acc) else acc))
+
+# A NAL ends at the next start code; the zero before a 4-byte start code belongs to the code, not to the NAL.
+priv fn nal_end(s, next) = if next >= 4 and ord(at(s, next - 4)) == 0 then next - 4 else next - 3
+
+fn mp4_nals(s) =
+    let xs = starts(s) in
+    let n = count(xs) in
+    seq_filter(seq_map(seq_range(0, n), fn(k) => let a = seq_nth(xs, k) in let b = if k + 1 < n then nal_end(s, seq_nth(xs, k + 1)) else count(s) in if b > a then slice(s, a, b) else ""), fn(x) => x != "")
+
+priv fn nal_type(x) = if x == "" then 0 - 1 else bit_and(ord(at(x, 0)), 31)
+
+priv fn sample_of(data) = oct_unite(seq_map(seq_filter(mp4_nals(data), fn(x) => nal_type(x) != 7 and nal_type(x) != 8 and nal_type(x) != 9), fn(x) => oct_u32be(count(x)) + x))
+
+priv fn first_of(frames, t) = seq_fold(frames, "", fn(acc, f) => if acc != "" then acc else seq_fold(mp4_nals(f.data), "", fn(a, x) => if a == "" and nal_type(x) == t then x else a))
+
+# ---- Boxes
+
+priv fn avcc(sps, pps) = box("avcC", oct_unite([oct_one(1), slice(sps, 1, 4), oct_one(255), oct_one(225), oct_u16be(count(sps)), sps, oct_one(1), oct_u16be(count(pps)), pps]))
+
+priv fn avc1(w, h, sps, pps) = box("avc1", oct_unite([zeros(6), oct_u16be(1), zeros(16), oct_u16be(w), oct_u16be(h), oct_u32be(4718592), oct_u32be(4718592), zeros(4), oct_u16be(1), zeros(32), oct_u16be(24), oct_u16be(65535), avcc(sps, pps)]))
+
+priv fn stbl(w, h, sps, pps, samples, deltas, keys, offset) =
+    let n = count(samples) in
+    let stsd = full("stsd", 0, 0, oct_u32be(1) + avc1(w, h, sps, pps)) in
+    let stts = full("stts", 0, 0, oct_u32be(n) + oct_unite(seq_map(deltas, fn(d) => oct_u32be(1) + oct_u32be(d)))) in
+    let stss = full("stss", 0, 0, oct_u32be(count(keys)) + oct_unite(seq_map(keys, fn(k) => oct_u32be(k)))) in
+    let stsz = full("stsz", 0, 0, oct_u32be(0) + oct_u32be(n) + oct_unite(seq_map(samples, fn(s) => oct_u32be(count(s))))) in
+    let stsc = full("stsc", 0, 0, oct_u32be(1) + oct_u32be(1) + oct_u32be(n) + oct_u32be(1)) in
+    let stco = full("stco", 0, 0, oct_u32be(1) + oct_u32be(offset)) in
+    box("stbl", oct_unite([stsd, stts, stss, stsz, stsc, stco]))
+
+priv fn moov(w, h, sps, pps, samples, deltas, keys, duration, offset) =
+    let mvhd = full("mvhd", 0, 0, oct_unite([zeros(8), oct_u32be(1000), oct_u32be(duration), oct_u32be(65536), oct_u16be(256), zeros(10), matrix(), zeros(24), oct_u32be(2)])) in
+    let tkhd = full("tkhd", 0, 3, oct_unite([zeros(8), oct_u32be(1), zeros(4), oct_u32be(duration), zeros(8), zeros(8), matrix(), oct_u32be(w * 65536), oct_u32be(h * 65536)])) in
+    let mdhd = full("mdhd", 0, 0, oct_unite([zeros(8), oct_u32be(1000), oct_u32be(duration), oct_u16be(21956), zeros(2)])) in
+    let hdlr = full("hdlr", 0, 0, oct_unite([zeros(4), "vide", zeros(12), "LumeDesk video\0"])) in
+    let dinf = box("dinf", full("dref", 0, 0, oct_u32be(1) + full("url ", 0, 1, ""))) in
+    let minf = box("minf", oct_unite([full("vmhd", 0, 1, zeros(8)), dinf, stbl(w, h, sps, pps, samples, deltas, keys, offset)])) in
+    box("moov", oct_unite([mvhd, box("trak", tkhd + box("mdia", oct_unite([mdhd, hdlr, minf])))]))
+
+priv fn ftyp() = box("ftyp", "isom" + oct_u32be(512) + "isomiso2avc1mp41")
+
+# The time each sample is shown: until the next one; the last one, 40 ms (never 0).
+priv fn deltas_of(ts) = seq_map(seq_range(0, count(ts)), fn(i) => if i + 1 < count(ts) then (let d = seq_nth(ts, i + 1) - seq_nth(ts, i) in if d > 0 then d else 1) else 40)
+
+fn mp4_from_frames(frames, w, h) =
+    let sps = first_of(frames, 7) in
+    let pps = first_of(frames, 8) in
+    if frames == Nil then
+        {ok: false, err: "the recording has no video", data_bytes: ""}
+    else if count(frames) > mp4_max_frames() then
+        {ok: false, err: "the recording has too many frames for one MP4", data_bytes: ""}
+    else if count(sps) < 4 or pps == "" then
+        {ok: false, err: "the recording has no H.264 parameter sets", data_bytes: ""}
+    else if w <= 0 or h <= 0 or w > 16384 or h > 16384 then
+        {ok: false, err: "invalid picture size", data_bytes: ""}
+    else
+        let t0 = (seq_nth(frames, 0)).ts in
+        let ts = seq_map(frames, fn(f) => if f.ts >= t0 then f.ts - t0 else 0) in
+        let samples = seq_map(frames, fn(f) => sample_of(f.data)) in
+        let keys = seq_filter(seq_map(seq_range(0, count(frames)), fn(i) => if (seq_nth(frames, i)).key then i + 1 else 0), fn(k) => k > 0) in
+        let ds = deltas_of(ts) in
+        let duration = seq_fold(ds, 0, fn(acc, d) => acc + d) in
+        let mdat_len = seq_fold(samples, 8, fn(acc, s) => acc + count(s)) in
+        let first = moov(w, h, sps, pps, samples, ds, keys, duration, 0) in
+        let offset = count(ftyp()) + count(first) + 8 in
+        if mdat_len + offset > 4294967295 then
+            {ok: false, err: "the recording is too large for one MP4", data_bytes: ""}
+        else
+            {ok: true, err: "", data_bytes: oct_unite(seq_concat([ftyp(), moov(w, h, sps, pps, samples, ds, keys, duration, offset), oct_u32be(mdat_len), "mdat"], samples))}
+
+fn mp4_from_recording(bytes) =
+    let r = recording.recording_parse(bytes) in
+    if not r.ok then
+        {ok: false, err: "not a session recording: " + r.err, data_bytes: ""}
+    else
+        let vs = seq_filter(r.registrations, fn(x) => x.type_tag == recording.t_frame()) in
+        let fs = seq_map(vs, fn(x) => let v = ses_d_video_frame(pb_open(x.payload)) in {ts: x.ts, key: bit_and(x.flags, recording.f_keyframe()) != 0, data: v.data, w: v.width, h: v.height}) in
+        let from_key = seq_fold(fs, {on: false, xs: Nil}, fn(acc, f) => if acc.on or f.key then {on: true, xs: Cons(f, acc.xs)} else acc) in
+        let xs = seq_rev(from_key.xs) in
+        if xs == Nil then
+            {ok: false, err: "the recording has no keyframe", data_bytes: ""}
+        else
+            mp4_from_frames(xs, (seq_nth(xs, 0)).w, (seq_nth(xs, 0)).h)
+
+law mp4_box_header(n: int) = if n >= 0 and n < 1000 then 8 + n >= 8 else 1 == 1
+
+# ---- Tests
+
+priv fn au(nals) = oct_unite(seq_map(nals, fn(x) => "\0\0\0\x01" + x))
+
+fn test_mp4_nals() =
+    let s = "\0\0\0\x01" + "\x67" + "AB" + "\0\0\x01" + "\x68" + "C" + "\0\0\0\x01" + "\x65" + "DATA" in
+    mp4_nals(s) == ["\x67" + "AB", "\x68" + "C", "\x65" + "DATA"] and mp4_nals("") == Nil and sample_of(s) == "\0\0\0\x05\x65" + "DATA"
+
+# Two frames (a keyframe with SPS/PPS and a delta): the file starts with ftyp, has moov then mdat, the avcC holds the
+# SPS and PPS once, and mdat holds exactly the two samples with their lengths.
+fn test_mp4_from_frames() =
+    let sps = "\x67\x42\x00\x1f\xaa" in
+    let pps = "\x68\xce\x3c" in
+    let k = {ts: 1000, key: true, data: au([sps, pps, "\x65" + "KEY"])} in
+    let d = {ts: 1033, key: false, data: au(["\x41" + "DELTA"])} in
+    let m = mp4_from_frames([k, d], 640, 480) in
+    let b = m.data_bytes in
+    let moov_len = ord(at(b, 32)) * 16777216 + ord(at(b, 33)) * 65536 + ord(at(b, 34)) * 256 + ord(at(b, 35)) in
+    let mdat_at = 32 + moov_len in
+    m.ok and slice(b, 4, 8) == "ftyp" and slice(b, 36, 40) == "moov" and slice(b, mdat_at + 4, mdat_at + 8) == "mdat" and slice(b, mdat_at + 8, count(b)) == "\0\0\0\x04\x65" + "KEY" + "\0\0\0\x06\x41" + "DELTA" and not (mp4_from_frames([d], 640, 480)).ok and not (mp4_from_frames(Nil, 640, 480)).ok

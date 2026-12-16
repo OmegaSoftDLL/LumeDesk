@@ -1,0 +1,60 @@
+# vault_ext.src — values of the script vault read from an external vault: OpenBao or HashiCorp Vault (item 132)
+#
+# lumedesk-server --vault-external <file> --vault-token-file <file>: each line of the first file is
+# "NAME|https://bao.example:8200/v1/<mount>/data/<path>#<field>" (KV version 2) or ".../v1/<mount>/<path>#<field>"
+# (version 1). The coordinator reads every entry at start and then every vext_every_ms(), one HTTPS call at a time
+# through the fetch child (coordinator/fetcher.src, never blocking the control loop), with the token of the second
+# file in X-Vault-Token. Each value becomes {{vault:NAME}} for scripts (rmm/service.src) and is masked in their
+# output; it stays in memory only. A failed read keeps the last value and is logged without the value.
+#
+#   vext_parse(text) -> {ok, err, xs: [{name, url, field}]}
+#   vext_request(e, token) -> {method, url, headers, body, ms}
+#   vext_value(body, field) -> {ok, v}
+
+use seq
+use ../codec/json
+use service
+
+fn vext_every_ms() = 300000
+
+fn vext_max() = 64
+
+law vext_bounded() = vext_max() <= service.service_vault_max() and vext_every_ms() >= 60000
+
+priv fn split_on(t, sep) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == sep then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+priv fn last_of(t, ch) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if at(t, i) == ch then i else acc)
+
+priv fn entry(l) =
+    let f = split_on(l, "|") in
+    let u = if count(f) == 2 then seq_nth(f, 1) else "" in
+    let h = last_of(u, "#") in
+    if count(f) != 2 or not service.service_vault_name_ok(seq_nth(f, 0)) or count(u) < 9 or slice(u, 0, 8) != "https://" or h < 9 or h == count(u) - 1 or count(u) > 2048 then {ok: false, name: "", url: "", field: ""}
+    else {ok: true, name: seq_nth(f, 0), url: slice(u, 0, h), field: slice(u, h + 1, count(u))}
+
+fn vext_parse(t) =
+    let ls = seq_filter(split_on(t, chr(10)), fn(l) => l != "" and at(l, 0) != "#") in
+    let es = seq_map(ls, fn(l) => entry(l)) in
+    let bad = seq_filter(seq_range(0, count(es)), fn(i) => not (seq_nth(es, i)).ok) in
+    if bad != Nil then {ok: false, err: "line " + str(seq_nth(bad, 0) + 1) + ": expected NAME|https://host/v1/...#field", xs: Nil}
+    else if count(es) > vext_max() then {ok: false, err: "at most 64 entries", xs: Nil}
+    else {ok: true, err: "", xs: es}
+
+fn vext_request(e, token) = {method: "GET", url: e.url, headers: [{k: "X-Vault-Token", v: token}], body: "", ms: 10000}
+
+# KV v2 answers {"data": {"data": {field: value}}}, v1 answers {"data": {field: value}}.
+fn vext_value(body, field) =
+    let j = jsn_read(body) in
+    let d = (jsn_field(j.v, "data")).v in
+    let inner = jsn_field(d, "data") in
+    let src = if inner.found and jsn_kind(inner.v) == "obj" then inner.v else d in
+    let f = jsn_field(src, field) in
+    let s = jsn_into_text(f.v) in
+    if not j.ok or not f.found or not s.ok or s.v == "" or count(s.v) > 4096 then {ok: false, v: ""} else {ok: true, v: s.v}
+
+fn test_vext() =
+    let p = vext_parse("# db\ndb_pw|https://bao.example:8200/v1/secret/data/app#password\nold|https://bao.example/v1/kv/app#token\n") in
+    let bad = vext_parse("db_pw|http://bao.example/v1/x#y") in
+    let v2 = vext_value("{\"data\": {\"data\": {\"password\": \"hunter22\"}, \"metadata\": {}}}", "password") in
+    let v1 = vext_value("{\"data\": {\"token\": \"abc\"}}", "token") in
+    p.ok and count(p.xs) == 2 and (seq_nth(p.xs, 0)).field == "password" and (seq_nth(p.xs, 0)).url == "https://bao.example:8200/v1/secret/data/app" and not bad.ok and v2.ok and v2.v == "hunter22" and v1.v == "abc" and not (vext_value("{}", "x")).ok and ((vext_request(seq_nth(p.xs, 0), "t")).headers == [{k: "X-Vault-Token", v: "t"}])

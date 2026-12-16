@@ -1,0 +1,85 @@
+# plugins.src — plug-ins of the panel, with permission per operator (item 146), without I/O except plg_load_dir
+#
+# A plug-in is a file <id>.plugin.json in the folder given to --plugins-dir (owner-only): a name, the operators who
+# may use it ("*" for all) and actions, each one a script the coordinator runs on a machine through the RMM, as the
+# panel's own buttons do. No code is loaded into the server: a plug-in only adds buttons that run scripts, so it
+# can do nothing an operator could not do by hand, and only the operators it names see or use it.
+#
+#   {"id": "disk-cleanup", "name": "Disk cleanup", "version": "1.0", "operators": ["alice", "oidc:bob@example.com"],
+#    "actions": [{"id": "clean", "label": "Clean temporary files", "shell": "powershell",
+#                 "content": "Remove-Item $env:TEMP\\* -Recurse -Force", "timeout": 300}]}
+#
+#   plg_parse(text) -> {ok, err, p}       plg_load_dir(dir) -> {xs, errs}
+#   plg_allowed(p, user) -> bool          plg_find(xs, plugin_id, action_id, user) -> {ok, a}
+#   plg_forms(xs, user, csrf_html, device_html) -> HTML of the buttons (labels already escaped by the caller's esc)
+
+use sysinfo
+use seq
+use ../codec/json
+
+fn plg_max_plugins() = 64
+
+fn plg_max_actions() = 32
+
+fn plg_max_content() = 65536
+
+fn plg_max_file() = 262144
+
+law plg_limits() = plg_max_plugins() * plg_max_actions() <= 2048 and plg_max_content() < plg_max_file()
+
+fn plg_id_ok(t) = count(t) >= 1 and count(t) <= 40 and seq_all(seq_range(0, count(t)), fn(i) => let c = ord(at(t, i)) in (c >= 48 and c <= 57) or (c >= 97 and c <= 122) or c == 45) == 1
+
+priv fn txt(v, k) = (jsn_into_text((jsn_field(v, k)).v)).v
+
+priv fn shell_ok(s) = s == "powershell" or s == "pwsh" or s == "sh" or s == "cmd"
+
+priv fn action_of(v) =
+    let n = jsn_into_u64((jsn_field(v, "timeout")).v) in
+    let a = {id: txt(v, "id"), label: txt(v, "label"), shell: txt(v, "shell"), content: txt(v, "content"), timeout: if n.ok then n.v else 300} in
+    {ok: plg_id_ok(a.id) and a.label != "" and count(a.label) <= 80 and shell_ok(a.shell) and a.content != "" and count(a.content) <= plg_max_content() and a.timeout >= 1 and a.timeout <= 3600, a: a}
+
+fn plg_parse(text) =
+    let j = jsn_read(text) in
+    let ops = seq_map(jsn_items((jsn_field(j.v, "operators")).v), fn(x) => (jsn_into_text(x)).v) in
+    let acts = seq_map(jsn_items((jsn_field(j.v, "actions")).v), fn(x) => action_of(x)) in
+    let p = {id: txt(j.v, "id"), name: txt(j.v, "name"), version: txt(j.v, "version"), operators: ops, actions: seq_map(acts, fn(x) => x.a)} in
+    if count(text) > plg_max_file() or not j.ok then {ok: false, err: "not JSON", p: p}
+    else if not plg_id_ok(p.id) then {ok: false, err: "id: 1 to 40 of a-z, 0-9 and -", p: p}
+    else if p.name == "" or count(p.name) > 80 then {ok: false, err: "name: 1 to 80 characters", p: p}
+    else if ops == Nil or seq_any(ops, fn(o) => o == "" or count(o) > 200) == 1 then {ok: false, err: "operators: a list of operator names, or [\"*\"]", p: p}
+    else if acts == Nil or count(acts) > plg_max_actions() then {ok: false, err: "actions: 1 to 32", p: p}
+    else if seq_any(acts, fn(x) => not x.ok) == 1 then {ok: false, err: "an action needs id (a-z, 0-9, -), label (up to 80), shell (powershell, pwsh, sh, cmd), content (up to 64 KiB) and timeout 1 to 3600", p: p}
+    else {ok: true, err: "", p: p}
+
+priv fn split_lines_plg(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+priv fn ends_with(s, x) = count(s) >= count(x) and slice(s, count(s) - count(x), count(s)) == x
+
+# Every <id>.plugin.json of the folder whose id matches its file name; the others are reported, not loaded.
+fn plg_load_dir(dir) =
+    let names = seq_filter(split_lines_plg(fs_read_dir(dir)), fn(n) => ends_with(n, ".plugin.json")) in
+    seq_fold(seq_take(names, plg_max_plugins()), {xs: Nil, errs: Nil}, fn(acc, n) => load_one(dir, acc, n))
+
+priv fn load_one(dir, acc, n) =
+    let f = dir + "/" + n in
+    let r = if fs_size(f) <= plg_max_file() then plg_parse(fs_read_file(f)) else {ok: false, err: "larger than 256 KiB", p: {id: "", name: "", version: "", operators: Nil, actions: Nil}} in
+    if r.ok and n == r.p.id + ".plugin.json" and seq_any(acc.xs, fn(p) => p.id == r.p.id) == 0 then {acc with xs: seq_concat(acc.xs, [r.p])}
+    else {acc with errs: seq_concat(acc.errs, [n + ": " + (if r.ok then "the id must match the file name" else r.err)])}
+
+fn plg_allowed(p, user) = user != "" and seq_any(p.operators, fn(o) => o == "*" or o == user) == 1
+
+fn plg_find(xs, pid, aid, user) =
+    seq_fold(xs, {ok: false, a: {id: "", label: "", shell: "", content: "", timeout: 0}}, fn(acc, p) => if acc.ok or p.id != pid or not plg_allowed(p, user) then acc else seq_fold(p.actions, acc, fn(a2, a) => if not a2.ok and a.id == aid then {ok: true, a: a} else a2))
+
+# One small form per action the operator may use; esc escapes for HTML (the panel's html_esc).
+fn plg_forms(xs, user, csrf_html, dev, esc) =
+    let mine = seq_filter(xs, fn(p) => plg_allowed(p, user)) in
+    if mine == Nil then ""
+    else "<h2>Plug-ins</h2>" + seq_fold(mine, "", fn(acc, p) => acc + "<p>" + esc(p.name) + (if p.version == "" then "" else " " + esc(p.version)) + ": " + seq_fold(p.actions, "", fn(a2, a) => a2 + "<form method=\"post\" action=\"/device/plugin\" style=\"display:inline\">" + csrf_html + "<input type=\"hidden\" name=\"device\" value=\"" + esc(dev) + "\"><input type=\"hidden\" name=\"plugin\" value=\"" + esc(p.id) + "\"><input type=\"hidden\" name=\"action\" value=\"" + esc(a.id) + "\"><button>" + esc(a.label) + "</button></form> ") + "</p>")
+
+fn test_plg() =
+    let ok = plg_parse("\{\"id\": \"disk-cleanup\", \"name\": \"Disk cleanup\", \"version\": \"1.0\", \"operators\": [\"alice\"], \"actions\": [\{\"id\": \"clean\", \"label\": \"Clean\", \"shell\": \"powershell\", \"content\": \"Get-Date\", \"timeout\": 60}]}") in
+    let badshell = plg_parse("\{\"id\": \"x\", \"name\": \"X\", \"operators\": [\"*\"], \"actions\": [\{\"id\": \"a\", \"label\": \"A\", \"shell\": \"bash\", \"content\": \"ls\"}]}") in
+    let f = plg_find([ok.p], "disk-cleanup", "clean", "alice") in
+    let other = plg_find([ok.p], "disk-cleanup", "clean", "bob") in
+    ok.ok and f.ok and f.a.timeout == 60 and not other.ok and not badshell.ok and plg_forms([ok.p], "bob", "", "pc", fn(s) => s) == "" and count(plg_forms([ok.p], "alice", "", "pc", fn(s) => s)) > 50 and not plg_id_ok("Bad_Id")

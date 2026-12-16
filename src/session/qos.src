@@ -1,0 +1,409 @@
+# qos.src — QoS adaptativo de vídeo, sem I/O
+#
+#   Controlador (qos.rs):  controlador(min_kbps, max_kbps, teto_fps) -> c; ao_ack(c, ack, agora_us) -> {c, acao,
+#                          primeiro, ultimo}; ao_estol(c, segundos) -> c. acao: "nada" | "invalidar" | "idr".
+#   Agente (channels/qos): agente(bitrate_bps, max_fps) -> a; ag_ack(a, ack, agora_us, agora_ms) -> {a, keyframe};
+#                          ag_tick(a, agora_ms, ultimo_enviado) -> a; a.bitrate_bps, a.fps são o que a captura lê.
+#   Governador:            governador(bps) -> g; aplicar(g, desejado, agora_ms) -> {aplica, g}
+#   Ritmo:                 espera_us(fps, ultimo_encode_us, agora_us) -> µs (0 = sem espera)
+#   Filtro de IDR:         filtro_idr() -> f; pedir_idr(f, agora_ms) -> {aceito, f}; idr_emitido(f, agora_ms) -> f
+#   Cliente:               cliente(); enfileirar(cl, cheia, agora_ms); quadro(cl, q, agora_ms); decodificou(cl, ok,
+#                          agora_ms); frame_ack(...)
+#
+# O atraso é medido no relógio do agente (agora − captured_at ecoado), nunca entre relógios diferentes.
+#
+# Diferenças do Rust:
+#   - 9.2-7: pedidos de IDR de várias fontes pela mesma perda são deduplicados: o agente ignora pedidos
+#     nos 250 ms seguintes a um keyframe emitido.
+#   - 9.2-8: o pedido de keyframe por fila do decodificador cheia também respeita os 250 ms.
+
+use seq
+
+fn fps_initial() = 30
+
+fn fps_auto_min() = 5
+
+fn fps_max() = 120
+
+fn threshold_delay_ms() = 150
+
+fn threshold_severe_ms() = 1000
+
+fn size_window() = 20
+
+fn keeps_restore() = 5
+
+fn max_invalidation() = 16
+
+fn floor_kbps() = 200
+
+priv fn interval_keyframe_ms() = 250
+
+fn u32_max() = 4294967295
+
+# ---- Contratos
+
+priv fn larger(a, b) = if a > b then a else b
+
+priv fn smaller(a, b) = if a < b then a else b
+
+priv fn sub_sat(a, b) = if a > b then a - b else 0
+
+# Subida de bitrate: +max(10 %, 150 kbps), sem passar do máximo.
+priv fn rise(br, mx)
+  requires br >= 0 and br <= mx and mx <= 100000000
+  ensures result >= br and result <= mx
+= let s = br + larger(br / 10, 150) in if s > mx then mx else s
+
+# Corte de bitrate: −max(20 %, 150 kbps), sem cair abaixo do mínimo.
+priv fn cut(br, mn)
+  requires mn >= 0 and br >= mn and br <= 100000000
+  ensures result >= mn and result <= br
+= let d = larger(br / 5, 150) in if br - d < mn then mn else br - d
+
+# Corte de fps com piso.
+fn cut_fps(fps, divisor, floor)
+  requires fps >= floor and floor >= 1 and divisor >= 2 and fps <= 120
+  ensures result >= floor and result <= fps
+= let d = larger(fps / divisor, 1) in if fps - d < floor then floor else fps - d
+
+law cutoff_not_below_min(b: int, m: int) = if m >= 0 and b >= m and b <= 100000000 then cut(b, m) >= m else 1 == 1
+
+# ---- Controlador
+
+fn controller(min_arg, max_arg, ceiling_arg) =
+    let mn = larger(min_arg, floor_kbps()) in
+    let mx = larger(max_arg, mn) in
+    let ceiling = if ceiling_arg < 1 then 1 else if ceiling_arg > fps_max() then fps_max() else ceiling_arg in
+    {mn: mn, mx: mx, br: (mn + mx) / 2, ceiling: ceiling, fps: smaller(fps_initial(), ceiling), window: Nil, bad: 0, fps_bad: 0, good_ones: 0, start_point: 0, after_cut: 0 - 1, fps_before: 0 - 1, since_restore: 0 - 1, has_ack: false, last_seq: 0}
+
+priv fn base(c) = match c.window
+    Nil        => 0
+    Cons(h, t) => seq_fold(t, h, fn(m, x) => smaller(m, x))
+
+fn push(xs, d) = if count(xs) >= size_window() then seq_concat(seq_drop(xs, 1), [d]) else seq_concat(xs, [d])
+
+priv fn gap(c, s) =
+    if not c.has_ack then
+        {c: {c with has_ack: true, last_seq: s}, action: "nada", first: 0, latest: 0}
+    else if s <= c.last_seq then
+        {c: c, action: "nada", first: 0, latest: 0}
+    else
+        let g = s - c.last_seq - 1 in
+        let c2 = {c with last_seq: s} in
+        if g == 0 then
+            {c: c2, action: "nada", first: 0, latest: 0}
+        else if g <= max_invalidation() then
+            {c: c2, action: "invalidar", first: c.last_seq + 1, latest: s - 1}
+        else
+            {c: c2, action: "idr", first: 0, latest: 0}
+
+fn sample_good(c, excess) =
+    let c1 = {c with bad: 0, fps_bad: 0, after_cut: 0 - 1, good_ones: smaller(c.good_ones + 1, 3)} in
+    let c2 = if c1.start_point < 255 then (if excess < 50 then (let p = c1.start_point + 1 in if p >= 2 then {c1 with start_point: p, fps: smaller(c1.fps * 2, c1.ceiling)} else {c1 with start_point: p}) else {c1 with start_point: 255}) else c1 in
+    let gradual = smaller(c2.fps + larger(c2.fps / 10, 1), c2.ceiling) in
+    let c3 = if c2.good_ones >= 2 and c2.fps_before >= 0 then {c2 with fps: smaller(larger(c2.fps_before, gradual), c2.ceiling), fps_before: 0 - 1, since_restore: 0} else {c2 with fps: gradual} in
+    {c3 with br: rise(c3.br, c3.mx)}
+
+fn sample_bad(c, excess) =
+    let c1 = {c with start_point: 255, good_ones: 0, bad: smaller(c.bad + 1, 3), fps_bad: smaller(c.fps_bad + 1, 3), after_cut: if c.after_cut >= 0 then smaller(c.after_cut + 1, 2) else 0 - 1} in
+    let keeps = c1.since_restore >= 0 and c1.since_restore <= keeps_restore() in
+    let failed = excess >= 600 and keeps in
+    let c2 = if keeps and (failed or c1.bad >= 3) then {c1 with fps_before: c1.fps - c1.fps / 4, since_restore: 0 - 1} else c1 in
+    let can = c2.br > c2.mn in
+    let c3 = if c2.bad >= 2 and can then {c2 with br: cut(c2.br, c2.mn), after_cut: if c2.after_cut < 0 then 0 else c2.after_cut} else c2 in
+    let port = can and (if c3.after_cut < 0 then 0 else c3.after_cut) < 2 in
+    if not failed and excess < threshold_severe_ms() and (c3.fps_bad < 3 or port) then
+        c3
+    else
+        let div = if excess >= threshold_severe_ms() or failed then 2 else 5 in
+        let c4 = if c3.fps_before < 0 then {c3 with fps_before: c3.fps} else c3 in
+        let floor = smaller(fps_auto_min(), c4.ceiling) in
+        {c4 with fps_bad: 0, fps: if c4.fps <= floor then floor else cut_fps(c4.fps, div, floor)}
+
+priv fn register(c, d, queue) =
+    let c1 = {c with window: push(c.window, d)} in
+    let excess = sub_sat(d, base(c1)) in
+    let c2 = if c1.since_restore >= 0 then {c1 with since_restore: smaller(c1.since_restore + 1, 1000000)} else c1 in
+    if excess < threshold_delay_ms() and queue <= 2 then sample_good(c2, excess) else sample_bad(c2, excess)
+
+fn on_ack(c, a, now_us) =
+    let l = gap(c, a.frame_sequence) in
+    let d = smaller(sub_sat(now_us, a.captured_at_micros) / 1000, u32_max()) in
+    {c: register(l.c, d, a.queue_depth), action: l.action, first: l.first, latest: l.latest}
+
+fn on_stall(c, s) =
+    if s < 2 then c else {c with start_point: 255, br: larger(c.br - c.br / 4, c.mn), fps: larger(c.fps / 2, smaller(fps_auto_min(), c.ceiling))}
+
+# ---- QoS do agente
+
+fn qos_agent(bps, max_fps) =
+    let mx = larger(bps / 1000, 1) in
+    let mn = smaller(larger(bps / 8, 500000), bps) / 1000 in
+    let c = controller(mn, mx, larger(max_fps, 1)) in
+    {c: c, has_ack: false, last_ack_ms: 0, larger_seq: 0, stall_reported: 0, bitrate_bps: c.br * 1000, fps: c.fps, probe: {state: "wait", seq: 0, bytes: 0, sent_us: 0}}
+
+fn publish(a) = {a with bitrate_bps: a.c.br * 1000, fps: a.c.fps}
+
+# Lacuna de qualquer tamanho pede keyframe (os encoders não invalidam referência).
+fn agt_ack(a0, ack, now_us, now_ms) =
+    let a = qos_probe_ack(a0, ack, now_us) in
+    let r = on_ack(a.c, ack, now_us) in
+    {a: publish({a with c: r.c, has_ack: true, last_ack_ms: now_ms, larger_seq: larger(a.larger_seq, ack.frame_sequence), stall_reported: 0}), keyframe: r.action != "nada"}
+
+# A cada 1 s: só há estol com quadro pendente e sem ack há 2 s; uma redução por segundo inteiro.
+fn qos_agt_tick(a, now_ms, last_sent) =
+    if not a.has_ack or last_sent <= a.larger_seq then
+        a
+    else
+        let stopped = now_ms - a.last_ack_ms in
+        if stopped < 2000 then
+            a
+        else
+            let s = stopped / 1000 in
+            if s > a.stall_reported then publish({a with c: on_stall(a.c, s), stall_reported: s}) else a
+
+# ---- Governador de bitrate (histerese; divide por 100 antes de multiplicar, como o Rust)
+
+fn governor(bps) = {applied: bps, latest_one: 0 - 1}
+
+priv fn apply(g, desired, now_ms) =
+    let one = g.applied / 100 in
+    let yes = if desired < g.applied then g.applied - desired >= one * 10 else if desired > g.applied then let inc = desired - g.applied in inc >= one * 20 or inc >= one * 5 and (g.latest_one < 0 or now_ms - g.latest_one >= 2000) else false in
+    if yes then
+        {applies: true, g: {applied: desired, latest_one: now_ms}}
+    else
+        {applies: false, g: g}
+
+# ---- Ritmo de captura
+
+fn wait_us(fps, last_us, now_us) =
+    if last_us < 0 or fps <= 0 then
+        0
+    else
+        let spf = 1000000 / fps in
+        let passed = now_us - last_us in
+        if passed < spf then
+            spf - passed
+        else
+            0
+
+# ---- Filtro de IDR no agente (§9.2-7)
+
+fn filter_idr() = {last_idr: 0 - 1}
+
+fn qos_ask_idr(f, now_ms) =
+    if f.last_idr >= 0 and now_ms - f.last_idr < interval_keyframe_ms() then
+        {was_accepted: false, f: f}
+    else
+        {was_accepted: true, f: f}
+
+fn idr_emitted(f, now_ms) = {last_idr: now_ms}
+
+# ---- Cliente: fila do decodificador, espera de keyframe e FrameAck
+
+fn decoder_queue() = {waiting: true, expected: 0, queue: 0, last_request: 0 - 1}
+
+fn can_ask(cl, now_ms) = cl.last_request < 0 or now_ms - cl.last_request >= interval_keyframe_ms()
+
+priv fn ask(cl, now_ms) =
+    if can_ask(cl, now_ms) then
+        {request: true, cl: {cl with last_request: now_ms}}
+    else
+        {request: false, cl: cl}
+
+# Chegada do quadro na rede: fila cheia descarta e pede keyframe (com limite, §9.2-8).
+fn queue_frame(cl, is_full, now_ms) =
+    if is_full then
+        let p = ask(cl, now_ms) in
+        {was_accepted: false, request: p.request, cl: p.cl}
+    else
+        {was_accepted: true, request: false, cl: {cl with queue: cl.queue + 1}}
+
+# Saída da fila para o decodificador: decodificar = false descarta (sem FrameAck).
+fn qos_relay_frame(cl, q, now_ms) =
+    let behind = sub_sat(cl.queue, 1) in
+    let cl1 = {cl with queue: behind} in
+    let cl2 = if not cl1.waiting and not q.keyframe and q.sequence != cl1.expected then {cl1 with waiting: true} else cl1 in
+    if cl2.waiting and not q.keyframe then
+        let p = ask({cl2 with expected: q.sequence + 1}, now_ms) in
+        {decode_msg: false, request: p.request, behind: behind, cl: p.cl}
+    else
+        {decode_msg: true, request: false, behind: behind, cl: {cl2 with waiting: false, expected: q.sequence + 1}}
+
+# Resultado do decode: erro volta a esperar keyframe e pede (com limite); sucesso (com ou sem imagem) manda ack.
+fn decoded(cl, ok, now_ms) =
+    if ok then
+        {ack: true, request: false, cl: cl}
+    else
+        let p = ask({cl with waiting: true}, now_ms) in
+        {ack: false, request: p.request, cl: p.cl}
+
+fn frame_ack_of(q, decode_us, behind) = {frame_sequence: q.sequence, captured_at_micros: q.captured_at_micros, decode_micros: smaller(larger(decode_us, 0), u32_max()), queue_depth: smaller(behind, u32_max())}
+
+# ---- Testes
+
+fn ack_of(s, cap, queue) = {frame_sequence: s, captured_at_micros: cap, decode_micros: 0, queue_depth: queue}
+
+# Aplica amostras com atraso d (ms) e fila, sequência crescente.
+priv fn samples(c, s0, ds, queue) = (seq_fold(ds, {c: c, s: s0}, fn(acc, d) => {c: (on_ack(acc.c, ack_of(acc.s, 1000000, queue), 1000000 + d * 1000)).c, s: acc.s + 1})).c
+
+# 20: new(1000, 10000, 60).
+fn test_qos_controller() =
+    let c0 = controller(1000, 10000, 60) in
+    let c1 = samples(c0, 1, [20], 0) in
+    let c2 = samples(c1, 2, [20], 0) in
+    let c3 = samples(c2, 3, [280, 280], 3) in
+    let c4 = samples(c3, 5, [290, 290], 3) in
+    c0.fps == 30 and c0.br == 5500 and c1.fps == 33 and c2.fps == 60 and c2.br > c0.br and c3.br < c2.br and c3.fps == 60 and c4.fps == 48
+
+# 21: 10 -> 13 invalida 11..12; 13 -> 40 pede IDR; ack atrasado não muda a sequência.
+fn test_qos_gap() =
+    let c = (on_ack(controller(1000, 10000, 60), ack_of(10, 0, 0), 1000)).c in
+    let a = on_ack(c, ack_of(13, 0, 0), 1000) in
+    let b = on_ack(a.c, ack_of(40, 0, 0), 1000) in
+    let v = on_ack(b.c, ack_of(20, 0, 0), 1000) in
+    a.action == "invalidar" and a.first == 11 and a.latest == 12 and b.action == "idr" and v.action == "nada" and v.c.last_seq == 40
+
+# 22: 8 Mbit/s, 60 fps -> max 8000, min 1000, 4500 kbps, 30 fps; 1 Mbit/s -> min 500.
+fn test_qos_agent_initial() =
+    let a = qos_agent(8000000, 60) in
+    let b = qos_agent(1000000, 60) in
+    a.c.mx == 8000 and a.c.mn == 1000 and a.bitrate_bps == 4500000 and a.fps == 30 and b.c.mn == 500
+
+fn agt_samples(a, s0, ds, queue) = (seq_fold(ds, {a: a, s: s0, k: false}, fn(acc, d) => let r = agt_ack(acc.a, ack_of(acc.s, 1000000, queue), 1000000 + d * 1000, 0) in {a: r.a, s: acc.s + 1, k: acc.k or r.keyframe}))
+
+# 23: duas respostas de 20 ms -> 60 fps e bitrate maior; três de 400 ms com fila 4 -> bitrate menor, sem keyframe.
+fn test_qos_agent_samples() =
+    let a0 = qos_agent(8000000, 60) in
+    let r1 = agt_samples(a0, 1, [20, 20], 0) in
+    let r2 = agt_samples(r1.a, 3, [400, 400, 400], 4) in
+    r1.a.fps == 60 and r1.a.bitrate_bps > a0.bitrate_bps and r2.a.bitrate_bps < r1.a.bitrate_bps and not r2.k
+
+# 24: lacunas 10 -> 13 e 13 -> 60 pedem keyframe.
+fn test_qos_agent_gap() =
+    let a = (agt_ack(qos_agent(8000000, 60), ack_of(10, 0, 0), 0, 0)).a in
+    let b = agt_ack(a, ack_of(13, 0, 0), 0, 0) in
+    let c = agt_ack(b.a, ack_of(60, 0, 0), 0, 0) in
+    b.keyframe and c.keyframe
+
+# 25: estol.
+fn test_qos_stall() =
+    let a = (agt_ack(qos_agent(8000000, 60), ack_of(10, 0, 0), 0, 0)).a in
+    let halted = qos_agt_tick(a, 5000, 10) in
+    let t15 = qos_agt_tick(a, 1500, 11) in
+    let t21 = qos_agt_tick(a, 2100, 11) in
+    let t29 = qos_agt_tick(t21, 2900, 11) in
+    let t31 = qos_agt_tick(t29, 3100, 11) in
+    let zeroed = (agt_ack(t31, ack_of(11, 0, 0), 0, 3200)).a in
+    halted.fps == a.fps and t15.fps == a.fps and t21.fps == a.fps / 2 and t21.bitrate_bps < a.bitrate_bps and t29.fps == t21.fps and t31.fps == larger(a.fps / 4, 5) and zeroed.stall_reported == 0
+
+# Sem nenhum ack o estol não dispara (o controlador fica no inicial).
+fn test_qos_stall_no_ack() = let a = qos_agent(8000000, 60) in (qos_agt_tick(a, 99999, 50)).fps == a.fps
+
+# 26: ritmo de captura.
+fn test_qos_pace() =
+    let e1 = wait_us(30, 0 - 1, 0) in
+    let e2 = wait_us(0, 0, 1000) in
+    let e3 = wait_us(30, 0, 13000) in
+    let e4 = wait_us(30, 0, 34000) in
+    let e5 = wait_us(60, 0, 13000) in
+    e1 == 0 and e2 == 0 and e3 >= 19000 and e3 <= 21000 and e4 == 0 and e5 < e3
+
+# 27: governador a partir de 8 000 000.
+fn test_qos_governor() =
+    let g0 = governor(8000000) in
+    let a = apply(g0, 8000000, 0) in
+    let b = apply(g0, 7500000, 0) in
+    let c = apply(g0, 7000000, 0) in
+    let d = apply(c.g, 5000000, 0) in
+    let e = apply(d.g, 5500000, 0) in
+    let f = apply(d.g, 6050000, 0) in
+    let g1 = apply(f.g, 6500000, 1000) in
+    let g3 = apply(f.g, 6500000, 3000) in
+    let h = apply(g3.g, 6600000, 6000) in
+    not a.applies and not b.applies and c.applies and d.applies and not e.applies and f.applies and not g1.applies and g3.applies and not h.applies
+
+# 33: FrameAck ecoa sequência e captura, mede decode e fila.
+fn test_qos_frame_ack() =
+    let a = frame_ack_of({sequence: 77, captured_at_micros: 123456789, keyframe: false}, 4321, 2) in
+    a.frame_sequence == 77 and a.captured_at_micros == 123456789 and a.decode_micros == 4321 and a.queue_depth == 2 and (frame_ack_of({sequence: 1, captured_at_micros: 0, keyframe: true}, 9999999999, 0)).decode_micros == u32_max()
+
+# 34: a profundidade da fila nunca fica negativa e conta os quadros atrás.
+fn test_qos_queue_of_client() =
+    let c0 = decoder_queue() in
+    let c1 = (queue_frame(c0, false, 0)).cl in
+    let c2 = (queue_frame(c1, false, 0)).cl in
+    let q1 = qos_relay_frame(c2, {sequence: 1, captured_at_micros: 0, keyframe: true}, 0) in
+    let q2 = qos_relay_frame(q1.cl, {sequence: 2, captured_at_micros: 0, keyframe: false}, 0) in
+    let q3 = qos_relay_frame(q2.cl, {sequence: 3, captured_at_micros: 0, keyframe: false}, 0) in
+    q1.behind == 1 and q2.behind == 0 and q3.behind == 0 and q3.cl.queue == 0
+
+# Máquina do decodificador: P-frame antes do keyframe é descartado e pede (no máximo 1/250 ms); lacuna volta a esperar.
+fn test_qos_wait_keyframe() =
+    let p1 = qos_relay_frame(decoder_queue(), {sequence: 5, captured_at_micros: 0, keyframe: false}, 0) in
+    let p2 = qos_relay_frame(p1.cl, {sequence: 6, captured_at_micros: 0, keyframe: false}, 100) in
+    let k = qos_relay_frame(p2.cl, {sequence: 7, captured_at_micros: 0, keyframe: true}, 200) in
+    let ok = qos_relay_frame(k.cl, {sequence: 8, captured_at_micros: 0, keyframe: false}, 210) in
+    let hole = qos_relay_frame(ok.cl, {sequence: 10, captured_at_micros: 0, keyframe: false}, 400) in
+    not p1.decode_msg and p1.request and not p2.request and k.decode_msg and ok.decode_msg and not hole.decode_msg and hole.request
+
+# Erro de decode volta a esperar keyframe; sucesso manda ack.
+fn test_qos_error_of_decode() =
+    let k = qos_relay_frame(decoder_queue(), {sequence: 1, captured_at_micros: 0, keyframe: true}, 0) in
+    let e = decoded(k.cl, false, 10) in
+    let p = qos_relay_frame(e.cl, {sequence: 2, captured_at_micros: 0, keyframe: false}, 20) in
+    (decoded(k.cl, true, 10)).ack and not e.ack and e.request and not p.decode_msg
+
+# §9.2-8: fila cheia descarta e pede keyframe, mas no máximo 1 a cada 250 ms.
+fn test_qos_queue_full_limited() =
+    let a = queue_frame(decoder_queue(), true, 0) in
+    let b = queue_frame(a.cl, true, 100) in
+    let c = queue_frame(b.cl, true, 300) in
+    not a.was_accepted and a.request and not b.request and c.request
+
+# §9.2-7: depois de um keyframe emitido, pedidos pela mesma perda nos 250 ms seguintes são ignorados.
+fn test_qos_filter_idr() =
+    let f0 = filter_idr() in
+    let a = qos_ask_idr(f0, 0) in
+    let f1 = idr_emitted(a.f, 10) in
+    let b = qos_ask_idr(f1, 100) in
+    let c = qos_ask_idr(f1, 300) in
+    a.was_accepted and not b.was_accepted and c.was_accepted
+
+# ---- Request 49: bandwidth probe at the start. The first keyframe is the packet train: its size and the moment it
+# was written are kept, and when its ack comes back the delivery rate is bytes * 8 / (time to the ack - decode time).
+# The starting bitrate becomes 70 % of it, inside [mn, mx], instead of the middle of the range: a slow link starts
+# low instead of stalling, a fast one starts sharp. A keyframe smaller than probe_min_bytes() says too little and
+# leaves the rate alone. Done once per session.
+fn probe_min_bytes() = 20000
+
+fn qos_probe_sent(a, seq, bytes, now_us) =
+    if a.probe.state != "wait" then
+        a
+    else
+        {a with probe: {state: "sent", seq: seq, bytes: bytes, sent_us: now_us}}
+
+# kbps from bytes and µs, with the time floored at 1 ms (a loopback ack cannot claim an absurd rate).
+fn qos_probe_kbps(bytes, us) -> int
+  requires bytes >= 0 and us >= 0
+  ensures result >= 0
+= bytes * 8000 / (if us < 1000 then 1000 else us)
+
+law probe_kbps_nonnegative(b: int, u: int) = if b >= 0 and u >= 0 then qos_probe_kbps(b, u) >= 0 else 1 == 1
+
+fn qos_probe_ack(a, ack, now_us) =
+    if a.probe.state != "sent" or ack.frame_sequence != a.probe.seq then
+        a
+    else
+        let us = sub_sat(sub_sat(now_us, a.probe.sent_us), ack.decode_micros) in
+        let k = qos_probe_kbps(a.probe.bytes, us) * 70 / 100 in
+        let p = {a.probe with state: "done"} in
+        if a.probe.bytes < probe_min_bytes() then {a with probe: p} else publish({a with c: {a.c with br: larger(a.c.mn, smaller(k, a.c.mx))}, probe: p})
+
+fn test_qos_probe() =
+    let a = qos_probe_sent(qos_agent(20000000, 60), 1, 250000, 1000000) in
+    let slow = qos_probe_ack(a, {frame_sequence: 1, captured_at_micros: 1000000, decode_micros: 0, queue_depth: 0}, 2000000) in
+    let fast = qos_probe_ack(a, {frame_sequence: 1, captured_at_micros: 1000000, decode_micros: 0, queue_depth: 0}, 1010000) in
+    let small = qos_probe_ack(qos_probe_sent(qos_agent(20000000, 60), 1, 5000, 0), {frame_sequence: 1, captured_at_micros: 0, decode_micros: 0, queue_depth: 0}, 100000) in
+    slow.bitrate_bps == 2500000 and fast.bitrate_bps == 20000000 and slow.probe.state == "done" and small.c.br == (qos_agent(20000000, 60)).c.br and (qos_probe_sent(slow, 9, 1, 0)).probe.state == "done"

@@ -1,0 +1,182 @@
+# shortcuts.src — the keyboard shortcuts of a session window.
+#
+#   sck_defaults() -> [{act, ctrl, alt, shift, vk}]   the shortcuts LumeDesk starts with
+#   sck_parse(text) -> {keys, bad}                     shortcuts.txt ("full = Ctrl+Alt+F", one per line, "#" comments);
+#                                                      a line that cannot be read is listed in bad and the default stays
+#   sck_load(text) -> keys                             the defaults with the lines of the file over them
+#   sck_match(keys, ctrl, alt, shift, vk) -> act | ""  the action of a key that went down
+#   sck_help(keys) -> text                             every shortcut, one per line, for the "Keyboard shortcuts" row
+#   sck_combo_text(k) -> "Ctrl+Alt+F"
+#
+# A shortcut needs Ctrl or Alt, so plain typing never triggers one. The keys the session already reserves are not
+# listed here and cannot be taken: Ctrl+Alt+End (Ctrl+Alt+Del on the other computer) and Ctrl+Alt+Shift with 1..9 / N
+# / P (pick a monitor). The file lives in the person's own LumeDesk folder (installer.ins_user_path) and is read when
+# a session window opens; nothing in it is ever run.
+
+use seq
+
+priv fn k(act, ctrl, alt, shift, vk) = {act: act, ctrl: ctrl, alt: alt, shift: shift, vk: vk}
+
+fn sck_acts() = ["full", "zoom_in", "zoom_out", "minimap", "fit", "real", "refresh", "keys", "close", "help", "relmouse", "draw"]
+
+fn sck_defaults() = [k("full", true, true, false, 70), k("zoom_in", true, true, false, 187), k("zoom_out", true, true, false, 189), k("minimap", true, true, false, 77), k("fit", true, true, false, 48), k("real", true, true, false, 82), k("refresh", true, true, false, 116), k("keys", true, true, false, 75), k("close", true, true, false, 115), k("help", true, true, false, 112), k("relmouse", true, true, false, 71), k("draw", true, true, false, 68)]
+
+priv fn act_label(a) =
+    if a == "full" then
+        "Full screen"
+    else if a == "relmouse" then
+        "Relative mouse (games)"
+    else if a == "draw" then
+        "Draw on the other screen"
+    else if a == "zoom_in" then
+        "Zoom in"
+    else if a == "zoom_out" then
+        "Zoom out"
+    else if a == "minimap" then
+        "Mini map"
+    else if a == "fit" then
+        "Fit to window"
+    else if a == "real" then
+        "Real size"
+    else if a == "refresh" then
+        "Refresh the picture"
+    else if a == "keys" then
+        "Release stuck keys"
+    else if a == "close" then
+        "Disconnect"
+    else if a == "help" then
+        "Keyboard shortcuts"
+    else
+        a
+
+priv fn upper(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 97 and c <= 122 then chr(c - 32) else at(s, i)))
+
+priv fn trim(s) =
+    let a = seq_fold(seq_range(0, count(s)), count(s), fn(acc, i) => if acc == count(s) and at(s, i) != " " and at(s, i) != chr(9) and at(s, i) != chr(13) then i else acc) in
+    let b = seq_fold(seq_range(0, count(s)), a, fn(acc, i) => if at(s, i) != " " and at(s, i) != chr(9) and at(s, i) != chr(13) then i + 1 else acc) in
+    if a >= b then "" else slice(s, a, b)
+
+priv fn split(s, sep) =
+    let r = seq_fold(seq_range(0, count(s)), {cur: "", xs: Nil}, fn(acc, i) => if at(s, i) == sep then {cur: "", xs: seq_concat(acc.xs, [acc.cur])} else {acc with cur: acc.cur + at(s, i)}) in
+    seq_concat(r.xs, [r.cur])
+
+# The name of a key (upper case) as its Windows virtual-key code; 0 = unknown.
+fn sck_vk(name) =
+    let n = upper(name) in
+    if count(n) == 1 and ord(n) >= 65 and ord(n) <= 90 then
+        ord(n)
+    else if count(n) == 1 and ord(n) >= 48 and ord(n) <= 57 then
+        ord(n)
+    else if count(n) >= 2 and count(n) <= 3 and at(n, 0) == "F" and toint(slice(n, 1, count(n))) >= 1 and toint(slice(n, 1, count(n))) <= 12 then
+        111 + toint(slice(n, 1, count(n)))
+    else if n == "PLUS" or n == "=" then
+        187
+    else if n == "MINUS" or n == "-" then
+        189
+    else if n == "SPACE" then
+        32
+    else if n == "ENTER" then
+        13
+    else if n == "HOME" then
+        36
+    else if n == "PAGEUP" then
+        33
+    else if n == "PAGEDOWN" then
+        34
+    else if n == "INSERT" then
+        45
+    else if n == "TAB" then
+        9
+    else
+        0
+
+fn sck_key_name(vk) =
+    if vk >= 65 and vk <= 90 then
+        chr(vk)
+    else if vk >= 48 and vk <= 57 then
+        chr(vk)
+    else if vk >= 112 and vk <= 123 then
+        "F" + str(vk - 111)
+    else if vk == 187 then
+        "Plus"
+    else if vk == 189 then
+        "Minus"
+    else if vk == 32 then
+        "Space"
+    else if vk == 13 then
+        "Enter"
+    else if vk == 36 then
+        "Home"
+    else if vk == 33 then
+        "PageUp"
+    else if vk == 34 then
+        "PageDown"
+    else if vk == 45 then
+        "Insert"
+    else if vk == 9 then
+        "Tab"
+    else
+        "?"
+
+fn sck_combo_text(x) = (if x.ctrl then "Ctrl+" else "") + (if x.alt then "Alt+" else "") + (if x.shift then "Shift+" else "") + sck_key_name(x.vk)
+
+# Keys the session keeps for itself: Ctrl+Alt+End and Ctrl+Alt+Shift+(1..9, N, P).
+fn sck_reserved(ctrl, alt, shift, vk) = ctrl and alt and vk == 35 or ctrl and alt and shift and (vk >= 49 and vk <= 57 or vk == 78 or vk == 80)
+
+# "Ctrl+Alt+F" -> {ok, ctrl, alt, shift, vk}
+fn sck_combo(text) =
+    let parts = seq_map(split(text, "+"), fn(p) => upper(trim(p))) in
+    let r = seq_fold(parts, {ok: true, ctrl: false, alt: false, shift: false, vk: 0}, fn(acc, p) => if p == "CTRL" or p == "CONTROL" then {acc with ctrl: true} else if p == "ALT" then {acc with alt: true} else if p == "SHIFT" then {acc with shift: true} else if acc.vk == 0 and sck_vk(p) != 0 then {acc with vk: sck_vk(p)} else {acc with ok: false}) in
+    {r with ok: r.ok and r.vk != 0 and (r.ctrl or r.alt) and not sck_reserved(r.ctrl, r.alt, r.shift, r.vk) and count(text) <= 64}
+
+# A line of the file shown back is cut to 80 bytes.
+fn sck_cut(n: int) -> int
+  requires n >= 0
+  ensures result >= 0 and result <= 80
+= if n > 80 then 80 else n
+
+law sck_cut_short(n: int) = if n >= 0 then sck_cut(n) <= 80 else 1 == 1
+
+priv fn parse_line(acc, raw) =
+    let line = trim(raw) in
+    if line == "" or at(line, 0) == "#" then
+        acc
+    else
+        let eq = seq_fold(seq_range(0, count(line)), 0 - 1, fn(a, i) => if a < 0 and at(line, i) == "=" then i else a) in
+        let act = if eq < 0 then "" else trim(slice(line, 0, eq)) in
+        let c = if eq < 0 then {ok: false, ctrl: false, alt: false, shift: false, vk: 0} else sck_combo(slice(line, eq + 1, count(line))) in
+        if eq > 0 and c.ok and seq_any(sck_acts(), fn(a) => a == act) == 1 then
+            {acc with keys: seq_concat(seq_filter(acc.keys, fn(x) => x.act != act), [k(act, c.ctrl, c.alt, c.shift, c.vk)])}
+        else
+            {acc with bad: seq_concat(acc.bad, [slice(line, 0, sck_cut(count(line)))])}
+
+fn sck_parse(text) = seq_fold(split(text, chr(10)), {keys: Nil, bad: Nil}, fn(acc, raw) => parse_line(acc, raw))
+
+priv fn same(a, b) = a.ctrl == b.ctrl and a.alt == b.alt and a.shift == b.shift and a.vk == b.vk
+
+# The file wins over the default of the same action; two actions on the same keys: the one in the file wins.
+fn sck_load(text) =
+    let mine = (sck_parse(text)).keys in
+    let kept = seq_filter(sck_defaults(), fn(d) => seq_any(mine, fn(m) => m.act == d.act or same(m, d)) == 0) in
+    seq_concat(kept, mine)
+
+fn sck_match(keys, ctrl, alt, shift, vk) = seq_fold(keys, "", fn(acc, x) => if acc == "" and x.ctrl == ctrl and x.alt == alt and x.shift == shift and x.vk == vk then x.act else acc)
+
+# label is the translation function (lang.lng_t), so this module does not depend on the language.
+fn sck_help(keys, label) =
+    let nl = chr(13) + chr(10) in
+    let rows = seq_fold(sck_acts(), "", fn(acc, a) => seq_fold(seq_filter(keys, fn(x) => x.act == a), acc, fn(b, x) => b + sck_combo_text(x) + "    " + label(act_label(a)) + nl)) in
+    rows + "Ctrl+Alt+End    Ctrl+Alt+Del" + nl + "Ctrl+Alt+Shift+1..9, N, P    " + label("Pick a monitor") + nl + nl + label("To change them, edit shortcuts.txt in your LumeDesk folder, one per line, like:") + nl + "full = Ctrl+Alt+F"
+
+fn sck_file() = "shortcuts.txt"
+
+fn test_sck_parse() =
+    let p = sck_parse("# mine" + chr(10) + "full = Ctrl+Shift+F11" + chr(10) + "zoom_in=Alt+Plus" + chr(10) + "close = F" + chr(10) + "nope = Ctrl+A" + chr(10) + "sas = Ctrl+Alt+End" + chr(13) + chr(10)) in
+    count(p.keys) == 2 and count(p.bad) == 3 and (seq_nth(p.keys, 0)).vk == 122 and (seq_nth(p.keys, 0)).shift and not (seq_nth(p.keys, 0)).alt and (seq_nth(p.keys, 1)).vk == 187
+
+fn test_sck_load_and_match() =
+    let ks = sck_load("full = Ctrl+Alt+M") in
+    sck_match(ks, true, true, false, 77) == "full" and sck_match(ks, true, true, false, 70) == "" and sck_match(sck_defaults(), true, true, false, 70) == "full" and sck_match(sck_defaults(), false, false, false, 70) == "" and count(ks) == count(sck_defaults()) - 1
+
+fn test_sck_reserved_and_text() =
+    not (sck_combo("Ctrl+Alt+End")).ok and not (sck_combo("Ctrl+Alt+Shift+2")).ok and not (sck_combo("F")).ok and (sck_combo("ctrl + alt + f")).ok and sck_combo_text(k("x", true, true, false, 187)) == "Ctrl+Alt+Plus" and sck_vk("f12") == 123 and sck_key_name(112) == "F1" and count(sck_help(sck_defaults(), fn(t) => t)) > 100

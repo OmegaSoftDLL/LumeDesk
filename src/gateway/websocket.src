@@ -1,0 +1,195 @@
+# websocket.src — WebSocket (RFC 6455) do gateway, sem I/O
+#
+#   aceitar(p) -> {ok, status, motivo, resposta}       handshake: 101 com Sec-WebSocket-Accept, ou o erro
+#   aceite(chave) -> base64(SHA-1(chave + GUID))
+#   ler_quadro(b, max) -> {tipo: "faltam" | "erro" | "quadro", codigo, fin, op, dados, resto}
+#   leitor(max) ; receber(st, q) -> {st, ev}           ev: {k: "nada" | "texto" | "binario" | "ping" | "pong" | "close"
+#                                                          | "erro", dados, codigo}
+#   quadro(op, dados) ; texto(t) ; binario(b) ; websocket_pong(d) ; close(codigo, motivo)
+# Defesas: quadros do cliente mascarados; RSV = 0 (sem extensões); comprimento mínimo; limite conferido no cabeçalho,
+# antes de esperar o corpo; controle <= 125 bytes e sem fragmento; mensagem fragmentada limitada no total; texto em
+# UTF-8 válido (1007); códigos de close conferidos.
+
+use seq
+use ../codec/octets
+use ../codec/base64
+use ../codec/protobuf
+use std/hash
+use http1
+
+fn guid() = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+fn max_default() = 262144
+
+fn op_cont() = 0
+
+fn op_text() = 1
+
+fn op_bin() = 2
+
+fn op_close() = 8
+
+fn op_ping() = 9
+
+fn op_pong() = 10
+
+fn ws_accept_key(key) = b64_encode((oct_of_hex(hash.sha1(key + guid()))).v)
+
+priv fn has(xs, x) = seq_any(xs, fn(y) => y == x) == 1
+
+priv fn rejects(st, m, extras) = {ok: false, status: st, cause: m, reply: http1.reply(st, "text/plain; charset=utf-8", m, extras)}
+
+fn websocket_accept(p) =
+    let k = http1.header(p, "sec-websocket-key") in
+    let d = b64_decode(k.v) in
+    if p.method != "GET" or p.version != "HTTP/1.1" then rejects(400, "websocket upgrade needs GET over HTTP/1.1", Nil)
+    else if not has(http1.tokens((http1.header(p, "upgrade")).v), "websocket") then rejects(400, "missing Upgrade: websocket", Nil)
+    else if not has(http1.tokens((http1.header(p, "connection")).v), "upgrade") then rejects(400, "missing Connection: Upgrade", Nil)
+    else if (http1.header(p, "sec-websocket-version")).v != "13" then rejects(426, "unsupported websocket version", [["Sec-WebSocket-Version", "13"]])
+    else if not k.found or not d.ok or count(d.data_bytes) != 16 then rejects(400, "invalid Sec-WebSocket-Key", Nil)
+    else {ok: true, status: 101, cause: "", reply: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + ws_accept_key(k.v) + "\r\n\r\n"}
+
+# ---- Quadros
+
+priv fn error_info(code_n) = {type_tag: "erro", code_n: code_n, fin: false, op: 0, data_bytes: "", resto: ""}
+
+priv fn missing(b) = {type_tag: "faltam", code_n: 0, fin: false, op: 0, data_bytes: "", resto: b}
+
+priv fn websocket_control(op) = op >= 8
+
+fn op_ok(op) = op == 0 or op == 1 or op == 2 or op == 8 or op == 9 or op == 10
+
+fn unmask(d, m) =
+    let b = buf_new(count(d)) in
+    let z = seq_fold(seq_range(0, count(d)), 0, fn(acc, i) => let w = buf_set(b, i, bit_xor(ord(at(d, i)), ord(at(m, i % 4)))) in acc) in
+    buf_to_str(b, 0, count(d))
+
+fn read_relay_frame(b, max) =
+    if count(b) < 2 then
+        missing(b)
+    else
+        let b0 = ord(at(b, 0)) in
+        let b1 = ord(at(b, 1)) in
+        let op = bit_and(b0, 15) in
+        let l7 = bit_and(b1, 127) in
+        let ext = if l7 == 126 then 2 else if l7 == 127 then 8 else 0 in
+        if bit_and(b0, 112) != 0 or not op_ok(op) or bit_and(b1, 128) == 0 then
+            error_info(1002)
+        else if websocket_control(op) and (l7 > 125 or bit_and(b0, 128) == 0) then
+            error_info(1002)
+        else if count(b) < 2 + ext then
+            missing(b)
+        else
+            let n = if ext == 0 then l7 else oct_read_be(b, 2, ext) in
+            if ext == 2 and n < 126 or ext == 8 and (n < 0 or n <= 65535) then
+                error_info(1002)
+            else if n > max then
+                error_info(1009)
+            else if count(b) < 2 + ext + 4 + n then
+                missing(b)
+            else
+                let m = slice(b, 2 + ext, 6 + ext) in
+                {type_tag: "quadro", code_n: 0, fin: bit_and(b0, 128) != 0, op: op, data_bytes: unmask(slice(b, 6 + ext, 6 + ext + n), m), resto: slice(b, 6 + ext + n, count(b))}
+
+law header_frame(e: int) = if e == 0 or e == 2 or e == 8 then 2 + e + 4 <= 14 else 1 == 1
+
+# ---- Mensagens (fragmentação e controle)
+
+fn reader(max) = {max: max, frag_op: 0, frag: ""}
+
+fn websocket_ev(k, d, c) = {k: k, data_bytes: d, code_n: c}
+
+fn code_close_ok(c) = c >= 1000 and c <= 1003 or c >= 1007 and c <= 1011 or c >= 3000 and c <= 4999
+
+fn websocket_recv(st, q) =
+    if q.op == op_ping() then
+        {st: st, ev: websocket_ev("ping", q.data_bytes, 0)}
+    else if q.op == op_pong() then
+        {st: st, ev: websocket_ev("pong", q.data_bytes, 0)}
+    else if q.op == op_close() then
+        (if count(q.data_bytes) == 0 then {st: st, ev: websocket_ev("close", "", 1005)} else if count(q.data_bytes) == 1 then {st: st, ev: websocket_ev("erro", "", 1002)} else let c = oct_read_be(q.data_bytes, 0, 2) in if not code_close_ok(c) then {st: st, ev: websocket_ev("erro", "", 1002)} else if not pb_utf8_ok(slice(q.data_bytes, 2, count(q.data_bytes))) then {st: st, ev: websocket_ev("erro", "", 1007)} else {st: st, ev: websocket_ev("close", slice(q.data_bytes, 2, count(q.data_bytes)), c)})
+    else if q.op == op_cont() and st.frag_op == 0 then
+        {st: st, ev: websocket_ev("erro", "", 1002)}
+    else if q.op != op_cont() and st.frag_op != 0 then
+        {st: st, ev: websocket_ev("erro", "", 1002)}
+    else
+        let op = if q.op == op_cont() then st.frag_op else q.op in
+        let everything = (if q.op == op_cont() then st.frag else "") + q.data_bytes in
+        if count(everything) > st.max then
+            {st: st, ev: websocket_ev("erro", "", 1009)}
+        else if not q.fin then
+            {st: {st with frag_op: op, frag: everything}, ev: websocket_ev("nada", "", 0)}
+        else if op == op_text() and not pb_utf8_ok(everything) then
+            {st: reader(st.max), ev: websocket_ev("erro", "", 1007)}
+        else
+            {st: reader(st.max), ev: websocket_ev(if op == op_text() then "texto" else "binario", everything, 0)}
+
+# ---- Quadros do servidor (sem máscara, FIN = 1)
+
+priv fn websocket_relay_frame(op, d) =
+    let n = count(d) in
+    chr(128 + op) + (if n < 126 then chr(n) else if n <= 65535 then chr(126) + oct_u16be(n) else chr(127) + oct_u64be(n)) + d
+
+fn text(t) = websocket_relay_frame(op_text(), t)
+
+fn binary(b) = websocket_relay_frame(op_bin(), b)
+
+fn websocket_pong(d) = websocket_relay_frame(op_pong(), d)
+
+fn close(c, cause) = websocket_relay_frame(op_close(), oct_u16be(c) + cause)
+
+# ---- Testes
+
+fn masked(fin, op, d, m) =
+    let n = count(d) in
+    chr((if fin then 128 else 0) + op) + (if n < 126 then chr(128 + n) else if n <= 65535 then chr(254) + oct_u16be(n) else chr(255) + oct_u64be(n)) + m + unmask(d, m)
+
+fn mk() = "\x37\xfa\x21\x3d"
+
+# RFC 6455 §1.3: chave de exemplo -> aceite; handshake completo; versão e chave erradas.
+fn test_wsk_handshake() =
+    let p = (http1.read_request("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")).p in
+    let a = websocket_accept(p) in
+    let v = websocket_accept({p with headers: seq_map(p.headers, fn(h) => if h.display_name == "sec-websocket-version" then {h with value: "8"} else h)}) in
+    let k = websocket_accept({p with headers: seq_map(p.headers, fn(h) => if h.display_name == "sec-websocket-key" then {h with value: "Zm9v"} else h)}) in
+    ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" and a.ok and a.reply == "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n" and v.status == 426 and k.status == 400
+
+# RFC 6455 §5.7: "Hello" mascarado; parcial; 126 e 127 com comprimento mínimo.
+fn test_wsk_frames() =
+    let h = read_relay_frame("\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58" + "x", max_default()) in
+    let g = masked(true, 2, oct_repeat(7, 300), mk()) in
+    let gg = read_relay_frame(g, max_default()) in
+    h.type_tag == "quadro" and h.data_bytes == "Hello" and h.op == 1 and h.fin and h.resto == "x" and (read_relay_frame(slice(g, 0, 50), max_default())).type_tag == "faltam" and gg.type_tag == "quadro" and count(gg.data_bytes) == 300 and gg.data_bytes == oct_repeat(7, 300)
+
+fn code_num(b) = (read_relay_frame(b, max_default())).code_n
+
+# Recusas: sem máscara, RSV, opcode desconhecido, controle longo ou fragmentado, comprimento não mínimo, acima do limite
+# (decidido no cabeçalho, sem o corpo), 64 bits com o bit alto.
+fn test_wsk_rejections() = code_num("\x81\x05Hello") == 1002 and code_num("\xc1\x80" + mk()) == 1002 and code_num("\x83\x80" + mk()) == 1002 and code_num("\x89\xfe\x00\x7e") == 1002 and code_num("\x09\x80" + mk()) == 1002 and code_num("\x82\xfe\x00\x05" + mk()) == 1002 and code_num("\x82\xff" + oct_u64be(65535)) == 1002 and code_num("\x82\xff" + oct_u64be(262145)) == 1009 and code_num("\x82\xff\x80\x00\x00\x00\x00\x00\x00\x00") == 1002 and (read_relay_frame("\x82\xff" + oct_u64be(262145), max_default())).type_tag == "erro"
+
+fn websocket_q(b) = read_relay_frame(b, max_default())
+
+# Fragmentação com controle no meio; continuação sem início; texto inválido; close com código e sem código.
+fn test_wsk_msgs() =
+    let st = reader(max_default()) in
+    let a = websocket_recv(st, websocket_q(masked(false, 1, "Hel", mk()))) in
+    let p = websocket_recv(a.st, websocket_q(masked(true, 9, "x", mk()))) in
+    let b = websocket_recv(p.st, websocket_q(masked(true, 0, "lo", mk()))) in
+    let c0 = websocket_recv(st, websocket_q(masked(true, 0, "x", mk()))) in
+    let ru = websocket_recv(st, websocket_q(masked(true, 1, "\xff", mk()))) in
+    let cl = websocket_recv(st, websocket_q(masked(true, 8, oct_u16be(1000) + "tchau", mk()))) in
+    let c5 = websocket_recv(st, websocket_q(masked(true, 8, "", mk()))) in
+    let ci = websocket_recv(st, websocket_q(masked(true, 8, oct_u16be(1005), mk()))) in
+    let two = websocket_recv(a.st, websocket_q(masked(true, 1, "x", mk()))) in
+    a.ev.k == "nada" and p.ev.k == "ping" and p.ev.data_bytes == "x" and b.ev.k == "texto" and b.ev.data_bytes == "Hello" and c0.ev.code_n == 1002 and ru.ev.code_n == 1007 and cl.ev.k == "close" and cl.ev.code_n == 1000 and cl.ev.data_bytes == "tchau" and c5.ev.code_n == 1005 and ci.ev.code_n == 1002 and two.ev.code_n == 1002
+
+fn test_wsk_fragments_limited() =
+    let st = reader(10) in
+    let a = websocket_recv(st, websocket_q(masked(false, 2, "123456", mk()))) in
+    let b = websocket_recv(a.st, websocket_q(masked(true, 0, "78901", mk()))) in
+    b.ev.code_n == 1009
+
+fn test_wsk_server() = oct_to_hex(text("Hi")) == "81024869" and oct_to_hex(slice(binary(oct_repeat(0, 200)), 0, 4)) == "827e00c8" and oct_to_hex(slice(binary(oct_repeat(0, 70000)), 0, 10)) == "827f0000000000011170" and oct_to_hex(close(1000, "")) == "880203e8" and oct_to_hex(websocket_pong("a")) == "8a0161"
+
+# SHA-1 from std/hash, checked against the RFC 3174 vectors (it is used only for Sec-WebSocket-Accept).
+fn test_ws_sha1_rfc3174() = hash.sha1("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d" and hash.sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "84983e441c3bd26ebaae4aa1f95129e5e54670f1" and hash.sha1("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709" and hash.sha1("0123456701234567012345670123456701234567012345670123456701234567") == "e0c094e867ef46c350ef54a7f59dd60bed92ae83"

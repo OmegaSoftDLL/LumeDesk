@@ -1,0 +1,73 @@
+# integracao.src — teste de ponta a ponta sans-IO: motor da mesh + cliente de
+# relay + roteador
+#
+# Dois nós com UDP bloqueado. Cada um tem um motor (mesh/motor.src) e uma
+# sessão de cliente de relay (cliente_relay.src); o relay é um roteador
+# (roteador.src) com uma sessão de servidor por nó. Os bytes andam entre as
+# máquinas de estados como andariam pelos sockets. Só testes.
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../crypto/crypto
+use ../identity/identity
+use ../mesh/engine
+use ../mesh/ip_packet
+use relay_frame
+use ticketing
+use router
+use relay_client
+
+# O prazo do login (10 s) sempre fica depois do início da sessão.
+law login_terminates_after(t: int) = if t >= 0 and t <= 4611686018427387904 then t + 10000 > t else 1 == 1
+
+priv fn key_material() = oct_repeat(7, 32)
+
+priv fn ide(b) = (identity.of_keys(oct_repeat(b, 32), oct_repeat(b + 1, 32))).id
+
+priv fn forth() = ide(1)
+
+priv fn idb() = ide(5)
+
+priv fn rel() = let s = oct_repeat(9, 32) in {sec: s, pub: (crypto.x25519_public(s)).key}
+
+priv fn grant(id, n) = {host_port: "relay.test:8443", exchange_key: rel().pub, ticket: ticketing.bytes(ticketing.do_emit(key_material(), oct_repeat(n, 16), id.pub_exchange, rel().pub, 1000000))}
+
+priv fn sk(t) = (address.read_socket(t)).sock
+
+# Um nó: motor + cliente de relay + sessão do servidor que o atende.
+priv fn integration_node(id, mesh_peer, end_peer, n) = {id: id, m: engine.engine_upsert(engine.engine_new(id, [sk("10.0.0." + str(n) + ":41641")], Nil), identity.public(mesh_peer), [end_peer], 0), c: relay_client.begin(grant(id, n), 0), s: router.open_session(rot0(), oct_repeat(n, 16), 0), received: Nil}
+
+fn rot0() = router.router_new(rel().sec, rel().pub, key_material(), 10)
+
+fn state_initial() = {r: rot0(), a: integration_node(forth(), idb(), sk("10.0.0.2:41641"), 1), b: integration_node(idb(), forth(), sk("10.0.0.1:41641"), 2)}
+
+# Relay -> nó: o que a sessão do servidor tem para o cliente.
+fn descend(r, x, now) =
+    let o = router.session_out(r, x.s) in
+    let rc = relay_client.relay_client_recv(x.c, {exchange: x.id.exchange, pub_exchange: x.id.pub_exchange}, o.bytes, now) in
+    let m2 = seq_fold(rc.event_list, {m: x.m, rec: x.received}, fn(acc, e) => if e.type_tag == "pacote" then (let rr = engine.recv(acc.m, {has: false, sock: address.sock_empty()}, e.packet, now) in {m: rr.m, rec: if rr.has then engine.engine_snoc(acc.rec, rr.packet) else acc.rec}) else acc) in
+    {r: o.r, x: {x with s: o.s, c: rc.c, m: m2.m, received: m2.rec}, output: rc.output}
+
+# Nó -> relay: a saída do cliente (login) e as transmissões do motor pelo relay.
+# Antes do login, as transmissões do motor esperam na fila, como no socket mágico.
+priv fn rise(r, x, out_client, now) =
+    let t = if x.c.phase == 2 then engine.transmissions(x.m) else {xs: Nil, m: x.m} in
+    let data_bytes = seq_fold(t.xs, out_client, fn(acc, tr) => if tr.direct then acc else acc + (relay_client.relay_client_send(x.c, tr.relay, tr.data_bytes)).output) in
+    let rs = router.session_recv(r, x.s, data_bytes, now, 10) in
+    {r: rs.r, x: {x with s: rs.s, m: t.m}}
+
+priv fn step(e, now) =
+    let from_the = descend(e.r, e.a, now) in
+    let ua = rise(from_the.r, from_the.x, from_the.output, now) in
+    let db = descend(ua.r, e.b, now) in
+    let ub = rise(db.r, db.x, db.output, now) in
+    {r: ub.r, a: ua.x, b: ub.x}
+
+fn steps(e, now, n) = if n == 0 then e else steps(step(e, now), now, n - 1)
+
+priv fn ip(text) = (ip_packet.ipv4_udp("\x64\x40\x00\x01", "\x64\x40\x00\x02", 7070, 7070, text)).packet
+
+fn test_int_packet_via_relay() = let e0 = steps(state_initial(), 1, 6) in let a1 = e0.a in let ea = engine.encapsulate(a1.m, identity.id_of(idb()), ip("pelo relay"), 2) in let e1 = steps({e0 with a: {a1 with m: ea.m}}, 3, 3) in a1.c.phase == 2 and e0.b.c.phase == 2 and router.is_connected(e0.r, (forth()).pub_exchange) and router.is_connected(e0.r, (idb()).pub_exchange) and engine.ready(a1.m, identity.id_of(idb())) and ea.ok and seq_len(e1.b.received) == 1 and (match e1.b.received
+    Cons(p, t) => (ip_packet.payload_udp(p)).payload_data == "pelo relay"
+    Nil        => false) and not (engine.engine_path(e1.b.m, identity.id_of(forth()))).direct

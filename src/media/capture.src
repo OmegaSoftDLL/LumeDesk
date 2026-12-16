@@ -1,0 +1,433 @@
+# captura.src — partes puras da captura de tela
+#
+#   cap_resolver_falha(indice, e1, e2, e3) -> erro       cadeia DXGI -> WGC -> GDI (resolve_fallback_error)
+#   cap_cadeia_inicio() / cap_cadeia_proximo(b)              CaptureFallbackChain: "dxgi" -> "wgc" -> "gdi" -> ""
+#   cap_ritmo_novo() / cap_ritmo_plano(p, agora, prazo, capturou) / cap_ritmo_marcar(p, agora)   PollPacer (ms)
+#   cap_compor_cursor(bgra, fw, fh, cur) -> bgra         blend_cursor: monocromático, colorido e colorido mascarado
+#   cap_girar(src, w, h, rot) -> {b, w, h}               rotate_bgra (rot em graus horários: 0, 90, 180, 270)
+#   cap_tem_sps(annexb) -> bool                          contains_sps
+#   cap_detector_novo(segundos, fps, limiar, saida_ms) / cap_detector_atualizar(d, areas, sw, sh, agora_ms)
+#   cap_privacidade_nova() / cap_privacidade_ligar(p, conn) / cap_privacidade_desligar(p, conn)
+#   cap_troca_nova() / cap_troca_observar(t, sessao, desktop)   DesktopHandoffMonitor
+#
+# Erros: {tipo, indice, msg} com tipo "nao_encontrado", "acesso_perdido", "sem_suporte" ou "os".
+# Quadros BGRA compactos (w * 4 bytes por linha) em buffers do Lume.
+
+use seq
+
+fn cap_error_os(msg) = {type_tag: "os", index: 0, msg: msg}
+
+fn cap_error_not_found(i) = {type_tag: "nao_encontrado", index: i, msg: "display " + str(i) + " not found"}
+
+# ---- Cadeia de fallback (§4.3): um "não encontrado" de um backend não interrompe a cadeia; só os três juntos viram
+# "não encontrado", senão o erro do SO guarda as três falhas.
+
+fn cap_resolve_fail(index, e1, e2, e3) =
+    if e1.type_tag == "nao_encontrado" and e2.type_tag == "nao_encontrado" and e3.type_tag == "nao_encontrado" then
+        cap_error_not_found(index)
+    else
+        cap_error_os("display " + str(index) + ": DXGI failed (" + e1.msg + "); WGC failed (" + e2.msg + "); GDI failed (" + e3.msg + ")")
+
+fn cap_chain_start() = "dxgi"
+
+fn cap_chain_next(b) = if b == "dxgi" then "wgc" else if b == "wgc" then "gdi" else ""
+
+# ---- PollPacer (§4.5): no máximo uma captura a cada 33 ms entre chamadas, sem passar do prazo da chamada; prazo
+# zero ainda captura uma vez se o intervalo permitir. prox < 0 = nenhuma captura ainda.
+
+fn cap_probe_interval() = 33
+
+fn cap_pace_new() = {next: 0 - 1}
+
+fn cap_pace_plan(p, now, deadline, did_capture) =
+    if p.next >= 0 and now < p.next then
+        (if now >= deadline then {action: "prazo", ms: 0} else {action: "esperar", ms: (if p.next < deadline then p.next else deadline) - now})
+    else if did_capture and now >= deadline then
+        {action: "prazo", ms: 0}
+    else
+        {action: "capturar", ms: 0}
+
+fn cap_pace_mark(p, now) = {next: now + cap_probe_interval()}
+
+# ---- Composição do cursor (§4.7). cur = {x, y, visivel, tem_forma, tipo (0 monocromático, 1 colorido, 2 colorido
+# mascarado), w, h (já dividido por 2 no monocromático), pitch, dados (buffer)}. Só a interseção com o quadro é
+# tocada; leitura fora do buffer da forma ignora o pixel.
+
+fn cap_cv_max(a, b) = if a > b then a else b
+
+fn cap_cv_min(a, b) = if a < b then a else b
+
+fn cap_byte_of(cur, i) = if i < 0 or i >= buf_len(cur.data_bytes) then 0 - 1 else buf_get(cur.data_bytes, i)
+
+fn cap_bit_of(v, cx) = bit_and(bit_shr(v, 7 - bit_and(cx, 7)), 1)
+
+fn cap_paint(q, o, b, g, r, a) =
+    let w0 = buf_set(q, o, b) in
+    let w1 = buf_set(q, o + 1, g) in
+    let w2 = buf_set(q, o + 2, r) in
+    buf_set(q, o + 3, a)
+
+fn cap_invert(q, o) =
+    let w0 = buf_set(q, o, bit_xor(buf_get(q, o), 255)) in
+    let w1 = buf_set(q, o + 1, bit_xor(buf_get(q, o + 1), 255)) in
+    buf_set(q, o + 2, bit_xor(buf_get(q, o + 2), 255))
+
+fn cap_pixel_mono(q, o, cur, cx, cy) =
+    let a = cap_byte_of(cur, cy * cur.pitch + bit_shr(cx, 3)) in
+    let x = cap_byte_of(cur, (cy + cur.h) * cur.pitch + bit_shr(cx, 3)) in
+    if a < 0 or x < 0 then
+        q
+    else
+        let ba = cap_bit_of(a, cx) in
+        let bx = cap_bit_of(x, cx) in
+        if ba == 0 and bx == 0 then
+            cap_paint(q, o, 0, 0, 0, 255)
+        else if ba == 0 then
+            cap_paint(q, o, 255, 255, 255, 255)
+        else if bx == 0 then
+            q
+        else
+            cap_invert(q, o)
+
+fn cap_sat_mix(s, d, a) = cap_cv_min(255, s + (d * (255 - a) + 127) / 255)
+
+fn cap_pixel_color(q, o, cur, cx, cy) =
+    let i = cy * cur.pitch + cx * 4 in
+    let sa = cap_byte_of(cur, i + 3) in
+    if sa < 0 then
+        q
+    else
+        let sb = buf_get(cur.data_bytes, i) in
+        let sg = buf_get(cur.data_bytes, i + 1) in
+        let sr = buf_get(cur.data_bytes, i + 2) in
+        if cur.type_tag == 1 then
+            (if sa == 255 then cap_paint(q, o, sb, sg, sr, 255) else if sa == 0 then q else cap_paint(q, o, cap_sat_mix(sb, buf_get(q, o), sa), cap_sat_mix(sg, buf_get(q, o + 1), sa), cap_sat_mix(sr, buf_get(q, o + 2), sa), 255))
+        else if sa != 0 then
+            let w0 = buf_set(q, o, bit_xor(buf_get(q, o), sb)) in
+            let w1 = buf_set(q, o + 1, bit_xor(buf_get(q, o + 1), sg)) in
+            buf_set(q, o + 2, bit_xor(buf_get(q, o + 2), sr))
+        else
+            cap_paint(q, o, sb, sg, sr, 255)
+
+fn cap_compose_of(q, fw, cur, x0, y0, nw, i, n) =
+    if i >= n then
+        q
+    else
+        let px = x0 + i % nw in
+        let py = y0 + i / nw in
+        let o = (py * fw + px) * 4 in
+        let w = if cur.type_tag == 0 then cap_pixel_mono(q, o, cur, px - cur.x, py - cur.y) else cap_pixel_color(q, o, cur, px - cur.x, py - cur.y) in
+        cap_compose_of(q, fw, cur, x0, y0, nw, i + 1, n)
+
+fn cap_compose_cursor(q, fw, fh, cur) =
+    if not cur.visible or not cur.has_shape or cur.w <= 0 or cur.h <= 0 or cur.pitch <= 0 or fw <= 0 or fh <= 0 or buf_len(q) < fw * fh * 4 then
+        q
+    else
+        let x0 = cap_cv_max(cur.x, 0) in
+        let y0 = cap_cv_max(cur.y, 0) in
+        let x1 = cap_cv_min(cur.x + cur.w, fw) in
+        let y1 = cap_cv_min(cur.y + cur.h, fh) in
+        if x1 <= x0 or y1 <= y0 then q else cap_compose_of(q, fw, cur, x0, y0, x1 - x0, 0, (x1 - x0) * (y1 - y0))
+
+# ---- Rotação (§4.8): w, h são da origem; 90 e 270 trocam as dimensões.
+
+fn cap_rotate_of(dst, src, w, h, dw, rot, i, n) =
+    if i >= n then
+        dst
+    else
+        let dx = i % dw in
+        let dy = i / dw in
+        let s = if rot == 90 then {x: dy, y: h - 1 - dx} else if rot == 180 then {x: w - 1 - dx, y: h - 1 - dy} else {x: w - 1 - dy, y: dx} in
+        let q = buf_copy(dst, 4 * i, src, 4 * (s.y * w + s.x), 4) in
+        cap_rotate_of(dst, src, w, h, dw, rot, i + 1, n)
+
+fn cap_rotate(src, w, h, rot) =
+    if rot == 0 then
+        {b: buf_from_str(buf_to_str(src, 0, w * h * 4)), w: w, h: h}
+    else
+        let dw = if rot == 180 then w else h in
+        let dh = if rot == 180 then h else w in
+        {b: cap_rotate_of(buf_new(w * h * 4), src, w, h, dw, rot, 0, w * h), w: dw, h: dh}
+
+# ---- contains_sps: algum NAL de tipo 7 depois de um código de início 00 00 01 (o 00 00 00 01 também o contém).
+
+fn cap_has_sps_of(s, i, n) =
+    if i + 3 >= n then
+        false
+    else if ord(at(s, i)) == 0 and ord(at(s, i + 1)) == 0 and ord(at(s, i + 2)) == 1 and bit_and(ord(at(s, i + 3)), 31) == 7 then
+        true
+    else
+        cap_has_sps_of(s, i + 1, n)
+
+fn cap_has_sps(s) = cap_has_sps_of(s, 0, count(s))
+
+# ---- Detector de área de vídeo (§4.12): anel de porcentagens de área mudada; média acima do limiar = vídeo, que
+# segura por saida_ms depois da última média alta; ao sair, pede uma repintura sem perdas. O anel tem no máximo
+# 60 s x 240 fps amostras (o tamanho vem de configuração e é limitado antes de alocar).
+
+fn cap_max_samples() = 14400
+
+fn cap_detector_new(seconds, fps, threshold, out_ms) =
+    let n0 = cap_cv_max(seconds, 1) * cap_cv_max(fps, 1) in
+    let n = cap_cv_min(n0, cap_max_samples()) in
+    {ring: buf_new(n), n: n, cur: 0, sum: 0, video: false, until: 0, threshold: cap_cv_max(1, cap_cv_min(threshold, 100)), output: out_ms}
+
+fn cap_area_total(l, acc) = match l
+    Nil            => acc
+    Cons(r, resto) => cap_area_total(resto, acc + cap_cv_max(0, r.w) * cap_cv_max(0, r.h))
+
+fn cap_detector_update(d0, areas, sw, sh, now) =
+    let exits = d0.video and now >= d0.until in
+    let d = if exits then {d0 with ring: buf_new(d0.n), cur: 0, sum: 0, video: false} else d0 in
+    let screen = cap_cv_max(sw, 1) * cap_cv_max(sh, 1) in
+    let pct = cap_cv_min(cap_area_total(areas, 0) * 100 / screen, 100) in
+    let stale = buf_get(d.ring, d.cur) in
+    let q = buf_set(d.ring, d.cur, pct) in
+    let sum = d.sum - stale + pct in
+    let average = sum / d.n in
+    let video = average > d.threshold in
+    let d2 = {d with cur: (d.cur + 1) % d.n, sum: sum, video: video or d.video, until: if video then now + d.output else d.until} in
+    {d: d2, mode: if d2.video then "video" else "estatico", average: average, repaint: exits and not video}
+
+# ---- Modo privacidade (§4.9): um dono por conn_id. Diferente da referência (§9 item 25), conn_id 0 não liga:
+# um dono 0 poderia ser desligado por qualquer um.
+
+fn cap_busy() = "Privacy occupied by another one."
+
+fn cap_of_other() = "Failed to turn off privacy mode that belongs to someone else."
+
+fn cap_privacy_new() = {enabled: false, owner: 0}
+
+fn cap_privacy_enable(p, conn) =
+    if conn == 0 then
+        {ok: false, err: "invalid connection id", p: p}
+    else if not p.enabled then
+        {ok: true, err: "", p: {enabled: true, owner: conn}}
+    else if p.owner == conn then
+        {ok: true, err: "", p: p}
+    else
+        {ok: false, err: cap_busy(), p: p}
+
+# conn_id 0 desliga sempre (o serviço, ao encerrar).
+fn cap_privacy_disable(p, conn) =
+    if conn != 0 and p.enabled and conn != p.owner then
+        {ok: false, err: cap_of_other(), p: p}
+    else
+        {ok: true, err: "", p: cap_privacy_new()}
+
+# ---- Troca de desktop/sessão (§4.9): sessão nova (ou a primeira) = recriar o worker; mesmo id com outro desktop
+# (sem diferenciar maiúsculas) = trocar de desktop; senão nada.
+
+fn cap_lowercase(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
+
+fn cap_swap_new() = {session: 0 - 1, desktop: ""}
+
+fn cap_swap_observe(t, session, desktop) =
+    let t2 = {session: session, desktop: desktop} in
+    if t.session < 0 or session != t.session then
+        {action: "recriar", previous: t.session, fresh: session, desktop: desktop, t: t2}
+    else if cap_lowercase(desktop) != cap_lowercase(t.desktop) then
+        {action: "trocar", previous: t.session, fresh: session, desktop: desktop, t: t2}
+    else
+        {action: "", previous: t.session, fresh: session, desktop: desktop, t: t2}
+
+# ---- HDR (§5.1, §9 item 1): quadro scRGB em FP16 (R, G, B, A em meias-precisões little-endian, 1.0 = 80 nits) para
+# BGRA8 SDR. Por canal: escala = clamp(80 / max(branco_sdr, 80), 0.1, 1); c = escala * valor; Reinhard c / (1 + c);
+# sRGB exato (12.92c até 0.0031308, senão 1.055c^(1/2.4) - 0.055); byte = (x * 255 + 0.5) truncado. Negativo e NaN
+# viram 0, +infinito vira 255 (antes de qualquer comparação: comparar NaN para o programa). O alfa só é preso em 0..1.
+# Como cada canal depende só do próprio valor, a conversão vira duas tabelas de 65 536 bytes (uma entrada por
+# meia-precisão), feitas uma vez por branco_sdr; o quadro é só consulta.
+
+fn cap_half(b) =
+    let s = bit_shr(b, 15) in
+    let e = bit_and(bit_shr(b, 10), 31) in
+    let m = bit_and(b, 1023) in
+    let mag = if e == 0 then f64(m) * f64_pow(f64(2), f64(0 - 24)) else if e == 31 then (if m == 0 then f64("inf") else f64("nan")) else (f64(1) + f64(m) / f64(1024)) * f64_pow(f64(2), f64(e - 15)) in
+    if s == 1 and not(e == 31 and m != 0) then
+        f64(0) - mag
+    else
+        mag
+
+fn cap_srgb(c) =
+    if c <= f64("0.0031308") then
+        f64("12.92") * c
+    else
+        f64("1.055") * f64_pow(c, f64(1) / f64("2.4")) - f64("0.055")
+
+fn cap_byte01(x) =
+    let v = f64_int(f64_floor(x * f64(255) + f64("0.5"))) in
+    if v < 0 then
+        0
+    else if v > 255 then
+        255
+    else
+        v
+
+fn cap_scale_white(white) =
+    let s = f64(80) / f64(cap_cv_max(white, 80)) in
+    if s < f64("0.1") then
+        f64("0.1")
+    else if s > f64(1) then
+        f64(1)
+    else
+        s
+
+fn cap_channel_hdr(v, scale) =
+    if f64_is_nan(v) then
+        0
+    else if v <= f64(0) then
+        0
+    else if v == f64("inf") then
+        255
+    else
+        let c = scale * v in
+        cap_byte01(cap_srgb(c / (f64(1) + c)))
+
+fn cap_alpha_hdr(v) = if f64_is_nan(v) then 0 else if v <= f64(0) then 0 else if v >= f64(1) then 255 else cap_byte01(v)
+
+fn cap_fill_table(t, scale, alpha, i) =
+    if i >= 65536 then
+        t
+    else
+        let v = cap_half(i) in
+        let q = buf_set(t, i, if alpha then cap_alpha_hdr(v) else cap_channel_hdr(v, scale)) in
+        cap_fill_table(t, scale, alpha, i + 1)
+
+fn cap_hdr_tables(white_sdr) = {color: cap_fill_table(buf_new(65536), cap_scale_white(white_sdr), false, 0), alpha: cap_fill_table(buf_new(65536), f64(1), true, 0)}
+
+fn cap_half_at(src, o) = buf_get(src, o) + 256 * buf_get(src, o + 1)
+
+fn cap_hdr_of(dst, src, t, i, n) =
+    if i >= n then
+        dst
+    else
+        let s = 8 * i in
+        let q0 = buf_set(dst, 4 * i, buf_get(t.color, cap_half_at(src, s + 4))) in
+        let q1 = buf_set(dst, 4 * i + 1, buf_get(t.color, cap_half_at(src, s + 2))) in
+        let q2 = buf_set(dst, 4 * i + 2, buf_get(t.color, cap_half_at(src, s))) in
+        let q3 = buf_set(dst, 4 * i + 3, buf_get(t.alpha, cap_half_at(src, s + 6))) in
+        cap_hdr_of(dst, src, t, i + 1, n)
+
+# Quadro FP16 (8 bytes por pixel, R G B A) -> BGRA8. Buffer menor que w * h * 8: quadro vazio.
+fn cap_hdr_to_bgra(src, w, h, t) =
+    if w <= 0 or h <= 0 or buf_len(src) < 8 * w * h then
+        buf_new(0)
+    else
+        cap_hdr_of(buf_new(4 * w * h), src, t, 0, w * h)
+
+law cap_min_max(a: int, b: int) = cap_cv_min(a, b) <= cap_cv_max(a, b)
+
+# ---- Testes (critérios da §8; valores derivados à mão das regras da §4)
+
+priv fn contains(s, x) = cap_contains_of(s, x, 0)
+
+fn cap_contains_of(s, x, i) =
+    if i + count(x) > count(s) then
+        false
+    else if slice(s, i, i + count(x)) == x then
+        true
+    else
+        cap_contains_of(s, x, i + 1)
+
+fn test_cap_fallback() =
+    let nf = cap_error_not_found(9) in
+    let a = cap_resolve_fail(5, nf, nf, nf) in
+    let b = cap_resolve_fail(5, cap_error_os("DXGI duplication failed"), nf, cap_error_os("CreateDCW failed for display")) in
+    a.type_tag == "nao_encontrado" and a.index == 5 and b.type_tag == "os" and contains(b.msg, "CreateDCW failed") and contains(b.msg, "DXGI failed") and contains(b.msg, "WGC failed") and contains(b.msg, "display 5:") and cap_chain_next(cap_chain_start()) == "wgc" and cap_chain_next("wgc") == "gdi" and cap_chain_next("gdi") == "" and cap_chain_next("") == ""
+
+# Primeira captura imediata; depois espera 33; captura aos 33; captura atrasada aos 90 permitida; a espera seguinte
+# fica no prazo (95 -> 105: 10 ms); no prazo, "prazo"; nova chamada aos 106 respeita o intervalo (123 - 106 = 17);
+# prazo zero ainda captura uma vez.
+fn test_cap_pace() =
+    let p0 = cap_pace_new() in
+    let p1 = cap_pace_mark(p0, 0) in
+    let p2 = cap_pace_mark(p1, 33) in
+    let p3 = cap_pace_mark(p2, 90) in
+    (cap_pace_plan(p0, 0, 100, false)).action == "capturar" and cap_pace_plan(p1, 0, 100, true) == {action: "esperar", ms: 33} and (cap_pace_plan(p1, 33, 100, true)).action == "capturar" and (cap_pace_plan(p2, 90, 200, false)).action == "capturar" and cap_pace_plan(p3, 95, 105, true) == {action: "esperar", ms: 10} and (cap_pace_plan(p3, 105, 105, true)).action == "prazo" and cap_pace_plan(p3, 106, 206, false) == {action: "esperar", ms: 17} and (cap_pace_plan(p0, 0, 0, false)).action == "capturar" and (cap_pace_plan(p1, 0, 0, true)).action == "prazo"
+
+fn relay_frame_test(n, b, g, r, a) = seq_fold(seq_range(0, n), buf_new(4 * n), fn(q, i) => cap_paint(q, 4 * i, b, g, r, a))
+
+fn px4(q, i) = [buf_get(q, 4 * i), buf_get(q, 4 * i + 1), buf_get(q, 4 * i + 2), buf_get(q, 4 * i + 3)]
+
+fn cursor_test(x, y, type_tag, w, h, pitch, data_bytes) = {x: x, y: y, visible: true, has_shape: true, type_tag: type_tag, w: w, h: h, pitch: pitch, data_bytes: buf_from_str(data_bytes)}
+
+# Colorido 2x2 em (-1, -1) num quadro 2x2: só o pixel (1, 1) da forma cai no quadro, no (0, 0). Meio transparente
+# (alfa 128) sobre (200, 100, 50): B = 100 + (200 * 127 + 127) / 255 = 200, G = 50 + 12827 / 255 = 100, R = 6477 / 255
+# = 25, A = 255. Alfa 0 não muda nada.
+fn test_cap_cursor_colored() =
+    let q = cap_compose_cursor(relay_frame_test(4, 1, 2, 3, 4), 2, 2, cursor_test(0 - 1, 0 - 1, 1, 2, 2, 8, "\0\0\0\0\0\0\0\0\0\0\0\0\x0a\x14\x1e\xff")) in
+    let m = cap_compose_cursor(relay_frame_test(2, 200, 100, 50, 7), 2, 1, cursor_test(0, 0, 1, 2, 1, 8, "\x64\x32\0\x80\x09\x09\x09\0")) in
+    px4(q, 0) == [10, 20, 30, 255] and px4(q, 1) == [1, 2, 3, 4] and px4(q, 3) == [1, 2, 3, 4] and px4(m, 0) == [200, 100, 25, 255] and px4(m, 1) == [200, 100, 50, 7]
+
+# Monocromático 4x1: AND = 0011 0000, XOR = 0101 0000 -> preto, branco, inalterado, inverso (alfa mantido).
+fn test_cap_cursor_mono() =
+    let q = cap_compose_cursor(relay_frame_test(4, 10, 20, 30, 40), 4, 1, cursor_test(0, 0, 0, 4, 1, 1, "\x30\x50")) in
+    px4(q, 0) == [0, 0, 0, 255] and px4(q, 1) == [255, 255, 255, 255] and px4(q, 2) == [10, 20, 30, 40] and px4(q, 3) == [245, 235, 225, 40]
+
+# Mascarado: alfa != 0 faz XOR das cores (10^1, 20^2, 30^3 = 11, 22, 29); alfa 0 substitui com alfa 255. Invisível ou
+# fora do quadro: nada muda.
+fn test_cap_cursor_masked() =
+    let q = cap_compose_cursor(relay_frame_test(2, 10, 20, 30, 40), 2, 1, cursor_test(0, 0, 2, 2, 1, 8, "\x01\x02\x03\x09\x07\x08\x09\0")) in
+    let outside = cap_compose_cursor(relay_frame_test(2, 10, 20, 30, 40), 2, 1, cursor_test(5, 0, 2, 2, 1, 8, "\x01\x02\x03\x09\x07\x08\x09\0")) in
+    px4(q, 0) == [11, 22, 29, 40] and px4(q, 1) == [7, 8, 9, 255] and px4(outside, 0) == [10, 20, 30, 40]
+
+# 3x2 com pixels distintos: 90 e 270 são inversas, 180 duas vezes é a identidade; no 90, o canto (0, 0) do destino
+# vem de (0, h - 1) da origem e o destino tem 2x3.
+fn image_test() = seq_fold(seq_range(0, 6), buf_new(24), fn(q, i) => cap_paint(q, 4 * i, i, 10 + i, 20 + i, 30 + i))
+
+fn test_cap_rotation() =
+    let a = image_test() in
+    let r90 = cap_rotate(a, 3, 2, 90) in
+    let back = cap_rotate(r90.b, r90.w, r90.h, 270) in
+    let r180 = cap_rotate(a, 3, 2, 180) in
+    let two = cap_rotate(r180.b, 3, 2, 180) in
+    let orig = buf_to_str(a, 0, 24) in
+    r90.w == 2 and r90.h == 3 and px4(r90.b, 0) == px4(a, 3) and buf_to_str(back.b, 0, 24) == orig and buf_to_str(two.b, 0, 24) == orig and px4(r180.b, 0) == px4(a, 5) and buf_to_str((cap_rotate(a, 3, 2, 0)).b, 0, 24) == orig
+
+fn test_cap_has_sps() = cap_has_sps("\0\0\0\x01\x67\x42\0\0\0\x01\x68") and cap_has_sps("\0\0\x01\x65\x88\0\0\x01\x27\x42") and not cap_has_sps("\0\0\x01\x65\x88\x84") and not cap_has_sps("\0\0\x01") and not cap_has_sps("")
+
+# Detector (1 s, 5 fps, limiar 45, 3 s): 5 quadros com 60% da tela -> vídeo, média 60, sem repintura; o primeiro
+# sozinho dá média 12; 3 s depois, parado -> estático com repintura sem perdas. O anel é um buffer mutável: cada caso parte
+# de um detector novo.
+fn update_n(d, k, n, acc) =
+    if k >= n then
+        {d: d, last: acc}
+    else
+        let r = cap_detector_update(d, [{w: 60, h: 100}], 100, 100, k) in
+        update_n(r.d, k + 1, n, r)
+
+fn test_cap_detector() =
+    let d0 = cap_detector_new(1, 5, 45, 3000) in
+    let one = cap_detector_update(cap_detector_new(1, 5, 45, 3000), [{w: 60, h: 100}], 100, 100, 0) in
+    let r = update_n(d0, 0, 5, one) in
+    let after = cap_detector_update(r.d, [], 100, 100, 3004) in
+    one.average == 12 and one.mode == "estatico" and r.last.mode == "video" and r.last.average == 60 and not r.last.repaint and after.mode == "estatico" and after.repaint and (cap_detector_new(1000000, 1000000, 500, 1)).n == 14400 and (cap_detector_new(0, 0, 0, 1)).threshold == 1
+
+fn test_cap_privacy() =
+    let a = cap_privacy_enable(cap_privacy_new(), 1) in
+    let b = cap_privacy_enable(a.p, 1) in
+    let c = cap_privacy_enable(b.p, 2) in
+    let d = cap_privacy_disable(c.p, 2) in
+    let e = cap_privacy_disable(d.p, 0) in
+    let z = cap_privacy_enable(cap_privacy_new(), 0) in
+    a.ok and b.ok and not c.ok and c.err == cap_busy() and not d.ok and d.err == cap_of_other() and d.p.enabled and e.ok and not e.p.enabled and not z.ok and not z.p.enabled and (cap_privacy_disable(a.p, 1)).ok
+
+fn test_cap_exchange() =
+    let a = cap_swap_observe(cap_swap_new(), 1, "Default") in
+    let b = cap_swap_observe(a.t, 1, "default") in
+    let c = cap_swap_observe(b.t, 1, "Winlogon") in
+    let d = cap_swap_observe(c.t, 2, "Default") in
+    a.action == "recriar" and a.previous == 0 - 1 and b.action == "" and c.action == "trocar" and c.desktop == "Winlogon" and d.action == "recriar" and d.previous == 1 and d.fresh == 2
+
+# Meia-precisão: 0x3C00 = 1, 0x4400 = 4, 0xBC00 = -1, 0x1400 = 2^-10, 0x0001 = 2^-24 (subnormal), 0x7C00 = +inf,
+# 0x7E00 = NaN. sRGB (§8): linear_to_srgb(0) = 0, (1) = 1, (0.5) = 0.735357; FP16 0x1400 -> 3/255.
+fn test_cap_srgb() = f64_str(cap_half(15360), 3) == "1.000" and f64_str(cap_half(17408), 3) == "4.000" and f64_str(cap_half(48128), 3) == "-1.000" and cap_half(5120) == f64_pow(f64(2), f64(0 - 10)) and cap_half(1) == f64_pow(f64(2), f64(0 - 24)) and cap_half(31744) == f64("inf") and f64_is_nan(cap_half(32256)) and cap_srgb(f64(0)) == f64(0) and f64_str(cap_srgb(f64(1)), 6) == "1.000000" and f64_str(cap_srgb(f64("0.5")), 6) == "0.735357" and cap_byte01(cap_srgb(cap_half(5120))) == 3
+
+# Tone map (§8): R = 4.0, G = 1.0, B = 0, A = 1 com branco SDR de 160 nits -> B = 0, R > G, A = 255. NaN, negativo e
+# -infinito viram 0; +infinito vira 255; quadro menor que w * h * 8 bytes: vazio.
+fn halves(l) = seq_fold(l, "", fn(acc, v) => acc + chr(bit_and(v, 255)) + chr(bit_shr(v, 8)))
+
+fn test_cap_hdr() =
+    let t = cap_hdr_tables(160) in
+    let q = cap_hdr_to_bgra(buf_from_str(halves([17408, 15360, 0, 15360, 32256, 48128, 31744, 0, 64512, 0, 0, 15360])), 3, 1, t) in
+    buf_get(q, 0) == 0 and buf_get(q, 2) > buf_get(q, 1) and buf_get(q, 3) == 255 and buf_get(q, 6) == 0 and buf_get(q, 5) == 0 and buf_get(q, 4) == 255 and buf_get(q, 7) == 0 and buf_get(q, 10) == 0 and buf_get(q, 11) == 255 and buf_len(cap_hdr_to_bgra(buf_new(10), 3, 1, t)) == 0 and f64_str(cap_scale_white(10), 2) == "1.00" and f64_str(cap_scale_white(1000), 2) == "0.10"

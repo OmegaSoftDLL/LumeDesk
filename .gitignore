@@ -1,0 +1,24 @@
+# Saídas do lume build e caches
+/build/
+/out/
+*.lumb
+*.lcaps
+*.lsym
+.lume-cache/
+proof-cache/
+# Identidades e segredos locais nunca entram no repositório
+*.key
+*.key.tmp
+*.state.json
+# Gravações de sessão
+*.ldrec
+*.odrec
+# Rascunhos locais de teste
+/.tmp/
+# Restos dos testes da biblioteca padrão do Lume
+/std_*_probe
+dist/
+# Logs locais de verificação
+/.tmp_*.txt
+# Projetos de terceiros baixados só para consulta (RustDesk, Tailscale)
+/referencias/

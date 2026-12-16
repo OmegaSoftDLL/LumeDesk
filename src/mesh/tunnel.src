@@ -1,0 +1,207 @@
+# tunel.src — pacote de dados LDWG e janela anti-replay
+#
+#   "LDWG"(4) ‖ chave X25519 do remetente(32) ‖ época do remetente(8) ‖
+#   época do destinatário(8) ‖ contador u64 LE(8) ‖ ChaCha20-Poly1305(pacote IP)
+# AAD = os 60 bytes do cabeçalho; nonce = 00 00 00 00 ‖ contador LE.
+#
+# Chave por direção:
+#   K(r→d) = SHA-256("lumedesk-tunnel-v3:" ‖ dh ‖ pub_r ‖ pub_d ‖ época_r ‖ época_d)
+# dh = X25519(minha secreta, troca do par), bruto. Ao contrário do Rust (05 §9.3
+# item 6), DH todo zero é recusado (cripto.x25519), sem mudar o fio.
+#
+# O contador começa em 0 a cada época nova do par e o valor u64::MAX (-1 no
+# padrão de bits do int) nunca é usado ("contador_esgotado").
+#
+# tunnel-pq/1: when both nodes published an ML-KEM-768 key in the netmap, the packets carry
+# "LDWQ" instead of "LDWG" (same layout) and each direction's key also mixes the ML-KEM secret (the PSK) the two
+# agreed through disco:
+#   K(r→d) = SHA-256("lumedesk-tunnel-pq-v1:" ‖ dh ‖ psk ‖ pub_r ‖ pub_d ‖ época_r ‖ época_d)
+# Whoever records the traffic and one day breaks X25519 still lacks the key.
+#
+# Janela anti-replay de 64 pacotes, conferida só depois da autenticação:
+#   janela_aceitar(j, seq) -> {ok, j}
+# Contador e posições são u64 no padrão de bits do int; as comparações são sem sinal.
+
+use ../codec/octets
+use ../codec/wire
+use ../crypto/crypto
+
+priv fn magic() = wire.magic_tunnel()
+
+priv fn magic_pq() = wire.magic_tunnel_pq()
+
+priv fn size_header() = 60
+
+fn size_minimum() = 76
+
+fn window() = 64
+
+# ---- u64 sem sinal
+
+priv fn smaller_u64(a, b) = if a >= 0 and b >= 0 or a < 0 and b < 0 then a < b else a >= 0
+
+# ---- Contratos e leis
+
+priv fn upcoming(c)
+  requires c >= 0 and c < 9223372036854775807
+  ensures result > c
+= c + 1
+
+law counter_never_repeats(c: int) = if c >= 0 and c < 9223372036854775807 then c + 1 > c else 1 == 1
+
+law within_of_window(high: int, seq: int) = if seq >= 0 and high >= seq and high - seq < 64 then high - seq >= 0 and high - seq <= 63 else 1 == 1
+
+law overhead_76(n: int) = if n >= 0 then 60 + n + 16 == n + 76 else 1 == 1
+
+# ---- Chaves
+
+fn key_direction(dh, rem, dest, ep_rem, ep_dest) = crypto.crypto_sha256(wire.domain_tunnel() + dh + rem + dest + ep_rem + ep_dest)
+
+# {ok, envio, recepcao}
+fn tunnel_keys(my_sec, my_pub, peer_pub, my_ep, peer_ep) =
+    let d = crypto.x25519(my_sec, peer_pub) in
+    if not d.ok then
+        {ok: false, sending: "", reception: ""}
+    else
+        {ok: true, sending: key_direction(d.key, my_pub, peer_pub, my_ep, peer_ep), reception: key_direction(d.key, peer_pub, my_pub, peer_ep, my_ep)}
+
+fn key_direction_pq(dh, psk, rem, dest, ep_rem, ep_dest) = crypto.crypto_sha256(wire.domain_tunnel_pq() + dh + psk + rem + dest + ep_rem + ep_dest)
+
+# The keys of tunnel-pq/1; psk is the 32-byte ML-KEM secret of this pair of epochs. {ok, sending, reception}
+fn tunnel_keys_pq(my_sec, my_pub, peer_pub, my_ep, peer_ep, psk) =
+    let d = crypto.x25519(my_sec, peer_pub) in
+    if not d.ok or count(psk) != 32 then
+        {ok: false, sending: "", reception: ""}
+    else
+        {ok: true, sending: key_direction_pq(d.key, psk, my_pub, peer_pub, my_ep, peer_ep), reception: key_direction_pq(d.key, psk, peer_pub, my_pub, peer_ep, my_ep)}
+
+# What the responder of the ML-KEM step sends back: proof that it holds the same secret (16 bytes).
+fn tunnel_pq_confirm(ss, ct) = oct_take(crypto.crypto_sha256(wire.domain_tunnel_pq_ack() + ss + ct), 16)
+
+priv fn nonce(c) = "\0\0\0\0" + oct_u64le(c)
+
+# ---- Pacote
+
+fn tunnel_seal(k, my_pub, my_ep, peer_ep, c, ip) = seal_with(magic(), k, my_pub, my_ep, peer_ep, c, ip)
+
+# The same packet with the tunnel-pq/1 magic: the receiver knows from it which key opens it.
+fn tunnel_seal_pq(k, my_pub, my_ep, peer_ep, c, ip) = seal_with(magic_pq(), k, my_pub, my_ep, peer_ep, c, ip)
+
+priv fn seal_with(mg, k, my_pub, my_ep, peer_ep, c, ip) =
+    if c == 0 - 1 then
+        {ok: false, err: "contador_esgotado", packet: ""}
+    else
+        let head = mg + my_pub + my_ep + peer_ep + oct_u64le(c) in
+        let s = crypto.aead_seal(k, nonce(c), head, ip) in
+        if s.ok then
+            {ok: true, err: "", packet: head + s.data_bytes}
+        else
+            {ok: false, err: "falha_autenticacao", packet: ""}
+
+fn looks_like_tunnel(d) = count(d) >= size_minimum() and (oct_take(d, 4) == magic() or oct_take(d, 4) == magic_pq())
+
+# Cabeçalho sem abrir. {ok, pq (magic LDWQ), remetente, ep_rem, ep_dest, contador}
+fn tunnel_header(d) =
+    if looks_like_tunnel(d) then
+        {ok: true, pq: oct_take(d, 4) == magic_pq(), sender: oct_slice_part(d, 4, 36), ep_rem: oct_slice_part(d, 36, 44), ep_dest: oct_slice_part(d, 44, 52), counter: oct_read_le(d, 52, 8)}
+    else
+        {ok: false, pq: false, sender: "", ep_rem: "", ep_dest: "", counter: 0}
+
+fn tunnel_open(k, d, c) = crypto.aead_open(k, nonce(c), oct_take(d, size_header()), oct_drop(d, size_header()))
+
+# ---- Janela anti-replay
+
+fn window_new() = {high: 0, bitmap: 0, ini: false}
+
+priv fn shift(b, s) = bit_or(bit_shl(b, s), 1)
+
+fn window_accept(j, seq) =
+    if not j.ini then
+        {ok: true, j: {high: seq, bitmap: 1, ini: true}}
+    else if smaller_u64(j.high, seq) then
+        (let s = seq -% j.high in {ok: true, j: {high: seq, bitmap: if smaller_u64(s, 64) then shift(j.bitmap, s) else 1, ini: true}})
+    else
+        let d = j.high -% seq in
+        if not smaller_u64(d, 64) then
+            {ok: false, j: j}
+        else
+            let m = bit_shl(1, d) in
+            if bit_and(j.bitmap, m) != 0 then
+                {ok: false, j: j}
+            else
+                {ok: true, j: {j with bitmap: bit_or(j.bitmap, m)}}
+
+# ---- Testes
+
+priv fn kp(b) = let s = oct_repeat(b, 32) in {sec: s, pub: (crypto.x25519_public(s)).key}
+
+fn ea() = oct_repeat(1, 8)
+
+fn eb() = oct_repeat(2, 8)
+
+fn accept_all(j, xs) = match xs
+    Nil        => {ok: true, j: j}
+    Cons(h, t) => let r = window_accept(j, h) in if r.ok then accept_all(r.j, t) else r
+
+fn test_tun_keys_per_direction() =
+    let a = kp(1) in
+    let b = kp(2) in
+    let ka = tunnel_keys(a.sec, a.pub, b.pub, ea(), eb()) in
+    let kb = tunnel_keys(b.sec, b.pub, a.pub, eb(), ea()) in
+    ka.ok and ka.sending == kb.reception and ka.reception == kb.sending and ka.sending != ka.reception and (tunnel_keys(a.sec, a.pub, b.pub, oct_repeat(9, 8), eb())).sending != ka.sending and not (tunnel_keys(a.sec, a.pub, oct_repeat(0, 32), ea(), eb())).ok
+
+fn test_tun_forth_back() =
+    let a = kp(1) in
+    let b = kp(2) in
+    let ka = tunnel_keys(a.sec, a.pub, b.pub, ea(), eb()) in
+    let kb = tunnel_keys(b.sec, b.pub, a.pub, eb(), ea()) in
+    let s = tunnel_seal(ka.sending, a.pub, ea(), eb(), 5, "pacote ip") in
+    let h = tunnel_header(s.packet) in
+    let o = tunnel_open(kb.reception, s.packet, h.counter) in
+    s.ok and count(s.packet) == 76 + 9 and h.ok and h.sender == a.pub and h.ep_rem == ea() and h.ep_dest == eb() and h.counter == 5 and oct_slice_part(s.packet, 52, 60) == "\x05\x00\x00\x00\x00\x00\x00\x00" and o.ok and o.text == "pacote ip" and not (tunnel_open(kb.reception, s.packet, 6)).ok and not (tunnel_open(ka.reception, s.packet, 5)).ok
+
+# Mesmo texto e contador 0 nos dois sentidos dão cifras diferentes (05 §8 item 2).
+fn test_tun_directions_different() =
+    let a = kp(1) in
+    let b = kp(2) in
+    let ka = tunnel_keys(a.sec, a.pub, b.pub, ea(), eb()) in
+    let kb = tunnel_keys(b.sec, b.pub, a.pub, eb(), ea()) in
+    oct_drop((tunnel_seal(ka.sending, a.pub, ea(), eb(), 0, "x")).packet, 60) != oct_drop((tunnel_seal(kb.sending, b.pub, eb(), ea(), 0, "x")).packet, 60)
+
+fn test_tun_counter_exhausted() =
+    let a = kp(1) in
+    let b = kp(2) in
+    let ka = tunnel_keys(a.sec, a.pub, b.pub, ea(), eb()) in
+    (tunnel_seal(ka.sending, a.pub, ea(), eb(), 0 - 1, "x")).err == "contador_esgotado" and (tunnel_seal(ka.sending, a.pub, ea(), eb(), 0 - 2, "x")).ok and (tunnel_header((tunnel_seal(ka.sending, a.pub, ea(), eb(), 0 - 2, "x")).packet)).counter == 0 - 2
+
+fn test_tun_header_rejects() = not (tunnel_header("LDWG" + oct_repeat(0, 71))).ok and not (tunnel_header("LDWX" + oct_repeat(0, 72))).ok and (tunnel_header("LDWG" + oct_repeat(0, 72))).ok
+
+fn test_tun_window_basic() =
+    let r = accept_all(window_new(), [10, 11, 9, 12, 5, 74]) in
+    r.ok and not (window_accept(r.j, 74)).ok and not (window_accept(r.j, 10)).ok and not (window_accept(r.j, 10)).ok and (window_accept(r.j, 11)).ok == false and (window_accept(r.j, 13)).ok and not (window_accept(r.j, 5)).ok
+
+# Borda da janela: 63 atrás é aceito, 64 atrás é recusado; salto ≥ 64 zera o bitmap.
+fn test_tun_window_edges() =
+    let j = (window_accept(window_new(), 100)).j in
+    (window_accept(j, 37)).ok and not (window_accept(j, 36)).ok and let k = (window_accept(j, 200)).j in k.bitmap == 1 and k.high == 200 and not (window_accept(k, 100)).ok and (window_accept(k, 199)).ok
+
+fn test_tun_window_u64() =
+    let j = (window_accept(window_new(), 0 - 3)).j in
+    (window_accept(j, 0 - 2)).ok and not (window_accept(j, 5)).ok and (window_accept(j, 0 - 4)).ok and let k = (window_accept(window_new(), 9223372036854775807)).j in (window_accept(k, 0 - 9223372036854775807 - 1)).ok and (window_accept(k, 9223372036854775806)).ok
+
+# tunnel-pq/1: the same secret on both sides gives mirrored keys, different from the classic ones and from those of
+# another secret; the LDWQ packet opens only with the PQ key, and the classic key does not open it.
+fn test_tun_pq_keys() =
+    let a = kp(1) in
+    let b = kp(2) in
+    let psk = oct_repeat(9, 32) in
+    let ka = tunnel_keys_pq(a.sec, a.pub, b.pub, ea(), eb(), psk) in
+    let kb = tunnel_keys_pq(b.sec, b.pub, a.pub, eb(), ea(), psk) in
+    let kc = tunnel_keys(a.sec, a.pub, b.pub, ea(), eb()) in
+    let s = tunnel_seal_pq(ka.sending, a.pub, ea(), eb(), 3, "ip") in
+    let h = tunnel_header(s.packet) in
+    ka.ok and ka.sending == kb.reception and ka.reception == kb.sending and ka.sending != kc.sending
+        and (tunnel_keys_pq(a.sec, a.pub, b.pub, ea(), eb(), oct_repeat(8, 32))).sending != ka.sending and not (tunnel_keys_pq(a.sec, a.pub, b.pub, ea(), eb(), "short")).ok
+        and h.ok and h.pq and oct_take(s.packet, 4) == "LDWQ" and (tunnel_open(kb.reception, s.packet, 3)).ok and not (tunnel_open(kc.reception, s.packet, 3)).ok
+        and not (tunnel_header((tunnel_seal(kc.sending, a.pub, ea(), eb(), 3, "ip")).packet)).pq
+        and count(tunnel_pq_confirm(psk, "ct")) == 16 and tunnel_pq_confirm(psk, "ct") != tunnel_pq_confirm(psk, "cu")

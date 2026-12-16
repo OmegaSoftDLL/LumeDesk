@@ -1,0 +1,76 @@
+# viewer_io_e2e.src — end-to-end test of the client's network layer, kept
+# apart from viewer_io.src so the client binary does not carry the QuickSupport host.
+
+use seq
+use ../identity/identity
+use ../mesh/node
+use ../mesh/socket
+use ../control/client
+use ../quicksupport/host
+use ../codec/test_ports
+use viewer
+use viewer_io
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+# ---- End to end (02 §4.3, §4.5; 10 §8): relay, real coordinator, the QuickSupport host as the agent and this
+# client in four processes on the loopback interface. The client joins the mesh, finds the host by its nine-digit
+# ID, authenticates with the password, gets HelloAck and decodes the first picture (64x48).
+
+priv fn nine(n) = let t = str(n) in seq_fold(seq_range(count(t), 9), t, fn(acc, i) => "0" + acc)
+
+priv fn clock_us() = fn() => os_monotonic_ns() / 1000
+
+priv fn view_cfg(pw) = {password: pw, totp: "", view_only: false, clipboard: false, device_key: (identity.public(socket.ide(31))).sgn, device_name: "lumedesk-client", posture: {os_family: "linux", os_major: 6, os_minor: 0, os_patch: 0}, max_w: 4096, max_h: 4096, srp: false, srp_rnd: "", share: ""}
+
+priv fn note(got, e) =
+    if e.type_tag == "connected" then
+        {got with connected: e.text}
+    else if e.type_tag == "picture" then
+        {got with picture: e.frame.w, ph: e.frame.h}
+    else if e.type_tag == "ended" then
+        {got with ended: e.text}
+    else
+        got
+
+priv fn run_viewer(s, deadline, got) =
+    if got.picture > 0 or got.ended != "" or now_ms() >= deadline then
+        {s: s, got: got}
+    else
+        let t = viewer_io.io_turn(s, viewer_io.io_ops_mesh(), 20, now_ms(), clock_us()) in
+        run_viewer(t.s, deadline, seq_fold(t.ev, got, fn(acc, e) => note(acc, e)))
+
+fn client_flow(p) =
+    let hd = host.read_handoff(p, now_ms() + 8000) in
+    let cfg = {server_pub: identity.public(client.srv_id()), server: "127.0.0.1:" + str(host.qs_port(p)), preauth: host.tech_token(), hostname: "tech-client", bind: node.node_sk("127.0.0.1:0"), relay_only: false, target: nine(hd.qs)} in
+    let o = viewer_io.io_open_mesh(cfg, viewer_io.mesh_target(cfg.target), socket.ide(31), now_ms()) in
+    if not hd.ok or not o.ok then
+        false
+    else
+        let st = viewer_io.io_start(o.t, viewer_io.io_ops_mesh(), viewer.viewer_new(view_cfg(hd.password), now_ms())) in
+        let r = run_viewer(st.s, now_ms() + 12000, {connected: "", picture: 0, ph: 0, ended: ""}) in
+        let z = viewer_io.io_close(r.s, viewer_io.io_ops_mesh()) in
+        st.ok and r.got.connected == "Reception PC" and r.got.picture == 64 and r.got.ph == 48 and r.got.ended == ""
+
+fn test_vio_end_to_end_quicksupport() =
+    let p = test_ports.range(1) in
+    let ms = 20000 in
+    let z0 = fs_remove(host.handoff_file(p)) in
+    let pr = os_fork() in
+    if pr == 0 then
+        os_exit(test_ports.guarded(fn() => node.relay_alive(p, ms + 2000)))
+    else
+        let pc = os_fork() in
+        if pc == 0 then
+            os_exit(test_ports.guarded(fn() => host.coord_proc(p, ms + 2000)))
+        else
+            let ph = os_fork() in
+            if ph == 0 then
+                os_exit(test_ports.guarded(fn() => host.host_proc(p, ms)))
+            else
+                let r = client_flow(p) in
+                let wh = os_waitpid_status(ph) in
+                let wc = os_waitpid(pc) in
+                let wr = os_waitpid(pr) in
+                let z = fs_remove(host.handoff_file(p)) in
+                r and wh == 0

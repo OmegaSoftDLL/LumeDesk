@@ -1,0 +1,145 @@
+# maquina.src — rotação da chave de nó e verificador de acesso não assistido
+#
+# Os dois são 🧩 no Rust: existem como biblioteca, sem binário que os use e
+# sem codificação de fio definida (01 §4.8, "Em aberto"). Aqui só ficam as
+# operações e os transcripts, byte a byte iguais aos do Rust.
+#
+# Certificado da chave de nó: {maquina (pública), no_troca, sequencia,
+# emitido, expira, assinatura}. Os três números são u64, com o padrão de bits
+# do int (01: u64::MAX = -1), e a comparação de validade é sem sinal.
+#   T = SHA-256("lumedesk-node-key-rot-v1" || DeviceId(maquina)[20] ||
+#               no_troca[32] || u64_be(sequencia) || u64_be(emitido) || u64_be(expira))
+#   assinatura = Ed25519(chave da máquina, T)
+#
+# Verificador não assistido: {sal[16], publica[32]}.
+#   interno = SHA-256(minusculas_ascii(conta) || ":" || material)
+#   semente = PBKDF2-HMAC-SHA256(interno, sal, 100 000, 32); chave = Ed25519(semente)
+#   C = SHA-256("lumedesk-unattended-zkp-v1" || DeviceId(host)[20] || desafio[32] || nonce[32])
+#   prova = Ed25519(chave, C), verificada com a forma estrita.
+#
+# Uso: use ../identidade/maquina e maquina.emitir(id, 1, agora, expira).
+
+use ../codec/octets
+use ../codec/wire
+use ../codec/strings
+use ../crypto/crypto
+use identity
+
+# ---- Comparação sem sinal de u64
+
+# a < b lendo os dois como u64: com sinais iguais vale a ordem do int; com
+# sinais diferentes, o negativo é o maior (bit 63 ligado).
+priv fn smaller_u64(a, b) = if a >= 0 and b >= 0 or a < 0 and b < 0 then a < b else a >= 0
+
+# ---- Certificado da chave de nó (01 §4.8)
+
+fn prefix_key_stale() = "\x6d\xa7\x74\xd5\xd7\x74"
+
+fn mark_as_key_stale(node_pub) = prefix_key_stale() + oct_drop(node_pub, 6)
+
+fn transcript_node(machine, node_exchange, sequence, emitted, expires) = crypto.crypto_sha256(wire.domain_rotation_node_key() + identity.device_id(machine.sgn) + node_exchange + oct_u64be(sequence) + oct_u64be(emitted) + oct_u64be(expires))
+
+# {ok, err, segredo_no, cert}: segredo X25519 novo da entropia do SO.
+priv fn do_emit(machine_id, sequence, emitted, expires) =
+    let s = crypto.random(32) in
+    if not s.ok then
+        {ok: false, err: "entropia_indisponivel", key_material_node: "", cert: cert_empty()}
+    else
+        let p = crypto.x25519_public(s.data_bytes) in
+        let pub = identity.public(machine_id) in
+        {ok: p.ok, err: "", key_material_node: s.data_bytes, cert: {machine: pub, node_exchange: p.key, sequence: sequence, emitted: emitted, expires: expires, signature: identity.sign(machine_id, transcript_node(pub, p.key, sequence, emitted, expires))}}
+
+fn cert_empty() = {machine: {sgn: "", exchange: ""}, node_exchange: "", sequence: 0, emitted: 0, expires: 0, signature: ""}
+
+# {ok, err}: expirada em agora >= expira; senão, assinatura estrita.
+fn verify_cert(cert, now) =
+    if not smaller_u64(now, cert.expires) then
+        {ok: false, err: "node_key_expirada"}
+    else if identity.identity_verify(cert.machine, transcript_node(cert.machine, cert.node_exchange, cert.sequence, cert.emitted, cert.expires), cert.signature) then
+        {ok: true, err: ""}
+    else
+        {ok: false, err: "assinatura_invalida"}
+
+# ---- Verificador não assistido (01 §4.9)
+
+fn iterations_kdf() = 100000
+
+priv fn size_salt() = 16
+
+fn seed_verifier(salt, tally, material) = (crypto.crypto_pbkdf2_sha256(crypto.crypto_sha256(strings.lowercase(tally) + ":" + material), salt, iterations_kdf(), 32)).key
+
+# {ok, err, v}
+priv fn enroll(salt, tally, material) =
+    if count(salt) != size_salt() then
+        {ok: false, err: "sal_invalido", v: {salt: "", public: ""}}
+    else
+        let p = crypto.ed25519_public(seed_verifier(salt, tally, material)) in
+        {ok: p.ok, err: "", v: {salt: salt, public: p.key}}
+
+fn transcript_challenge(host_id, challenge, nonce) = crypto.crypto_sha256(wire.domain_zkp_non_attended() + host_id + challenge + nonce)
+
+fn sizes_challenge_ok(host_id, challenge, nonce) = count(host_id) == 20 and count(challenge) == 32 and count(nonce) == 32
+
+# {ok, err, prova}
+fn prove(salt, tally, material, host_id, challenge, nonce) =
+    if count(salt) != size_salt() or not sizes_challenge_ok(host_id, challenge, nonce) then
+        {ok: false, err: "tamanho_invalido", proof: ""}
+    else
+        let a = crypto.ed25519_sign(seed_verifier(salt, tally, material), transcript_challenge(host_id, challenge, nonce)) in
+        {ok: a.ok, err: "", proof: a.signature}
+
+# Prova errada, chave inválida ou tamanho errado: "prova_nao_assistida_invalida".
+priv fn verify_proof(v, host_id, challenge, nonce, proof) =
+    if sizes_challenge_ok(host_id, challenge, nonce) and crypto.ed25519_verify(v.public, transcript_challenge(host_id, challenge, nonce), proof) then
+        {ok: true, err: ""}
+    else
+        {ok: false, err: "prova_nao_assistida_invalida"}
+
+# ---- Contrato: a janela de validade [emitido, expira) não é vazia quando emitido < expira
+
+priv fn duration(emitted, expires)
+  requires emitted >= 0 and expires > emitted
+  ensures result >= 1
+= expires - emitted
+
+law validity_non_empty(emitted: int, expires: int) = if emitted >= 0 and expires > emitted then expires - emitted >= 1 else 1 == 1
+
+# ---- Testes: A10 (o teste machine_key_rotates_node_key_with_expiry_and_unattended_zkp_verifier do Rust)
+
+fn machine_test() = (identity.generate()).id
+
+fn test_maq_min_u64() = smaller_u64(1, 2) and not smaller_u64(2, 2) and smaller_u64(5, 0 - 1) and not smaller_u64(0 - 1, 5) and smaller_u64(0 - 2, 0 - 1) and duration(1000, 2000) == 1000
+
+fn test_maq_a10_cert_validity() =
+    let m = machine_test() in
+    let e = do_emit(m, 1, 1000, 2000) in
+    e.ok and count(e.key_material_node) == 32 and (verify_cert(e.cert, 1500)).ok and (verify_cert(e.cert, 1000)).ok and (verify_cert(e.cert, 1999)).ok and (verify_cert(e.cert, 2000)).err == "node_key_expirada" and (verify_cert(e.cert, 0 - 1)).err == "node_key_expirada"
+
+fn test_maq_cert_tampered() =
+    let e = do_emit(machine_test(), 7, 10, 20) in
+    let c = e.cert in
+    not (verify_cert({c with sequence: 8}, 15)).ok and not (verify_cert({c with expires: 21}, 15)).ok and not (verify_cert({c with node_exchange: mark_as_key_stale(c.node_exchange)}, 15)).ok and not (verify_cert({c with machine: identity.public(machine_test())}, 15)).ok
+
+# Expira acima de 2^63 (negativo no int) ainda vale para um agora pequeno.
+fn test_maq_cert_expires_large_u64() =
+    let e = do_emit(machine_test(), 1, 0, 0 - 1) in
+    (verify_cert(e.cert, 1700000000)).ok
+
+fn test_maq_a10_old_key_prefix() =
+    let p = oct_repeat(1, 32) in
+    let m = mark_as_key_stale(p) in
+    oct_take(m, 6) == oct_of_list([109, 167, 116, 213, 215, 116]) and oct_drop(m, 6) == oct_drop(p, 6) and count(m) == 32
+
+# Conta sem diferença de caixa; material errado falha (o caso do Rust).
+fn test_maq_a10_unattended_proof() =
+    let host = identity.id_of(machine_test()) in
+    let salt = oct_repeat(17, 16) in
+    let mat = "unattended-host-access-material" in
+    let ds = oct_repeat(170, 32) in
+    let nn = oct_repeat(187, 32) in
+    let v = enroll(salt, "AdminUser", mat) in
+    let p = prove(v.v.salt, "adminuser", mat, host, ds, nn) in
+    let q = prove(v.v.salt, "adminuser", "wrong-material", host, ds, nn) in
+    v.ok and p.ok and (verify_proof(v.v, host, ds, nn, p.proof)).ok and (verify_proof(v.v, host, ds, nn, q.proof)).err == "prova_nao_assistida_invalida" and not (verify_proof(v.v, host, nn, ds, p.proof)).ok and not (verify_proof(v.v, identity.id_of(machine_test()), ds, nn, p.proof)).ok
+
+fn test_maq_invalid_sizes() = not (enroll(oct_repeat(1, 15), "a", "b")).ok and not (prove(oct_repeat(1, 16), "a", "b", oct_repeat(0, 19), oct_repeat(0, 32), oct_repeat(0, 32))).ok and not (verify_proof({salt: oct_repeat(1, 16), public: oct_repeat(0, 31)}, oct_repeat(0, 20), oct_repeat(0, 32), oct_repeat(0, 32), oct_repeat(0, 64))).ok

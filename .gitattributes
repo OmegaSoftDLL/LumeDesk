@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+assets/wintun/* -text
+*.ico -text
+*.png -text
+*.cer -text

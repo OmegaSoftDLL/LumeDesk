@@ -1,0 +1,346 @@
+# utcp.src — a small user-space TCP over the VPN's IPv4 packets (items 79, 77 and 72)
+#
+# The node opens TCP connections to the network's computers without the virtual adapter: SOCKS5 on 127.0.0.1
+# (vpn/socks5.src) and the public port of an exposed service (item 77) use it. Sans-IO: packets in, packets out.
+#
+#   utcp_new() -> t
+#   utcp_connect(t, lip, rip, rport, now, iss) -> {ok, t, id, pkts}     lip/rip: 4 bytes; iss: 4 random bytes as int
+#   utcp_input(t, pkt, now) -> {t, hit, pkts}      hit = the packet belongs to one of our connections
+#   utcp_write(t, id, data) -> {t, took}           took = bytes accepted (the send buffer is bounded)
+#   utcp_read(t, id) -> {t, data, eof, dead}       dead = reset, refused or timed out (the connection is gone)
+#   utcp_close(t, id) -> t                         FIN after what was written
+#   utcp_state(t, id) -> "syn_sent" | "est" | "closed" | "reset" | "gone"
+#   utcp_tick(t, now) -> {t, pkts}                 new data inside the peer's window, retransmissions, timeouts
+#
+# Item 72 (TCP carried between nodes, vpn/tcpq.src) adds both ends that stand in for someone else:
+#   utcp_connect_from(t, lip, lport, rip, rport, now, iss) -> {ok, t, id, pkts}   the client side with a chosen port
+#   utcp_listen(t, syn, now, iss) -> {ok, t, id}   a SYN seen on the adapter: the connection waits ("syn_wait"),
+#                                                  silent, until utcp_accept (SYN+ACK) or utcp_refuse (RST)
+#   utcp_accept(t, id, now) -> {t, pkts}           utcp_refuse(t, id) -> {t, pkts}
+# A connection is known by its four addresses (local ip and port, remote ip and port), so the same table holds both.
+#
+# What the protocol asks and is kept: the 3-way handshake with the MSS option, cumulative ACKs, in-order receive
+# (a segment out of order is dropped and answered with the ACK we expect, so the sender repeats it), go-back-N
+# retransmission with an RTO that doubles from 1 s to 30 s, at most utcp_max_tries() tries, the peer's window
+# respected (a zero window is probed with one byte per RTO), FIN in both directions, RST in the window ends the
+# connection. Bounded: utcp_max_conns() connections, utcp_max_buf() bytes each way per connection, a connection
+# idle for utcp_idle_ms() is dropped. Only IPv4 (the mesh's 198.19.0.0/16 and subnet routes).
+
+use seq
+use map
+use ../codec/octets
+use wg_nat
+
+fn utcp_first_port() = 40000
+
+fn utcp_last_port() = 60999
+
+fn utcp_max_conns() = 256
+
+fn utcp_max_buf() = 262144
+
+fn utcp_mss() = 1200
+
+fn utcp_max_tries() = 8
+
+fn utcp_idle_ms() = 600000
+
+law utcp_ports_below_nat() = utcp_last_port() < wg_nat.wgn_first() and utcp_max_conns() <= utcp_last_port() - utcp_first_port() + 1
+
+priv fn m32(x) = bit_and(x, 4294967295)
+
+# a - b in sequence space, as a signed 32-bit number.
+fn utcp_sdiff(a, b) = let d = m32(a - b) in if d >= 2147483648 then d - 4294967296 else d
+
+fn test_utcp_sdiff() = utcp_sdiff(5, 4294967290) == 11 and utcp_sdiff(4294967290, 5) == 0 - 11 and utcp_sdiff(7, 7) == 0
+
+fn utcp_new() = {conns: map_new(), next: utcp_first_port()}
+
+# The connection's name: local ip, local port, remote ip, remote port (12 bytes).
+fn utcp_key(lip, lport, rip, rport) = lip + be16(lport) + rip + be16(rport)
+
+priv fn be16(n) = chr(bit_and(n / 256, 255)) + chr(bit_and(n, 255))
+
+priv fn be32(n) = oct_u32be(m32(n))
+
+priv fn u16(s, i) = ord(at(s, i)) * 256 + ord(at(s, i + 1))
+
+priv fn none_conn() = {lport: 0, lip: "", rip: "", rport: 0, st: "gone", una: 0, nxt: 0, rcv: 0, out: "", sent: 0, rbuf: "", pwnd: 0, mss: utcp_mss(), rto: 1000, rto_at: 0, tries: 0, fin_q: false, fin_sent: false, fin_acked: false, peer_fin: false, last: 0, wu: false}
+
+priv fn wnd(c) = let w = utcp_max_buf() - count(c.rbuf) in if w > 65535 then 65535 else if w < 0 then 0 else w
+
+# One segment: IPv4 header (DF, TTL 64) + TCP header (+ MSS option on SYN) + data; checksums by wg_nat.wgn_fix.
+priv fn seg(c, flags, sq, data) =
+    let opt = if bit_and(flags, 2) != 0 then "\x02\x04" + be16(utcp_mss()) else "" in
+    let doff = (20 + count(opt)) / 4 in
+    let tcp = be16(c.lport) + be16(c.rport) + be32(sq) + be32(if bit_and(flags, 16) != 0 then c.rcv else 0) + chr(doff * 16) + chr(flags) + be16(wnd(c)) + "\0\0\0\0" + opt in
+    let n = 20 + count(tcp) + count(data) in
+    wg_nat.wgn_fix("\x45\0" + be16(n) + "\0\0\x40\0\x40\x06\0\0" + c.lip + c.rip + tcp + data)
+
+priv fn ack_of(c) = seg(c, 16, c.nxt, "")
+
+priv fn free_port(t, lip, rip, rport, p, left) =
+    if left <= 0 then
+        0 - 1
+    else if map_has(t.conns, utcp_key(lip, p, rip, rport)) == 0 then
+        p
+    else
+        free_port(t, lip, rip, rport, if p >= utcp_last_port() then utcp_first_port() else p + 1, left - 1)
+
+fn utcp_connect(t, lip, rip, rport, now, iss) =
+    let p = if map_size(t.conns) >= utcp_max_conns() or count(lip) != 4 or count(rip) != 4 then 0 - 1 else free_port(t, lip, rip, rport, t.next, utcp_last_port() - utcp_first_port() + 1) in
+    if p < 0 then {ok: false, t: t, id: "", pkts: Nil}
+    else
+        let o = utcp_connect_from(t, lip, p, rip, rport, now, iss) in
+        {o with t: {o.t with next: if p >= utcp_last_port() then utcp_first_port() else p + 1}}
+
+fn utcp_connect_from(t, lip, lport, rip, rport, now, iss) =
+    let k = utcp_key(lip, lport, rip, rport) in
+    if map_size(t.conns) >= utcp_max_conns() or count(lip) != 4 or count(rip) != 4 or lport < 1 or lport > 65535 or rport < 1 or rport > 65535 or map_has(t.conns, k) != 0 then {ok: false, t: t, id: "", pkts: Nil}
+    else
+        let c = {(none_conn()) with lport: lport, lip: lip, rip: rip, rport: rport, st: "syn_sent", una: m32(iss), nxt: m32(iss + 1), rto_at: now + 1000, last: now} in
+        {ok: true, t: {t with conns: map_put(t.conns, k, c)}, id: k, pkts: [seg(c, 2, iss, "")]}
+
+# A SYN (no ACK) seen on the adapter: we answer for its destination, later. Nothing is sent yet.
+fn utcp_listen(t, pkt, now, iss) =
+    let h = utcp_head(pkt) in
+    if not h.ok or bit_and(h.flags, 18) != 2 or map_size(t.conns) >= utcp_max_conns() then {ok: false, t: t, id: ""}
+    else
+        let k = utcp_key(h.dst, h.dport, h.src, h.sport) in
+        if map_has(t.conns, k) != 0 then {ok: false, t: t, id: k}
+        else
+            let c = {(none_conn()) with lport: h.dport, lip: h.dst, rip: h.src, rport: h.sport, st: "syn_wait", una: m32(iss), nxt: m32(iss + 1), rcv: m32(h.sq + 1), pwnd: h.win, mss: mss_of(pkt, h.ihl + 20, h.ihl + h.doff), rto_at: now + 30000, last: now} in
+            {ok: true, t: {t with conns: map_put(t.conns, k, c)}, id: k}
+
+# The far side took the connection: SYN+ACK now, then retransmitted like a SYN until the ACK comes.
+fn utcp_accept(t, id, now) =
+    let c = map_get_or(t.conns, id, none_conn()) in
+    if c.st != "syn_wait" then {t: t, pkts: Nil}
+    else
+        let c2 = {c with st: "syn_rcvd", rto_at: now + 1000, tries: 0, rto: 1000, last: now} in
+        {t: {t with conns: map_put(t.conns, id, c2)}, pkts: [seg(c2, 18, m32(c2.una), "")]}
+
+# The far side refused (or could not reach) the destination: RST+ACK, as a closed port answers.
+fn utcp_refuse(t, id) =
+    let c = map_get_or(t.conns, id, none_conn()) in
+    if c.st == "gone" then {t: t, pkts: Nil}
+    else {t: {t with conns: map_remove(t.conns, id)}, pkts: [seg(c, 20, if c.st == "syn_wait" or c.st == "syn_rcvd" then 0 else c.nxt, "")]}
+
+# The IPv4 and TCP header fields of a packet (ok = IPv4, TCP, not a fragment, sane lengths).
+fn utcp_head(pkt) =
+    if count(pkt) < 40 or bit_shr(ord(at(pkt, 0)), 4) != 4 or ord(at(pkt, 9)) != 6 then {ok: false, ihl: 0, doff: 0, total: 0, src: "", dst: "", sport: 0, dport: 0, sq: 0, ak: 0, flags: 0, win: 0}
+    else
+        let ihl = 4 * bit_and(ord(at(pkt, 0)), 15) in
+        let total = u16(pkt, 2) in
+        let doff = if total >= ihl + 20 and ihl >= 20 then 4 * bit_shr(ord(at(pkt, ihl + 12)), 4) else 0 in
+        let ok = ihl >= 20 and total <= count(pkt) and total >= ihl + 20 and bit_and(u16(pkt, 6), 16383) == 0 and doff >= 20 and ihl + doff <= total in
+        if not ok then {ok: false, ihl: 0, doff: 0, total: 0, src: "", dst: "", sport: 0, dport: 0, sq: 0, ak: 0, flags: 0, win: 0}
+        else {ok: true, ihl: ihl, doff: doff, total: total, src: slice(pkt, 12, 16), dst: slice(pkt, 16, 20), sport: u16(pkt, ihl), dport: u16(pkt, ihl + 2), sq: oct_read_be(pkt, ihl + 4, 4), ak: oct_read_be(pkt, ihl + 8, 4), flags: ord(at(pkt, ihl + 13)), win: u16(pkt, ihl + 14)}
+
+# The MSS option of a SYN+ACK (kind 2, length 4), or our own when absent or larger.
+priv fn mss_of(pkt, a, b) =
+    if a + 4 > b then
+        utcp_mss()
+    else
+        let k = ord(at(pkt, a)) in
+        if k == 0 then
+            utcp_mss()
+        else if k == 1 then
+            mss_of(pkt, a + 1, b)
+        else
+            let l = ord(at(pkt, a + 1)) in
+            if l < 2 then
+                utcp_mss()
+            else if k == 2 and l == 4 then
+                let m = u16(pkt, a + 2) in
+                if m >= 536 and m < utcp_mss() then
+                    m
+                else
+                    utcp_mss()
+            else
+                mss_of(pkt, a + l, b)
+
+priv fn miss(t) = {t: t, hit: false, pkts: Nil}
+
+fn utcp_input(t, pkt, now) =
+    let h = utcp_head(pkt) in
+    if not h.ok then miss(t)
+    else
+        let k = utcp_key(h.dst, h.dport, h.src, h.sport) in
+        let c = map_get_or(t.conns, k, none_conn()) in
+        if c.st == "gone" then miss(t)
+        else
+            let r = segment(c, pkt, h.ihl, h.doff, h.total, now) in
+            {t: {t with conns: map_put(t.conns, k, r.c)}, hit: true, pkts: r.pkts}
+
+priv fn segment(c0, pkt, ihl, doff, total, now) =
+    let flags = ord(at(pkt, ihl + 13)) in
+    let sq = oct_read_be(pkt, ihl + 4, 4) in
+    let ak = oct_read_be(pkt, ihl + 8, 4) in
+    let win = u16(pkt, ihl + 14) in
+    let c = {c0 with last: now} in
+    if bit_and(flags, 4) != 0 then
+        (if (c.st == "syn_sent" and bit_and(flags, 16) != 0 and ak == c.nxt) or (c.st != "syn_sent" and sq == c.rcv) then {c: {c with st: "reset"}, pkts: Nil} else {c: c, pkts: Nil})
+    else if c.st == "syn_sent" then
+        if bit_and(flags, 18) == 18 and ak == c.nxt then
+            let e = {c with st: "est", una: ak, rcv: m32(sq + 1), pwnd: win, mss: mss_of(pkt, ihl + 20, ihl + doff), tries: 0, rto: 1000, rto_at: 0} in
+            {c: e, pkts: [ack_of(e)]}
+        else {c: c, pkts: Nil}
+    else if c.st == "syn_wait" then
+        {c: c, pkts: Nil}
+    else if c.st == "syn_rcvd" then
+        if bit_and(flags, 18) == 2 then {c: c, pkts: [seg(c, 18, m32(c.una), "")]}
+        else if bit_and(flags, 16) != 0 and ak == c.nxt then
+            segment({c with st: "est", una: ak, pwnd: win, tries: 0, rto: 1000, rto_at: 0}, pkt, ihl, doff, total, now)
+        else {c: c, pkts: Nil}
+    else if c.st == "est" then
+        let c1 = if bit_and(flags, 16) != 0 then acked(c, ak, win, now) else c in
+        let data = slice(pkt, ihl + doff, total) in
+        let fin = bit_and(flags, 1) != 0 in
+        if count(data) == 0 and not fin then {c: closed_check(c1), pkts: Nil}
+        else
+            let off = utcp_sdiff(c1.rcv, sq) in
+            let fresh = if off < 0 or off > count(data) then "" else slice(data, off, count(data)) in
+            let room = utcp_max_buf() - count(c1.rbuf) in
+            let take = if off < 0 then "" else if count(fresh) > room then slice(fresh, 0, room) else fresh in
+            let c2 = {c1 with rbuf: c1.rbuf + take, rcv: m32(c1.rcv + count(take))} in
+            let fin_now = fin and off >= 0 and count(take) == count(fresh) and not c2.peer_fin in
+            let c3 = if fin_now then {c2 with rcv: m32(c2.rcv + 1), peer_fin: true} else c2 in
+            {c: closed_check(c3), pkts: [ack_of(c3)]}
+    else {c: c, pkts: Nil}
+
+# A cumulative ACK: what it covers leaves the send buffer; the FIN counts one more.
+priv fn acked(c, ak, win, now) =
+    let a = utcp_sdiff(ak, c.una) in
+    let flight = c.sent + (if c.fin_sent then 1 else 0) in
+    if a <= 0 or a > flight then {c with pwnd: if a == 0 then win else c.pwnd}
+    else
+        let data_a = if a > c.sent then c.sent else a in
+        let fin_a = c.fin_sent and a == c.sent + 1 in
+        {c with una: m32(ak), out: slice(c.out, data_a, count(c.out)), sent: c.sent - data_a, fin_acked: c.fin_acked or fin_a, pwnd: win, tries: 0, rto: 1000, rto_at: if c.sent - data_a > 0 or (c.fin_sent and not fin_a) then now + 1000 else 0}
+
+priv fn closed_check(c) = if c.fin_acked and c.peer_fin then {c with st: "closed"} else c
+
+# "syn_sent", "est", "closed", "reset", or "gone" for an unknown id.
+fn utcp_state(t, id) = (map_get_or(t.conns, id, none_conn())).st
+
+fn utcp_write(t, id, data) =
+    let c = map_get_or(t.conns, id, none_conn()) in
+    if (c.st != "est" and c.st != "syn_sent" and c.st != "syn_rcvd") or c.fin_q then {t: t, took: 0}
+    else
+        let room = utcp_max_buf() - count(c.out) in
+        let d = if count(data) > room then slice(data, 0, room) else data in
+        {t: {t with conns: map_put(t.conns, id, {c with out: c.out + d})}, took: count(d)}
+
+fn utcp_read(t, id) =
+    let c = map_get_or(t.conns, id, none_conn()) in
+    let dead = c.st == "gone" or c.st == "reset" in
+    if dead then {t: {t with conns: map_remove(t.conns, id)}, data: c.rbuf, eof: true, dead: true}
+    else
+        let small = wnd(c) < c.mss in
+        let c2 = {c with rbuf: "", wu: small and c.rbuf != ""} in
+        let done = c.st == "closed" in
+        {t: if done then {t with conns: map_remove(t.conns, id)} else {t with conns: map_put(t.conns, id, c2)}, data: c.rbuf, eof: c.peer_fin, dead: false}
+
+fn utcp_close(t, id) =
+    let c = map_get_or(t.conns, id, none_conn()) in
+    if c.st == "gone" then
+        t
+    else if c.st == "syn_sent" or c.st == "syn_wait" then
+        {t with conns: map_remove(t.conns, id)}
+    else
+        {t with conns: map_put(t.conns, id, {c with fin_q: true})}
+
+# New segments while the window allows (at most 64 per connection and turn), then the FIN when everything left.
+priv fn pump(c, now, k, acc) =
+    let room = (if c.pwnd < 1 then 1 else c.pwnd) - c.sent in
+    let left = count(c.out) - c.sent in
+    if k >= 64 then {c: c, pkts: acc}
+    else if left > 0 and room > 0 then
+        let n0 = if left < c.mss then left else c.mss in
+        let n = if n0 < room then n0 else room in
+        let s = seg(c, 24, m32(c.una + c.sent), slice(c.out, c.sent, c.sent + n)) in
+        pump({c with sent: c.sent + n, nxt: m32(c.una + c.sent + n), rto_at: if c.rto_at == 0 then now + c.rto else c.rto_at}, now, k + 1, seq_concat(acc, [s]))
+    else if left == 0 and c.fin_q and not c.fin_sent then
+        let s = seg(c, 17, m32(c.una + c.sent), "") in
+        {c: {c with fin_sent: true, nxt: m32(c.una + c.sent + 1), rto_at: if c.rto_at == 0 then now + c.rto else c.rto_at}, pkts: seq_concat(acc, [s])}
+    else {c: c, pkts: acc}
+
+priv fn tick_one(c, now) =
+    if c.st == "syn_wait" then
+        (if now >= c.rto_at then {c: {c with st: "reset"}, pkts: Nil} else {c: c, pkts: Nil})
+    else if c.st == "syn_rcvd" then
+        if now < c.rto_at then {c: c, pkts: Nil}
+        else if c.tries + 1 >= utcp_max_tries() then {c: {c with st: "reset"}, pkts: [seg(c, 4, c.nxt, "")]}
+        else {c: {c with tries: c.tries + 1, rto: if c.rto * 2 > 30000 then 30000 else c.rto * 2, rto_at: now + c.rto * 2}, pkts: [seg(c, 18, m32(c.una), "")]}
+    else if c.st == "syn_sent" then
+        if now < c.rto_at then {c: c, pkts: Nil}
+        else if c.tries + 1 >= utcp_max_tries() then {c: {c with st: "reset"}, pkts: Nil}
+        else {c: {c with tries: c.tries + 1, rto: if c.rto * 2 > 30000 then 30000 else c.rto * 2, rto_at: now + c.rto * 2}, pkts: [seg(c, 2, m32(c.una), "")]}
+    else if c.st != "est" then {c: c, pkts: Nil}
+    else if now - c.last > utcp_idle_ms() then {c: {c with st: "reset"}, pkts: [seg(c, 4, c.nxt, "")]}
+    else
+        let late = c.rto_at != 0 and now >= c.rto_at in
+        if late and c.tries + 1 >= utcp_max_tries() then {c: {c with st: "reset"}, pkts: [seg(c, 4, c.nxt, "")]}
+        else
+            let c1 = if late then {c with sent: 0, fin_sent: false, nxt: c.una, tries: c.tries + 1, rto: if c.rto * 2 > 30000 then 30000 else c.rto * 2, rto_at: 0} else c in
+            let p = pump(c1, now, 0, Nil) in
+            let wu = if p.c.wu and p.pkts == Nil then [ack_of(p.c)] else Nil in
+            {c: {p.c with wu: false}, pkts: seq_concat(p.pkts, wu)}
+
+fn utcp_tick(t, now) =
+    map_fold(t.conns, {t: t, pkts: Nil}, fn(acc, k, c) => let r = tick_one(c, now) in {t: {acc.t with conns: map_put(acc.t.conns, k, r.c)}, pkts: seq_concat(acc.pkts, r.pkts)})
+
+# ---- Tests: a peer written by hand answers as a real TCP would.
+
+priv fn reply(p, flags, sq, ak, data, win) =
+    let tcp = be16(u16(p, 22)) + be16(u16(p, 20)) + be32(sq) + be32(ak) + chr(80) + chr(flags) + be16(win) + "\0\0\0\0" in
+    wg_nat.wgn_fix("\x45\0" + be16(40 + count(data)) + "\0\0\x40\0\x40\x06\0\0" + slice(p, 16, 20) + slice(p, 12, 16) + tcp + data)
+
+fn test_utcp_connect_send_receive_close() =
+    let lip = "\xc6\x13\0\x05" in
+    let rip = "\xc6\x13\0\x09" in
+    let o = utcp_connect(utcp_new(), lip, rip, 22, 0, 1000) in
+    let syn = seq_nth(o.pkts, 0) in
+    let sa = utcp_input(o.t, reply(syn, 18, 5000, 1001, "", 65535), 10) in
+    let w = utcp_write(sa.t, o.id, "hello") in
+    let tk = utcp_tick(w.t, 20) in
+    let d = seq_nth(tk.pkts, 0) in
+    let back = utcp_input(tk.t, reply(d, 24, 5001, 1006, "world", 65535), 30) in
+    let rd = utcp_read(back.t, o.id) in
+    let dup = utcp_input(rd.t, reply(d, 24, 5001, 1006, "world", 65535), 40) in
+    let rd2 = utcp_read(dup.t, o.id) in
+    let cl = utcp_tick(utcp_close(rd2.t, o.id), 50) in
+    let fin = seq_nth(cl.pkts, 0) in
+    let pf = utcp_input(cl.t, reply(fin, 17, 5006, 1007, "", 65535), 60) in
+    let last = utcp_read(pf.t, o.id) in
+    o.ok and count(syn) == 44 and bit_and(ord(at(syn, 33)), 2) == 2 and sa.hit and count(sa.pkts) == 1 and slice(d, 40, 45) == "hello" and oct_read_be(d, 24, 4) == 1001 and rd.data == "world" and rd2.data == "" and count(dup.pkts) == 1 and bit_and(ord(at(fin, 33)), 1) == 1 and last.eof and map_size(last.t.conns) == 0
+
+fn test_utcp_retransmit_and_refuse() =
+    let o = utcp_connect(utcp_new(), "\xc6\x13\0\x05", "\xc6\x13\0\x09", 80, 0, 7) in
+    let again = utcp_tick(o.t, 1000) in
+    let rst = utcp_input(o.t, reply(seq_nth(o.pkts, 0), 20, 0, 8, "", 0), 5) in
+    let gone = utcp_read(rst.t, o.id) in
+    let stray = utcp_input(o.t, reply(seq_nth(o.pkts, 0), 18, 1, 999, "", 100), 5) in
+    count(again.pkts) == 1 and gone.dead and not (utcp_read(stray.t, o.id)).dead and count(stray.pkts) == 0
+
+# Item 72: the server side, answering for 198.19.0.9:80 to a client written by hand; refusal; a second SYN.
+fn test_utcp_listen_accept() =
+    let cli = utcp_connect_from(utcp_new(), "\xc6\x13\0\x05", 5000, "\xc6\x13\0\x09", 80, 0, 100) in
+    let syn = seq_nth(cli.pkts, 0) in
+    let l = utcp_listen(utcp_new(), syn, 0, 9000) in
+    let quiet = utcp_input(l.t, syn, 5) in
+    let a = utcp_accept(quiet.t, l.id, 10) in
+    let sa = seq_nth(a.pkts, 0) in
+    let c1 = utcp_input(cli.t, sa, 20) in
+    let s1 = utcp_input(a.t, seq_nth(c1.pkts, 0), 30) in
+    let w = utcp_write(c1.t, cli.id, "ping") in
+    let tk = utcp_tick(w.t, 40) in
+    let s2 = utcp_input(s1.t, seq_nth(tk.pkts, 0), 50) in
+    let rd = utcp_read(s2.t, l.id) in
+    let r2 = utcp_listen(utcp_new(), syn, 0, 1) in
+    let no = utcp_refuse(r2.t, r2.id) in
+    let rst = seq_nth(no.pkts, 0) in
+    let c2 = utcp_input(cli.t, rst, 60) in
+    l.ok and quiet.hit and count(quiet.pkts) == 0 and bit_and(ord(at(sa, 33)), 18) == 18 and slice(sa, 12, 16) == "\xc6\x13\0\x09" and utcp_state(s1.t, l.id) == "est"
+        and rd.data == "ping" and bit_and(ord(at(rst, 33)), 4) == 4 and utcp_state(c2.t, cli.id) == "reset" and map_size(no.t.conns) == 0 and not (utcp_connect_from(cli.t, "\xc6\x13\0\x05", 5000, "\xc6\x13\0\x09", 80, 0, 1)).ok

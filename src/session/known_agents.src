@@ -1,0 +1,56 @@
+# known_agents.src — trust on first use for LAN agents, without I/O
+#
+#   known_parse(text) -> table ; known_text(table) -> text        one line per agent: "<host:port> <64 hex>"
+#   known_check(table, target, fp) -> "first_use" | "pinned" | "conflict"
+#   known_pin(table, target, fp) -> table
+#   known_fp_text(fp) -> "aa:bb:..." (the format the agent prints)
+#
+# The client connects without --fingerprint, reads the certificate fingerprint the agent presented and decides before
+# sending the password: first use asks the person (the fingerprint is shown to compare with the agent's console);
+# pinned goes on; conflict refuses (a different certificate at the same address can be an attack). At most
+# max_known() agents are kept; a line that does not parse is dropped.
+
+use seq
+use map
+use ../codec/octets
+
+fn max_known() = 4096
+
+law known_bounded(n: int) = if n >= 0 and n < 4096 then n + 1 <= max_known() else 1 == 1
+
+priv fn line_of(l) =
+    let k = seq_fold(seq_range(0, count(l)), 0 - 1, fn(acc, i) => if acc < 0 and at(l, i) == " " then i else acc) in
+    if k <= 0 then {ok: false, target: "", fp: ""} else (let h = oct_of_hex(slice(l, k + 1, count(l))) in if h.ok and count(h.v) == 32 then {ok: true, target: slice(l, 0, k), fp: h.v} else {ok: false, target: "", fp: ""})
+
+priv fn split_lines(t) = seq_fold(seq_range(0, count(t)), {acc: Nil, cur: ""}, fn(st, i) => let ch = at(t, i) in if ch == chr(10) then {acc: seq_concat(st.acc, [st.cur]), cur: ""} else if ch == chr(13) then st else {st with cur: st.cur + ch})
+
+fn known_parse(t) =
+    let s = split_lines(t) in
+    let lines = seq_concat(s.acc, [s.cur]) in
+    seq_fold(lines, map_new(), fn(m, l) => let x = line_of(l) in if x.ok and map_size(m) < max_known() then map_put(m, x.target, x.fp) else m)
+
+fn known_text(m) = map_fold(m, "", fn(acc, k, v) => acc + k + " " + oct_to_hex(v) + chr(10))
+
+fn known_check(m, target, fp) =
+    if map_has(m, target) == 0 then
+        "first_use"
+    else if oct_equal_ct(map_get_or(m, target, ""), fp) then
+        "pinned"
+    else
+        "conflict"
+
+fn known_pin(m, target, fp) =
+    if map_has(m, target) == 0 and map_size(m) >= max_known() then
+        m
+    else
+        map_put(m, target, fp)
+
+fn known_fp_text(fp) = seq_fold(seq_range(0, count(fp)), "", fn(acc, i) => (if i == 0 then "" else acc + ":") + oct_hex_byte(oct_on(fp, i)))
+
+fn test_known_round_trip() =
+    let a = oct_repeat(1, 32) in
+    let m = known_pin(known_pin(known_parse(""), "192.168.0.25:7070", a), "10.0.0.5:7070", oct_repeat(2, 32)) in
+    let back = known_parse(known_text(m) + "garbage line\nshort ab\n") in
+    map_size(back) == 2 and known_check(back, "192.168.0.25:7070", a) == "pinned" and known_check(back, "192.168.0.25:7070", oct_repeat(3, 32)) == "conflict" and known_check(back, "10.9.9.9:7070", a) == "first_use"
+
+fn test_known_fp_text() = known_fp_text("\x87\x63\xad") == "87:63:ad"

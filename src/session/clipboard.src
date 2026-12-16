@@ -1,0 +1,240 @@
+# clipboard.src — sincronização do clipboard, sem I/O
+#
+#   novo() -> sync
+#   preparar_saida(sync, formato, dados) -> {ok, err, enviar, ev, sync}
+#       err "clipboard_grande_demais"; enviar = false quando é eco ou repetição
+#   aceitar_entrada(sync, ev) -> {ok, err, aplicar, formato, dados, sync}
+#       err "clipboard_grande_demais" | "digest_divergente"; aplicar = false quando é eco
+#   ler_local(sync, texto) -> o mesmo de preparar_saida, com as regras do pump (só texto, vazio e
+#       acima de 8 MiB não são enviados)
+#   aplicar_remoto(sync, ev) -> {ok, err, escrever, texto, sync}
+#       escrever = true só para UTF8_TEXT novo e UTF-8 válido; err "texto_nao_utf8"
+#
+# Diferença do Rust: a memória anti-eco é uma chave por formato, não uma só. No
+# Rust, receber um HTML (que o pump ignora) apagava a lembrança do texto aplicado, e o texto voltava
+# para o par no próximo poll. Aqui cada formato lembra o próprio último conteúdo; mesmos bytes em
+# formatos diferentes continuam sendo conteúdos diferentes (issue #27, critério 2).
+
+use seq
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/session
+use ../crypto/crypto
+
+fn max_bytes() = 16777216
+
+fn max_text_synced() = 8388608
+
+# How often each side reads its own clipboard (the pump of 04 §4.4).
+fn clipboard_poll_ms() = 333
+
+# The text is read only when the system's clipboard sequence number (GetClipboardSequenceNumber) moved since the last
+# read, so an idle clipboard costs one counter read per poll, not a copy and a compare. 0 means the counter is not
+# available (Linux, or a window station that refuses it): then the text is read every time, as before.
+fn clipboard_should_read(last_seq, seq) = seq == 0 or seq != last_seq
+
+fn attempts_busy() = 3
+
+fn interval_busy_ms() = 33
+
+# Formatos conhecidos: 0 UNSPECIFIED, 1 UTF8_TEXT, 2 HTML, 3 FILE_LIST; o resto vira 0.
+# Request 41 (LumeDesk addition): format 4 = image as a packed DIB (CF_DIB). An older peer maps it to 0 and ignores it.
+fn clp_image() = 4
+
+fn format_known(f) = if f >= 0 and f <= 4 then f else 0
+
+priv fn size_ok(n)
+  requires n >= 0
+  ensures result == (n <= 16777216)
+= n <= 16777216
+
+law size_limit(n: int) = if n > 16777216 then not size_ok(n) else 1 == 1
+
+# Último digest visto por formato (posições 0..3); "" = nada ainda.
+fn clipboard_new() = {u0: "", u1: "", u2: "", u3: "", u4: ""}
+
+fn latest(sync, f) =
+    if f == 1 then
+        sync.u1
+    else if f == 2 then
+        sync.u2
+    else if f == 3 then
+        sync.u3
+    else if f == 4 then
+        sync.u4
+    else
+        sync.u0
+
+fn remember(sync, f, d) =
+    if f == 1 then
+        {sync with u1: d}
+    else if f == 2 then
+        {sync with u2: d}
+    else if f == 3 then
+        {sync with u3: d}
+    else if f == 4 then
+        {sync with u4: d}
+    else
+        {sync with u0: d}
+
+fn equal_last(sync, f, d) = let u = latest(sync, f) in count(u) == 32 and oct_equal_ct(u, d)
+
+priv fn ev_empty() = {format: 0, data: "", content_sha256: ""}
+
+fn prepare_out(sync, format_id, data_bytes) =
+    if not size_ok(count(data_bytes)) then
+        {ok: false, err: "clipboard_grande_demais", send: false, ev: ev_empty(), sync: sync}
+    else
+        let f = format_known(format_id) in
+        let d = crypto.crypto_sha256(data_bytes) in
+        if equal_last(sync, f, d) then
+            {ok: true, err: "", send: false, ev: ev_empty(), sync: sync}
+        else
+            {ok: true, err: "", send: true, ev: {format: f, data: data_bytes, content_sha256: d}, sync: remember(sync, f, d)}
+
+fn accept_input(sync, ev) =
+    if not size_ok(count(ev.data)) then
+        {ok: false, err: "clipboard_grande_demais", apply: false, format_id: 0, data_bytes: "", sync: sync}
+    else
+        let d = crypto.crypto_sha256(ev.data) in
+        if count(ev.content_sha256) != 32 or not oct_equal_ct(d, ev.content_sha256) then
+            {ok: false, err: "digest_divergente", apply: false, format_id: 0, data_bytes: "", sync: sync}
+        else
+            let f = format_known(ev.format) in
+            if equal_last(sync, f, d) then
+                {ok: true, err: "", apply: false, format_id: f, data_bytes: "", sync: sync}
+            else
+                {ok: true, err: "", apply: true, format_id: f, data_bytes: ev.data, sync: remember(sync, f, d)}
+
+# ---- Regras do pump (clipboard_io.rs): só texto vai e volta
+
+fn read_local(sync, text) =
+    if count(text) == 0 or count(text) > max_text_synced() then
+        {ok: true, err: "", send: false, ev: ev_empty(), sync: sync}
+    else
+        prepare_out(sync, session.ses_clip_utf8_text(), text)
+
+fn apply_remote(sync, ev) =
+    let a = accept_input(sync, ev) in
+    if not a.ok then
+        {ok: false, err: a.err, write: false, image: false, text: "", sync: sync}
+    else if a.apply and a.format_id == clp_image() then
+        (if clp_dib_ok(a.data_bytes) then {ok: true, err: "", write: true, image: true, text: a.data_bytes, sync: a.sync} else {ok: false, err: "invalid image", write: false, image: false, text: "", sync: sync})
+    else if not a.apply or a.format_id != session.ses_clip_utf8_text() then
+        {ok: true, err: "", write: false, image: false, text: "", sync: a.sync}
+    else if not pb_utf8_ok(a.data_bytes) then
+        {ok: false, err: "texto_nao_utf8", write: false, image: false, text: "", sync: sync}
+    else
+        {ok: true, err: "", write: true, image: false, text: a.data_bytes, sync: a.sync}
+
+# ---- Testes
+
+# The busy retries (3 x 33 ms) fit inside one poll period.
+fn test_clip_should_read() = clipboard_should_read(0 - 1, 5) and not clipboard_should_read(5, 5) and clipboard_should_read(5, 6) and clipboard_should_read(0, 0) and clipboard_should_read(7, 0)
+
+fn test_clip_poll() = clipboard_poll_ms() == 333 and interval_busy_ms() * attempts_busy() < clipboard_poll_ms()
+
+# 1: repetir o mesmo conteúdo local não gera evento; o receptor aplica; o eco é suprimido.
+fn test_clip_dedup_e_eco() =
+    let a0 = clipboard_new() in
+    let b0 = clipboard_new() in
+    let s1 = prepare_out(a0, 1, "ola") in
+    let s2 = prepare_out(s1.sync, 1, "ola") in
+    let r1 = accept_input(b0, s1.ev) in
+    let eco = prepare_out(r1.sync, 1, "ola") in
+    s1.send and not s2.send and r1.apply and r1.data_bytes == "ola" and not eco.send
+
+# 2: os mesmos bytes como texto e depois como HTML são dois eventos; repetir o HTML não.
+fn test_clip_format_in_key() =
+    let s1 = prepare_out(clipboard_new(), 1, "<b>x</b>") in
+    let s2 = prepare_out(s1.sync, 2, "<b>x</b>") in
+    let s3 = prepare_out(s2.sync, 2, "<b>x</b>") in
+    s1.send and s2.send and not s3.send
+
+# 8: vazio não envia; primeira leitura envia; inalterado não reenvia; o aplicado não é ecoado;
+# reaplicar o mesmo evento não escreve.
+fn test_clip_pump() =
+    let v = read_local(clipboard_new(), "") in
+    let p1 = read_local(v.sync, "a") in
+    let p2 = read_local(p1.sync, "a") in
+    let ev = (prepare_out(clipboard_new(), 1, "do par")).ev in
+    let ap = apply_remote(p2.sync, ev) in
+    let eco = read_local(ap.sync, "do par") in
+    let of_new = apply_remote(ap.sync, ev) in
+    not v.send and p1.send and not p2.send and ap.write and ap.text == "do par" and not eco.send and of_new.ok and not of_new.write
+
+# 9: texto de 8 MiB + 1 não é enviado; digest adulterado é recusado sem tocar o clipboard.
+fn test_clip_limits_and_digest() =
+    let large = read_local(clipboard_new(), oct_repeat(97, max_text_synced() + 1)) in
+    let ev = (prepare_out(clipboard_new(), 1, "x")).ev in
+    let bad = apply_remote(clipboard_new(), {ev with content_sha256: crypto.crypto_sha256("y")}) in
+    let short = accept_input(clipboard_new(), {ev with content_sha256: "abc"}) in
+    not large.send and large.ok and not bad.ok and bad.err == "digest_divergente" and not bad.write and short.err == "digest_divergente"
+
+fn test_clip_too_large() =
+    let r = prepare_out(clipboard_new(), 1, oct_repeat(0, max_bytes() + 1)) in
+    let e = accept_input(clipboard_new(), {format: 1, data: oct_repeat(0, max_bytes() + 1), content_sha256: ""}) in
+    not r.ok and r.err == "clipboard_grande_demais" and not e.ok and e.err == "clipboard_grande_demais"
+
+# §9.2-12: um HTML recebido (ignorado) não apaga a lembrança do texto aplicado; o texto não volta.
+fn test_clip_html_keeps_text_memory() =
+    let t = (prepare_out(clipboard_new(), 1, "T")).ev in
+    let h = (prepare_out(clipboard_new(), 2, "H")).ev in
+    let a1 = apply_remote(clipboard_new(), t) in
+    let a2 = apply_remote(a1.sync, h) in
+    let poll = read_local(a2.sync, "T") in
+    a1.write and not a2.write and not poll.send
+
+# Texto do par que não é UTF-8 é recusado e o clipboard local fica intacto.
+fn test_clip_invalid_text() =
+    let ev = (prepare_out(clipboard_new(), 1, "\xff\xfe")).ev in
+    let r = apply_remote(clipboard_new(), ev) in
+    not r.ok and r.err == "texto_nao_utf8" and not r.write
+
+# Formato desconhecido vira UNSPECIFIED e não é escrito.
+fn test_clip_unknown_format() =
+    let ev = (prepare_out(clipboard_new(), 9, "z")).ev in
+    let r = accept_input(clipboard_new(), ev) in
+    ev.format == 0 and r.apply and r.format_id == 0 and not (apply_remote(clipboard_new(), ev)).write
+
+# ---- Request 41: images. A DIB from the network reaches the OS clipboard only when its header holds up: a 40-byte
+# BITMAPINFOHEADER (or the larger V4/V5 ones), 1 plane, 24 or 32 bits, BI_RGB or BI_BITFIELDS, both sides at most
+# clp_image_side() and the pixel rows inside the data. Sent only when the local image changed (same digest rule).
+fn clp_image_side() = 16384
+
+priv fn u32le(s, i) = ord(at(s, i)) + ord(at(s, i + 1)) * 256 + ord(at(s, i + 2)) * 65536 + ord(at(s, i + 3)) * 16777216
+
+priv fn i32le(s, i) = let v = u32le(s, i) in if v >= 2147483648 then v - 4294967296 else v
+
+priv fn u16le(s, i) = ord(at(s, i)) + ord(at(s, i + 1)) * 256
+
+fn clp_dib_ok(d) =
+    if count(d) < 40 then
+        false
+    else
+        let hs = u32le(d, 0) in
+        let w = i32le(d, 4) in
+        let h0 = i32le(d, 8) in
+        let h = if h0 < 0 then 0 - h0 else h0 in
+        let bits = u16le(d, 14) in
+        let comp = u32le(d, 16) in
+        let masks = if comp == 3 and hs == 40 then 12 else 0 in
+        let ok_shape = (hs == 40 or hs == 108 or hs == 124) and u16le(d, 12) == 1 and (bits == 24 or bits == 32) and (comp == 0 or comp == 3) and w >= 1 and w <= clp_image_side() and h >= 1 and h <= clp_image_side() in
+        ok_shape and hs + masks + (w * bits + 31) / 32 * 4 * h <= count(d) and count(d) <= max_bytes()
+
+fn clp_read_image(sync, dib) =
+    if count(dib) == 0 or not clp_dib_ok(dib) then
+        {ok: true, err: "", send: false, ev: ev_empty(), sync: sync}
+    else
+        prepare_out(sync, clp_image(), dib)
+
+law image_side_bounded() = clp_image_side() > 0 and clp_image_side() <= 16384 and max_bytes() <= 16777216
+
+priv fn dib_of(w, h) = "\x28\x00\x00\x00" + chr(w) + "\x00\x00\x00" + chr(h) + "\x00\x00\x00\x01\x00\x20\x00" + "\x00\x00\x00\x00" + oct_repeat(0, 20) + oct_repeat(255, w * h * 4)
+
+fn test_clp_image() =
+    let d = dib_of(2, 3) in
+    let out = clp_read_image(clipboard_new(), d) in
+    let r = apply_remote(clipboard_new(), out.ev) in
+    let short = slice(d, 0, count(d) - 1) in
+    clp_dib_ok(d) and not clp_dib_ok(short) and not clp_dib_ok("") and out.send and out.ev.format == 4 and r.write and r.image and r.text == d and not (clp_read_image(out.sync, d)).send

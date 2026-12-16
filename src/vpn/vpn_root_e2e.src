@@ -1,0 +1,139 @@
+# vpn_root_e2e.src — end-to-end test of the general VPN with a real TUN, Linux root only
+#
+# Four processes: the relay, the real coordinator (coordinator/server.src, which keeps the vpn/1 capability in the
+# netmap), "bob" (a mesh node with the VPN on and no TUN, which echoes every IPv4 UDP packet back by swapping the
+# addresses and the ports; checksums do not change, the sums are commutative) and "alice" (a mesh node that opens
+# lumedesk0 with its mesh IPv4). Alice's kernel sends a UDP datagram from her mesh IP to bob's: the kernel routes
+# it into lumedesk0, vpn_io reads it, the data plane checks the filter and sends it through the tunnel, bob echoes
+# it, vpn_io writes the answer into lumedesk0 and the kernel delivers it to alice's socket. Datagrams that leave
+# before the path is up are lost, so alice sends again every 500 ms until the echo arrives.
+#
+# Without root (or on Windows, pending Wintun) the TUN cannot open: test_vpn_root_end_to_end then reports the reason
+# through vpn_root_why() and fails, so a run without privileges never looks like a pass.
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../codec/control
+use ../codec/test_ports
+use ../identity/identity
+use ../control/client
+use ../coordinator/coordinator
+use ../coordinator/keys
+use ../coordinator/server
+use ../mesh/node
+use ../mesh/socket
+use vpn_io
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn port_coord(p) = p + 5
+
+priv fn port_alice() = 7400
+
+priv fn port_bob() = 7401
+
+law ports_apart(x: int) = port_bob() == port_alice() + 1
+
+priv fn ping() = "lumedesk-vpn-ping"
+
+priv fn token() = (keys.create("acme", "", true, false, ["tag:default"], 0 - 1, oct_repeat(1, 32))).token
+
+priv fn coord_state(p) =
+    let c0 = coordinator.add_relay(coordinator.coordinator_new(node.node_key_material()), "127.0.0.1:" + str(p), node.rel().pub, "") in
+    (coordinator.create_key(c0, "acme", "", true, false, ["tag:default"], 0 - 1, oct_repeat(1, 32))).c
+
+priv fn coord_proc(p, ms) =
+    let a = server.coord_srv_open(server.coord_srv_config(client.srv_id(), "127.0.0.1", port_coord(p), node.node_key_material()), coord_state(p)) in
+    if not a.ok then 9 else let s = server.serve_until(a.srv, now_ms() + ms) in let z = server.coord_srv_shut(s) in 0
+
+priv fn open_vpn_node(id, host, p) = node.open_mesh(id, identity.public(client.srv_id()), "127.0.0.1:" + str(port_coord(p)), {(client.config(token(), host, Nil)) with caps: ["session/2", ctl_cap_vpn()]}, node.node_sk("127.0.0.1:0"), false)
+
+# ---- Bob: echo
+
+# An IPv4 UDP packet with a 20-byte header, its addresses and ports swapped; "" for anything else.
+fn swap_udp(p) =
+    if count(p) < 28 or oct_on(p, 0) != 69 or oct_on(p, 9) != 17 then
+        ""
+    else
+        slice(p, 0, 12) + slice(p, 16, 20) + slice(p, 12, 16) + slice(p, 22, 24) + slice(p, 20, 22) + slice(p, 24, count(p))
+
+priv fn echo_loop(n, deadline) =
+    if now_ms() >= deadline then
+        n
+    else
+        let r = node.node_recv_ip(node.step(n, 10)) in
+        echo_loop(seq_fold(r.xs, r.node, fn(acc, x) => let b = swap_udp(x.packet) in if b == "" then acc else (node.node_send_ip(acc, x.origin, b, now_ms())).node), deadline)
+
+priv fn echo_proc(p, ms) =
+    let s = os_sleep_ms(400) in
+    let m = open_vpn_node(socket.idb(), "bob", p) in
+    if not m.ok then 7 else let n = echo_loop(node.node_vpn(m.node, true), now_ms() + ms) in let z = node.node_shut(n) in 0
+
+# ---- Alice: the real TUN
+
+priv fn udp_loop(io, n, fd, bob, deadline, next_send) =
+    let now = now_ms() in
+    if now >= deadline then
+        {io: io, n: n, got: "", from: ""}
+    else
+        let s = if now >= next_send then net_udp_send_to(fd, bob, port_bob(), ping()) else 0 in
+        let t = vpn_io.vpn_turn(io, node.step(n, 10), now) in
+        let d = net_udp_recv_from(fd, 2048) in
+        if d == ping() then
+            {io: t.io, n: t.node, got: d, from: net_last_peer_ip()}
+        else
+            udp_loop(t.io, t.node, fd, bob, deadline, if now >= next_send then now + 500 else next_send)
+
+# Alice with bob in the netmap: the real TUN, a UDP socket on her mesh IP, the ping until its echo comes back.
+priv fn alice_tun(w) =
+    let o = vpn_io.vpn_open(w.node.ms.me, "") in
+    if not o.ok then
+        (let z = node.node_shut(w.node) in {ok: false, why: o.err})
+    else
+        let me = address.ip_text(w.node.ms.me.ipv4) in
+        let bob = address.ip_text(w.mesh_peer.ipv4) in
+        let fd = net_udp_bind_addr(me, port_alice()) in
+        let nb = net_set_nonblocking(fd, 1) in
+        let r = if fd < 0 then {io: o.io, n: w.node, got: "", from: ""} else udp_loop(o.io, w.node, fd, bob, now_ms() + 6000, 0) in
+        let z = (if fd >= 0 then net_close(fd) else 0) + vpn_io.vpn_close(r.io) in
+        let zz = node.node_shut(r.n) in
+        if fd < 0 then {ok: false, why: "cannot bind " + me + ":" + str(port_alice())} else if r.got != ping() then {ok: false, why: "no echo from " + bob + " through lumedesk0"} else if r.from != bob then {ok: false, why: "echo came from " + r.from} else {ok: true, why: ""}
+
+fn alice_flow(p) =
+    let m = open_vpn_node(socket.forth(), "alice", p) in
+    if not m.ok then
+        {ok: false, why: "alice cannot join the mesh: " + m.err}
+    else
+        let w = node.wait_name(node.node_vpn(m.node, true), "bob.lume", now_ms() + 4000) in
+        if not w.found then (let z = node.node_shut(w.node) in {ok: false, why: "bob.lume not in the netmap"}) else alice_tun(w)
+
+fn vpn_root_run() =
+    let p = test_ports.range(20) in
+    let ms = 12000 in
+    let pr = os_fork() in
+    if pr == 0 then
+        os_exit(test_ports.guarded(fn() => node.relay_alive(p, ms + 1000)))
+    else
+        let pc = os_fork() in
+        if pc == 0 then
+            os_exit(test_ports.guarded(fn() => coord_proc(p, ms + 1000)))
+        else
+            let pb = os_fork() in
+            if pb == 0 then
+                os_exit(test_ports.guarded(fn() => echo_proc(p, ms)))
+            else
+                let s = os_sleep_ms(1200) in
+                let r = alice_flow(p) in
+                let k = os_kill(pb, 15) + os_kill(pc, 15) + os_kill(pr, 15) in
+                let w = os_waitpid(pb) + os_waitpid(pc) + os_waitpid(pr) in
+                r
+
+fn vpn_root_why() = (vpn_root_run()).why
+
+fn test_vpn_swap_udp() =
+    let pk = "\x45\x00\x00\x1d" + "\x00\x00\x00\x00\x40\x11\x00\x00" + "\x64\x40\x00\x02" + "\x64\x40\x00\x01" + "\x1c\xe8\x1c\xe9\x00\x09\x00\x00" + "x" in
+    let s = swap_udp(pk) in
+    slice(s, 12, 16) == "\x64\x40\x00\x01" and slice(s, 16, 20) == "\x64\x40\x00\x02" and slice(s, 20, 22) == "\x1c\xe9" and slice(s, 22, 24) == "\x1c\xe8" and slice(s, 24, 29) == "\x00\x09\x00\x00x" and swap_udp("\x60") == "" and swap_udp(slice(pk, 0, 9) + "\x06" + slice(pk, 10, 29)) == ""
+
+fn test_vpn_root_end_to_end() = (vpn_root_run()).ok

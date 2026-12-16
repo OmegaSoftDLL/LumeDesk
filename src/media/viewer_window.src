@@ -1,0 +1,582 @@
+# viewer_window.src — the client window on Windows, over `use winsys`
+#
+#   vw_open(title, w, h) -> {ok, err, win}
+#   vw_events(win, st, now_ms) -> {win, st, send, closed, drops, bar, acts}
+#       acts: the actions of the keyboard shortcuts pressed
+#       drains the window queue: keys, mouse, wheel and close become viewer.src input; st is the viewer state;
+#       drops: the paths of the files dropped on the window (04 §4.5.4)
+#   vw_draw(win, frame) -> win        an I420 picture {w, h, y, u, v}, letterboxed into the client area
+#   vw_title(win, text) -> win;  vw_close(win) -> 0
+#   win.panels = pictures over the remote one (the session bar); win.mode = "fit" (whole picture, its proportions),
+#   "fill" (the whole window) or "real" (pixel by pixel; a picture larger than the window follows the mouse). What the
+#   mouse does over the bar comes back from vw_events in "bar" and never reaches the remote computer.
+#
+# Keys: a WH_KEYBOARD_LL hook (winsys.win_kbhook_*) is installed so Win, Alt+Tab, Alt+Esc and the like reach the
+# remote computer instead of the local one. The hook swallows keys only while the viewer is the foreground window
+# (win_kbhook_swallow), and its events are used only while win_get_foreground() is the viewer: keys typed in other
+# programs never reach the remote side. Keys injected by software (the injected flag) are ignored. With the hook on,
+# the window queue's own key messages are ignored (no double keys); if the hook cannot be installed the window queue
+# is used, as before. A key that went down but is no longer held (the focus left with it pressed) is released at the
+# next turn by reading the physical state (GetAsyncKeyState), so nothing stays stuck on the remote side.
+
+use seq
+use winsys
+use ../session/viewer
+use avc444
+
+fn vk_capital() = 20
+
+fn vk_numlock() = 144
+
+priv fn record(hwnd, hk) = {hwnd: hwnd, img: buf_new(4), i420: buf_new(4), held: Nil, hook: hk, top: 0, mode: "fit", mx: 0, my: 0, shown: "", panels: Nil, zoom: 100, draw: false, pen: {has: false, x: 0, y: 0}, rel: false, keys: "always", capture: hk != 0, minimap: false, sc: fn(c, a, s, v) => "", eaten: Nil}
+
+fn vw_open(title, w, h) =
+    let hwnd = win_window_open(title, w, h) in
+    if hwnd == 0 then
+        {ok: false, err: "failed to create the viewer window", win: record(0, 0)}
+    else
+        let hk = win_kbhook_install() in
+        let s = if hk != 0 then win_kbhook_swallow(hwnd, 1) else 0 in
+        let d = win_drag_accept(hwnd, 1) in
+        {ok: true, err: "", win: record(hwnd, hk)}
+
+# Items 16 and 56: a window of the tab host. The process keeps one keyboard hook (vw_hook_new); the host lends it to
+# the window in front (vw_lend) and every other window reads its own queue.
+fn vw_open_shared(title, w, h) =
+    let hwnd = win_window_open(title, w, h) in
+    if hwnd == 0 then
+        {ok: false, err: "failed to create the viewer window", win: record(0, 0)}
+    else
+        let d = win_drag_accept(hwnd, 1) in
+        {ok: true, err: "", win: {(record(hwnd, 0)) with capture: false}}
+
+fn vw_hook_new() = win_kbhook_install()
+
+fn vw_hook_end(hk) = if hk != 0 then win_kbhook_remove(hk) else 0
+
+# The window as vw_events must see it this turn: with the hook only when it is in front.
+fn vw_lend(win, hk, front) =
+    if front and hk != 0 then
+        {win with hook: hk, capture: win.keys != "off"}
+    else
+        {win with hook: 0, capture: false}
+
+fn vw_front(hwnd) = hwnd != 0 and win_get_foreground() == hwnd
+
+fn vw_swallow_for(hk, hwnd) = if hk != 0 and hwnd != 0 then win_kbhook_swallow(hwnd, 1) else 0
+
+# The screen position of the mouse; a screen point as a point of a window's client area.
+fn vw_cursor() =
+    let pt = buf_new(8) in
+    let ok = if os_platform() == "windows" then ws_callq("user32.dll", "GetCursorPos", ws_l1(buf_addr(pt))) else 0 in
+    {ok: ok != 0, x: ws_s32(pt, 0), y: ws_s32(pt, 4)}
+
+fn vw_to_client(hwnd, x, y) =
+    let pt = buf_new(8) in
+    let a = ws_put32(ws_put32(pt, 0, if x < 0 then x + 4294967296 else x), 4, if y < 0 then y + 4294967296 else y) in
+    let ok = if os_platform() == "windows" and hwnd != 0 then ws_callq("user32.dll", "ScreenToClient", ws_l2(hwnd, buf_addr(pt))) else 0 in
+    {ok: ok != 0, x: ws_s32(pt, 0), y: ws_s32(pt, 4)}
+
+# Moves a window (SetWindowPos with SWP_NOSIZE | SWP_NOZORDER) so its corner is at the screen point x, y.
+fn vw_place(hwnd, x, y) =
+    if os_platform() != "windows" or hwnd == 0 then
+        0
+    else
+        ws_callq("user32.dll", "SetWindowPos", ws_l7(hwnd, 0, x, y, 0, 0, 5))
+
+fn vw_left_held() = win_async_key_down(1) == 1
+
+# A picture of the tab strip or any panel, at x, y, pixel by pixel.
+fn vw_blit(win, pic, x, y) =
+    if win.hwnd == 0 or pic.w <= 0 or pic.h <= 0 then
+        0
+    else
+        win_window_draw_rect(win.hwnd, pic.buf, pic.w, pic.h, 4 * pic.w, x, y, pic.w, pic.h)
+
+fn vw_black(win, x, y, w, h) =
+    if win.hwnd == 0 or w <= 0 or h <= 0 then
+        0
+    else
+        win_window_draw_rect(win.hwnd, buf_new(16), 2, 2, 8, x, y, w, h)
+
+# Item 56: a picture (4:2:0 or 4:4:4) whole inside the tile x, y, w, h, with its proportions.
+fn vw_tile_fit(fw, fh, x, y, w, h) =
+    if fw <= 0 or fh <= 0 or w <= 0 or h <= 0 then
+        {x: x, y: y, w: 0, h: 0}
+    else if fw * h <= fh * w then
+        let dw = fw * h / fh in
+        {x: x + (w - dw) / 2, y: y, w: dw, h: h}
+    else
+        let dh = fh * w / fw in
+        {x: x, y: y + (h - dh) / 2, w: w, h: dh}
+
+fn vw_draw_tile(win, frame, x, y, w, h) =
+    if win.hwnd == 0 or frame.w <= 0 or frame.h <= 0 then 0
+    else
+        let r = vw_tile_fit(frame.w, frame.h, x, y, w, h) in
+        let img = avc444.a444_bgra(frame) in
+        win_window_draw_rect(win.hwnd, img, frame.w, frame.h, 4 * frame.w, r.x, r.y, r.w, r.h)
+
+fn test_vw_tile_fit() =
+    let a = vw_tile_fit(1920, 1080, 0, 0, 400, 400) in
+    let b = vw_tile_fit(1080, 1920, 10, 20, 400, 400) in
+    a.w == 400 and a.h == 225 and a.y == 87 and b.h == 400 and b.w == 225 and b.x == 10 + 87 and (vw_tile_fit(0, 0, 1, 2, 3, 4)).w == 0
+
+fn vw_close(win) =
+    let r = if win.hook != 0 then win_kbhook_remove(win.hook) else 0 in
+    if win.hwnd != 0 then
+        win_window_destroy(win.hwnd)
+    else
+        0
+
+# The same window without the picture's keyboard hook (a terminal, the files page): Windows keeps its own keys.
+fn vw_unhook(win) = let z = if win.hook != 0 then win_kbhook_remove(win.hook) else 0 in {win with hook: 0}
+
+# Request 29: where Win, Alt+Tab and the like go. keys = "always" (to the remote computer while the viewer is in front),
+# "full" (only while the window is enlarged to the whole screen) or "off" (they stay on this computer). With the hook
+# not swallowing, the window queue gives the ordinary keys and Windows keeps its own.
+fn vw_keys_on(keys, full) = keys == "always" or keys == "full" and full
+
+fn vw_capture(win, keys, full) =
+    let on = win.hook != 0 and vw_keys_on(keys, full) in
+    let z = if win.hook != 0 and win.hwnd != 0 then win_kbhook_swallow(win.hwnd, if on then 1 else 0) else 0 in
+    {win with keys: keys, capture: on}
+
+# Hook events this turn: only while the viewer is in front, and never software-injected keys.
+fn vw_hook_keys(evs, front) =
+    if not front then
+        Nil
+    else
+        seq_filter(evs, fn(e) => not (e.injected == 1 or e.injected == true))
+
+fn vw_title(win, text) = let z = win_window_set_title(win.hwnd, text) in win
+
+priv fn locks() = {caps: (win_key_state(vk_capital())).toggled == 1, num: (win_key_state(vk_numlock())).toggled == 1}
+
+priv fn xt_of(e) = e.scan + (if e.extended == 1 or e.extended == true then 256 else 0)
+
+priv fn acc_add(acc, r) = {acc with st: r.st, send: seq_concat(acc.send, r.send)}
+
+fn vw_msg_dropfiles() = 563
+
+# The files dropped on the window (WM_DROPFILES, wParam = HDROP), at most vw_max_drop() per drop; the HDROP is freed.
+fn vw_max_drop() = 64
+
+fn vw_dropped(hdrop) =
+    let n = win_drop_count(hdrop) in
+    let k = if n > vw_max_drop() then vw_max_drop() else n in
+    let ps = seq_filter(seq_map(seq_range(0, k), fn(i) => win_drop_path(hdrop, i)), fn(p) => p != "") in
+    let f = win_drop_finish(hdrop) in
+    ps
+
+# Keys the window saw going down, as {vk, xt}, so they can be released when they are no longer held.
+priv fn hold(held, vk, xt, down) =
+    if down then
+        (if seq_any(held, fn(h) => h.vk == vk) == 1 then held else seq_concat(held, [{vk: vk, xt: xt}]))
+    else
+        seq_filter(held, fn(h) => h.vk != vk)
+
+# Request 7: win.sc(ctrl, alt, shift, vk) -> action ("" = none) is the table of shortcuts (app/shortcuts.src). A key
+# that is a shortcut does not reach the other computer, nor its release or its repeats; the action comes back in
+# "acts" from vw_events.
+priv fn mods_has(held, xs) = seq_any(held, fn(h) => seq_any(xs, fn(v) => v == h.vk) == 1) == 1
+
+fn vw_eaten(eaten, vk) = seq_any(eaten, fn(v) => v == vk) == 1
+
+priv fn sc_check(acc, vk, down) =
+    if not down then
+        (if vw_eaten(acc.eaten, vk) then {skip: true, acc: {acc with eaten: seq_filter(acc.eaten, fn(v) => v != vk)}} else {skip: false, acc: acc})
+    else if vw_eaten(acc.eaten, vk) then
+        {skip: true, acc: acc}
+    else
+        let a = (acc.sc)(mods_has(acc.held, [17, 162, 163]), mods_has(acc.held, [18, 164, 165]), mods_has(acc.held, [16, 160, 161]), vk) in
+        if a == "" then {skip: false, acc: acc} else {skip: true, acc: {acc with acts: seq_concat(acc.acts, [a]), eaten: seq_concat(acc.eaten, [vk])}}
+
+priv fn key_event(acc0, vk, xt, down, l, now) =
+    let s = sc_check(acc0, vk, down) in
+    if s.skip then
+        s.acc
+    else
+        let acc = s.acc in
+        let r = viewer.viewer_key(acc.st, vk, xt, down, l.caps, l.num, now) in
+        {acc_add(acc, r) with held: hold(acc.held, vk, xt, down)}
+
+priv fn mouse(kind) = kind == "mouse_move" or kind == "button_down" or kind == "button_up" or kind == "wheel" or kind == "hwheel"
+
+# A drag that began on the picture stays with the remote computer even over the bar.
+priv fn on_bar(acc, e) = acc.st.buttons == 0 and (e.y < acc.top or seq_any(acc.panels, fn(p) => e.x >= p.x and e.x < p.x + p.w and e.y >= p.y and e.y < p.y + p.h) == 1)
+
+priv fn picture_size(st, size) = {w: if st.frame_w > 0 then st.frame_w else size.width, h: if st.frame_h > 0 then st.frame_h else size.height}
+
+# Where a picture of fw x fh goes in a window of w x h whose first `top` rows belong to the bar.
+fn vw_view(mode, fw, fh, w, h, top, mx, my) = vw_view_zoom(mode, 100, fw, fh, w, h, top, mx, my)
+
+# Request 33: "zoom" shows the picture at zoom percent (vw_zoom_min()..vw_zoom_max()); larger than the window, it
+# follows the mouse like the real size.
+fn vw_zoom_min() = 25
+
+fn vw_zoom_max() = 400
+
+# d = 1 (zoom in) or -1 (zoom out).
+fn vw_zoom_step(z: int, d: int) -> int
+  ensures result >= 25 and result <= 400
+= let n = if d > 0 then z + 25 else z - 25 in if n < 25 then 25 else if n > 400 then 400 else n
+
+law vw_zoom_stays_inside(z: int) = vw_zoom_step(z, 1) <= 400 and vw_zoom_step(z, 0 - 1) >= 25
+
+fn vw_view_zoom(mode, zoom, fw, fh, w, h, top, mx, my) =
+    let ah = if h - top > 0 then h - top else 0 in
+    let z = if zoom < vw_zoom_min() then vw_zoom_min() else if zoom > vw_zoom_max() then vw_zoom_max() else zoom in
+    if mode == "zoom" then
+        (let zw = fw * z / 100 in let zh = fh * z / 100 in {x: vw_pan(zw, w, mx), y: top + vw_pan(zh, ah, my - top), w: zw, h: zh})
+    else if mode == "fill" then
+        {x: 0, y: top, w: w, h: ah}
+    else if mode == "real" then
+        {x: vw_pan(fw, w, mx), y: top + vw_pan(fh, ah, my - top), w: fw, h: fh}
+    else
+        let vp = viewer.viewport(fw, fh, w, ah) in
+        {vp with y: vp.y + top}
+
+# One axis of a picture shown pixel by pixel: in the middle when it fits, else moved by where the mouse is.
+fn vw_pan(len, room, at_px) =
+    if len <= room then
+        (room - len) / 2
+    else
+        let p = if at_px < 0 then 0 else if at_px > room - 1 then room - 1 else at_px in
+        if room <= 1 then
+            0
+        else
+            0 - (len - room) * p / (room - 1)
+
+# A point of the window as a point of the picture.
+fn vw_to_picture(v, fw, fh, x, y) = {x: if v.w <= 0 then 0 else (x - v.x) * fw / v.w, y: if v.h <= 0 then 0 else (y - v.y) * fh / v.h}
+
+# The wheel comes in screen pixels (winsys), every other mouse event in client pixels: the wheel goes where the pointer
+# last was in the window, else it fell on the bar or on a wrong point of the other computer (11/12/2026).
+fn vw_wheel_at(e, mx, my) = if e.kind == "wheel" or e.kind == "hwheel" then {e with x: mx, y: my} else e
+
+fn test_vw_wheel_at() = (vw_wheel_at({kind: "wheel", x: 2500, y: 900, delta: 120}, 300, 200)).x == 300 and (vw_wheel_at({kind: "mouse_move", x: 5, y: 6, delta: 0}, 300, 200)).y == 6
+
+# ---- Item 34: relative mouse (games). The pointer goes back to the middle of the window after each move, and only
+# how far it went is sent; the shortcut (Ctrl+Alt+G by default) turns it on and off.
+fn vw_relative(win, on) =
+    let z = if on then vw_recenter(win.hwnd) else 0 in
+    let c = win_cursor_show(not on) in
+    {win with rel: on}
+
+priv fn win_cursor_show(on) =
+    if os_platform() != "windows" then
+        0
+    else
+        ws_callq("user32.dll", "ShowCursor", ws_l1(if on then 1 else 0))
+
+fn vw_recenter(hwnd) =
+    let s = win_window_client_size(hwnd) in
+    let pt = buf_new(8) in
+    let a = ws_put32(ws_put32(pt, 0, s.width / 2), 4, s.height / 2) in
+    let ok = if os_platform() == "windows" and hwnd != 0 then ws_callq("user32.dll", "ClientToScreen", ws_l2(hwnd, buf_addr(pt))) else 0 in
+    if ok == 0 then
+        0
+    else
+        ws_callq("user32.dll", "SetCursorPos", ws_l2(ws_s32(pt, 0), ws_s32(pt, 4)))
+
+priv fn ws_s32(b, o) = let v = ws_u32(b, o) in if v >= 2147483648 then v - 4294967296 else v
+
+# Item 31: in drawing mode (Ctrl+Alt+D) the left button draws over the other screen and the right one clears it;
+# nothing reaches the other computer as a click.
+fn vw_drawing(win, on) = {win with draw: on, pen: {has: false, x: 0, y: 0}}
+
+priv fn draw_event(acc, e, p, g) =
+    if e.kind == "button_down" and e.button == 2 then acc_add({acc with pen: {has: false, x: 0, y: 0}}, viewer.viewer_annotate(acc.st, 0, 0, 0, 0, g.w, g.h, true))
+    else if e.kind == "button_down" and e.button == 1 then {acc with pen: {has: true, x: p.x, y: p.y}}
+    else if e.kind == "button_up" then {acc with pen: {has: false, x: 0, y: 0}}
+    else if e.kind == "mouse_move" and acc.pen.has and (p.x != acc.pen.x or p.y != acc.pen.y) then acc_add({acc with pen: {has: true, x: p.x, y: p.y}}, viewer.viewer_annotate(acc.st, acc.pen.x, acc.pen.y, p.x, p.y, g.w, g.h, false))
+    else acc
+
+priv fn rel_move(acc, e, size) =
+    let dx = e.x - size.width / 2 in
+    let dy = e.y - size.height / 2 in
+    if dx == 0 and dy == 0 then acc
+    else (let z = vw_recenter(acc.hwnd) in acc_add(acc, viewer.viewer_move_rel(acc.st, dx, dy)))
+
+priv fn one_event(acc, e0, size, l, now, hooked) =
+    let e = vw_wheel_at(e0, acc.mx, acc.my) in
+    if e.kind == "quit" then
+        {acc with closed: true}
+    else if (e.kind == "key_down" or e.kind == "key_up") and hooked then
+        acc
+    else if e.kind == "key_down" or e.kind == "key_up" then
+        key_event(acc, e.key, xt_of(e), e.kind == "key_down", l, now)
+    else if mouse(e.kind) and on_bar(acc, e) then
+        {acc with bar: seq_concat(acc.bar, [e]), mx: e.x, my: e.y}
+    else if mouse(e.kind) then
+        let a1 = {acc with mx: e.x, my: e.y, bar: if e.kind == "wheel" or e.kind == "hwheel" then acc.bar else seq_concat(acc.bar, [e])} in
+        let g = picture_size(acc.st, size) in
+        let p = vw_to_picture(vw_view_zoom(acc.mode, acc.zoom, g.w, g.h, size.width, size.height, acc.top, e.x, e.y), g.w, g.h, e.x, e.y) in
+        if acc.draw then
+            draw_event(a1, e, p, g)
+        else if e.kind == "mouse_move" and acc.rel then
+            rel_move(a1, e, size)
+        else if e.kind == "mouse_move" then
+            acc_add(a1, viewer.viewer_move(a1.st, p.x, p.y, g.w, g.h))
+        else if e.kind == "button_down" or e.kind == "button_up" then
+            acc_add(a1, viewer.viewer_button(a1.st, e.button, e.kind == "button_down", p.x, p.y, g.w, g.h))
+        else
+            acc_add(a1, viewer.viewer_wheel(a1.st, if e.kind == "hwheel" then e.delta else 0, if e.kind == "wheel" then e.delta else 0, p.x, p.y, g.w, g.h))
+    else if e.kind == "other" and e.msg == vw_msg_dropfiles() then
+        {acc with drops: seq_concat(acc.drops, vw_dropped(e.wparam))}
+    else
+        acc
+
+# Releases the keys that went down in the window but are no longer physically held.
+priv fn reconcile(acc, l, now) =
+    seq_fold(acc.held, {acc with held: Nil}, fn(a, h) => if win_async_key_down(h.vk) == 1 then {a with held: seq_concat(a.held, [h])} else acc_add(a, viewer.viewer_key(a.st, h.vk, h.xt, false, l.caps, l.num, now)))
+
+fn vw_events(win, st, now) =
+    let evs = win_window_events(win.hwnd) in
+    let hooked = win.hook != 0 and win.capture in
+    let raw = if win.hook != 0 then win_kbhook_events() else Nil in
+    let keys = if hooked then vw_hook_keys(raw, win_get_foreground() == win.hwnd) else Nil in
+    let size = win_window_client_size(win.hwnd) in
+    let l = locks() in
+    let a = seq_fold(evs, {draw: win.draw, pen: win.pen, rel: win.rel, hwnd: win.hwnd, st: st, send: Nil, held: win.held, closed: false, drops: Nil, bar: Nil, top: win.top, mode: win.mode, zoom: win.zoom, mx: win.mx, my: win.my, panels: win.panels, acts: Nil, eaten: win.eaten, sc: win.sc}, fn(acc, e) => one_event(acc, e, size, l, now, hooked)) in
+    let a2 = seq_fold(keys, a, fn(acc, k) => key_event(acc, k.vk, k.scan + (if k.extended == 1 or k.extended == true then 256 else 0), k.down == 1 or k.down == true, l, now)) in
+    # With the hook in front, the keys are swallowed from the local system, so the async state never sees them down:
+    # the hook's own key ups keep `held` right, and only losing the front releases what is held (11/12/2026: Ctrl was
+    # dropped every turn, so Ctrl+V and every shortcut never matched).
+    let r = if hooked and win_get_foreground() == win.hwnd then a2 else reconcile(a2, l, now) in
+    {win: {win with held: r.held, mx: r.mx, my: r.my, eaten: r.eaten, pen: r.pen}, st: r.st, send: r.send, closed: r.closed or win_window_alive(win.hwnd) == 0, drops: r.drops, bar: r.bar, acts: r.acts}
+
+# The parts of the window around a picture placed at v, below the bar.
+fn vw_margins(v, top, w, h) =
+    let x0 = if v.x < 0 then 0 else v.x in
+    let y0 = if v.y < top then top else v.y in
+    let x1 = if v.x + v.w > w then w else v.x + v.w in
+    let y1 = if v.y + v.h > h then h else v.y + v.h in
+    seq_filter([{x: 0, y: top, w: w, h: y0 - top}, {x: 0, y: y1, w: w, h: h - y1}, {x: 0, y: y0, w: x0, h: y1 - y0}, {x: x1, y: y0, w: w - x1, h: y1 - y0}], fn(r) => r.w > 0 and r.h > 0)
+
+# ---- Panels over the picture (win.panels = [{x, y, w, h, buf, corners}]: the session bar and its menus)
+# The picture is drawn around them and each panel goes once into its hole, so nothing blinks however often it comes.
+
+# The part of a fw x fh picture placed at v that is inside the window, in picture pixels.
+fn vw_visible(v, fw, fh, top, w, h) =
+    let cut = fn(lo, hi, at_px, len, n) => {a: if at_px < lo then ((lo - at_px) * n + len - 1) / len else 0, b: if at_px + len > hi then (hi - at_px) * n / len else n} in
+    if v.w <= 0 or v.h <= 0 then
+        {x0: 0, y0: 0, x1: 0, y1: 0}
+    else
+        let x = cut(0, w, v.x, v.w, fw) in
+        let y = cut(top, h, v.y, v.h, fh) in
+        {x0: x.a, y0: y.a, x1: x.b, y1: y.b}
+
+# The hole of a panel: the picture pixels it touches.
+fn vw_hole(v, fw, fh, p) =
+    let lo = fn(q, at_px, len, n) => let k = (q - at_px) * n in
+        if k <= 0 then
+            0
+        else if k >= len * n then
+            n
+        else
+            k / len in
+    let hi = fn(q, at_px, len, n) => let k = (q - at_px) * n in
+        if k <= 0 then
+            0
+        else if k >= len * n then
+            n
+        else
+            (k + len - 1) / len in
+    {x0: lo(p.x, v.x, v.w, fw), y0: lo(p.y, v.y, v.h, fh), x1: hi(p.x + p.w, v.x, v.w, fw), y1: hi(p.y + p.h, v.y, v.h, fh)}
+
+# The picture without the holes, as rectangles: bands of rows between the edges of the holes, each cut in columns.
+fn vw_pieces(vis, holes) =
+    if vis.x0 >= vis.x1 or vis.y0 >= vis.y1 then Nil else bands(vis, seq_filter(holes, fn(o) => o.x0 < o.x1 and o.y0 < o.y1), vis.y0, Nil)
+
+priv fn bands(vis, holes, y, acc) =
+    if y >= vis.y1 then
+        acc
+    else
+        let next = seq_fold(holes, vis.y1, fn(a, o) => let b = if o.y0 > y and o.y0 < a then o.y0 else a in if o.y1 > y and o.y1 < b then o.y1 else b) in
+        let here = seq_filter(holes, fn(o) => o.y0 <= y and o.y1 > y) in
+        bands(vis, holes, next, seq_concat(acc, columns(here, vis.x0, vis.x1, y, next, Nil)))
+
+priv fn columns(here, x, x1, y0, y1, acc) =
+    if x >= x1 then
+        acc
+    else
+        let jump = seq_fold(here, x, fn(a, o) => if o.x0 <= x and o.x1 > a then o.x1 else a) in
+        if jump > x then
+            columns(here, jump, x1, y0, y1, acc)
+        else
+            let next = seq_fold(here, x1, fn(a, o) => if o.x0 > x and o.x0 < a then o.x0 else a) in
+            columns(here, next, x1, y0, y1, seq_concat(acc, [{x0: x, y0: y0, x1: next, y1: y1}]))
+
+# Where a piece of the picture goes in the window.
+fn vw_at(v, fw, fh, r) =
+    let x = v.x + r.x0 * v.w / fw in
+    let y = v.y + r.y0 * v.h / fh in
+    {x: x, y: y, w: v.x + r.x1 * v.w / fw - x, h: v.y + r.y1 * v.h / fh - y}
+
+priv fn piece(win, v, fw, fh, r) =
+    let d = vw_at(v, fw, fh, r) in
+    let cw = r.x1 - r.x0 in
+    let ch = r.y1 - r.y0 in
+    if cw == fw and ch == fh then
+        win_window_draw_rect(win.hwnd, win.img, fw, fh, 4 * fw, d.x, d.y, d.w, d.h)
+    else
+        win_window_draw_rect(win.hwnd, vw_cut(win.img, fw, r.x0, r.y0, cw, ch), cw, ch, 4 * cw, d.x, d.y, d.w, d.h)
+
+# A rectangle of a picture w pixels wide.
+fn vw_cut(img, w, x, y, cw, ch) =
+    let b = buf_new(4 * cw * ch) in
+    let z = if x == 0 and cw == w then (let k = buf_copy(b, 0, img, 4 * y * w, 4 * cw * ch) in 1) else seq_fold(seq_range(0, ch), 0, fn(acc, i) => let k = buf_copy(b, 4 * cw * i, img, 4 * ((y + i) * w + x), 4 * cw) in acc + 1) in
+    b
+
+# A panel with what its hole and its round corners show of the picture: {x, y, w, h, buf}. No picture = black.
+fn vw_compose(p, v, img, fw, fh) =
+    let has = fw > 0 and fh > 0 and v.w > 0 and v.h > 0 and buf_len(img) == 4 * fw * fh in
+    let o = if has then vw_hole(v, fw, fh, p) else {x0: 0, y0: 0, x1: 0, y1: 0} in
+    let d = if o.x0 < o.x1 and o.y0 < o.y1 then vw_at(v, fw, fh, o) else p in
+    let x0 = if d.x < p.x then d.x else p.x in
+    let y0 = if d.y < p.y then d.y else p.y in
+    let x1 = if d.x + d.w > p.x + p.w then d.x + d.w else p.x + p.w in
+    let y1 = if d.y + d.h > p.y + p.h then d.y + d.h else p.y + p.h in
+    let w = x1 - x0 in
+    let h = y1 - y0 in
+    let b = buf_new(4 * w * h) in
+    let dot = fn(x, y) => let sx = if v.w <= 0 then 0 - 1 else (x - v.x) * fw / v.w in
+        let sy = if v.h <= 0 then 0 - 1 else (y - v.y) * fh / v.h in
+        if has and x >= v.x and y >= v.y and sx < fw and sy < fh then
+            (let k = buf_copy(b, 4 * ((y - y0) * w + x - x0), img, 4 * (sy * fw + sx), 4) in 0)
+        else
+            (let k = buf_copy(b, 4 * ((y - y0) * w + x - x0), black(), 0, 4) in 0) in
+    let a = seq_fold(seq_range(0, p.h), 0, fn(acc, r) => let k = buf_copy(b, 4 * ((p.y - y0 + r) * w + p.x - x0), p.buf, 4 * r * p.w, 4 * p.w) in 0) in
+    let c = seq_fold(p.corners, 0, fn(acc, q) => dot(p.x + q.x, p.y + q.y)) in
+    let e = seq_fold(seq_range(y0, y1), 0, fn(acc, y) => if y < p.y or y >= p.y + p.h then seq_fold(seq_range(x0, x1), 0, fn(z, x) => dot(x, y)) else (let l = seq_fold(seq_range(x0, p.x), 0, fn(z, x) => dot(x, y)) in seq_fold(seq_range(p.x + p.w, x1), 0, fn(z, x) => dot(x, y)))) in
+    {x: x0, y: y0, w: w, h: h, buf: b}
+
+priv fn black() = buf_new(4)
+
+# The panels alone (no picture yet).
+fn vw_panels(win) = seq_fold(win.panels, 0, fn(acc, p) => win_window_draw_rect(win.hwnd, p.buf, p.w, p.h, 4 * p.w, p.x, p.y, p.w, p.h))
+
+# Request 33: the mini map. While the picture (zoom or real size) is larger than the window, a small copy of the whole
+# remote screen sits in the lower right corner with a white frame around the part that is shown. It is one more panel,
+# so the picture is drawn around it like around the bar. At most vw_minimap_w() pixels wide.
+fn vw_minimap_w() = 200
+
+fn vw_minimap_h(fw: int, fh: int) -> int
+  requires fw > 0 and fh >= 0
+  ensures result >= 1 and result <= 150
+= let h = fh * 200 / fw in if h < 1 then 1 else if h > 150 then 150 else h
+
+law vw_minimap_small(fw: int, fh: int) = if fw > 0 and fh >= 0 then vw_minimap_h(fw, fh) <= 150 else 1 == 1
+
+# The frame of the shown part, in mini map pixels: vis is in picture pixels.
+fn vw_minimap_frame(vis, fw, fh, mw, mh) = {x0: vis.x0 * mw / fw, y0: vis.y0 * mh / fh, x1: (vis.x1 * mw + fw - 1) / fw, y1: (vis.y1 * mh + fh - 1) / fh}
+
+priv fn white() = buf_from_str("\xff\xff\xff\xff")
+
+fn vw_minimap(win, v, fw, fh, w, h) =
+    let bigger = v.w > w or v.h > h - win.top in
+    if not win.minimap or not bigger or fw <= 0 or fh <= 0 or buf_len(win.img) != 4 * fw * fh or w < 2 * vw_minimap_w() or h < 240 then
+        Nil
+    else
+        let mw = vw_minimap_w() in
+        let mh = vw_minimap_h(fw, fh) in
+        let b = buf_new(4 * mw * mh) in
+        let px = seq_fold(seq_range(0, mh), 0, fn(acc, y) => let sy = y * fh / mh in seq_fold(seq_range(0, mw), acc, fn(a, x) => let k = buf_copy(b, 4 * (y * mw + x), win.img, 4 * (sy * fw + x * fw / mw), 4) in a + 1)) in
+        let r = vw_minimap_frame(vw_visible(v, fw, fh, win.top, w, h), fw, fh, mw, mh) in
+        let x1 = if r.x1 > mw then mw else r.x1 in
+        let y1 = if r.y1 > mh then mh else r.y1 in
+        let dot = fn(x, y) => if x >= 0 and y >= 0 and x < mw and y < mh then
+                (let k = buf_copy(b, 4 * (y * mw + x), white(), 0, 4) in 1)
+            else
+                0 in
+        let hz = seq_fold(seq_range(r.x0, x1), 0, fn(acc, x) => acc + dot(x, r.y0) + dot(x, y1 - 1)) in
+        let vt = seq_fold(seq_range(r.y0, y1), 0, fn(acc, y) => acc + dot(r.x0, y) + dot(x1 - 1, y)) in
+        [{x: w - mw - 12, y: h - mh - 12, w: mw, h: mh, buf: b, corners: Nil}]
+
+# Puts win.img (w x h) in its place and the panels over it. The rest of the window is painted black only when one of
+# the places changes (black under the picture too made a quiet screen blink; 10/12/2026).
+priv fn put(win0, w, h) =
+    let size = win_window_client_size(win0.hwnd) in
+    let v = vw_view_zoom(win0.mode, win0.zoom, w, h, size.width, size.height, win0.top, win0.mx, win0.my) in
+    let win = {win0 with panels: seq_concat(win0.panels, vw_minimap(win0, v, w, h, size.width, size.height))} in
+    let key = seq_fold(win.panels, str(size.width) + "x" + str(size.height) + ":" + str(win.top) + ":" + win.mode + ":" + str(v.w) + "x" + str(v.h), fn(acc, p) => acc + ":" + str(p.x) + "," + str(p.y) + "," + str(p.w) + "," + str(p.h)) in
+    let z = if key == win.shown then 0 else seq_fold(vw_margins(v, win.top, size.width, size.height), 0, fn(acc, r) => acc + win_window_draw_rect(win.hwnd, buf_new(16), 2, 2, 8, r.x, r.y, r.w, r.h)) in
+    let ps = vw_pieces(vw_visible(v, w, h, win.top, size.width, size.height), seq_map(win.panels, fn(p) => vw_hole(v, w, h, p))) in
+    let d = seq_fold(ps, 0, fn(acc, r) => acc + piece(win, v, w, h, r)) in
+    let e = seq_fold(win.panels, 0, fn(acc, p) => let c = vw_compose(p, v, win.img, w, h) in acc + win_window_draw_rect(win.hwnd, c.buf, c.w, c.h, 4 * c.w, c.x, c.y, c.w, c.h)) in
+    {win0 with shown: key}
+
+# I420 planes -> BGRA (buf_i420_to_bgra, BT.601 limited range) -> StretchDIBits into the letterbox rectangle.
+# Item 53: a 4:4:4 picture (U and V of w x h bytes) goes through avc444.a444_bgra.
+fn vw_draw(win, frame) =
+    if frame.w <= 0 or frame.h <= 0 then
+        win
+    else if count(frame.u) == frame.w * frame.h then
+        put({win with img: avc444.a444_bgra(frame)}, frame.w, frame.h)
+    else
+        let n = frame.w * frame.h in
+        let total = n + 2 * count(frame.u) in
+        let src = if buf_len(win.i420) == total then win.i420 else buf_new(total) in
+        let a = buf_copy(src, 0, frame.y, 0, n) in
+        let b = buf_copy(src, n, frame.u, 0, count(frame.u)) in
+        let c = buf_copy(src, n + count(frame.u), frame.v, 0, count(frame.v)) in
+        let img = if buf_len(win.img) == 4 * n then win.img else buf_new(4 * n) in
+        let k = buf_i420_to_bgra(src, frame.w, frame.h, img, 4 * frame.w) in
+        put({win with img: img, i420: src}, frame.w, frame.h)
+
+# The same picture again: a quiet remote screen sends nothing, and a window that was covered or resized must not stay
+# black.
+fn vw_redraw(win, w, h) = if w <= 0 or h <= 0 or buf_len(win.img) != 4 * w * h then win else put(win, w, h)
+
+law vk_codes(x: int) = vk_capital() == 20 and vk_numlock() == 144
+
+fn test_vwin_drop_constants() = vw_msg_dropfiles() == 563 and vw_max_drop() == 64
+
+# Hook keys count only with the viewer in front, and injected keys never count.
+fn test_vwin_hook_keys() =
+    let evs = [{vk: 91, scan: 91, extended: 1, injected: 0, down: 1}, {vk: 65, scan: 30, extended: 0, injected: 1, down: 1}, {vk: 9, scan: 15, extended: 0, injected: false, down: true}] in
+    count(vw_hook_keys(evs, true)) == 2 and vw_hook_keys(evs, false) == Nil and (seq_nth(vw_hook_keys(evs, true), 1)).vk == 9
+
+# Off Windows the window cannot open and every call answers safely.
+fn test_vwin_off_windows() =
+    let o = vw_open("x", 10, 10) in
+    os_platform() == "windows" or (not o.ok and o.err == "failed to create the viewer window")
+
+# The picture keeps clear of the bar in every mode, and the mouse points at the same place of the remote screen.
+fn test_vwin_view() =
+    let a = vw_view("fit", 1920, 1080, 1280, 760, 40, 0, 0) in
+    let b = vw_view("fill", 1920, 1080, 1000, 500, 40, 0, 0) in
+    let c = vw_view("real", 1920, 1080, 1000, 540, 40, 999, 539) in
+    let d = vw_view("real", 100, 50, 1000, 540, 40, 999, 539) in
+    a == {x: 0, y: 40, w: 1280, h: 720} and b == {x: 0, y: 40, w: 1000, h: 460} and c == {x: 0 - 920, y: 0 - 540, w: 1920, h: 1080} and d == {x: 450, y: 265, w: 100, h: 50} and vw_to_picture(a, 1920, 1080, 640, 400) == {x: 960, y: 540} and vw_to_picture(c, 1920, 1080, 999, 539) == {x: 1919, y: 1079} and (vw_view("fit", 10, 10, 100, 20, 40, 0, 0)).h == 0
+
+fn test_vwin_cut() = buf_to_str(vw_cut(buf_from_str("aaaabbbbccccddddeeeeffff"), 3, 1, 0, 2, 2), 0, 16) == "bbbbcccceeeeffff"
+
+# The black around the picture never touches it: no margin over a picture that fills the place, two beside a narrower one.
+fn test_vwin_margins() =
+    vw_margins({x: 0, y: 40, w: 100, h: 60}, 40, 100, 100) == Nil and vw_margins({x: 0 - 50, y: 0 - 10, w: 500, h: 400}, 40, 100, 100) == Nil and vw_margins({x: 20, y: 40, w: 60, h: 60}, 40, 100, 100) == [{x: 0, y: 40, w: 20, h: 60}, {x: 80, y: 40, w: 20, h: 60}] and vw_margins({x: 0, y: 60, w: 100, h: 30}, 40, 100, 100) == [{x: 0, y: 40, w: 100, h: 20}, {x: 0, y: 90, w: 100, h: 10}]
+
+# Panels: the pieces of the picture and the holes cover it exactly once, at any scale and even half outside.
+fn test_vwin_panels() =
+    let area = fn(xs) => seq_fold(xs, 0, fn(acc, r) => acc + (r.x1 - r.x0) * (r.y1 - r.y0)) in
+    let p = fn(x, y, w, h) => {x: x, y: y, w: w, h: h, buf: buf_new(4 * w * h), corners: [{x: 0, y: h - 1}]} in
+    let v = {x: 0, y: 40, w: 1280, h: 720} in
+    let vis = vw_visible(v, 1920, 1080, 0, 1280, 800) in
+    let a = vw_hole(v, 1920, 1080, p(400, 0, 480, 50)) in
+    let b = vw_hole(v, 1920, 1080, p(500, 54, 101, 33)) in
+    let ps = vw_pieces(vis, [a, b]) in
+    let none = vw_hole(v, 1920, 1080, p(0, 0, 100, 30)) in
+    let real = vw_visible({x: 0 - 20, y: 0 - 5, w: 100, h: 50}, 100, 50, 0, 60, 40) in
+    let img = buf_from_str("aaaabbbbccccdddd") in
+    let c = vw_compose(p(0, 0, 1, 1), {x: 0, y: 0, w: 4, h: 4}, img, 2, 2) in
+    area(ps) + area([a, b]) == 1920 * 1080 and a == {x0: 600, y0: 0, x1: 1320, y1: 15} and none.y0 == none.y1 and real == {x0: 20, y0: 5, x1: 80, y1: 45} and vw_pieces(vis, Nil) == [vis] and c.w == 2 and c.h == 2 and buf_to_str(c.buf, 0, 16) == "aaaaaaaaaaaaaaaa"
+
+# Requests 29 and 33: zoom stays between 25 and 400 percent and follows the mouse when larger than the window; the
+# Windows keys go to the remote side only as chosen; the mini map keeps its size and frames the part shown.
+fn test_vwin_zoom_keys_minimap() =
+    let z = vw_view_zoom("zoom", 200, 1000, 500, 800, 440, 40, 0, 0) in
+    let s = vw_view_zoom("zoom", 50, 1000, 500, 800, 440, 40, 0, 0) in
+    let f = vw_minimap_frame({x0: 0, y0: 0, x1: 960, y1: 540}, 1920, 1080, 200, 112) in
+    z == {x: 0, y: 40, w: 2000, h: 1000} and s == {x: 150, y: 115, w: 500, h: 250} and vw_zoom_step(400, 1) == 400 and vw_zoom_step(25, 0 - 1) == 25 and vw_zoom_step(100, 1) == 125 and vw_keys_on("always", false) and vw_keys_on("full", true) and not vw_keys_on("full", false) and not vw_keys_on("off", true) and vw_minimap_h(1920, 1080) == 112 and vw_minimap_h(100, 10000) == 150 and f == {x0: 0, y0: 0, x1: 100, y1: 56} and vw_view("real", 100, 50, 1000, 540, 40, 999, 539) == vw_view_zoom("real", 300, 100, 50, 1000, 540, 40, 999, 539)

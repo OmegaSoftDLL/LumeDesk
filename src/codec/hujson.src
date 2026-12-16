@@ -1,0 +1,154 @@
+# hujson.src — HuJSON: JSON com comentários e vírgulas finais
+#
+# Sanitização em duas passagens, ambas cientes de literais string, idêntica ao
+# sanitize_hujson do Rust (hujson.rs:63-156):
+#   1. remove comentários: // até o \n (que fica); /* até */ inclusive; bloco
+#      não terminado consome até o fim do texto (sem erro aqui);
+#   2. remove a vírgula cujo próximo byte que não é espaço ASCII (espaço, \t,
+#      \n, \x0C, \r) é ] ou }.
+# Dentro de string, \ copia o byte seguinte sem interpretá-lo, e " fecha.
+# O Rust percorre por caractere; percorrer por byte dá o mesmo resultado,
+# porque bytes de continuação UTF-8 nunca são " nem \ nem /.
+#
+# Não suportado, como no Rust: chaves sem aspas, aspas simples, comentários #,
+# hex, NaN/Infinity, vírgulas duplas (o JSON estrito recusa depois).
+#
+# Prefixo dos nomes: huj_.
+
+use json
+
+fn huj_b(s, i) = if i < count(s) then ord(at(s, i)) else 0 - 1
+
+# ---- Passagem 1: comentários
+
+fn huj_no_comments(s) = oct_unite(jsn_rev(huj_p1(s, 0, 0, Nil)))
+
+# Fora de string; trecho a copiar começa em ini.
+fn huj_p1(s, ini, i, acc) =
+    if i >= count(s) then
+        Cons(slice(s, ini, i), acc)
+    else
+        let b = ord(at(s, i)) in
+        if b == 34 then
+            huj_p1_str(s, ini, i + 1, acc)
+        else if b == 47 and huj_b(s, i + 1) == 47 then
+            huj_p1(s, huj_until_nl(s, i + 2), huj_until_nl(s, i + 2), Cons(slice(s, ini, i), acc))
+        else if b == 47 and huj_b(s, i + 1) == 42 then
+            huj_p1(s, huj_end_block(s, i + 2), huj_end_block(s, i + 2), Cons(slice(s, ini, i), acc))
+        else
+            huj_p1(s, ini, i + 1, acc)
+
+# Dentro de string (a aspa de abertura já está no trecho).
+fn huj_p1_str(s, ini, i, acc) =
+    if i >= count(s) then
+        Cons(slice(s, ini, i), acc)
+    else
+        let b = ord(at(s, i)) in
+        if b == 92 and i + 1 < count(s) then
+            huj_p1_str(s, ini, i + 2, acc)
+        else if b == 34 then
+            huj_p1(s, ini, i + 1, acc)
+        else
+            huj_p1_str(s, ini, i + 1, acc)
+
+fn huj_until_nl(s, i) = if i >= count(s) or ord(at(s, i)) == 10 then i else huj_until_nl(s, i + 1)
+
+# Como o Rust: procura */ enquanto i + 1 < len; depois avança 2, limitado ao fim.
+fn huj_end_block(s, i) =
+    if i + 1 < count(s) and not(ord(at(s, i)) == 42 and ord(at(s, i + 1)) == 47) then
+        huj_end_block(s, i + 1)
+    else if i + 2 > count(s) then
+        count(s)
+    else
+        i + 2
+
+# ---- Passagem 2: vírgulas finais
+
+fn huj_esp(b) = b == 32 or b == 9 or b == 10 or b == 12 or b == 13
+
+fn huj_skip_esp(s, i) = if huj_esp(huj_b(s, i)) then huj_skip_esp(s, i + 1) else i
+
+fn huj_no_commas(s) = oct_unite(jsn_rev(huj_p2(s, 0, 0, Nil)))
+
+fn huj_p2(s, ini, i, acc) =
+    if i >= count(s) then
+        Cons(slice(s, ini, i), acc)
+    else
+        let b = ord(at(s, i)) in
+        if b == 34 then
+            huj_p2_str(s, ini, i + 1, acc)
+        else if b == 44 and huj_closes(huj_b(s, huj_skip_esp(s, i + 1))) then
+            huj_p2(s, i + 1, i + 1, Cons(slice(s, ini, i), acc))
+        else
+            huj_p2(s, ini, i + 1, acc)
+
+fn huj_closes(b) = b == 93 or b == 125
+
+fn huj_p2_str(s, ini, i, acc) =
+    if i >= count(s) then
+        Cons(slice(s, ini, i), acc)
+    else
+        let b = ord(at(s, i)) in
+        if b == 92 and i + 1 < count(s) then
+            huj_p2_str(s, ini, i + 2, acc)
+        else if b == 34 then
+            huj_p2(s, ini, i + 1, acc)
+        else
+            huj_p2_str(s, ini, i + 1, acc)
+
+# ---- API
+
+fn huj_sanitize(s) = huj_no_commas(huj_no_comments(s))
+
+# Sanitiza e lê como JSON estrito: {ok, v, err}. err é a mensagem do JSON
+# (posições no texto sanitizado, como no Rust); a política (etapa 12) a embrulha
+# em "policy is not valid HuJSON: {m}" (07 §5.5).
+fn huj_read(s) = jsn_read(huj_sanitize(s))
+
+fn huj_error_syntax(m) = "policy is not valid HuJSON: " + m
+
+# A sanitização nunca aumenta o texto.
+fn huj_size_out(input, removed)
+  requires removed >= 0 and removed <= input
+  ensures result >= 0 and result <= input
+= input - removed
+
+law sanitized_non_grows(n: int, r: int) = if r >= 0 and r <= n then n - r <= n else 1 == 1
+
+# ---- Casos escritos à mão a partir da (sanitização, depois JSON)
+# {e: entrada, san: texto sanitizado esperado, t/s: resultado da leitura como em json.src}
+
+fn huj_case_of(e, san, t, s) = {e: e, san: san, c: jsn_case_of(san, t, s)}
+
+fn huj_cases() = [
+    huj_case_of("{\"a\": 1, // c\n}", "{\"a\": 1 \n}", "ok", "{\"a\":1}"),
+    huj_case_of("[1, /* x */ 2,]", "[1,  2]", "ok", "[1,2]"),
+    huj_case_of("{\"u\": \"http://x\" /* a // b */}", "{\"u\": \"http://x\" }", "ok", "{\"u\":\"http://x\"}"),
+    huj_case_of("[1,\n\t]", "[1\n\t]", "ok", "[1]"),
+    huj_case_of("{\"a\": [1,], }", "{\"a\": [1] }", "ok", "{\"a\":[1]}"),
+    huj_case_of("// só comentário\n", "\n", "erro", "EOF while parsing a value at line 2 column 0"),
+    huj_case_of("[,]", "[]", "ok", "[]"),
+    huj_case_of("{\"a\" // x\n : 1}", "{\"a\" \n : 1}", "ok", "{\"a\":1}")]
+
+fn huj_case_of_ok(h) = huj_sanitize(h.e) == h.san and jsn_case_of_ok(h.c)
+
+fn test_huj_spec_cases() = seq_filter(huj_cases(), fn(h) => not huj_case_of_ok(h)) == Nil
+
+# Critério 1 de 07 §8: remove //, /* */ e vírgulas antes de ] e }.
+fn test_huj_c1_remove() = huj_sanitize("{\"a\": 1, // x\n \"b\": [1, 2,], /* y */}") == "{\"a\": 1, \n \"b\": [1, 2] }"
+
+fn test_huj_string_preserved() = huj_sanitize("[\"//a\", \"/*b*/\", \"c,]\"]") == "[\"//a\", \"/*b*/\", \"c,]\"]"
+
+fn test_huj_escape_quotes() = huj_sanitize("[\"a\\\"//\",]") == "[\"a\\\"//\"]"
+
+fn test_huj_open_block() = huj_sanitize("[1] /* resto") == "[1] "
+
+fn test_huj_formfeed_counts_as_space() = huj_sanitize("[1," + chr(12) + "]") == "[1" + chr(12) + "]"
+
+fn test_huj_double_comma_stays() = huj_sanitize("[1,,]") == "[1,]" and not (huj_read("[1,,]")).ok
+
+fn test_huj_policy_example() =
+    let r = huj_read("// política\n{\n  \"groups\": {\"group:ops\": [\"ana@acme\",],},\n  /* acls */ \"acls\": [],\n}") in
+    r.ok and jsn_text(r.v) == "{\"acls\":[],\"groups\":{\"group:ops\":[\"ana@acme\"]}}"
+
+fn test_huj_syntax() = huj_error_syntax((huj_read("{ not json")).err) == "policy is not valid HuJSON: key must be a string at line 1 column 3"

@@ -1,0 +1,372 @@
+# accounts.src — accounts of the coordinator
+#
+# An account is an e-mail address, confirmed by a 6-digit code, and a password the coordinator never sees: it keeps
+# the SRP-6a record (session/srp_flow.src) made on the person's computer. Each account is a tenant of its own
+# ("acct-<16 hex>"), so the network of one account never sees the machines of another.
+#
+#   acc_new(secret) -> a                    secret: 32 bytes of the server, for the answers about unknown addresses
+#   acc_handle(a, req, device, now_s) -> {a, resp, key: {want, tenant, remote_only}, resolve: {want, target, email}}
+#       req  = ctl_d_account_request (op, email, record, a_pub, m1, code, token, target, remote_only)
+#       resp = AccountResponse fields (ok, err, salt, b_pub, iterations, m2, token, expires, tenant)
+#       device: the signing key of the Noise peer, which binds the SRP proofs to this channel
+#   acc_take_mails(a) -> {xs: [{to, subject, text}], a}
+#   acc_text(a) / acc_parse(text, secret)   the accounts file (users and login tokens; pending codes stay in memory)
+#
+# Rules: the same answer for an unknown address and a wrong password; 3 tries per
+# code, codes live 15 min; 5 wrong passwords lock the account for 15 min; a login token lives 30 days and is renewed
+# when used; a new password revokes every token of the account; at most acc_resolve_per_hour() ID lookups per account.
+
+use seq
+use map
+use text
+use ../codec/octets
+use ../codec/strings
+use ../crypto/crypto
+use ../session/srp_flow
+use ../policy/totp
+
+fn acc_code_ttl_s() = 900
+
+fn acc_code_tries() = 3
+
+fn acc_token_ttl_s() = 2592000
+
+fn acc_max_fails() = 5
+
+fn acc_lock_s() = 900
+
+fn acc_resolve_per_hour() = 30
+
+fn acc_max_users() = 100000
+
+fn acc_max_pending() = 10000
+
+fn acc_max_tokens() = 400000
+
+law acc_limits() = acc_code_tries() == 3 and acc_max_fails() == 5 and acc_token_ttl_s() == 30 * 86400 and acc_resolve_per_hour() > 0
+
+fn acc_new(secret) = {secret: secret, users: map_new(), pend: map_new(), logins: map_new(), tokens: map_new(), lookups: map_new(), qr: map_new(), mails: Nil, dirty: false}
+
+priv fn user_none() = {email: "", tenant: "", rec: "", fails: 0, locked_until: 0, created: 0, totp: "", totp_new: "", totp_last: 0 - 1}
+
+priv fn resp(ok, err) = {ok: ok, err: err, salt: "", b_pub: "", iterations: 0, m2: "", token: "", expires: 0, tenant: "", preauth: "", address: ""}
+
+# An empty answer (for refusals made by the server around acc_handle).
+fn acc_resp_none() = resp(false, "")
+
+priv fn none_key() = {want: false, tenant: "", remote_only: false}
+
+priv fn none_resolve() = {want: false, target: "", email: ""}
+
+priv fn out(a, r) = {a: a, resp: r, key: none_key(), resolve: none_resolve()}
+
+# ---- E-mail addresses: lowercase, 3 to 254 bytes, one "@" with text on both sides, no blank or control byte.
+fn acc_email(t) =
+    let e = strings.lowercase(strings.trim(t)) in
+    let at_n = count(seq_filter(seq_range(0, count(e)), fn(i) => at(e, i) == "@")) in
+    let k = seq_fold(seq_range(0, count(e)), 0 - 1, fn(acc, i) => if at(e, i) == "@" then i else acc) in
+    if count(e) < 3 or count(e) > 254 or at_n != 1 or k < 1 or k >= count(e) - 1 or seq_any(seq_range(0, count(e)), fn(i) => ord(at(e, i)) <= 32 or ord(at(e, i)) == 127 or at(e, i) == "|") == 1 then "" else e
+
+fn test_acc_email() = acc_email(" Ana@Example.COM ") == "ana@example.com" and acc_email("a@@b") == "" and acc_email("@b") == "" and acc_email("a b@c") == "" and acc_email("a@b") == "a@b"
+
+priv fn hex_of(n) = let r = crypto.random(n) in if r.ok then oct_to_hex(r.data_bytes) else ""
+
+priv fn code_new() = let r = crypto.random(4) in if not r.ok then "" else (let v = (ord(at(r.data_bytes, 0)) * 16777216 + ord(at(r.data_bytes, 1)) * 65536 + ord(at(r.data_bytes, 2)) * 256 + ord(at(r.data_bytes, 3))) % 1000000 in slice(str(1000000 + v), 1, 7))
+
+priv fn code_hash(a, email, code) = crypto.crypto_hmac_sha256(a.secret, "lumedesk-account-code:" + email + ":" + code)
+
+priv fn mail(a, to, subject, text) = {a with mails: if count(a.mails) >= 1000 then a.mails else seq_concat(a.mails, [{to: to, subject: subject, text: text}])}
+
+fn acc_count(a) = map_size(a.users)
+
+fn acc_tenant_of(a, email) = (map_get_or(a.users, email, user_none())).tenant
+
+fn acc_take_mails(a) = {xs: a.mails, a: {a with mails: Nil}}
+
+fn acc_binding(device) = "lumedesk-account-v1" + device
+
+# ---- Codes (register and recover)
+
+priv fn with_code(a, email, kind, rec, now) =
+    let code = code_new() in
+    if code == "" or (map_size(a.pend) >= acc_max_pending() and map_has(a.pend, email) == 0) then a
+    else
+        let a1 = {a with pend: map_put(a.pend, email, {kind: kind, h: code_hash(a, email, code), expires: now + acc_code_ttl_s(), tries: 0, rec: rec})} in
+        mail(a1, email, "LumeDesk: " + code, "Your LumeDesk code is " + code + ". It is valid for 15 minutes. If you did not ask for it, ignore this message.")
+
+priv fn code_ok(a, email, kind, code, now) =
+    let p = map_get_or(a.pend, email, {kind: "", h: "", expires: 0, tries: 0, rec: ""}) in
+    if p.kind != kind or now > p.expires or p.tries >= acc_code_tries() or count(code) != 6 then {ok: false, a: a, rec: ""}
+    else if oct_equal_ct(code_hash(a, email, code), p.h) then {ok: true, a: {a with pend: map_remove(a.pend, email)}, rec: p.rec}
+    else {ok: false, a: {a with pend: map_put(a.pend, email, {p with tries: p.tries + 1})}, rec: ""}
+
+priv fn register_op(a, req, now) =
+    let email = acc_email(req.email) in
+    let r = srp_flow.record_parse(req.record) in
+    if email == "" then out(a, resp(false, "give a valid e-mail address"))
+    else if not r.ok then out(a, resp(false, "invalid password record"))
+    else if map_has(a.users, email) == 1 then
+        # Same answer as a new address: the mail tells the owner instead.
+        out(mail(a, email, "LumeDesk: you already have an account", "Somebody tried to create a LumeDesk account with this address, which already has one. To change the password, use \"forgot my password\"."), resp(true, ""))
+    else if map_size(a.users) >= acc_max_users() then out(a, resp(false, "this server takes no new accounts"))
+    else out(with_code(a, email, "register", req.record, now), resp(true, ""))
+
+priv fn verify_op(a, req, now) =
+    let email = acc_email(req.email) in
+    let c = code_ok(a, email, "register", req.code, now) in
+    let tenant = "acct-" + hex_of(8) in
+    if email == "" or not c.ok or tenant == "acct-" then out(c.a, resp(false, "wrong or expired code"))
+    else out({c.a with users: map_put(c.a.users, email, {(user_none()) with email: email, tenant: tenant, rec: c.rec, created: now}), dirty: true}, {(resp(true, "")) with tenant: tenant})
+
+priv fn recover_op(a, req, now) =
+    let email = acc_email(req.email) in
+    if email == "" then out(a, resp(false, "give a valid e-mail address"))
+    else if map_has(a.users, email) == 0 then out(a, resp(true, ""))
+    else out(with_code(a, email, "recover", "", now), resp(true, ""))
+
+priv fn reset_op(a, req, now) =
+    let email = acc_email(req.email) in
+    let r = srp_flow.record_parse(req.record) in
+    let c = if r.ok then code_ok(a, email, "recover", req.code, now) else {ok: false, a: a, rec: ""} in
+    if email == "" or not c.ok or map_has(a.users, email) == 0 then out(c.a, resp(false, "wrong or expired code"))
+    else
+        let u = map_get_or(c.a.users, email, user_none()) in
+        let toks = map_fold(c.a.tokens, c.a.tokens, fn(m, k, t) => if t.email == email then map_remove(m, k) else m) in
+        out({c.a with users: map_put(c.a.users, email, {u with rec: req.record, fails: 0, locked_until: 0}), tokens: toks, dirty: true}, resp(true, ""))
+
+# ---- Login (SRP-6a bound to the device key of the channel)
+
+# An unknown address gets a record made from the server secret, always the same for that address, so the answer
+# looks like a real one; its proof never matches.
+priv fn fake_record(a, email) =
+    let s = crypto.crypto_hmac_sha256(a.secret, "lumedesk-account-salt:" + email) in
+    let vb = seq_fold(seq_range(0, 12), "", fn(acc, i) => acc + crypto.crypto_hmac_sha256(a.secret, "lumedesk-account-v:" + email + ":" + str(i))) in
+    srp_flow.record_parse("srp1:" + str(srp_flow.srp_min_iterations()) + ":" + oct_to_hex(oct_take(s, 16)) + ":" + oct_to_hex(slice(vb, 0, 383) + "\x01"))
+
+priv fn login_start_op(a, req, device, now) =
+    let email = acc_email(req.email) in
+    let u = map_get_or(a.users, email, user_none()) in
+    let real = email != "" and u.email != "" in
+    let r = if real then srp_flow.record_parse(u.rec) else fake_record(a, email) in
+    let rnd = crypto.random(32) in
+    let st0 = srp_flow.agent_srp(r.r, acc_binding(device), if rnd.ok then rnd.data_bytes else "") in
+    let s = srp_flow.agent_start(st0, req.a_pub) in
+    if email == "" or not r.ok or not s.ok or map_size(a.logins) >= 10000 and map_has(a.logins, device) == 0 then out(a, resp(false, "the e-mail or the password is wrong"))
+    else out({a with logins: map_put(a.logins, device, {email: email, real: real, st: s.st, at: now})}, {(resp(true, "")) with salt: s.salt, b_pub: s.b_pub, iterations: s.iterations})
+
+priv fn login_proof_op(a, req, device, now) =
+    let l = map_get_or(a.logins, device, {email: "", real: false, st: srp_flow.agent_none(), at: 0}) in
+    let a0 = {a with logins: map_remove(a.logins, device)} in
+    let u = map_get_or(a0.users, l.email, user_none()) in
+    let p = if l.email == "" or now > l.at + 60 then {ok: false, err: "", m2: ""} else srp_flow.agent_proof(l.st, req.m1) in
+    let locked = u.email != "" and now < u.locked_until in
+    let second = totp_check(u, req.code, now) in
+    if not p.ok or not l.real or locked or not second.ok then
+        let f = u.fails + 1 in
+        let a1 = if u.email == "" or locked then a0 else {a0 with users: map_put(a0.users, u.email, {u with fails: if f >= acc_max_fails() then 0 else f, locked_until: if f >= acc_max_fails() then now + acc_lock_s() else u.locked_until}), dirty: true} in
+        out(a1, resp(false, "the e-mail or the password is wrong"))
+    else
+        let tk = hex_of(32) in
+        let exp = now + acc_token_ttl_s() in
+        if tk == "" or map_size(a0.tokens) >= acc_max_tokens() then out(a0, resp(false, "try again later"))
+        else out({a0 with users: map_put(a0.users, u.email, {u with fails: 0, totp_last: second.last}), tokens: map_put(a0.tokens, oct_to_hex(crypto.crypto_sha256(tk)), {email: u.email, expires: exp}), dirty: true}, {(resp(true, "")) with m2: p.m2, token: tk, expires: exp, tenant: u.tenant})
+
+# ---- Optional second factor: TOTP of the account. A code is accepted once (its 30 s step must be later
+# than the last one used), so a code seen over a shoulder cannot be replayed in the same minute.
+priv fn totp_check(u, code, now) =
+    if u.totp == "" then {ok: true, last: u.totp_last}
+    else
+        let k = totp.key_material_of_text(u.totp) in
+        let c = totp.read_code(code) in
+        let steps = if k.ok and c.ok then seq_filter(totp.counters_matched(k.key, c.n, now), fn(s) => s > u.totp_last) else Nil in
+        if steps == Nil then {ok: false, last: u.totp_last} else {ok: true, last: seq_fold(steps, u.totp_last, fn(m, s) => if s > m then s else m)}
+
+# totp_on: a new key, kept apart until totp_confirm proves the authenticator app has it. totp_off needs a valid code.
+priv fn totp_on_op(a, req, now) =
+    let t = token_user(a, req.token, now) in
+    let u = map_get_or(t.a.users, t.email, user_none()) in
+    let g = totp.generate_key_material() in
+    if t.email == "" then out(t.a, resp(false, "log in again"))
+    else if not g.ok then out(t.a, resp(false, "try again later"))
+    else out({t.a with users: map_put(t.a.users, u.email, {u with totp_new: g.text})}, {(resp(true, "")) with address: totp.uri(u.email, g.text)})
+
+priv fn totp_confirm_op(a, req, now) =
+    let t = token_user(a, req.token, now) in
+    let u = map_get_or(t.a.users, t.email, user_none()) in
+    let c = totp_check({u with totp: u.totp_new}, req.code, now) in
+    if t.email == "" then out(t.a, resp(false, "log in again"))
+    else if u.totp_new == "" or not c.ok then out(t.a, resp(false, "that code is not right; check the clock of the phone"))
+    else out({t.a with users: map_put(t.a.users, u.email, {u with totp: u.totp_new, totp_new: "", totp_last: c.last}), dirty: true}, resp(true, ""))
+
+priv fn totp_off_op(a, req, now) =
+    let t = token_user(a, req.token, now) in
+    let u = map_get_or(t.a.users, t.email, user_none()) in
+    let c = totp_check(u, req.code, now) in
+    if t.email == "" then out(t.a, resp(false, "log in again"))
+    else if u.totp == "" or not c.ok then out(t.a, resp(false, "that code is not right"))
+    else out({t.a with users: map_put(t.a.users, u.email, {u with totp: "", totp_last: 0 - 1}), dirty: true}, resp(true, ""))
+
+# The account of a login token, renewed for 30 days; "" when it is unknown or expired.
+priv fn token_user(a, token, now) =
+    let k = oct_to_hex(crypto.crypto_sha256(token)) in
+    let t = map_get_or(a.tokens, k, {email: "", expires: 0}) in
+    if count(token) != 64 or t.email == "" or now > t.expires then {email: "", a: a}
+    else {email: t.email, a: {a with tokens: map_put(a.tokens, k, {t with expires: now + acc_token_ttl_s()}), dirty: true}}
+
+priv fn logout_op(a, req) = out({a with tokens: map_remove(a.tokens, oct_to_hex(crypto.crypto_sha256(req.token))), dirty: true}, resp(true, ""))
+
+# A one-use key of the account's tenant, for a machine joining without an invitation.
+priv fn key_for_op(a, req, now) =
+    let t = token_user(a, req.token, now) in
+    if t.email == "" then out(t.a, resp(false, "log in again"))
+    else {a: t.a, resp: {(resp(true, "")) with tenant: (map_get_or(t.a.users, t.email, user_none())).tenant}, key: {want: true, tenant: (map_get_or(t.a.users, t.email, user_none())).tenant, remote_only: req.remote_only}, resolve: none_resolve()}
+
+priv fn resolve_op(a, req, now) =
+    let t = token_user(a, req.token, now) in
+    let w = map_get_or(t.a.lookups, t.email, {from: now, n: 0}) in
+    let w1 = if now >= w.from + 3600 then {from: now, n: 0} else w in
+    if t.email == "" then out(t.a, resp(false, "log in again"))
+    else if w1.n >= acc_resolve_per_hour() then out(t.a, resp(false, "too many lookups; try again in an hour"))
+    else {a: {t.a with lookups: map_put(t.a.lookups, t.email, {w1 with n: w1.n + 1})}, resp: resp(true, ""), key: none_key(), resolve: {want: true, target: req.target, email: t.email}}
+
+# ---- Item 82: login by QR. A computer without the password asks for a pairing code (qr_start) and shows it as a QR
+# and as text; an app already logged in to the account approves it (qr_approve with its token and the code); the
+# first computer asks again (qr_poll) and gets its own login token. The code lives 5 minutes, is bound to the device
+# key of the channel that asked for it (only that channel can collect the token) and is used once.
+fn acc_qr_ttl_s() = 300
+
+fn acc_qr_max() = 10000
+
+law acc_qr_limits() = acc_qr_ttl_s() <= 600 and acc_qr_max() > 0
+
+priv fn qr_digits(b, i, acc) = if i >= count(b) or count(acc) >= 10 then acc else qr_digits(b, i + 1, if ord(at(b, i)) < 250 then acc + str(ord(at(b, i)) % 10) else acc)
+
+priv fn qr_code() = let r = crypto.random(24) in if not r.ok then "" else let c = qr_digits(r.data_bytes, 0, "") in if count(c) == 10 then c else ""
+
+priv fn qr_start_op(a, device, now) =
+    let c = qr_code() in
+    let live = map_fold(a.qr, a.qr, fn(m, k, q) => if now > q.expires then map_remove(m, k) else m) in
+    if c == "" or map_size(live) >= acc_qr_max() then out({a with qr: live}, resp(false, "try again later"))
+    else out({a with qr: map_put(live, c, {device: device, email: "", expires: now + acc_qr_ttl_s()})}, {(resp(true, "")) with address: c, expires: now + acc_qr_ttl_s()})
+
+priv fn qr_approve_op(a, req, now) =
+    let t = token_user(a, req.token, now) in
+    let q = map_get_or(t.a.qr, req.code, {device: "", email: "", expires: 0}) in
+    if t.email == "" then out(t.a, resp(false, "log in again"))
+    else if q.device == "" or now > q.expires or q.email != "" then out(t.a, resp(false, "that code is unknown or expired; show a new one"))
+    else out({t.a with qr: map_put(t.a.qr, req.code, {q with email: t.email})}, resp(true, ""))
+
+priv fn qr_poll_op(a, req, device, now) =
+    let q = map_get_or(a.qr, req.code, {device: "", email: "", expires: 0}) in
+    let tk = hex_of(32) in
+    let exp = now + acc_token_ttl_s() in
+    if q.device == "" or q.device != device or now > q.expires then out(a, resp(false, "that code is unknown or expired; show a new one"))
+    else if q.email == "" then out(a, resp(false, "waiting"))
+    else if tk == "" or map_size(a.tokens) >= acc_max_tokens() then out(a, resp(false, "try again later"))
+    else out({a with qr: map_remove(a.qr, req.code), tokens: map_put(a.tokens, oct_to_hex(crypto.crypto_sha256(tk)), {email: q.email, expires: exp}), dirty: true}, {(resp(true, "")) with token: tk, expires: exp, tenant: (map_get_or(a.users, q.email, user_none())).tenant, address: q.email})
+
+fn test_acc_qr() =
+    let a0 = {(acc_new(oct_repeat(3, 32))) with tokens: map_put(map_new(), oct_to_hex(crypto.crypto_sha256(oct_repeat(65, 64))), {email: "ana@example.com", expires: 9999999})} in
+    let s = acc_handle(a0, rq("qr_start"), "newpc", 100) in
+    let code = s.resp.address in
+    let early = acc_handle(s.a, {(rq("qr_poll")) with code: code}, "newpc", 101) in
+    let thief = acc_handle(s.a, {(rq("qr_approve")) with token: oct_repeat(66, 64), code: code}, "x", 101) in
+    let ok = acc_handle(s.a, {(rq("qr_approve")) with token: oct_repeat(65, 64), code: code}, "phone", 102) in
+    let other = acc_handle(ok.a, {(rq("qr_poll")) with code: code}, "otherpc", 103) in
+    let got = acc_handle(ok.a, {(rq("qr_poll")) with code: code}, "newpc", 103) in
+    let again = acc_handle(got.a, {(rq("qr_poll")) with code: code}, "newpc", 104) in
+    let late = acc_handle(ok.a, {(rq("qr_poll")) with code: code}, "newpc", 100 + acc_qr_ttl_s() + 1) in
+    s.resp.ok and count(code) == 10 and early.resp.err == "waiting" and not thief.resp.ok and ok.resp.ok and not other.resp.ok and got.resp.ok and count(got.resp.token) == 64 and not again.resp.ok and not late.resp.ok
+
+fn test_acc_totp() =
+    let tk = oct_repeat(65, 64) in
+    let a0 = {(acc_new(oct_repeat(3, 32))) with users: map_put(map_new(), "ana@example.com", {(user_none()) with email: "ana@example.com", tenant: "acct-1", rec: srp_flow.record_text(srp_flow.record_new("correct horse", oct_repeat(5, 16), 100000))}), tokens: map_put(map_new(), oct_to_hex(crypto.crypto_sha256(tk)), {email: "ana@example.com", expires: 9999999})} in
+    let on = acc_handle(a0, {(rq("totp_on")) with token: tk}, "d", 1000000) in
+    let u = map_get_or(on.a.users, "ana@example.com", user_none()) in
+    let key = (totp.key_material_of_text(u.totp_new)).key in
+    let code = fn(t) => let n = str(totp.code_n(key, t)) in oct_unite([slice("000000", 0, 6 - count(n)), n]) in
+    let bad = acc_handle(on.a, {(rq("totp_confirm")) with token: tk, code: "000000"}, "d", 1000000) in
+    let ok = acc_handle(on.a, {(rq("totp_confirm")) with token: tk, code: code(1000000)}, "d", 1000000) in
+    let u2 = map_get_or(ok.a.users, "ana@example.com", user_none()) in
+    let replay = totp_check(u2, code(1000000), 1000000) in
+    let next = totp_check(u2, code(1000060), 1000060) in
+    let kept = map_get_or((acc_parse(acc_text(ok.a), "")).users, "ana@example.com", user_none()) in
+    on.resp.ok and count(on.resp.address) > 20 and u.totp == "" and not bad.resp.ok and ok.resp.ok and u2.totp != "" and not replay.ok and next.ok and kept.totp == u2.totp and kept.totp_last == u2.totp_last
+
+fn acc_handle(a, req, device, now) =
+    if req.op == "register" then register_op(a, req, now)
+    else if req.op == "verify" then verify_op(a, req, now)
+    else if req.op == "recover" then recover_op(a, req, now)
+    else if req.op == "reset" then reset_op(a, req, now)
+    else if req.op == "login_start" then login_start_op(a, req, device, now)
+    else if req.op == "qr_start" then qr_start_op(a, device, now)
+    else if req.op == "totp_on" then totp_on_op(a, req, now)
+    else if req.op == "totp_confirm" then totp_confirm_op(a, req, now)
+    else if req.op == "totp_off" then totp_off_op(a, req, now)
+    else if req.op == "qr_approve" then qr_approve_op(a, req, now)
+    else if req.op == "qr_poll" then qr_poll_op(a, req, device, now)
+    else if req.op == "login_proof" then login_proof_op(a, req, device, now)
+    else if req.op == "logout" then logout_op(a, req)
+    else if req.op == "key" then key_for_op(a, req, now)
+    else if req.op == "resolve" then resolve_op(a, req, now)
+    else out(a, resp(false, "unknown account operation"))
+
+# Codes, logins and lookup windows that ran out go away (called about once a minute).
+fn acc_sweep(a, now) = {a with qr: map_fold(a.qr, a.qr, fn(m, k, q) => if now > q.expires then map_remove(m, k) else m), pend: map_fold(a.pend, a.pend, fn(m, k, p) => if now > p.expires then map_remove(m, k) else m), logins: map_fold(a.logins, a.logins, fn(m, k, l) => if now > l.at + 60 then map_remove(m, k) else m), tokens: map_fold(a.tokens, a.tokens, fn(m, k, t) => if now > t.expires then map_remove(m, k) else m), lookups: map_fold(a.lookups, a.lookups, fn(m, k, w) => if now >= w.from + 3600 then map_remove(m, k) else m)}
+
+# ---- The accounts file: "u|email|tenant|record|created|fails|locked_until" and "t|sha256 hex|email|expires"
+
+fn acc_text(a) =
+    # one piece per line, joined once (a running concatenation would copy the whole file for every account)
+    oct_unite(map_fold(a.tokens, map_fold(a.users, Nil, fn(acc, k, u) => Cons("u|" + u.email + "|" + u.tenant + "|" + u.rec + "|" + str(u.created) + "|" + str(u.fails) + "|" + str(u.locked_until) + "|" + u.totp + "|" + str(u.totp_last) + chr(10), acc)), fn(acc, k, t) => Cons("t|" + k + "|" + t.email + "|" + str(t.expires) + chr(10), acc)))
+
+priv fn cut(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+
+priv fn num(t) = if count(t) > 0 and count(t) <= 15 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1 then toint(t) else 0
+
+priv fn lines(t) = seq_rev(lines_from(t, 0, Nil))
+
+priv fn lines_from(t, pos, acc) =
+    if pos >= count(t) then acc
+    else (let e = str_find(t, chr(10), pos) in if e < 0 then Cons(slice(t, pos, count(t)), acc) else lines_from(t, e + 1, Cons(slice(t, pos, e), acc)))
+
+fn acc_parse(text, secret) =
+    seq_fold(seq_take(lines(text), acc_max_users() + acc_max_tokens()), acc_new(secret), fn(a, l) =>
+        let f = cut(l) in
+        if (count(f) == 7 or count(f) == 9) and seq_nth(f, 0) == "u" and acc_email(seq_nth(f, 1)) == seq_nth(f, 1) and (srp_flow.record_parse(seq_nth(f, 3))).ok and map_size(a.users) < acc_max_users() then
+            {a with users: map_put(a.users, seq_nth(f, 1), {email: seq_nth(f, 1), tenant: seq_nth(f, 2), rec: seq_nth(f, 3), created: num(seq_nth(f, 4)), fails: num(seq_nth(f, 5)), locked_until: num(seq_nth(f, 6)), totp: if count(f) == 9 and (totp.key_material_of_text(seq_nth(f, 7))).ok then seq_nth(f, 7) else "", totp_new: "", totp_last: if count(f) == 9 then num(seq_nth(f, 8)) else 0 - 1})}
+        else if count(f) == 4 and seq_nth(f, 0) == "t" and count(seq_nth(f, 1)) == 64 and map_size(a.tokens) < acc_max_tokens() then
+            {a with tokens: map_put(a.tokens, seq_nth(f, 1), {email: seq_nth(f, 2), expires: num(seq_nth(f, 3))})}
+        else a)
+
+# ---- Tests: register, verify, login, wrong password, lockout, reset, tokens
+
+priv fn rq(op) = {op: op, email: "ana@example.com", record: "", a_pub: "", m1: "", code: "", token: "", target: "", remote_only: false}
+
+priv fn code_in(m) = slice(m.subject, 10, 16)
+
+fn test_acc_flow() =
+    let rec = srp_flow.record_new("correct horse", oct_repeat(5, 16), 100000) in
+    let a0 = acc_new(oct_repeat(3, 32)) in
+    let r1 = acc_handle(a0, {(rq("register")) with record: srp_flow.record_text(rec)}, "dev", 100) in
+    let ml = acc_take_mails(r1.a) in
+    let code = code_in(seq_nth(ml.xs, 0)) in
+    let bad = acc_handle(ml.a, {(rq("verify")) with code: "000000"}, "dev", 101) in
+    let v = acc_handle(ml.a, {(rq("verify")) with code: code}, "dev", 101) in
+    let cs = srp_flow.client_srp("correct horse", acc_binding("dev"), oct_repeat(8, 32)) in
+    let st = acc_handle(v.a, {(rq("login_start")) with a_pub: srp_flow.client_a(cs)}, "dev", 102) in
+    let ch = srp_flow.client_challenge(cs, st.resp.salt, st.resp.b_pub, st.resp.iterations) in
+    let pr = acc_handle(st.a, {(rq("login_proof")) with m1: ch.m1}, "dev", 103) in
+    let k = acc_handle(pr.a, {(rq("key")) with token: pr.resp.token}, "other", 104) in
+    let unknown = acc_handle(v.a, {(rq("login_start")) with email: "nobody@example.com", a_pub: srp_flow.client_a(cs)}, "dev", 102) in
+    r1.resp.ok and count(code) == 6 and not bad.resp.ok and v.resp.ok and v.resp.tenant != "" and st.resp.ok and pr.resp.ok and (srp_flow.client_confirm(ch.st, pr.resp.m2)).ok and count(pr.resp.token) == 64 and k.key.want and k.key.tenant == v.resp.tenant and unknown.resp.ok and count(unknown.resp.salt) == 16
+
+fn test_acc_lockout_and_reset() =
+    let rec = srp_flow.record_new("correct horse", oct_repeat(5, 16), 100000) in
+    let base = {(acc_new(oct_repeat(3, 32))) with users: map_put(map_new(), "ana@example.com", {(user_none()) with email: "ana@example.com", tenant: "acct-1", rec: srp_flow.record_text(rec)})} in
+    let wrong = fn(a, t) => let cs = srp_flow.client_srp("bad", acc_binding("d"), oct_repeat(8, 32)) in let s = acc_handle(a, {(rq("login_start")) with a_pub: srp_flow.client_a(cs)}, "d", t) in let c = srp_flow.client_challenge(cs, s.resp.salt, s.resp.b_pub, s.resp.iterations) in (acc_handle(s.a, {(rq("login_proof")) with m1: c.m1}, "d", t)).a in
+    let a5 = seq_fold(seq_range(0, 5), base, fn(a, i) => wrong(a, 200 + i)) in
+    let u = map_get_or(a5.users, "ana@example.com", user_none()) in
+    let rc = acc_take_mails((acc_handle(a5, rq("recover"), "d", 300)).a) in
+    let rs = acc_handle(rc.a, {(rq("reset")) with code: code_in(seq_nth(rc.xs, 0)), record: srp_flow.record_text(rec)}, "d", 301) in
+    u.locked_until == 204 + acc_lock_s() and rs.resp.ok and (map_get_or((acc_parse(acc_text(rs.a), oct_repeat(3, 32))).users, "ana@example.com", user_none())).tenant == "acct-1"

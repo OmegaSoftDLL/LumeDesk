@@ -1,0 +1,51 @@
+# panel_pages.src — HTML of the operator panel, without I/O and without any script
+#
+#   html_esc(t) -> HTML-escaped text (& < > " ' and control bytes)
+#   page(title, user, csrf, body) -> a whole document with the navigation and the logout form
+#   login_page(message) ; text_block(t) (a <pre>) ; form(action, csrf, fields, button) ; notice(t)
+#
+# Every page is generated here, in Lume; there is no JavaScript at all, and the CSP the server sends forbids it
+# (default-src 'none'), so an injected tag cannot run. Every value from the coordinator passes through html_esc().
+
+use seq
+
+fn html_esc(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = at(t, i) in let o = ord(c) in acc + (if c == "&" then "&amp;" else if c == "<" then "&lt;" else if c == ">" then "&gt;" else if c == "\"" then "&quot;" else if c == "'" then "&#39;" else if o < 32 and o != 10 and o != 9 then "" else c))
+
+# Worst case of html_esc: one input byte becomes at most esc_max_growth() bytes ("&quot;").
+fn esc_max_growth() = 6
+
+law escaped_bounded(n: int) = if n >= 0 then n * esc_max_growth() >= n and n * esc_max_growth() <= 6 * n else 1 == 1
+
+fn nav() = [["/", "Devices"], ["/map", "Map"], ["/alerts", "Alerts"], ["/scripts", "Scripts"], ["/vault", "Vault"], ["/results", "Results"], ["/sessions", "Sessions"], ["/recordings", "Recordings"], ["/routes", "VPN routes"], ["/schedules", "Schedules"], ["/requests", "Access requests"], ["/policy", "Policy"], ["/updates", "Updates"], ["/audit", "Audit"], ["/operators", "Operators"], ["/keys", "Keys and links"]]
+
+fn hidden_csrf(csrf) = "<input type=\"hidden\" name=\"csrf\" value=\"" + html_esc(csrf) + "\">"
+
+# fields: [{name, label, kind ("text" | "password" | "number" | "checkbox")}]
+fn form(action, csrf, fields, button) = "<form method=\"post\" action=\"" + html_esc(action) + "\">" + hidden_csrf(csrf) + seq_fold(fields, "", fn(acc, f) => acc + "<label>" + html_esc(f.label) + " <input type=\"" + html_esc(f.kind) + "\" name=\"" + html_esc(f.name) + "\"" + (if f.kind == "checkbox" then " value=\"1\"" else "") + "></label> ") + "<button type=\"submit\">" + html_esc(button) + "</button></form>"
+
+fn text_block(t) = "<pre>" + html_esc(t) + "</pre>"
+
+fn notice(t) = if t == "" then "" else "<p role=\"status\"><strong>" + html_esc(t) + "</strong></p>"
+
+fn page(title, user, csrf, body) =
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>" + html_esc(title) + " — LumeDesk</title></head><body><header><nav>" + seq_fold(nav(), "", fn(acc, l) => acc + "<a href=\"" + seq_nth(l, 0) + "\">" + html_esc(seq_nth(l, 1)) + "</a> ") + "</nav><p>" + html_esc(user) + "</p><form method=\"post\" action=\"/logout\">" + hidden_csrf(csrf) + "<button type=\"submit\">Log out</button></form></header><main><h1>" + html_esc(title) + "</h1>" + body + "</main></body></html>"
+
+fn login_page(message) = login_page_sso(message, false)
+
+# With single sign-on configured, the page also links to /oidc/start.
+fn login_page_sso(message, sso) = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Log in — LumeDesk</title></head><body><main><h1>LumeDesk</h1>" + notice(message) + "<form method=\"post\" action=\"/login\"><label>Name <input type=\"text\" name=\"name\" autocomplete=\"username\"></label> <label>Password <input type=\"password\" name=\"password\" autocomplete=\"current-password\"></label> <label>Code <input type=\"text\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\"></label> <button type=\"submit\">Log in</button></form>" + (if sso then "<p><a href=\"/oidc/start\">Sign in with single sign-on</a></p>" else "") + "</main></body></html>"
+
+# ---- Tests
+
+fn test_pgs_escape() = html_esc("<script>alert('x')</script>&\"") == "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;" and html_esc("a\x01b\nc") == "ab\nc"
+
+# A device name with markup never becomes markup, and no page carries a script tag.
+fn test_pgs_no_injection() =
+    let p = page("Devices", "alice<b>", "tok\"en", text_block("<img src=x onerror=1>")) in
+    let has = fn(s, x) => seq_any(seq_range(0, count(s) - count(x) + 1), fn(i) => slice(s, i, i + count(x)) == x) == 1 in
+    not has(p, "<img") and not has(p, "<script") and not has(p, "alice<b>") and has(p, "&lt;img src=x onerror=1&gt;") and has(p, "value=\"tok&quot;en\"") and not has(login_page("<x>"), "<x>")
+
+# The escape never grows a text by more than esc_max_growth() bytes per byte.
+fn test_pgs_growth() =
+    let t = "\"\"\"<>&'" in
+    count(html_esc(t)) <= esc_max_growth() * count(t) and count(html_esc("\"")) == esc_max_growth() and html_esc("") == ""

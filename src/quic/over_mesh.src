@@ -1,0 +1,329 @@
+# sobre_mesh.src — QUIC sobre o socket virtual da mesh
+#
+# Cada par da mesh é o endereço virtual <IPv4 da mesh>:7070. O nó (mesh/no.src)
+# leva os datagramas QUIC dentro do túnel; este módulo guarda as conexões QUIC
+# e faz a ponte entre as duas pontas.
+#
+#   novo(id) -> {ok, qm}                 o certificado do servidor é a identidade (01 §4.5)
+#   conectar(qm, no, destino, agora) -> {ok, err, qm, chave}
+#        o cliente verifica o TLS contra a chave Ed25519 do par no netmap; chave = scid local
+#   entregar(qm, xs, agora) -> qm        xs = datagramas vindos de no.receber
+#   transmitir(qm, no, agora) -> {qm, no}
+#   passo(qm, no, espera) -> {qm, no}    um giro do laço: rede, timers e envio
+#   par_de(no, origem) -> {achou, par}   o agente identifica o par pela origem (02 §3.1)
+#   con(qm, chave) / trocar(qm, chave, c): acesso a uma conexão
+#   eventos(qm) -> {xs, qm}: {tipo: "aceita" | "fechada", chave, remoto}
+#
+# Roteamento: o DCID de cada pacote é o CID que escolhemos (scid) ou, no
+# primeiro Initial que o servidor aceitou, o DCID original do cliente (odcid).
+# Initial de origem desconhecida, com 1200 bytes ou mais, abre conexão nova
+# no papel de servidor; o resto é descartado. Datagrama vindo de um IP que não
+# está no netmap já foi recusado pelo socket mágico (05 §4.4).
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../identity/identity
+use ../mesh/socket
+use ../mesh/node
+use codec
+use connection
+use x509
+use ../codec/test_ports
+
+# Limite de conexões QUIC simultâneas: uma tempestade de Initials não esgota a memória.
+priv fn max_conns() = 64
+
+# Por par: um nó da mesh sozinho não ocupa a tabela inteira com handshakes.
+fn max_per_peer() = 8
+
+fn of_peer(qm, remote) = seq_len(seq_filter(qm.conns, fn(x) => x.remote == remote))
+
+fn over_mesh_new(id) =
+    let c = x509.x509_certificate(id) in
+    {ok: c.ok, qm: {id: id, cfg_srv: connection.cfg_server(id, c.der), conns: Nil, event_list: Nil}}
+
+fn over_mesh_ev(type_tag, key, remote) = {type_tag: type_tag, key: key, remote: remote}
+
+priv fn with_ev(qm, e) = {qm with event_list: socket.snoc(qm.event_list, e)}
+
+fn over_mesh_event_list(qm) = {xs: qm.event_list, qm: {qm with event_list: Nil}}
+
+priv fn find(qm, key) = seq_fold(qm.conns, {found: false, x: {key: "", remote: address.sock_empty(), c: connection.connection_new("", connection.cfg_client("", ""), "", "", "", 0)}}, fn(acc, x) => if not acc.found and x.key == key then {found: true, x: x} else acc)
+
+fn cxn(qm, key) = (find(qm, key)).x.c
+
+fn swap(qm, key, c) = {qm with conns: seq_map(qm.conns, fn(x) => if x.key == key then {x with c: c} else x)}
+
+fn peer_of(nd, origin) = socket.per_ip(nd.ms, origin.ip)
+
+fn over_mesh_connect(qm, nd, destination, now) =
+    if destination.ip.v != 4 or destination.port != socket.port_mesh() then
+        {ok: false, err: "endereco_nao_disponivel", qm: qm, key: ""}
+    else
+        let p = peer_of(nd, destination) in
+        if not p.found then
+            {ok: false, err: "par_desconhecido", qm: qm, key: ""}
+        else if seq_len(qm.conns) >= max_conns() then
+            {ok: false, err: "conexoes_demais", qm: qm, key: ""}
+        else
+            let c = connection.quic_client(connection.cfg_client(p.mesh_peer.pub.sgn, ""), now) in
+            if c.closed then
+                {ok: false, err: "sem_aleatoriedade", qm: qm, key: ""}
+            else
+                {ok: true, err: "", qm: {qm with conns: socket.snoc(qm.conns, {key: c.scid, remote: destination, c: c})}, key: c.scid}
+
+# Para quem vai o datagrama: o scid casa com qualquer pacote; o odcid só com a mesma origem.
+fn route(qm, origin, dcid) = seq_fold(qm.conns, {found: false, key: ""}, fn(acc, x) => if acc.found then acc else if x.key == dcid or (x.c.role == "servidor" and x.c.odcid == dcid and x.remote == origin) then {found: true, key: x.key} else acc)
+
+priv fn one(qm, d, now) =
+    let h = codec.read_header(d.data_bytes, connection.size_cid()) in
+    if not h.ok then
+        qm
+    else
+        let r = route(qm, d.origin, h.dcid) in
+        if r.found then
+            (let x = find(qm, r.key) in swap(qm, r.key, connection.connection_recv(x.x.c, d.data_bytes, now)))
+        else if seq_len(qm.conns) >= max_conns() or of_peer(qm, d.origin) >= max_per_peer() then
+            qm
+        else
+            let a = connection.connection_accept(qm.cfg_srv, d.data_bytes, now) in
+            if not a.ok then
+                qm
+            else
+                with_ev({qm with conns: socket.snoc(qm.conns, {key: a.c.scid, remote: d.origin, c: a.c})}, over_mesh_ev("aceita", a.c.scid, d.origin))
+
+priv fn deliver(qm, xs, now) = seq_fold(xs, qm, fn(acc, d) => one(acc, d, now))
+
+priv fn timeout(qm, now) = {qm with conns: seq_map(qm.conns, fn(x) => {x with c: connection.timeout(x.c, now)})}
+
+priv fn next_timeout(qm) = seq_fold(qm.conns, 0 - 1, fn(acc, x) => node.smaller_def(acc, connection.next_timeout(x.c)))
+
+# Conexões fechadas saem da tabela e viram evento.
+priv fn collect(qm) = collect_on(qm, node.now_ms())
+
+fn collect_on(qm, now) = seq_fold(qm.conns, {qm with conns: Nil}, fn(acc, x) => if x.c.closed or (x.c.role == "servidor" and connection.handshake_overdue(x.c, now)) then with_ev(acc, over_mesh_ev("fechada", x.key, x.remote)) else {acc with conns: socket.snoc(acc.conns, x)})
+
+fn over_mesh_transmit(qm, nd, now) = seq_fold(qm.conns, {qm: {qm with conns: Nil}, node: nd}, fn(acc, x) => let t = connection.transmit(x.c, now) in let n = seq_fold(t.datagrams, acc.node, fn(m, dg) => (node.node_send(m, x.remote, dg)).node) in {qm: {acc.qm with conns: socket.snoc(acc.qm.conns, {x with c: t.c})}, node: n})
+
+fn wait_ms(qm, wait, now) =
+    let p = next_timeout(qm) in
+    if p < 0 then
+        wait
+    else if p <= now then
+        0
+    else if p - now < wait then
+        p - now
+    else
+        wait
+
+fn over_mesh_step(qm, nd, wait) =
+    let n1 = node.step(nd, wait_ms(qm, wait, node.now_ms())) in
+    let r = node.node_recv(n1) in
+    let now = node.now_ms() in
+    let q1 = timeout(deliver(qm, r.xs, now), now) in
+    let t = over_mesh_transmit(q1, r.node, now) in
+    {qm: collect(t.qm), node: t.node}
+
+fn mesh_run_until(qm, nd, deadline) =
+    if node.now_ms() >= deadline then
+        {qm: qm, node: nd}
+    else
+        let p = over_mesh_step(qm, nd, 20) in
+        mesh_run_until(p.qm, p.node, deadline)
+
+law max_conns_positive(x: int) = max_conns() > 0
+
+# ---- Testes de rede: relay + nó B (servidor QUIC de eco) + nó A (cliente), em 3 processos
+
+fn dest_b() = node.node_sk("100.64.0.2:7070")
+
+# Servidor de eco: junta cada stream até o FIN e devolve "eco:" + dados.
+fn eco_streams(qm, bufs) = seq_fold(qm.conns, {qm: qm, bufs: bufs}, fn(acc, x) => let e = connection.event_list(cxn(acc.qm, x.key)) in let ids = seq_map(seq_filter(e.xs, fn(v) => v.type_tag == "stream" or v.type_tag == "legivel"), fn(v) => v.id) in seq_fold(ids, {qm: swap(acc.qm, x.key, e.c), bufs: acc.bufs}, fn(a2, id) => let l = connection.parse(cxn(a2.qm, x.key), id) in let k = x.key + "/" + str(id) in let prev = seq_fold(a2.bufs, "", fn(s, b) => if b.k == k then b.d else s) in let everything = prev + l.data_bytes in let resto = seq_filter(a2.bufs, fn(b) => b.k != k) in if l.fin then (let w = connection.connection_write(l.c, id, "eco:" + everything, true) in {qm: swap(a2.qm, x.key, w.c), bufs: resto}) else {qm: swap(a2.qm, x.key, l.c), bufs: socket.snoc(resto, {k: k, d: everything})}))
+
+fn serve_eco(qm, n, bufs, deadline, accepted_items) =
+    if node.now_ms() >= deadline then
+        {qm: qm, node: n, accepted_items: accepted_items}
+    else
+        let p = over_mesh_step(qm, n, 20) in
+        let ev = over_mesh_event_list(p.qm) in
+        let new_ones = seq_filter(ev.xs, fn(e) => e.type_tag == "aceita" and (peer_of(p.node, e.remote)).found and (peer_of(p.node, e.remote)).mesh_peer.hostname == "alice-desk") in
+        let e = eco_streams(ev.qm, bufs) in
+        serve_eco(e.qm, p.node, e.bufs, deadline, accepted_items + seq_len(new_ones))
+
+fn node_b_quic(p, ms) =
+    let s = os_sleep_ms(300) in
+    let pb = node.peer_b(p) in
+    let a = node.node_open(socket.idb(), pb, node.seq_head(pb.endpoints), [node.grant_of(socket.idb(), 2, p)], Nil, false) in
+    if not a.ok then
+        8
+    else
+        let q = over_mesh_new(socket.idb()) in
+        let r = serve_eco(q.qm, node.upsert(a.node, node.peer_a(p)), Nil, node.now_ms() + ms, 0) in
+        let z = node.node_shut(r.node) in
+        if r.accepted_items >= 1 then
+            0
+        else
+            6
+
+fn wait_for(qm, n, key, ok, deadline) =
+    if node.now_ms() >= deadline then
+        {qm: qm, node: n, ok: false}
+    else
+        let c = cxn(qm, key) in
+        if ok(c) then
+            {qm: qm, node: n, ok: true}
+        else
+            let p = over_mesh_step(qm, n, 20) in
+            wait_for(p.qm, p.node, key, ok, deadline)
+
+fn read_everything(qm, key, id, acc) =
+    let l = connection.parse(cxn(qm, key), id) in
+    {qm: swap(qm, key, l.c), data_bytes: acc + l.data_bytes, fin: l.fin}
+
+fn wait_reply(qm, n, key, id, acc, deadline) =
+    if node.now_ms() >= deadline then
+        {ok: false, data_bytes: acc, qm: qm, node: n}
+    else
+        let l = read_everything(qm, key, id, acc) in
+        if l.fin then
+            {ok: true, data_bytes: l.data_bytes, qm: l.qm, node: n}
+        else
+            let p = over_mesh_step(l.qm, n, 20) in
+            wait_reply(p.qm, p.node, key, id, l.data_bytes, deadline)
+
+# Cada teste de rede usa uma faixa de portas só dele (codec/portas_teste): reusar as portas do teste
+# anterior (inclusive as dos testes do no.src, que rodam no mesmo pacote) deixava os testes instáveis.
+fn three_processes_quic(f) = three_processes_quic_on(10, f)
+
+fn three_processes_quic_on(d, f) =
+    let p = test_ports.range(d) in
+    let pr = os_fork() in
+    if pr == 0 then
+        os_exit(test_ports.guarded(fn() => node.relay_alive(p, 9000)))
+    else
+        let pbid = os_fork() in
+        if pbid == 0 then
+            os_exit(test_ports.guarded(fn() => node_b_quic(p, 8000)))
+        else
+            let s = os_sleep_ms(600) in
+            let pa = node.peer_a(p) in
+            let a = node.node_open(socket.forth(), pa, node.seq_head(pa.endpoints), [node.grant_of(socket.forth(), 1, p)], Nil, false) in
+            let r = if a.ok then f(node.upsert(a.node, node.peer_b(p))) else false in
+            let w1 = os_waitpid_status(pbid) in
+            let w2 = os_waitpid(pr) in
+            r and w1 == 0
+
+fn data_test() = connection.large(50000)
+
+# Handshake verificado contra a chave do netmap e 50 KB de eco num stream, pelo endereço virtual.
+fn fluxo_eco(n0) =
+    let q = over_mesh_new(socket.forth()) in
+    let c = over_mesh_connect(q.qm, n0, dest_b(), node.now_ms()) in
+    if not c.ok then
+        false
+    else
+        let e = wait_for(c.qm, n0, c.key, fn(x) => x.ready, node.now_ms() + 4000) in
+        let a = connection.open(cxn(e.qm, c.key), true) in
+        let w = connection.connection_write(a.c, a.id, data_test(), true) in
+        let r = wait_reply(swap(e.qm, c.key, w.c), e.node, c.key, a.id, "", node.now_ms() + 6000) in
+        let z = node.node_shut(r.node) in
+        e.ok and a.ok and w.ok and r.ok and r.data_bytes == "eco:" + data_test()
+
+fn test_qm_eco_via_mesh() = three_processes_quic(fluxo_eco)
+
+# ---- Testes sem rede
+
+fn node_local() = node.upsert((node.node_open(socket.forth(), node.peer_a(1), node.node_sk("127.0.0.1:0"), Nil, Nil, false)).node, node.peer_b(1))
+
+fn test_qm_connect_rejects() =
+    let n = node_local() in
+    let q = (over_mesh_new(socket.forth())).qm in
+    let a = over_mesh_connect(q, n, node.node_sk("100.64.0.2:7071"), 0) in
+    let b = over_mesh_connect(q, n, node.node_sk("100.64.0.9:7070"), 0) in
+    let c = over_mesh_connect(q, n, dest_b(), 0) in
+    let z = node.node_shut(n) in
+    not a.ok and a.err == "endereco_nao_disponivel" and not b.ok and b.err == "par_desconhecido" and c.ok and seq_len(c.qm.conns) == 1 and (cxn(c.qm, c.key)).cfg.key_expected == (socket.idb()).pub_sig
+
+# Datagrama que não é Initial de conexão nova, ou é curto demais, é descartado sem abrir conexão.
+fn test_qm_discards_garbage() =
+    let q = (over_mesh_new(socket.idb())).qm in
+    let o = node.node_sk("100.64.0.1:7070") in
+    let q1 = deliver(q, [{origin: o, data_bytes: "\x40" + oct_repeat(1, 30)}, {origin: o, data_bytes: "\xc0\x00\x00\x00\x01"}, {origin: o, data_bytes: ""}], 0) in
+    seq_len(q1.conns) == 0 and seq_len(q1.event_list) == 0
+
+# Cliente e servidor ligados direto pela tabela (sem nó): o servidor nasce do Initial e as duas pontas ficam prontas.
+fn bridge(qa, qb, now, n) = if n == 0 then {a: qa, b: qb} else let ta = seq_fold(qa.conns, {q: {qa with conns: Nil}, dgs: Nil}, fn(acc, x) => let t = connection.transmit(x.c, now) in {q: {acc.q with conns: socket.snoc(acc.q.conns, {x with c: t.c})}, dgs: seq_concat(acc.dgs, seq_map(t.datagrams, fn(d) => {origin: node.node_sk("100.64.0.1:7070"), data_bytes: d}))}) in let b1 = deliver(qb, ta.dgs, now) in let tb = seq_fold(b1.conns, {q: {b1 with conns: Nil}, dgs: Nil}, fn(acc, x) => let t = connection.transmit(x.c, now) in {q: {acc.q with conns: socket.snoc(acc.q.conns, {x with c: t.c})}, dgs: seq_concat(acc.dgs, seq_map(t.datagrams, fn(d) => {origin: dest_b(), data_bytes: d}))}) in let a1 = deliver(ta.q, tb.dgs, now) in bridge(a1, tb.q, now + 5, n - 1)
+
+fn test_qm_table_client_server() =
+    let n = node_local() in
+    let qa = (over_mesh_new(socket.forth())).qm in
+    let c = over_mesh_connect(qa, n, dest_b(), 0) in
+    let z = node.node_shut(n) in
+    let qb = (over_mesh_new(socket.idb())).qm in
+    let p = bridge(c.qm, qb, 1, 6) in
+    let ca = cxn(p.a, c.key) in
+    seq_len(p.b.conns) == 1 and ca.ready and (seq_head_c(p.b.conns)).c.ready and seq_len(seq_filter(p.b.event_list, fn(e) => e.type_tag == "aceita")) == 1
+
+fn seq_head_c(xs) = match xs
+    Cons(h, t) => h
+    Nil        => {key: "", remote: address.sock_empty(), c: connection.connection_new("", connection.cfg_client("", ""), "", "", "", 0)}
+
+# Chave errada no netmap: o cliente recusa o certificado e a conexão some da tabela.
+fn test_qm_key_wrong() =
+    let n = node_local() in
+    let qa = (over_mesh_new(socket.forth())).qm in
+    let c = over_mesh_connect(qa, n, dest_b(), 0) in
+    let z = node.node_shut(n) in
+    let qb = (over_mesh_new(socket.ide(9))).qm in
+    let p = bridge(c.qm, qb, 1, 6) in
+    let ca = cxn(p.a, c.key) in
+    not ca.ready and (ca.closing or ca.closed)
+
+# Um par só abre no máximo 8 conexões; o nono Initial dele é descartado, o de outro par ainda entra.
+fn initial_of(n) =
+    let c = connection.client_with(connection.cfg_client((socket.idb()).pub_sig, ""), oct_repeat(n, 8), oct_repeat(n + 1, 8), oct_repeat(1, 32), oct_repeat(2, 32), 0) in
+    nth_dg((connection.transmit(c, 0)).datagrams)
+
+fn nth_dg(xs) = match xs
+    Cons(h, t) => h
+    Nil        => ""
+
+fn test_qm_limit_per_peer() =
+    let q = (over_mesh_new(socket.idb())).qm in
+    let a = node.node_sk("100.64.0.1:7070") in
+    let q1 = deliver(q, seq_map(seq_range(0, 9), fn(n) => {origin: a, data_bytes: initial_of(10 + 2 * n)}), 0) in
+    let q2 = deliver(q1, [{origin: node.node_sk("100.64.0.3:7070"), data_bytes: initial_of(60)}], 0) in
+    seq_len(q1.conns) == max_per_peer() and seq_len(q2.conns) == max_per_peer() + 1
+
+# Troca de rede no meio de uma transferência pela mesh: o nó A troca de socket (porta nova, o
+# endereço antigo some), a mesh acha o caminho de novo (relay, depois direto) e a sessão QUIC segue.
+fn wait_reply_swapping(qm, n, key, id, acc, deadline, swap_on) =
+    if node.now_ms() >= deadline then
+        {ok: false, data_bytes: acc, qm: qm, node: n, swapped: swap_on == 0}
+    else
+        let l = read_everything(qm, key, id, acc) in
+        if l.fin then
+            {ok: true, data_bytes: l.data_bytes, qm: l.qm, node: n, swapped: swap_on == 0}
+        else
+            let t = if swap_on > 0 and count(l.data_bytes) >= swap_on then node.swap_socket(n, node.node_sk("127.0.0.1:0")) else {ok: false, node: n} in
+            let p = over_mesh_step(l.qm, t.node, 20) in
+            wait_reply_swapping(p.qm, p.node, key, id, l.data_bytes, deadline, if t.ok then 0 else swap_on)
+
+fn data_exchange() = connection.large(300000)
+
+fn fluxo_exchange(n0) =
+    let q = over_mesh_new(socket.forth()) in
+    let c = over_mesh_connect(q.qm, n0, dest_b(), node.now_ms()) in
+    if not c.ok then
+        false
+    else
+        let e = wait_for(c.qm, n0, c.key, fn(x) => x.ready, node.now_ms() + 4000) in
+        let port0 = e.node.port in
+        let a = connection.open(cxn(e.qm, c.key), true) in
+        let w = connection.connection_write(a.c, a.id, data_exchange(), true) in
+        let r = wait_reply_swapping(swap(e.qm, c.key, w.c), e.node, c.key, a.id, "", node.now_ms() + 7000, 100000) in
+        let z = node.node_shut(r.node) in
+        e.ok and r.swapped and r.node.port != port0 and r.ok and r.data_bytes == "eco:" + data_exchange()
+
+fn test_qm_exchange_of_network_on_mesh() = three_processes_quic_on(11, fluxo_exchange)

@@ -1,0 +1,465 @@
+# servico.src — serviço RMM do coordenador, sem I/O
+#
+#   novo() -> s
+#   conectou(s, did, tenant, hostname, site, geracao, agora) -> s       (drena a fila run_on_next_connect)
+#   desconectou(s, did, geracao, agora) -> s
+#   relatorio(s, did, tenant, rel, agora) -> {s, transicoes}           (rel = ctl_d_inventory)
+#   resultado(s, did, res, agora) -> {s, transicoes}                   (res = ctl_d_script_result)
+#   salvar_script / rodar(s, ref, script_id, shell, conteudo, timeout) -> {ok, err, s, did, run_id, enfileirado}
+#   service_tick(s, agora) -> s   (agendamentos e checks de offline)
+#   saida(s, did) -> {despachos, s}    ScriptDispatch pendentes para a sessão do dispositivo (até 64)
+#   resolver(s, ref) -> {ok, err, did}; status(s, did, agora) -> "online" | "offline" | "overdue"
+#
+# Diferenças do Rust:
+#   - item 4: com a saída do dispositivo cheia (64), um agendamento sem run_on_next_connect não vai para a fila
+#     (é contado em s.descartados); a fila só recebe o que pediu para esperar a conexão (e os pedidos manuais).
+#   - item 5: WebhookNotify não é entregue (não há cliente HTTP no coordenador ainda); a ação fica registrada
+#     como "webhook <url> (recorded, no HTTP delivery)", como no Rust, e isso está explícito na spec.
+#   - item 8: "overdue" usa a hora em que o coordenador recebeu o último relatório, não o relógio do agente.
+#   - percentuais com bytes muito grandes (relatório vindo da rede) não estouram: a conta é reescalada.
+
+use seq
+use map
+use ../codec/strings
+use ../codec/control
+use alerting
+use schedule
+use ../codec/address
+
+fn delay_overdue_s() = 1800
+
+priv fn timeout_default_s() = 300
+
+fn max_results() = 2000
+
+priv fn max_out() = 64
+
+fn service_new() = {lan: map_new(), vault: map_new(), vault_ext: map_new(), invs: map_new(), sessions: map_new(), evl: alerting.evaluator(), layers: alerting.layers(), templates: map_new(), scripts: map_new(), schedule_list: Nil, queue: map_new(), result_list: Nil, next_run: 1, output: map_new(), details: map_new(), discarded: 0, dirty: false}
+
+# ---- Percentuais (sem estouro com valores enormes vindos da rede)
+
+fn pct(used0, total)
+  requires used0 >= 0 and total >= 0
+  ensures result >= 0 and result <= 100
+= let used = if used0 > total then total else used0 in
+    if total == 0 then
+        0
+    else if used >= total then
+        100
+    else if total <= 92233720368547758 then
+        used * 100 / total
+    else
+        (used / 1048576) * 100 / (total / 1048576 + 1)
+
+law pct_fits(u: int, t: int) = if u >= 0 and t >= 0 then pct(u, t) <= 100 else 1 == 1
+
+priv fn disks(rel) = seq_map(rel.drives, fn(d) => {display_name: d.name, used: pct(d.used_bytes, d.total_bytes)})
+
+fn sum(xs) = seq_fold(xs, 0, fn(a, x) => if a > 4611686018427387903 - x then 4611686018427387903 else a + x)
+
+fn pct_storage(rel) = pct(sum(seq_map(rel.drives, fn(d) => if d.used_bytes > d.total_bytes then d.total_bytes else d.used_bytes)), sum(seq_map(rel.drives, fn(d) => d.total_bytes)))
+
+# ---- Inventário
+
+fn inv_new(did, tenant) = {notes: "", did: did, tenant: tenant, site: "", display_name: "", alias: "", has_rel: false, rel: ctl_d_inventory(pb_open_empty()), online: false, last_online: 0, first: 0, received: 0}
+
+fn pb_open_empty() = {fields: Nil}
+
+fn inv(s, did) = map_get_or(s.invs, did, inv_new(did, ""))
+
+fn status(s, did, now) =
+    if map_has(s.invs, did) == 0 or map_has(s.sessions, did) == 0 then
+        "offline"
+    else
+        let i = inv(s, did) in
+        let ref = if i.received > i.first then i.received else i.first in
+        if now - ref > delay_overdue_s() then
+            "overdue"
+        else
+            "online"
+
+fn dirty(s) = {s with dirty: true}
+
+# ---- Despacho (§4.9)
+
+fn size_out(s, did) = count(map_get_or(s.output, did, Nil))
+
+priv fn dispatch(s, did, script, timeout, can_enqueue) =
+    let t = if timeout == 0 then timeout_default_s() else timeout in
+    if map_has(s.sessions, did) == 1 and size_out(s, did) < max_out() then
+        let r = s.next_run in
+        let d = {run_id: r, script_id: script.id, name: script.display_name, shell: script.shell, content: service_vault_fill(service_vault_all(s), script.contents), timeout_secs: t} in
+        {s: dirty({s with next_run: r + 1, output: map_put(s.output, did, seq_concat(map_get_or(s.output, did, Nil), [d]))}), run_id: r, enqueued: false}
+    else if can_enqueue then
+        {s: dirty({s with queue: schedule.enqueue(s.queue, did, script.id)}), run_id: 0, enqueued: true}
+    else
+        {s: {s with discarded: s.discarded + 1}, run_id: 0, enqueued: false}
+
+fn service_output(s, did) = {dispatches: map_get_or(s.output, did, Nil), s: if map_has(s.output, did) == 1 then {s with output: map_remove(s.output, did)} else s}
+
+# ---- Sessões (§4.6)
+
+fn did_connect(s, did, tenant, hostname, site, generation, now) =
+    let i0 = inv(s, did) in
+    let i = {i0 with tenant: tenant, display_name: if i0.display_name == "" then hostname else i0.display_name, site: if site != "" and i0.site == "" then site else i0.site, first: if i0.first == 0 then now else i0.first, online: true, last_online: now} in
+    let s1 = dirty({s with invs: map_put(s.invs, did, i), sessions: map_put(s.sessions, did, generation), output: if map_has(s.output, did) == 1 then map_remove(s.output, did) else s.output}) in
+    let d = schedule.drain(s1.queue, did) in
+    seq_fold(d.scripts, {s1 with queue: d.queue}, fn(acc, id) => if map_has(acc.scripts, id) == 0 then acc else (dispatch(acc, did, map_get_or(acc.scripts, id, script_empty()), 0, true)).s)
+
+# A keepalive of the device: "last seen" is the last sign of life, not the last inventory (every 15 min). Only in
+# memory; the state file is not rewritten for it.
+fn service_seen(s, did, now) = if map_has(s.invs, did) == 0 or map_has(s.sessions, did) == 0 then s else {s with invs: map_put(s.invs, did, {(inv(s, did)) with last_online: now})}
+
+fn test_svc_seen() =
+    let s0 = did_connect(service_new(), "d1", "acme", "pc", "", 1, 100) in
+    let s1 = service_seen(s0, "d1", 130) in
+    let s2 = service_seen(service_disconnected(s1, "d1", 1, 140), "d1", 170) in
+    (inv(s1, "d1")).last_online == 130 and (inv(s2, "d1")).last_online == 140 and map_size((service_seen(s0, "other", 1)).invs) == 1
+
+fn service_disconnected(s, did, generation, now) =
+    if map_get_or(s.sessions, did, 0 - 1) != generation then
+        s
+    else
+        let s1 = {s with sessions: map_remove(s.sessions, did), output: if map_has(s.output, did) == 1 then map_remove(s.output, did) else s.output} in
+        if map_has(s1.invs, did) == 0 then s1 else dirty({s1 with invs: map_put(s1.invs, did, {(inv(s1, did)) with online: false, last_online: now})})
+
+# ---- Avaliação (§4.7, §4.8)
+
+fn script_empty() = {id: "", display_name: "", shell: 0, contents: ""}
+
+fn template_of(s, id) =
+    if id != "" and map_has(s.templates, id) == 1 then
+        let t = map_get_or(s.templates, id, {id: "", display_name: "", fail: Nil, resolution: Nil}) in
+        {has: true, fail: t.fail, resolution: t.resolution}
+    else
+        {has: false, fail: Nil, resolution: Nil}
+
+fn execute_action(s, did, a) =
+    if a.k == "run" then
+        (if map_has(s.scripts, a.v) == 0 then {s: s, txt: "run-script " + a.v + " (unknown script, skipped)"} else let d = dispatch(s, did, map_get_or(s.scripts, a.v, script_empty()), 0, true) in {s: d.s, txt: if d.enqueued then "run-script " + a.v + " (queued)" else "run-script " + a.v + " (run " + str(d.run_id) + ")"})
+    else
+        {s: s, txt: "webhook " + a.v + " (recorded, no HTTP delivery)"}
+
+fn verdict(s, did, c, v, now, tpl) =
+    let before = map_get_or(s.evl.alerting, alerting.key(did, c.id), alerting.alert_empty()) in
+    let r = alerting.alerting_register(s.evl, did, c, v.passed, now * 1000, tpl) in
+    if not r.has then
+        {s: {s with evl: r.a}, trans: Nil}
+    else
+        let k = r.alert.alert_id in
+        let det0 = map_get_or(s.details, k, {detail_item: "", action_list: Nil, display_name: ""}) in
+        let s1 = dirty({s with evl: r.a, details: map_put(s.details, k, {det0 with detail_item: v.detail_item, display_name: c.display_name})}) in
+        if before.state == r.alert.state then
+            {s: s1, trans: Nil}
+        else
+            let ex = seq_fold(r.action_list, {s: s1, txts: Nil}, fn(acc, a) => let e = execute_action(acc.s, did, a) in {s: e.s, txts: seq_concat(acc.txts, [e.txt])}) in
+            {s: {ex.s with details: map_put(ex.s.details, k, {detail_item: v.detail_item, action_list: ex.txts, display_name: c.display_name})}, trans: [{alert_id: k, state: r.alert.state, sev: c.sev, detail_item: v.detail_item}]}
+
+priv fn sample(s, did, now) =
+    let i = inv(s, did) in
+    let online = map_has(s.sessions, did) == 1 in
+    {cpu: if i.rel.cpu_utilization_pct > 100 then 100 else i.rel.cpu_utilization_pct, mem: pct(i.rel.used_memory_bytes, i.rel.total_memory_bytes), disks: disks(i.rel), processes: i.rel.running_processes, services: i.rel.running_services, online: online, offline_s: if online then 0 else now - i.last_online}
+
+priv fn evaluate(s, did, now, only_offline) =
+    let i = inv(s, did) in
+    let e = alerting.effective(s.layers, i.tenant, i.site, did) in
+    let tpl = template_of(s, e.template) in
+    let a = sample(s, did, now) in
+    seq_fold(e.checks, {s: s, transitions: Nil}, fn(acc, c) => if only_offline and c.type_tag.k != "offline" then acc else let v = alerting.alerting_evaluate(c, a) in if not v.decided then acc else let r = verdict(acc.s, did, c, v, now, tpl) in {s: r.s, transitions: seq_concat(acc.transitions, r.trans)})
+
+# u64 acima de 2^62 (ou acima de 2^63, que chega negativo) satura: nada de percentual negativo nem estouro.
+fn u64_sat(x)
+  ensures result >= 0 and result <= 4611686018427387903
+= if x < 0 or x > 4611686018427387903 then 4611686018427387903 else x
+
+law u64_sat_limited(x: int) = u64_sat(x) >= 0
+
+fn report(s, did, tenant, rel, now) =
+    let i0 = map_get_or(s.invs, did, inv_new(did, tenant)) in
+    let i = {i0 with has_rel: true, rel: {rel with total_memory_bytes: u64_sat(rel.total_memory_bytes), used_memory_bytes: u64_sat(rel.used_memory_bytes), drives: seq_map(rel.drives, fn(d) => {d with total_bytes: u64_sat(d.total_bytes), used_bytes: u64_sat(d.used_bytes)}), cpu_utilization_pct: if rel.cpu_utilization_pct > 100 then 100 else rel.cpu_utilization_pct, collected_at_unix_secs: if rel.collected_at_unix_secs == 0 then now else rel.collected_at_unix_secs}, display_name: if rel.hostname != "" then rel.hostname else i0.display_name, online: true, last_online: now, first: if i0.first == 0 then now else i0.first, received: now} in
+    evaluate(dirty({s with invs: map_put(s.invs, did, i)}), did, now, false)
+
+fn result_value(s, did, res, now) =
+    let reg = {did: did, hostname: (inv(s, did)).display_name, received: now, res: {res with stdout: service_vault_mask(service_vault_all(s), res.stdout), stderr: service_vault_mask(service_vault_all(s), res.stderr)}} in
+    let s0 = if service_lan_marked(res.stdout) then {s with lan: map_put(s.lan, did, service_lan_merge(map_get_or(s.lan, did, Nil), service_lan_parse(res.stdout), now))} else s in
+    let s1 = dirty({s0 with result_list: seq_take(Cons(reg, s0.result_list), max_results())}) in
+    let i = inv(s1, did) in
+    let e = alerting.effective(s1.layers, i.tenant, i.site, did) in
+    let tpl = template_of(s1, e.template) in
+    seq_fold(e.checks, {s: s1, transitions: Nil}, fn(acc, c) => let v = alerting.evaluate_script(c, res.script_id, res.exit_code) in if not v.decided then acc else let r = verdict(acc.s, did, c, v, now, tpl) in {s: r.s, transitions: seq_concat(acc.transitions, r.trans)})
+
+# ---- Dispositivos e scripts
+
+priv fn no_suffix(t) =
+    if count(t) > 5 and slice(t, count(t) - 5, count(t)) == ".lume" then
+        slice(t, 0, count(t) - 5)
+    else if count(t) > 6 and slice(t, count(t) - 6, count(t)) == ".omega" then
+        slice(t, 0, count(t) - 6)
+    else
+        t
+
+fn resolve_ref(s, ref0) =
+    let ref = strings.trim(ref0) in
+    if ref == "" then
+        {ok: false, err: "unknown device: ", did: ""}
+    else if map_has(s.invs, ref) == 1 then
+        {ok: true, err: "", did: ref}
+    else
+        let q = strings.lowercase(no_suffix(ref)) in
+        let xs = map_fold(s.invs, Nil, fn(acc, d, i) => if strings.lowercase(i.display_name) == q or (i.alias != "" and strings.lowercase(i.alias) == q) then Cons(d, acc) else acc) in
+        if xs == Nil then {ok: false, err: "unknown device: " + ref, did: ""} else if count(xs) > 1 then {ok: false, err: "ambiguous device reference `" + ref + "`: use the device id", did: ""} else {ok: true, err: "", did: seq_nth(xs, 0)}
+
+# Item 112 (vault of values for scripts): a script names {{vault:NAME}} and the coordinator puts the value in only when
+# it hands the run to the agent, so the saved script, the panel and the audit never show it; what the run prints back
+# has every stored value (4 bytes or more) replaced by ***. At most 256 values of up to 4096 bytes, names of
+# letters, digits, "_" and "-" (at most 64).
+fn service_vault_max() = 256
+
+fn service_vault_name_ok(n) = count(n) >= 1 and count(n) <= 64 and seq_all(seq_range(0, count(n)), fn(i) => let c = ord(at(n, i)) in (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45) == 1
+
+fn service_vault_set(s, name, value) =
+    if not service_vault_name_ok(name) then {ok: false, err: "invalid argument: vault names use letters, digits, _ and - (at most 64)", s: s}
+    else if value == "" or count(value) > 4096 then {ok: false, err: "invalid argument: vault values have 1 to 4096 bytes", s: s}
+    else if map_has(s.vault, name) == 0 and map_size(s.vault) >= service_vault_max() then {ok: false, err: "the vault is full (256 values)", s: s}
+    else {ok: true, err: "", s: dirty({s with vault: map_put(s.vault, name, value)})}
+
+fn service_vault_del(s, name) =
+    if map_has(s.vault, name) == 1 then
+        dirty({s with vault: map_remove(s.vault, name)})
+    else
+        s
+
+fn service_vault_names(s) = alerting.sort(map_keys(s.vault))
+
+priv fn svc_find(s, pat, i) =
+    if i + count(pat) > count(s) then
+        0 - 1
+    else if slice(s, i, i + count(pat)) == pat then
+        i
+    else
+        svc_find(s, pat, i + 1)
+
+priv fn svc_replace_at(s, pat, rep, i, acc) =
+    let k = svc_find(s, pat, i) in
+    if k < 0 then
+        acc + slice(s, i, count(s))
+    else
+        svc_replace_at(s, pat, rep, k + count(pat), acc + slice(s, i, k) + rep)
+
+fn service_replace(s, pat, rep) = if pat == "" then s else svc_replace_at(s, pat, rep, 0, "")
+
+# Item 132: values read from an external vault (OpenBao, HashiCorp Vault) by the coordinator (rmm/vault_ext.src)
+# live only in memory, never in the saved state; a local value of the same name wins.
+fn service_vault_all(s) = map_fold(s.vault, s.vault_ext, fn(acc, k, v) => map_put(acc, k, v))
+
+fn service_vault_ext_set(s, name, value) =
+    if not service_vault_name_ok(name) or value == "" or count(value) > 4096 or (map_has(s.vault_ext, name) == 0 and map_size(s.vault_ext) >= service_vault_max()) then s
+    else {s with vault_ext: map_put(s.vault_ext, name, value)}
+
+fn service_vault_fill(vault, content) = map_fold(vault, content, fn(acc, k, v) => service_replace(acc, "\{\{vault:" + k + "}" + "}", v))
+
+fn service_vault_mask(vault, text) = map_fold(vault, text, fn(acc, k, v) => if count(v) < 4 then acc else service_replace(acc, v, "***"))
+
+# Item 125 (automatic local password rotation, LAPS): the panel draws a new password for a local account of a Windows
+# device, keeps it in the vault as laps_<device> and runs Set-LocalUser there; the password only travels inside the
+# run (placeholder filled at hand-off) and is masked in the result. "Ld-" + 20 characters from 64 gives upper, lower
+# and a symbol for the Windows complexity rule; no quote can appear, so the PowerShell literal is safe.
+fn service_laps_name(did) = "laps_" + did
+
+fn service_laps_account_ok(a) = count(a) >= 1 and count(a) <= 20 and seq_all(seq_range(0, count(a)), fn(i) => let c = ord(at(a, i)) in (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45 or c == 46) == 1
+
+fn service_laps_password(random) =
+    let abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" in
+    "Ld-" + seq_fold(seq_range(0, 20), "", fn(acc, i) => acc + at(abc, ord(at(random, i)) % 64))
+
+fn service_laps(s, ref, account, random) =
+    let r = resolve_ref(s, ref) in
+    if not r.ok then {ok: false, err: r.err, s: s, run_id: 0}
+    else if not service_laps_account_ok(account) then {ok: false, err: "invalid argument: account names use letters, digits, _ - and . (at most 20)", s: s, run_id: 0}
+    else if count(random) < 20 then {ok: false, err: "no randomness for the password", s: s, run_id: 0}
+    else
+        let v = service_vault_set(s, service_laps_name(r.did), service_laps_password(random)) in
+        if not v.ok then {ok: false, err: v.err, s: s, run_id: 0}
+        else
+            let body = "$p = ConvertTo-SecureString '\{\{vault:" + service_laps_name(r.did) + "}" + "}' -AsPlainText -Force; Set-LocalUser -Name '" + account + "' -Password $p; 'password changed'" in
+            let l = launch(v.s, r.did, "", 1, body, 60) in
+            {ok: l.ok, err: l.err, s: if l.ok then l.s else s, run_id: l.run_id}
+
+fn test_service_laps_password() =
+    let p = service_laps_password("\x00\x01\x3f\x40\xff" + "abcdefghijklmnopq") in
+    count(p) == 23 and slice(p, 0, 6) == "Ld-AB_" and service_laps_account_ok("Administrator") and not service_laps_account_ok("a'b") and not service_laps_account_ok("")
+
+fn test_service_vault() =
+    let a = service_vault_set(service_new(), "db_pw", "hunter22") in
+    a.ok and service_vault_fill(a.s.vault, "x \{\{vault:db_pw}" + "} y") == "x hunter22 y" and service_vault_mask(a.s.vault, "pw=hunter22.") == "pw=***." and not (service_vault_set(service_new(), "bad name", "v")).ok and not (service_vault_set(service_new(), "n", "")).ok and service_vault_names(a.s) == ["db_pw"] and service_vault_names(service_vault_del(a.s, "db_pw")) == Nil
+
+fn save_script(s, id, display_name, shell, contents) =
+    if shell == 0 then {ok: false, err: "invalid argument: script shell is required", s: s, script: script_empty()}
+    else if strings.trim(contents) == "" then {ok: false, err: "invalid argument: script content is empty", s: s, script: script_empty()}
+    else if strings.trim(display_name) == "" then {ok: false, err: "invalid argument: script name is required", s: s, script: script_empty()}
+    else
+        let sc = {id: if strings.trim(id) != "" then strings.trim(id) else schedule.slug(display_name), display_name: strings.trim(display_name), shell: shell, contents: contents} in
+        {ok: true, err: "", s: dirty({s with scripts: map_put(s.scripts, sc.id, sc)}), script: sc}
+
+fn launch(s, ref, script_id, shell, contents, timeout) =
+    let r = resolve_ref(s, ref) in
+    if not r.ok then
+        {ok: false, err: r.err, s: s, did: "", run_id: 0, enqueued: false}
+    else if script_id == "" then
+        (if shell == 0 then {ok: false, err: "invalid argument: ad-hoc script needs a shell", s: s, did: r.did, run_id: 0, enqueued: false} else if strings.trim(contents) == "" then {ok: false, err: "invalid argument: ad-hoc script content is empty", s: s, did: r.did, run_id: 0, enqueued: false} else let sc = {id: "adhoc-" + str(s.next_run), display_name: "ad hoc", shell: shell, contents: contents} in let d = dispatch(dirty({s with scripts: map_put(s.scripts, sc.id, sc)}), r.did, sc, timeout, true) in {ok: true, err: "", s: d.s, did: r.did, run_id: d.run_id, enqueued: d.enqueued})
+    else if map_has(s.scripts, script_id) == 0 then
+        {ok: false, err: "unknown script: " + script_id, s: s, did: r.did, run_id: 0, enqueued: false}
+    else
+        let d = dispatch(s, r.did, map_get_or(s.scripts, script_id, script_empty()), timeout, true) in
+        {ok: true, err: "", s: d.s, did: r.did, run_id: d.run_id, enqueued: d.enqueued}
+
+# ---- Agendamentos e tick (§4.10)
+
+fn do_schedule(s, agt, now) =
+    if map_has(s.scripts, agt.script) == 0 then
+        {ok: false, err: "unknown script: " + agt.script, s: s, agt: agt}
+    else
+        let ini = if agt.start == 0 then now else agt.start in
+        let a2 = {agt with id: if agt.id == "" then "sched-" + schedule.slug(agt.display_name) else agt.id, start: ini, upcoming: if agt.upcoming == 0 then ini else agt.upcoming} in
+        {ok: true, err: "", s: dirty({s with schedule_list: seq_concat(seq_filter(s.schedule_list, fn(x) => x.id != a2.id), [a2])}), agt: a2}
+
+fn table_map_invs(s) = map_fold(s.invs, map_new(), fn(m, d, i) => map_put(m, d, {tenant: i.tenant, site: i.site, online: map_has(s.sessions, d) == 1}))
+
+fn run_schedule(s, agt) =
+    if map_has(s.scripts, agt.script) == 0 then
+        s
+    else
+        let sc = map_get_or(s.scripts, agt.script, script_empty()) in
+        seq_fold(schedule.targets(agt, table_map_invs(s)), s, fn(acc, d) => if map_has(acc.sessions, d) == 1 then (dispatch(acc, d, sc, 0, agt.on_conn)).s else if agt.on_conn then dirty({acc with queue: schedule.enqueue(acc.queue, d, sc.id)}) else acc)
+
+fn service_tick(s, now) =
+    let r = seq_fold(s.schedule_list, {s: s, agts: Nil}, fn(acc, agt) => let a = schedule.advance(agt, now) in if a.won then {s: dirty(run_schedule(acc.s, agt)), agts: seq_concat(acc.agts, [a.agt])} else {s: acc.s, agts: seq_concat(acc.agts, [agt])}) in
+    let s1 = {r.s with schedule_list: r.agts} in
+    map_fold(s1.invs, s1, fn(acc, d, i) => if map_has(acc.sessions, d) == 1 then acc else (evaluate(acc, d, now, true)).s)
+
+# ---- Testes (critérios 12-14)
+
+fn rel_test(host, used_root) = {(ctl_d_inventory(pb_open_empty())) with hostname: host, platform: "Linux", cpu_utilization_pct: 10, total_memory_bytes: 100, used_memory_bytes: 50, drives: [{name: "/", filesystem: "ext4", total_bytes: 100, used_bytes: used_root}], running_processes: ["sshd"]}
+
+fn service_base() =
+    let s0 = (save_script(service_new(), "clean-tmp", "Clean tmp", 3, "rm -rf /tmp/x")).s in
+    let s1 = {s0 with layers: alerting.template_tenant(alerting.per_tenant(s0.layers, "acme", alerting.check("disk", "Disco", alerting.t_disco("/", 85), "critical", 2)), "acme", "tpl"), templates: map_put(s0.templates, "tpl", {id: "tpl", display_name: "tpl", fail: [{k: "run", v: "clean-tmp"}], resolution: [{k: "webhook", v: "https://hooks.example/ok"}]})} in
+    did_connect(s1, "dev1", "acme", "web01", "", 1, 100)
+
+# 12: 1ª falha sem alerta; 2ª abre, roda clean-tmp (run 1, timeout 300); falha repetida só atualiza o detalhe;
+# recuperação resolve e registra o webhook; resultado guardado com o hostname.
+fn test_svc_disco_e_template() =
+    let a = report(service_base(), "dev1", "acme", rel_test("web01", 93), 200) in
+    let b = report(a.s, "dev1", "acme", rel_test("web01", 93), 300) in
+    let x = service_output(b.s, "dev1") in
+    let c = report(x.s, "dev1", "acme", rel_test("web01", 95), 400) in
+    let d = report(c.s, "dev1", "acme", rel_test("web01", 10), 500) in
+    let det = map_get_or(d.s.details, "dev1:disk", {detail_item: "", action_list: Nil, display_name: ""}) in
+    let r = result_value(d.s, "dev1", {run_id: 1, script_id: "clean-tmp", exit_code: 0, stdout: "ok", stderr: "", started_at_unix_secs: 1, duration_ms: 1, timed_out: false, failed_to_start: false, error: ""}, 600) in
+    a.transitions == Nil and (seq_nth(b.transitions, 0)).detail_item == "disk / 93% (max 85%)" and (seq_nth(x.dispatches, 0)).run_id == 1 and (seq_nth(x.dispatches, 0)).timeout_secs == 300 and c.transitions == Nil and (map_get_or(c.s.details, "dev1:disk", det)).detail_item == "disk / 95% (max 85%)" and (seq_nth(d.transitions, 0)).state == "resolved" and det.action_list == ["webhook https://hooks.example/ok (recorded, no HTTP delivery)"] and (seq_nth(r.s.result_list, 0)).hostname == "web01"
+
+# 13: desconexão de geração antiga não derruba; offline enfileira; OfflineFor 600 abre em 900 e não em 700;
+# reconexão despacha a fila na sessão nova.
+fn test_svc_offline_e_queue() =
+    let s0 = {service_base() with layers: alerting.per_tenant(service_base().layers, "acme", alerting.check("off", "", alerting.t_offline(600), "warning", 1))} in
+    let stale = service_disconnected(s0, "dev1", 0, 150) in
+    let s1 = service_disconnected(s0, "dev1", 1, 200) in
+    let q = launch(s1, "WEB01", "clean-tmp", 0, "", 0) in
+    let t7 = service_tick(q.s, 700) in
+    let t9 = service_tick(t7, 900) in
+    let back = did_connect(t9, "dev1", "acme", "web01", "", 2, 1200) in
+    let x = service_output(back, "dev1") in
+    status(stale, "dev1", 160) == "online" and q.ok and q.enqueued and q.run_id == 0 and (map_get_or(t7.evl.alerting, "dev1:off", alerting.alert_empty())).state == "" and (map_get_or(t9.evl.alerting, "dev1:off", alerting.alert_empty())).state == "open" and (map_get_or(t9.details, "dev1:off", {detail_item: "", action_list: Nil, display_name: ""})).detail_item == "offline for 700s (max 600s)" and count(x.dispatches) == 1 and (seq_nth(x.dispatches, 0)).script_id == "clean-tmp" and (launch(s1, "ninguem", "clean-tmp", 0, "", 0)).err == "unknown device: ninguem" and (launch(s1, "web01", "nada", 0, "", 0)).err == "unknown script: nada"
+
+# 13: hostname do relatório substitui o da inscrição; ad hoc salvo como adhoc-<run>.
+fn test_svc_hostname_e_adhoc() =
+    let a = report(service_base(), "dev1", "acme", rel_test("web01-novo", 10), 200) in
+    let r = launch(a.s, "web01-novo.lume", "", 3, "echo oi", 5) in
+    let x = service_output(r.s, "dev1") in
+    (resolve_ref(a.s, "web01")).err == "unknown device: web01" and r.ok and r.run_id == 1 and (seq_nth(x.dispatches, 0)).timeout_secs == 5 and map_has(r.s.scripts, "adhoc-1") == 1 and not (launch(a.s, "dev1", "", 0, "x", 0)).ok
+
+# 14: diário em site hq: id sched-nightly-hq; despacha ao online, enfileira ao offline; overdue pelo relógio do coordenador.
+fn test_svc_schedule_e_status() =
+    let s0 = did_connect(did_connect(service_base(), "dev2", "acme", "db01", "hq", 1, 10), "dev3", "acme", "db02", "hq", 1, 10) in
+    let s1 = {(service_disconnected(s0, "dev3", 1, 15)) with invs: map_put(s0.invs, "dev1", {(inv(s0, "dev1")) with site: "hq"})} in
+    let agt = do_schedule(s1, {id: "", display_name: "Nightly HQ", tenant: "acme", script: "clean-tmp", period: "daily", start: 0, upcoming: 0, latest: 0 - 1, on_conn: true, devs: Nil, sites: ["hq"]}, 20) in
+    let t = service_tick(agt.s, 25) in
+    let x = service_output(t, "dev2") in
+    agt.ok and agt.agt.id == "sched-nightly-hq" and agt.agt.upcoming == 20 and (seq_nth(t.schedule_list, 0)).upcoming == 20 + 86400 and count(x.dispatches) == 1 and map_get_or(t.queue, "dev3", Nil) == ["clean-tmp"] and status(t, "dev2", 1800) == "online" and status(t, "dev2", 1811) == "overdue" and status(t, "dev3", 30) == "offline" and not (do_schedule(s1, {agt.agt with script: "fantasma"}, 20)).ok
+
+# §9 item 4: saída cheia não força a fila num agendamento sem run_on_next_connect.
+fn test_svc_out_full() =
+    let s0 = service_base() in
+    let filled = seq_fold(seq_range(0, 64), s0, fn(acc, i) => (launch(acc, "dev1", "clean-tmp", 0, "", 0)).s) in
+    let agt = (do_schedule(filled, {id: "a", display_name: "a", tenant: "acme", script: "clean-tmp", period: "hourly", start: 1, upcoming: 1, latest: 0 - 1, on_conn: false, devs: ["dev1"], sites: Nil}, 1)).s in
+    let t = service_tick(agt, 5) in
+    size_out(filled, "dev1") == 64 and map_get_or(t.queue, "dev1", Nil) == Nil and t.discarded == 1
+
+# Bytes u64 acima de 2^63 chegam negativos: saturam e o percentual fica entre 0 e 100.
+fn test_svc_u64_huge() =
+    let r = {(rel_test("web01", 10)) with total_memory_bytes: 0 - 1, used_memory_bytes: 0 - 5, drives: [{name: "/", filesystem: "ext4", total_bytes: 0 - 1, used_bytes: 0 - 1}]} in
+    let a = report(service_base(), "dev1", "acme", r, 200) in
+    let m = sample(a.s, "dev1", 200) in
+    m.mem >= 0 and m.mem <= 100 and (seq_nth(m.disks, 0)).used == 100 and pct_storage((inv(a.s, "dev1")).rel) == 100
+
+fn test_svc_percentages() = pct(50, 200) == 25 and pct(300, 200) == 100 and pct(1, 0) == 0 and pct(4611686018427387903, 4611686018427387903) == 99 or pct(4611686018427387903, 4611686018427387903) == 100
+
+# Item 17 (notes per machine): free text the operators keep about a machine (who uses it, what was done), up to
+# service_notes_max() bytes, kept in the RMM state; the panel audits every change with the size only.
+fn service_notes_max() = 4096
+
+fn service_set_notes(s, did, text) =
+    if count(text) > service_notes_max() or map_has(s.invs, did) == 0 then {ok: false, s: s}
+    else (let i = inv(s, did) in {ok: true, s: dirty({s with invs: map_put(s.invs, did, {i with notes: text})})})
+
+fn test_service_set_notes() =
+    let s0 = service_new() in
+    let s = {s0 with invs: map_put(s0.invs, "d1", inv_new("d1", "t"))} in
+    let a = service_set_notes(s, "d1", "printer on floor 2") in
+    a.ok and (inv(a.s, "d1")).notes == "printer on floor 2" and not (service_set_notes(s, "zz", "x")).ok and not (service_set_notes(s, "d1", seq_fold(seq_range(0, 4097), "", fn(acc, i) => acc + "a"))).ok
+
+# ---- Item 117: devices without an agent, followed over time. The "lan" report of the panel prints LDLAN1 and then the
+# neighbour table of the machine; each IPv4 + MAC pair seen is kept per machine with when it was first and last seen
+# (at most service_lan_max() per machine; the oldest last-seen goes first).
+fn service_lan_max() = 512
+
+law service_lan_bounded() = service_lan_max() > 0 and service_lan_max() <= 4096
+
+fn service_lan_marked(out) = count(out) >= 6 and slice(out, 0, 6) == "LDLAN1"
+
+priv fn lan_words(l) = seq_filter(lan_split(l), fn(w) => w != "")
+
+priv fn lan_split(l) =
+    let r = seq_fold(seq_range(0, count(l)), {xs: Nil, cur: ""}, fn(acc, i) => let c = at(l, i) in if c == " " or c == chr(9) or c == chr(13) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + c}) in
+    seq_concat(r.xs, [r.cur])
+
+fn service_lan_mac_ok(m) = count(m) == 17 and seq_all(seq_range(0, 17), fn(i) => let c = ord(at(m, i)) in if i % 3 == 2 then c == 45 or c == 58 else (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)) == 1 and m != "00-00-00-00-00-00" and m != "FF-FF-FF-FF-FF-FF"
+
+priv fn lan_line(l) =
+    let ws = lan_words(l) in
+    if count(ws) < 2 then {ok: false, ip: "", mac: ""}
+    else (let ip = seq_nth(ws, 0) in let mac = seq_nth(ws, 1) in {ok: (address.read_ipv4(ip)).ok and service_lan_mac_ok(mac), ip: ip, mac: mac})
+
+fn service_lan_parse(out) =
+    let ls = seq_take(lan_lines(out), 4096) in
+    seq_filter(seq_map(ls, fn(l) => lan_line(l)), fn(x) => x.ok)
+
+priv fn lan_lines(t) =
+    let r = seq_fold(seq_range(0, if count(t) > 1048576 then 1048576 else count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: Cons(acc.cur, acc.xs), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_rev(Cons(r.cur, r.xs))
+
+fn service_lan_merge(known, seen, now) =
+    let up = seq_fold(seen, known, fn(acc, x) => if seq_any(acc, fn(e) => e.mac == x.mac) == 1 then seq_map(acc, fn(e) => if e.mac == x.mac then {e with ip: x.ip, last: now} else e) else seq_concat(acc, [{mac: x.mac, ip: x.ip, first: now, last: now}])) in
+    if count(up) <= service_lan_max() then up else seq_take(alerting_sort_last(up), service_lan_max())
+
+priv fn alerting_sort_last(xs) = seq_fold(xs, Nil, fn(acc, e) => insert_last(acc, e))
+
+priv fn insert_last(xs, e) = match xs
+    Nil        => [e]
+    Cons(h, t) => if e.last >= h.last then Cons(e, xs) else Cons(h, insert_last(t, e))
+
+fn test_service_lan() =
+    let out = "LDLAN1" + chr(10) + "IPAddress     LinkLayerAddress  State     InterfaceAlias" + chr(10) + "---------     ----------------  -----     --------------" + chr(10) + "192.168.0.1   A4-2B-B0-11-22-33 Reachable Ethernet" + chr(10) + "192.168.0.50  10-20-30-40-50-60 Stale     Ethernet" + chr(10) + "192.168.0.255 FF-FF-FF-FF-FF-FF Permanent Ethernet" + chr(10) in
+    let a = service_lan_merge(Nil, service_lan_parse(out), 100) in
+    let b = service_lan_merge(a, [{ok: true, ip: "192.168.0.51", mac: "10-20-30-40-50-60"}], 200) in
+    service_lan_marked(out) and count(a) == 2 and count(b) == 2 and seq_any(b, fn(e) => e.mac == "10-20-30-40-50-60" and e.ip == "192.168.0.51" and e.first == 100 and e.last == 200) == 1

@@ -1,0 +1,120 @@
+# gravador.src — arquivo .ldrec da sessão, a camada de I/O de gravacao.src
+#
+#   recorder_open(dir, start_ms, agent, subject, session_id, peer, remote, user) -> {ok, err, g, audit}
+#       pasta 0700; arquivo criado só se não existe (create_new) e só o dono lê (0600), já com o magic e o
+#       registro Metadata. err "gravacao_nao_iniciada: <motivo>".
+#   recorder_frame(g, videoframe_pb, keyframe, ts) -> {g, ask_keyframe, audit}
+#   recorder_input(g, envelope_pb, kind, ts) -> {g, audit}       kind 4 (key/pointer) or 5 (clipboard)
+#   finalize(g, ts) -> {g, audit}                              EndOfStream + writes what is left
+# Os registros ficam num buffer de até 1 MiB (RECORDING_BUFFER) antes de ir ao disco com fsync.
+# Falha de escrita desliga o gravador e a sessão segue sem gravação, com recording_finished "failed".
+# Diferença do Rust: a falha também é auditada quando acontece num evento de entrada.
+
+use seq
+use recording
+
+fn size_buffer() = 1048576
+
+priv fn aud(kind, outcome, detail) = {kind: kind, outcome: outcome, actor: "", detail: detail}
+
+fn g_empty() = {parts: "all", path: "", w: (recording.writer()).w, buf: "", active: false}
+
+fn recorder_open(dir, start, agent, subj, session_id, peer, remote, user_name) =
+    let m = if fs_path_exists(dir) == 1 then 1 else fs_mkdir_private(dir) in
+    let path = dir + "/" + recording.name_file(start, agent, subj, session_id) in
+    let e = recording.writer() in
+    let r = recording.register(e.w, recording.t_metadata(), 0, start, recording.metadata(agent, peer, remote, session_id, start, user_name)) in
+    if fs_path_exists(dir) == 0 then
+        {ok: false, err: "gravacao_nao_iniciada: pasta", g: g_empty(), audit: Nil}
+    else if fs_create_private(path, e.bytes + r.bytes) != 1 then
+        {ok: false, err: "gravacao_nao_iniciada: o arquivo ja existe ou nao pode ser criado", g: g_empty(), audit: Nil}
+    else
+        {ok: true, err: "", g: {parts: "all", path: path, w: r.w, buf: "", active: true}, audit: [aud("recording_started", "ok", path)]}
+
+priv fn drain(g) =
+    if g.buf == "" then {ok: true, g: g} else if fs_append_sync(g.path, g.buf) == 1 then {ok: true, g: {g with buf: ""}} else {ok: false, g: {g with buf: "", active: false}}
+
+fn append(g, type_tag, flags, ts, payload) =
+    let r = recording.register(g.w, type_tag, flags, ts, payload) in
+    if not r.ok then
+        {ok: false, g: {g with active: false, buf: ""}}
+    else
+        let g2 = {g with w: r.w, buf: g.buf + r.bytes} in
+        if count(g2.buf) >= size_buffer() then drain(g2) else {ok: true, g: g2}
+
+priv fn failed(g) = [aud("recording_finished", "failed", g.path + ": write failed")]
+
+# Item 131 (record only the keys or only the screen): "all" (default), "screen" (pictures only) or "input" (typing,
+# mouse and clipboard only, a small file for audits where the screen may not be kept). The metadata always goes.
+fn recorder_parts_ok(p) = p == "all" or p == "screen" or p == "input"
+
+fn recorder_with_parts(g, p) = if recorder_parts_ok(p) then {g with parts: p} else g
+
+fn test_grv_parts() =
+    let g = recorder_with_parts({(g_empty()) with active: true}, "input") in
+    (recorder_frame(g, "x", true, 1)).g == g and recorder_parts_ok("screen") and not recorder_parts_ok("keys") and (recorder_with_parts(g_empty(), "bad")).parts == "all"
+
+fn recorder_frame(g, pb, keyframe, ts) =
+    if not g.active or g.parts == "input" then
+        {g: g, ask_keyframe: false, audit: Nil}
+    else
+        let a = append(g, recording.t_frame(), if keyframe then recording.f_keyframe() else 0, ts, pb) in
+        if not a.ok then {g: a.g, ask_keyframe: false, audit: failed(g)} else {g: a.g, ask_keyframe: recording.hint_keyframe(a.g.w, ts), audit: Nil}
+
+fn recorder_input(g, pb, type_tag, ts) =
+    if not g.active or g.parts == "screen" or (type_tag != recording.t_input() and type_tag != recording.t_clipboard()) then
+        {g: g, audit: Nil}
+    else
+        let a = append(g, type_tag, recording.f_of_user(), ts, pb) in
+        if not a.ok then {g: a.g, audit: failed(g)} else {g: a.g, audit: Nil}
+
+fn finalize(g, ts) =
+    if not g.active then
+        {g: g, audit: Nil}
+    else
+        let a = append(g, recording.t_end(), 0, ts, "") in
+        let d = if a.ok then drain(a.g) else a in
+        if d.ok then {g: {d.g with active: false}, audit: [aud("recording_finished", "ok", g.path + ": " + str(d.g.w.n) + " records")]} else {g: d.g, audit: failed(g)}
+
+law buffer_one_mib(x: int) = size_buffer() == 1048576
+
+# ---- Testes
+
+priv fn dir_test() = ".tmp/t_gravador_" + str(os_getpid())
+
+priv fn new(session) = recorder_open(dir_test(), 1700000000000, "Office PC", "ID abc", session, "pc (ID abc)", "100.64.0.9:7070", "alice@example.com")
+
+# 20: delta sem keyframe pede keyframe, o keyframe seguinte não; 39 quadros + 1 tecla + metadados + EOS = 42 registros;
+# o arquivo relido tem Metadata no início, a tecla com FROM_USER e EndOfStream no fim.
+fn test_grv_full_session() =
+    let a = new("s" + str(os_getpid()) + "a") in
+    let q0 = recorder_frame(a.g, "delta", false, 1700000000001) in
+    let q1 = recorder_frame(q0.g, "kf", true, 1700000000002) in
+    let gq = seq_fold(seq_range(2, 39), q1.g, fn(g, i) => (recorder_frame(g, "q", false, 1700000000002 + i)).g) in
+    let t = recorder_input(gq, "tecla", recording.t_input(), 1700000000100) in
+    let f = finalize(t.g, 1700000000200) in
+    let l = recording.recording_parse(fs_read_file(a.g.path)) in
+    let r40 = seq_nth(l.registrations, 40) in
+    a.ok and (seq_nth(a.audit, 0)).kind == "recording_started" and q0.ask_keyframe and not q1.ask_keyframe and l.ok and count(l.registrations) == 42 and (seq_nth(l.registrations, 0)).type_tag == 1 and r40.type_tag == 4 and r40.flags == 1 and (seq_nth(l.registrations, 41)).type_tag == 3 and (seq_nth(f.audit, 0)).detail == a.g.path + ": 42 records" and (seq_nth(l.registrations, 1)).flags == 0 and (seq_nth(l.registrations, 2)).flags == 2
+
+# Arquivo já existente: create_new falha e a gravação não começa.
+fn test_grv_no_overwrite() =
+    let s = "s" + str(os_getpid()) + "b" in
+    let a = new(s) in
+    let b = new(s) in
+    a.ok and not b.ok and slice(b.err, 0, 21) == "gravacao_nao_iniciada"
+
+# §9.2-7: falha de escrita num evento de entrada também é auditada; depois disso o gravador fica desligado.
+fn test_grv_fail_on_audited_entry() =
+    let g = {parts: "all", path: dir_test() + "/nao/existe.ldrec", w: (recording.writer()).w, buf: "", active: true} in
+    let e = recorder_input(g, oct(1048576), recording.t_clipboard(), 1) in
+    let after = recorder_input(e.g, "x", recording.t_clipboard(), 2) in
+    (seq_nth(e.audit, 0)).outcome == "failed" and not e.g.active and after.audit == Nil
+
+fn oct(n) = buf_to_str(buf_new(n), 0, n)
+
+# Payload de outro tipo é ignorado na entrada.
+fn test_grv_ignores_other_kinds() =
+    let a = new("s" + str(os_getpid()) + "c") in
+    let e = recorder_input(a.g, "x", recording.t_frame(), 1) in
+    e.g.w.n == a.g.w.n

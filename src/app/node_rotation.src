@@ -1,0 +1,100 @@
+# node_rotation.src — the node side of the node key rotation (01 §4.8, approved by the owner on 22/11/2026)
+#
+#   nkr_new(store, args, now_s) -> r            store: where the identity lives (storage), args: how to reopen the mesh
+#   nkr_turn(r, h, xs, now_s) -> {r, h, log}    h: the mesh agent (agent_host), xs: the node's app events
+#
+# The node keeps <config>/node-key.txt ("sequence issued expires"); a node that never rotated counts its key as issued
+# when the file is first written, so the first rotation comes at 2/3 of nkr_lifetime_s(). A rotation only starts with
+# the control session up and no session on this computer (reopening the mesh drops the connections). After the
+# coordinator's ack the new identity is saved first, then the mesh is reopened with it (new Noise key for the
+# control channel, new key for the peers). A refusal or no answer within nkr_ack_wait_s() waits 30 s ... 1 h.
+
+use seq
+use ../codec/octets
+use ../codec/wire
+use ../crypto/crypto
+use ../identity/identity
+use ../identity/storage
+use ../identity/node_key
+use ../control/client
+use ../mesh/node
+use ../quic/over_mesh
+use ../session/agent_host
+
+fn nkr_lifetime_s() = 2592000
+
+fn nkr_ack_wait_s() = 60
+
+law nkr_wait_positive(x: int) = nkr_ack_wait_s() > 0
+
+priv fn meta_path() =
+    let b = storage.base_config() in
+    storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "node-key.txt")
+
+priv fn words(s) = seq_filter(seq_fold(seq_range(0, count(s)), {xs: Nil, cur: ""}, fn(acc, i) => if at(s, i) == " " or at(s, i) == "\n" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {xs: acc.xs, cur: acc.cur + at(s, i)}).xs, fn(w) => w != "")
+
+priv fn digits(w) = count(w) >= 1 and count(w) <= 18 and seq_all(seq_range(0, count(w)), fn(i) => ord(at(w, i)) >= 48 and ord(at(w, i)) <= 57) == 1
+
+# "sequence issued expires"; anything else counts as a node that never rotated.
+fn nkr_parse(text, now_s) =
+    let ws = words(text) in
+    if count(text) <= 64 and count(ws) == 3 and seq_all(ws, digits) == 1 then
+        {seq: toint(seq_nth(ws, 0)), issued: toint(seq_nth(ws, 1)), expires: toint(seq_nth(ws, 2)), fresh: false}
+    else
+        {seq: 0, issued: now_s, expires: now_s + nkr_lifetime_s(), fresh: true}
+
+priv fn meta_text(m) = str(m.seq) + " " + str(m.issued) + " " + str(m.expires) + "\n"
+
+fn nkr_new(store, args, now_s) =
+    let p = meta_path() in
+    let m = nkr_parse(if fs_path_exists(p) == 1 then fs_read_file(p) else "", now_s) in
+    let w = if m.fresh then fs_write_private(p, meta_text(m)) else 1 in
+    {store: store, args: args, path: p, seq: m.seq, issued: m.issued, expires: m.expires, pending: false, seed: "", sent_at: 0, attempt: 0, next_try: 0}
+
+priv fn later(r, now_s, why) = {r: {r with pending: false, seed: "", attempt: r.attempt + 1, next_try: now_s + nodekey_retry_s(r.attempt)}, why: why}
+
+priv fn send(r, h, now_s) =
+    let s = crypto.random(32) in
+    if not s.ok then
+        (let l = later(r, now_s, "node key rotation: no entropy") in {r: l.r, h: h, log: [l.why]})
+    else
+        let c = nodekey_issue(h.id, s.data_bytes, r.seq + 1, now_s, now_s + nkr_lifetime_s()) in
+        let e = node.node_control(h.t.node, fn(est) => client.send_key_rotation(est, c.cert)) in
+        {r: {r with pending: e.ok, seed: if e.ok then s.data_bytes else "", sent_at: now_s}, h: {h with t: {h.t with node: e.node}}, log: if e.ok then ["node key rotation " + str(r.seq + 1) + " sent"] else Nil}
+
+priv fn apply(r, h, now_s) =
+    let ni = identity.of_keys(h.id.seed, r.seed) in
+    let sv = if ni.ok then storage.save_identity(r.store, ni, "rotated") else {ok: false, err: ni.err, id: h.id, st: r.store, origin: ""} in
+    let m = {seq: r.seq + 1, issued: now_s, expires: now_s + nkr_lifetime_s()} in
+    let w = fs_write_private(r.path, meta_text(m)) in
+    let r1 = {r with seq: m.seq, issued: m.issued, expires: m.expires, pending: false, seed: "", attempt: 0, next_try: 0} in
+    if not ni.ok then
+        {r: r1, h: h, log: ["node key rotation: bad new key: " + ni.err]}
+    else
+        let z = node.node_shut(h.t.node) in
+        let o = node.open_mesh(ni.id, r.args.server_pub, r.args.server, r.args.ccfg, r.args.sock, r.args.relay_only) in
+        if not o.ok then
+            # The identity is saved: a restart by the supervisor comes back with the new key.
+            (let q = os_exit(75) in {r: r1, h: h, log: ["node key rotation: cannot reopen the mesh: " + o.err]})
+        else
+            let q = over_mesh.over_mesh_new(ni.id) in
+            let n1 = if r.args.vpn then node.node_vpn(o.node, true) else o.node in
+            {r: r1, h: agent_host.agent_new(h.cfg, {qm: q.qm, node: n1}, agent_host.ops_mesh(), ni.id, 0), log: ["node key rotated (sequence " + str(m.seq) + ")" + (if sv.ok then "" else "; WARNING: the new identity could not be saved: " + sv.err)]}
+
+fn nkr_turn(r, h, xs, now_s) =
+    let acks = seq_filter(xs, fn(e) => e.type_tag == "key_ack" and e.tag == r.seq + 1) in
+    if r.pending and acks != Nil then
+        (let a = seq_nth(acks, 0) in if a.has then apply(r, h, now_s) else (let l = later(r, now_s, "node key rotation refused: " + a.cause) in {r: l.r, h: h, log: [l.why]}))
+    else if r.pending and now_s - r.sent_at > nkr_ack_wait_s() then
+        (let l = later(r, now_s, "node key rotation: no answer from the coordinator") in {r: l.r, h: h, log: [l.why]})
+    else if not r.pending and now_s >= r.next_try and h.conns == Nil and node.node_control_ready(h.t.node) and nodekey_due({emitted: r.issued, expires: r.expires}, now_s) then
+        send(r, h, now_s)
+    else
+        {r: r, h: h, log: Nil}
+
+# ---- Tests
+
+fn test_nkr_parse() =
+    let a = nkr_parse("3 1000 4000\n", 5) in
+    let b = nkr_parse("garbage", 5) in
+    a.seq == 3 and a.issued == 1000 and a.expires == 4000 and not a.fresh and b.fresh and b.seq == 0 and b.expires == 5 + nkr_lifetime_s() and (nkr_parse("1 2", 5)).fresh and (nkr_parse("-1 2 3", 5)).fresh and (nkr_parse(oct_repeat(49, 80), 5)).fresh

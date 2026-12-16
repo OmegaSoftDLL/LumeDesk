@@ -1,0 +1,175 @@
+# backup.src — daily copy of the server's state, and its restore
+#
+#   bku_names() -> [name]                     the files that make a network: keys, secrets, tokens, state, users
+#   bku_day(unix_secs) -> "YYYY-MM-DD"        UTC day of a backup folder
+#   bku_due(last_day, unix_secs) -> bool      one backup per UTC day
+#   bku_snapshot(src, root, unix_secs) -> {ok, day, copied, err}
+#       copies every bku_names() file that exists in src to root\YYYY-MM-DD\ (written through a .part name and renamed,
+#       so a crash never leaves a half backup that looks whole), then keeps the newest bku_keep() days
+#   bku_restore(root, day, dst) -> {ok, restored, err}     day "latest" = the newest; the caller stops the service first
+#
+# The backups hold the network's private keys, so they stay inside the service-only folder (ProgramData\LumeDesk\
+# backups, owner SYSTEM and Administrators) and are written with fs_write_service; copying them elsewhere is the
+# administrator's decision. A restore never deletes a file the backup does not have.
+
+use seq
+use sysinfo
+use winsys
+use ../codec/octets
+use ../crypto/crypto
+use text
+
+fn bku_names() = ["coordinator-state.json", "mesh-range.txt", "rmm-state.json", "server.key", "relay.key", "ticket.secret", "admin.token", "release.key", "panel-users.txt", "relay-replay.txt", "relay-control.txt", "agent-options.txt", "roles.txt"]
+
+fn bku_keep() = 14
+
+fn bku_max_file() = 268435456
+
+priv fn two(n) = if n < 10 then "0" + str(n) else str(n)
+
+# Civil date from days since 1970-01-01 (Howard Hinnant's algorithm), UTC.
+fn bku_day(unix_secs) =
+    let z = unix_secs / 86400 + 719468 in
+    let era = z / 146097 in
+    let doe = z - era * 146097 in
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+    let mp = (5 * doy + 2) / 153 in
+    let d = doy - (153 * mp + 2) / 5 + 1 in
+    let m = if mp < 10 then mp + 3 else mp - 9 in
+    let y = yoe + era * 400 + (if m <= 2 then 1 else 0) in
+    str(y) + "-" + two(m) + "-" + two(d)
+
+fn bku_due(last_day, unix_secs) = last_day != bku_day(unix_secs)
+
+priv fn lines(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, w: ""}, fn(acc, i) => if at(t, i) == "\n" or at(t, i) == "\r" then {xs: if acc.w == "" then acc.xs else seq_concat(acc.xs, [acc.w]), w: ""} else {acc with w: acc.w + at(t, i)}) in
+    if r.w == "" then r.xs else seq_concat(r.xs, [r.w])
+
+priv fn is_day(n) = count(n) == 10 and at(n, 4) == "-" and at(n, 7) == "-" and seq_all([0, 1, 2, 3, 5, 6, 8, 9], fn(i) => ord(at(n, i)) >= 48 and ord(at(n, i)) <= 57) == 1
+
+priv fn less(a, b) = (seq_fold(seq_range(0, count(a)), {d: false, l: false}, fn(acc, i) => if acc.d or at(a, i) == at(b, i) then acc else {d: true, l: ord(at(a, i)) < ord(at(b, i))})).l
+
+priv fn insert(x, xs) = match xs
+    Nil        => [x]
+    Cons(h, t) => if less(x, h) then Cons(x, xs) else Cons(h, insert(x, t))
+
+# The backup days under root, oldest first.
+fn bku_days(listing) = seq_fold(seq_filter(lines(listing), fn(n) => is_day(n)), Nil, fn(acc, n) => insert(n, acc))
+
+# The days to delete so that at most keep stay.
+fn bku_prune(days, keep) = if count(days) <= keep then Nil else seq_take(days, count(days) - keep)
+
+priv fn copy_one(from, to) =
+    if fs_path_exists(from) == 0 or fs_size(from) > bku_max_file() then
+        false
+    else
+        let w = fs_write_service(to + ".part", fs_read_file(from)) in
+        w == 1 and fs_rename(to + ".part", to) == 1
+
+priv fn remove_day(root, day) =
+    let d = root + bku_sep() + day in
+    let z = seq_fold(bku_names(), 0, fn(acc, n) => acc + fs_remove(d + bku_sep() + n)) in
+    fs_rmdir(d)
+
+fn bku_snapshot(src, root, unix_secs) =
+    let day = bku_day(unix_secs) in
+    let d = root + bku_sep() + day in
+    if fs_mkdir_service(root) != 1 or fs_mkdir_service(d) != 1 then
+        {ok: false, day: day, copied: 0, err: "cannot create " + d}
+    else
+        let names = seq_filter(bku_names(), fn(n) => fs_path_exists(src + bku_sep() + n) == 1) in
+        let done = seq_filter(names, fn(n) => copy_one(src + bku_sep() + n, d + bku_sep() + n)) in
+        let old = bku_prune(bku_days(fs_read_dir(root)), bku_keep()) in
+        let z = seq_fold(old, 0, fn(acc, o) => acc + remove_day(root, o)) in
+        {ok: count(done) == count(names) and names != Nil, day: day, copied: count(done), err: if names == Nil then "nothing to back up in " + src else if count(done) != count(names) then "some files could not be copied" else ""}
+
+fn bku_restore(root, day, dst) =
+    let days = bku_days(fs_read_dir(root)) in
+    let pick = if day == "latest" then (if days == Nil then "" else seq_nth(days, count(days) - 1)) else if seq_any(days, fn(x) => x == day) == 1 then day else "" in
+    if pick == "" then
+        {ok: false, restored: 0, err: if days == Nil then "there is no backup in " + root else "no backup of " + day}
+    else
+        let d = root + bku_sep() + pick in
+        let names = seq_filter(bku_names(), fn(n) => fs_path_exists(d + bku_sep() + n) == 1) in
+        let done = seq_filter(names, fn(n) => copy_one(d + bku_sep() + n, dst + bku_sep() + n)) in
+        {ok: names != Nil and count(done) == count(names), restored: count(done), err: if count(done) == count(names) then pick else "some files of " + pick + " could not be restored"}
+
+fn test_bku_day() = bku_day(0) == "1970-01-01" and bku_day(951782400) == "2000-02-29" and bku_day(1796860800) == "2026-12-10" and bku_due("2026-12-09", 1796860800) and not bku_due("2026-12-10", 1796860800 + 3600)
+
+fn test_bku_days_prune() =
+    let ds = bku_days("2026-12-10\n2026-12-08\nx.part\n2026-12-09\nnotes.txt\n") in
+    ds == ["2026-12-08", "2026-12-09", "2026-12-10"] and bku_prune(ds, 2) == ["2026-12-08"] and bku_prune(ds, 14) == Nil
+
+# The path separator of this system: "\" on Windows, "/" elsewhere (a Linux server got a folder literally named
+# "backups\2026-12-10" before).
+fn bku_sep() = if os_platform() == "windows" then "\\" else "/"
+
+fn test_bku_sep() = (bku_sep() == "/" or bku_sep() == "\\") and (os_platform() == "windows") == (bku_sep() == "\\")
+
+# ---- Item 134 (a copy of the network that needs two people): every bku_names() file is packed and sealed with a
+# random key (ChaCha20-Poly1305, random nonce, file "LDB2" + nonce + sealed). The key is split in two shares,
+# share_a random and share_b = key XOR share_a, so either share alone says nothing about the key. Each share is
+# shown once and goes to a different person; opening needs both. Sizes are checked before anything is allocated.
+fn bku_two_magic() = "LDB2"
+
+fn bku_two_aad() = "lumedesk backup two-person 1"
+
+fn bku_two_max() = 268435456
+
+priv fn xor32(a, b) = seq_fold(seq_range(0, 32), "", fn(acc, i) => acc + chr(bit_xor(ord(at(a, i)), ord(at(b, i)))))
+
+fn bku_two_pack(files) = seq_fold(files, "", fn(acc, f) => acc + oct_u32be(count(f.name)) + f.name + oct_u32be(count(f.data)) + f.data)
+
+fn bku_two_unpack(p) = unpack_from(p, 0, Nil)
+
+priv fn unpack_from(p, pos, acc) =
+    if pos == count(p) then
+        {ok: true, files: acc}
+    else if pos + 4 > count(p) then
+        {ok: false, files: Nil}
+    else
+        let n = oct_read_be(p, pos, 4) in
+        if n < 1 or n > 128 or pos + 8 + n > count(p) then {ok: false, files: Nil}
+        else
+            let m = oct_read_be(p, pos + 4 + n, 4) in
+            if m < 0 or m > count(p) - (pos + 8 + n) then {ok: false, files: Nil}
+            else unpack_from(p, pos + 8 + n + m, seq_concat(acc, [{name: slice(p, pos + 4, pos + 4 + n), data: slice(p, pos + 8 + n, pos + 8 + n + m)}]))
+
+fn bku_two_seal(packed, key, nonce, share_a) =
+    let s = crypto.aead_seal(key, nonce, bku_two_aad(), packed) in
+    if count(key) != 32 or count(share_a) != 32 or count(nonce) != 12 or not s.ok then {ok: false, blob: "", a: "", b: ""}
+    else {ok: true, blob: bku_two_magic() + nonce + s.data_bytes, a: oct_to_hex(share_a), b: oct_to_hex(xor32(key, share_a))}
+
+fn bku_two_open(blob, a_hex, b_hex) =
+    let a = oct_of_hex(a_hex) in
+    let b = oct_of_hex(b_hex) in
+    if count(blob) < 4 + 12 + 16 or count(blob) > bku_two_max() or slice(blob, 0, 4) != bku_two_magic() then {ok: false, err: "not a two-person LumeDesk copy", files: Nil}
+    else if not a.ok or not b.ok or count(a.v) != 32 or count(b.v) != 32 then {ok: false, err: "each share has 64 hexadecimal characters", files: Nil}
+    else
+        let o = crypto.aead_open(xor32(a.v, b.v), slice(blob, 4, 16), bku_two_aad(), slice(blob, 16, count(blob))) in
+        if not o.ok then {ok: false, err: "the two shares do not open this copy", files: Nil}
+        else (let u = bku_two_unpack(o.text) in if not u.ok then {ok: false, err: "the copy is damaged", files: Nil} else {ok: true, err: "", files: u.files})
+
+# The files of src (only bku_names(), each at most bku_max_file()) as one sealed copy.
+fn bku_two_export(src) =
+    let fs = seq_fold(bku_names(), Nil, fn(acc, n) => let p = src + bku_sep() + n in if fs_path_exists(p) == 1 and fs_size(p) <= bku_max_file() then seq_concat(acc, [{name: n, data: fs_read_file(p)}]) else acc) in
+    let k = crypto.random(32) in
+    let nn = crypto.random(12) in
+    let sa = crypto.random(32) in
+    if fs == Nil then {ok: false, err: "no server file to copy in " + src, blob: "", a: "", b: ""}
+    else if not k.ok or not nn.ok or not sa.ok then {ok: false, err: "no entropy", blob: "", a: "", b: ""}
+    else (let s = bku_two_seal(bku_two_pack(fs), k.data_bytes, nn.data_bytes, sa.data_bytes) in {ok: s.ok, err: if s.ok then "" else "could not seal the copy", blob: s.blob, a: s.a, b: s.b})
+
+# Only names of bku_names() are written back (a copy can never write anywhere else).
+fn bku_two_restore(blob, a_hex, b_hex, dst) =
+    let o = bku_two_open(blob, a_hex, b_hex) in
+    if not o.ok then {ok: false, err: o.err, restored: 0}
+    else (let n = seq_fold(o.files, 0, fn(acc, f) => if seq_any(bku_names(), fn(x) => x == f.name) == 1 and fs_write_service(dst + bku_sep() + f.name, f.data) == 1 then acc + 1 else acc) in {ok: true, err: "", restored: n})
+
+fn test_bku_two() =
+    let files = [{name: "server.key", data: "k1"}, {name: "admin.token", data: "\x00\xff"}] in
+    let s = bku_two_seal(bku_two_pack(files), oct_repeat(7, 32), oct_repeat(1, 12), oct_repeat(9, 32)) in
+    let o = bku_two_open(s.blob, s.a, s.b) in
+    let wrong = bku_two_open(s.blob, s.a, s.a) in
+    s.ok and s.a != s.b and o.ok and o.files == files and not wrong.ok and not (bku_two_open(s.blob, s.a, "")).ok and not (bku_two_open("LDB2", s.a, s.b)).ok and not (bku_two_unpack("\x00\x00\x00\x05ab")).ok and str_find(s.blob, "k1", 0) < 0

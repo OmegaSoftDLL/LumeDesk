@@ -1,0 +1,628 @@
+# protobuf.src — formato de fio protobuf (proto3) compatível byte a byte com o prost 0.13
+#
+# As mensagens do projeto usam só os tipos de fio 0 (varint)
+# e 2 (length-delimited); os tipos 1, 3, 4 e 5 aparecem apenas em campos
+# desconhecidos, que são pulados como o prost faz.
+#
+# Bytes são strings do Lume (ver octetos.src). A leitura anda por posição
+# (s, pos, fim) e só copia um campo depois de validar o comprimento.
+#
+# Codificação (igual ao prost): campos em ordem crescente de número, valor
+# padrão omitido (0, false, vazio), repeated escalar empacotado, submensagem
+# presente sempre emitida (mesmo vazia), `optional` emitido quando presente.
+#
+# Decodificação (igual ao prost):
+# - escalar repetido no fio: vale o último;
+# - submensagem repetida no fio: as ocorrências se mesclam (concatenação);
+# - campo conhecido com tipo de fio errado: erro;
+# - string que não é UTF-8 válido: erro;
+# - campo desconhecido: pulado, inclusive grupos (tipos 3/4);
+# - profundidade de mensagens aninhadas limitada a 100 (recursion limit do prost);
+# - todo comprimento vindo da rede é validado contra os bytes restantes ANTES
+#   de qualquer cópia (regras de segurança do CONTRIBUTING.md).
+#
+# Prefixo dos nomes: pb_.
+
+use octets
+
+fn pb_limit_recursion() = 100
+
+# ---- Varint (LEB128 sem sinal sobre o padrão de 64 bits)
+
+fn pb_varint_l(v) =
+    if v >= 0 and v < 128 then
+        Cons(oct_one(v), Nil)
+    else
+        Cons(oct_one(bit_or(bit_and(v, 127), 128)), pb_varint_l(oct_lsr(v, 7)))
+
+fn pb_varint(v) = oct_unite(pb_varint_l(v))
+
+# Tamanho do varint de v (negativo = 10 bytes, como int32/uint64 com bit alto).
+fn pb_size_varint(v)
+  ensures result >= 1 and result <= 10
+= if v < 0 then
+        10
+    else if v < 128 then
+        1
+    else if v < 16384 then
+        2
+    else if v < 2097152 then
+        3
+    else if v < 268435456 then
+        4
+    else if v < 34359738368 then
+        5
+    else if v < 4398046511104 then
+        6
+    else if v < 562949953421312 then
+        7
+    else if v < 72057594037927936 then
+        8
+    else
+        9
+
+# Resultado: {ok, v, pos, err}. err: "truncado" quando faltam bytes;
+# "varint_invalido" quando passa de 64 bits (prost: "invalid varint").
+fn pb_read_varint_i(s, pos, end, i, acc) =
+    if pos >= end then
+        {ok: false, v: 0, pos: pos, err: "truncado"}
+    else
+        let b = ord(at(s, pos)) in
+        if i == 9 and b > 1 then
+            {ok: false, v: 0, pos: pos, err: "varint_invalido"}
+        else
+            let acc2 = bit_or(acc, bit_shl(bit_and(b, 127), 7 * i)) in
+            if b < 128 then
+                {ok: true, v: acc2, pos: pos + 1, err: ""}
+            else
+                pb_read_varint_i(s, pos + 1, end, i + 1, acc2)
+
+fn pb_read_varint(s, pos, end) = pb_read_varint_i(s, pos, end, 0, 0)
+
+# ---- ZigZag (sint32/sint64; não usado pelas .proto atuais, mantido por completude)
+
+fn pb_zigzag(v) = bit_xor(bit_shl(v, 1), bit_shr(v, 63))
+
+fn pb_dezigzag(u) = bit_xor(oct_lsr(u, 1), 0 - bit_and(u, 1))
+
+# ---- Truncamentos do prost ao ler varint em campo de 32 bits
+
+fn pb_u32_of(v) = bit_and(v, 4294967295)
+
+fn pb_i32_of(v) = let u = bit_and(v, 4294967295) in if u >= 2147483648 then u - 4294967296 else u
+
+# ---- Validação de comprimento antes de alocar
+
+# Um comprimento vindo da rede só é aceito se couber nos bytes restantes.
+fn pb_length_ok(len, resto) = len >= 0 and len <= resto
+
+# Bytes que sobram depois de consumir um comprimento aceito: nunca negativo,
+# nunca maior que o que havia.
+fn pb_resto_after(len, resto)
+  requires len >= 0 and len <= resto
+  ensures result >= 0 and result <= resto
+= resto - len
+
+law length_accepted_fits(len: int, resto: int) = if len >= 0 and len <= resto then resto - len >= 0 else 1 == 1
+
+# ---- UTF-8 (RFC 3629): sem sobrelongas, sem substitutos, até U+10FFFF
+
+fn pb_bt(s, i, n) = if i < n then ord(at(s, i)) else 0 - 1
+
+fn pb_cont(b) = b >= 128 and b <= 191
+
+fn pb_utf8_i(s, i, n) =
+    if i >= n then
+        true
+    else
+        let b = ord(at(s, i)) in
+        if b < 128 then
+            pb_utf8_i(s, i + 1, n)
+        else if b >= 194 and b <= 223 then
+            pb_cont(pb_bt(s, i + 1, n)) and pb_utf8_i(s, i + 2, n)
+        else if b >= 224 and b <= 239 then
+            pb_utf8_3(s, i, n, b)
+        else if b >= 240 and b <= 244 then
+            pb_utf8_4(s, i, n, b)
+        else
+            false
+
+fn pb_utf8_3(s, i, n, b) =
+    let c1 = pb_bt(s, i + 1, n) in
+    let lo = if b == 224 then 160 else 128 in
+    let hi = if b == 237 then 159 else 191 in
+    c1 >= lo and c1 <= hi and pb_cont(pb_bt(s, i + 2, n)) and pb_utf8_i(s, i + 3, n)
+
+fn pb_utf8_4(s, i, n, b) =
+    let c1 = pb_bt(s, i + 1, n) in
+    let lo = if b == 240 then 144 else 128 in
+    let hi = if b == 244 then 143 else 191 in
+    c1 >= lo and c1 <= hi and pb_cont(pb_bt(s, i + 2, n)) and pb_cont(pb_bt(s, i + 3, n)) and pb_utf8_i(s, i + 4, n)
+
+fn pb_utf8_ok(s) = pb_utf8_i(s, 0, count(s))
+
+# ---- Leitura de campos crus
+#
+# Campo cru: {n: número, wt: tipo de fio, i: inteiro (varint/fixed), b: bytes (LEN)}.
+# Resultado de pb_ler_campos: {ok, campos, err}.
+
+fn pb_error(e) = {ok: false, fields: Nil, err: e}
+
+fn pb_field(n, wt, i, b) = {n: n, wt: wt, i: i, b: b}
+
+fn pb_key_error(pos, e) = {ok: false, num: 0, wt: 0, pos: pos, err: e}
+
+# Lê a chave: {ok, num, wt, pos, err}.
+fn pb_read_key(s, pos, end) =
+    let r = pb_read_varint(s, pos, end) in
+    if not r.ok then
+        pb_key_error(pos, r.err)
+    else if r.v < 0 or r.v > 4294967295 then
+        pb_key_error(pos, "chave_invalida")
+    else
+        let wt = bit_and(r.v, 7) in
+        let num = oct_lsr(r.v, 3) in
+        if wt > 5 then
+            pb_key_error(pos, "tipo_de_fio_invalido")
+        else if num < 1 then
+            pb_key_error(pos, "numero_zero")
+        else
+            {ok: true, num: num, wt: wt, pos: r.pos, err: ""}
+
+fn pb_value_error(e) = {ok: false, i: 0, b: "", pos: 0, err: e}
+
+# Lê o valor de um campo de tipo wt (exceto grupos): {ok, i, b, pos, err}.
+fn pb_read_value(s, pos, end, wt) =
+    if wt == 0 then
+        (let r = pb_read_varint(s, pos, end) in if r.ok then {ok: true, i: r.v, b: "", pos: r.pos, err: ""} else pb_value_error(r.err))
+    else if wt == 1 then
+        (if end - pos < 8 then pb_value_error("truncado") else {ok: true, i: oct_read_le(s, pos, 8), b: "", pos: pos + 8, err: ""})
+    else if wt == 5 then
+        (if end - pos < 4 then pb_value_error("truncado") else {ok: true, i: oct_read_le(s, pos, 4), b: "", pos: pos + 4, err: ""})
+    else
+        let r = pb_read_varint(s, pos, end) in
+        if not r.ok then
+            pb_value_error(r.err)
+        else if not pb_length_ok(r.v, end - r.pos) then
+            pb_value_error("truncado")
+        else
+            {ok: true, i: 0, b: slice(s, r.pos, r.pos + r.v), pos: r.pos + r.v, err: ""}
+
+# Pula um grupo iniciado com número num até o EndGroup correspondente: {ok, pos, err}.
+fn pb_skip_group(s, pos, end, num, prof) =
+    if prof > pb_limit_recursion() then
+        {ok: false, pos: pos, err: "limite_de_recursao"}
+    else if pos >= end then
+        {ok: false, pos: pos, err: "truncado"}
+    else
+        let k = pb_read_key(s, pos, end) in
+        if not k.ok then
+            {ok: false, pos: pos, err: k.err}
+        else if k.wt == 4 then
+            (if k.num == num then {ok: true, pos: k.pos, err: ""} else {ok: false, pos: pos, err: "fim_de_grupo_inesperado"})
+        else if k.wt == 3 then
+            (let g = pb_skip_group(s, k.pos, end, k.num, prof + 1) in if g.ok then pb_skip_group(s, g.pos, end, num, prof) else g)
+        else
+            let v = pb_skip_value(s, k.pos, end, k.wt) in
+            if v.ok then
+                pb_skip_group(s, v.pos, end, num, prof)
+            else
+                v
+
+# Como pb_ler_valor, mas sem copiar o conteúdo LEN: {ok, pos, err}.
+fn pb_skip_value(s, pos, end, wt) =
+    if wt == 0 then
+        (let r = pb_read_varint(s, pos, end) in {ok: r.ok, pos: r.pos, err: r.err})
+    else if wt == 1 then
+        (if end - pos < 8 then {ok: false, pos: pos, err: "truncado"} else {ok: true, pos: pos + 8, err: ""})
+    else if wt == 5 then
+        (if end - pos < 4 then {ok: false, pos: pos, err: "truncado"} else {ok: true, pos: pos + 4, err: ""})
+    else
+        let r = pb_read_varint(s, pos, end) in
+        if not r.ok then
+            {ok: false, pos: pos, err: r.err}
+        else if not pb_length_ok(r.v, end - r.pos) then
+            {ok: false, pos: pos, err: "truncado"}
+        else
+            {ok: true, pos: r.pos + r.v, err: ""}
+
+# Lê todos os campos de s[pos, fim). Grupos são pulados (não entram em campos).
+fn pb_read_fields_on(s, pos, end, prof) =
+    if pos >= end then
+        {ok: true, fields: Nil, err: ""}
+    else
+        let k = pb_read_key(s, pos, end) in
+        if not k.ok then
+            pb_error(k.err)
+        else if k.wt == 4 then
+            pb_error("fim_de_grupo_inesperado")
+        else if k.wt == 3 then
+            (let g = pb_skip_group(s, k.pos, end, k.num, prof + 1) in if g.ok then pb_read_fields_on(s, g.pos, end, prof) else pb_error(g.err))
+        else
+            let v = pb_read_value(s, k.pos, end, k.wt) in
+            if not v.ok then
+                pb_error(v.err)
+            else
+                let r = pb_read_fields_on(s, v.pos, end, prof) in
+                if r.ok then
+                    {ok: true, fields: Cons(pb_field(k.num, k.wt, v.i, v.b), r.fields), err: ""}
+                else
+                    r
+
+fn pb_read_fields(s) = pb_read_fields_on(s, 0, count(s), 0)
+
+# ---- Varints empacotados (repeated escalar)
+
+fn pb_read_packed_on(s, pos, end) =
+    if pos >= end then
+        {ok: true, v: Nil, err: ""}
+    else
+        let r = pb_read_varint(s, pos, end) in
+        if not r.ok then
+            {ok: false, v: Nil, err: r.err}
+        else
+            let t = pb_read_packed_on(s, r.pos, end) in
+            if t.ok then
+                {ok: true, v: Cons(r.v, t.v), err: ""}
+            else
+                t
+
+fn pb_read_packed(s) = pb_read_packed_on(s, 0, count(s))
+
+# ---- Esquemas
+#
+# Esquema de mensagem: lista de {n, k, s}. k é o tipo do campo:
+#   "u64", "u32", "i32", "bool", "enum", "opt_u64", "opt_u32", "opt_bool"  (varint)
+#   "bytes", "str", "msg"                               (length-delimited)
+#   "rep_enum", "rep_u32", "rep_u64"                    (varint empacotado ou solto)
+#   "rep_str", "rep_bytes", "rep_msg"                   (length-delimited repetido)
+# s é o nome do esquema da submensagem ("" quando não se aplica). A função
+# esq(nome) devolve o esquema pelo nome.
+
+fn pb_f(n, k) = {n: n, k: k, s: ""}
+
+fn pb_fm(n, k, s) = {n: n, k: k, s: s}
+
+fn pb_find(scheme, n) = match scheme
+    Nil        => {found: false, k: "", s: ""}
+    Cons(f, t) => if f.n == n then {found: true, k: f.k, s: f.s} else pb_find(t, n)
+
+fn pb_k_varint(k) = k == "u64" or k == "u32" or k == "i32" or k == "bool" or k == "enum" or k == "opt_u64" or k == "opt_u32" or k == "opt_bool"
+
+fn pb_k_rep_varint(k) = k == "rep_enum" or k == "rep_u32" or k == "rep_u64"
+
+# Valida um campo cru contra o tipo declarado. Devolve "" se ok, senão o erro.
+fn pb_validate_field(c, d, left, prof) =
+    if not d.found then
+        ""
+    else if pb_k_varint(d.k) then
+        (if c.wt == 0 then "" else "tipo_de_fio_errado")
+    else if pb_k_rep_varint(d.k) then
+        (if c.wt == 0 then "" else if c.wt == 2 then (if (pb_read_packed(c.b)).ok then "" else "empacotado_invalido") else "tipo_de_fio_errado")
+    else if c.wt != 2 then
+        "tipo_de_fio_errado"
+    else if d.k == "str" or d.k == "rep_str" then
+        (if pb_utf8_ok(c.b) then "" else "utf8_invalido")
+    else if d.k == "msg" or d.k == "rep_msg" then
+        pb_validate(c.b, left(d.s), left, prof + 1)
+    else
+        ""
+
+fn pb_validate_fields(cs, scheme, left, prof) = match cs
+    Nil        => ""
+    Cons(c, t) => let e = pb_validate_field(c, pb_find(scheme, c.n), left, prof) in
+        if e != "" then
+            e
+        else
+            pb_validate_fields(t, scheme, left, prof)
+
+fn pb_validate(s, scheme, left, prof) =
+    if prof > pb_limit_recursion() then
+        "limite_de_recursao"
+    else
+        let r = pb_read_fields_on(s, 0, count(s), prof) in
+        if not r.ok then
+            r.err
+        else
+            pb_validate_fields(r.fields, scheme, left, prof)
+
+# Decodifica uma mensagem: {ok, m, err}, com m = {campos}. Toda a árvore
+# aninhada é validada antes (como o prost, que decodifica tudo de uma vez).
+fn pb_decode(s, scheme, left) =
+    let r = pb_read_fields(s) in
+    if not r.ok then
+        {ok: false, m: {fields: Nil}, err: r.err}
+    else
+        let e = pb_validate_fields(r.fields, scheme, left, 0) in
+        if e != "" then
+            {ok: false, m: {fields: Nil}, err: e}
+        else
+            {ok: true, m: {fields: r.fields}, err: ""}
+
+# Abre bytes já validados (submensagem de uma mensagem decodificada).
+fn pb_open(s) = {fields: (pb_read_fields(s)).fields}
+
+# ---- Leitura de campos de uma mensagem decodificada
+
+fn pb_last_acc(cs, n, found, c0) = match cs
+    Nil        => {found: found, c: c0}
+    Cons(c, t) => if c.n == n then pb_last_acc(t, n, true, c) else pb_last_acc(t, n, found, c0)
+
+fn pb_last(m, n) = pb_last_acc(m.fields, n, false, pb_field(0, 0, 0, ""))
+
+fn pb_has(m, n) = (pb_last(m, n)).found
+
+fn pb_u64(m, n) = (pb_last(m, n)).c.i
+
+fn pb_u32(m, n) = pb_u32_of(pb_u64(m, n))
+
+fn pb_i32(m, n) = pb_i32_of(pb_u64(m, n))
+
+fn pb_enum(m, n) = pb_i32(m, n)
+
+fn pb_bool(m, n) = pb_u64(m, n) != 0
+
+fn pb_bytes(m, n) = (pb_last(m, n)).c.b
+
+# Campo string: os bytes UTF-8 (já validados), como string do Lume.
+fn pb_str(m, n) = pb_bytes(m, n)
+
+fn pb_occurrences(cs, n) = match cs
+    Nil        => Nil
+    Cons(c, t) => if c.n == n then Cons(c, pb_occurrences(t, n)) else pb_occurrences(t, n)
+
+fn pb_bs_of(cs) = match cs
+    Nil        => Nil
+    Cons(c, t) => Cons(c.b, pb_bs_of(t))
+
+# Submensagem: todas as ocorrências mescladas (concatenação), como o prost.
+fn pb_msg_bytes(m, n) = oct_unite(pb_bs_of(pb_occurrences(m.fields, n)))
+
+fn pb_msg(m, n) = pb_open(pb_msg_bytes(m, n))
+
+# Repetido length-delimited: uma entrada por ocorrência, na ordem.
+fn pb_rep_bytes(m, n) = pb_bs_of(pb_occurrences(m.fields, n))
+
+fn pb_rep_str(m, n) = pb_rep_bytes(m, n)
+
+fn pb_open_all(xs) = match xs
+    Nil        => Nil
+    Cons(x, t) => Cons(pb_open(x), pb_open_all(t))
+
+fn pb_rep_msg(m, n) = pb_open_all(pb_rep_bytes(m, n))
+
+fn pb_concat_l(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, pb_concat_l(t, ys))
+
+# Repetido varint: aceita empacotado e solto, misturados, na ordem.
+fn pb_rep_int_of(cs) = match cs
+    Nil        => Nil
+    Cons(c, t) => pb_concat_l(if c.wt == 0 then Cons(c.i, Nil) else (pb_read_packed(c.b)).v, pb_rep_int_of(t))
+
+fn pb_rep_u64(m, n) = pb_rep_int_of(pb_occurrences(m.fields, n))
+
+fn pb_map_i32(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(pb_i32_of(h), pb_map_i32(t))
+
+fn pb_map_u32(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(pb_u32_of(h), pb_map_u32(t))
+
+fn pb_rep_enum(m, n) = pb_map_i32(pb_rep_u64(m, n))
+
+fn pb_rep_u32(m, n) = pb_map_u32(pb_rep_u64(m, n))
+
+# oneof: a variante é a do último campo do grupo no fio; ocorrências seguidas
+# da mesma variante se mesclam, outra variante descarta a anterior (prost).
+# Devolve {n (0 = nenhuma), b (bytes da variante)}.
+fn pb_member(xs, n) = match xs
+    Nil        => false
+    Cons(h, t) => h == n or pb_member(t, n)
+
+fn pb_rev_acc(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pb_rev_acc(t, Cons(h, acc))
+
+fn pb_oneof_acc(cs, nums, n, parts) = match cs
+    Nil        => {n: n, b: oct_unite(pb_rev_acc(parts, Nil))}
+    Cons(c, t) => if pb_member(nums, c.n) then
+            (if c.n == n then pb_oneof_acc(t, nums, n, Cons(c.b, parts)) else pb_oneof_acc(t, nums, c.n, Cons(c.b, Nil)))
+        else
+            pb_oneof_acc(t, nums, n, parts)
+
+fn pb_oneof(m, nums) = pb_oneof_acc(m.fields, nums, 0, Nil)
+
+# ---- Codificação (cada função devolve os bytes do campo, ou "" se omitido)
+
+fn pb_key(n, wt) = pb_varint(bit_or(bit_shl(n, 3), wt))
+
+fn pb_ld(n, x) = pb_key(n, 2) + pb_varint(count(x)) + x
+
+# uint64, uint32, enum: omitido se 0. int32 negativo sai com 10 bytes (como o prost).
+fn pb_e_u64(n, v) = if v == 0 then "" else pb_key(n, 0) + pb_varint(v)
+
+fn pb_e_u32(n, v) = pb_e_u64(n, pb_u32_of(v))
+
+fn pb_e_i32(n, v) = pb_e_u64(n, pb_i32_of(v))
+
+fn pb_e_enum(n, v) = pb_e_i32(n, v)
+
+fn pb_e_bool(n, b) = if b then pb_key(n, 0) + oct_one(1) else ""
+
+# `optional` (proto3 com presença explícita): emitido quando presente, mesmo 0.
+fn pb_e_opt_u64(n, present, v) = if present then pb_key(n, 0) + pb_varint(v) else ""
+
+fn pb_e_bytes(n, x) = if count(x) == 0 then "" else pb_ld(n, x)
+
+fn pb_e_str(n, s) = pb_e_bytes(n, s)
+
+# Submensagem presente: sempre emitida, mesmo com corpo vazio.
+fn pb_e_msg(n, msg_body) = pb_ld(n, msg_body)
+
+fn pb_varints_l(vs) = match vs
+    Nil        => Nil
+    Cons(v, t) => Cons(pb_varint(v), pb_varints_l(t))
+
+fn pb_e_packed(n, vs) = if oct_null(vs) then "" else pb_ld(n, oct_unite(pb_varints_l(vs)))
+
+fn pb_e_packed_enum(n, vs) = pb_e_packed(n, pb_map_i32(vs))
+
+# repeated bytes/string/mensagem: uma entrada por elemento, inclusive vazias.
+fn pb_e_rep_l(n, xs) = match xs
+    Nil        => Nil
+    Cons(x, t) => Cons(pb_ld(n, x), pb_e_rep_l(n, t))
+
+fn pb_e_rep(n, xs) = oct_unite(pb_e_rep_l(n, xs))
+
+fn pb_e_rep_str(n, ss) = pb_e_rep(n, ss)
+
+# Junta os campos de uma mensagem (já na ordem dos números).
+fn pb_msg_of(fields) = oct_unite(fields)
+
+# Reemite os campos crus como vieram (ida e volta sem esquema).
+fn pb_e_raw(c) =
+    if c.wt == 0 then
+        pb_key(c.n, 0) + pb_varint(c.i)
+    else if c.wt == 1 then
+        pb_key(c.n, 1) + oct_u64le(c.i)
+    else if c.wt == 5 then
+        pb_key(c.n, 5) + oct_u32le(c.i)
+    else
+        pb_ld(c.n, c.b)
+
+fn pb_reissue_l(cs) = match cs
+    Nil        => Nil
+    Cons(c, t) => Cons(pb_e_raw(c), pb_reissue_l(t))
+
+fn pb_reissue(cs) = oct_unite(pb_reissue_l(cs))
+
+# ---- Leis
+
+law size_varint_one_byte(v: int) = if v >= 0 and v < 128 then pb_size_varint(v) == 1 else 1 == 1
+
+law varint_negative_ten_bytes(v: int) = if v < 0 then pb_size_varint(v) == 10 else 1 == 1
+
+# ---- Testes (exemplos da documentação do protobuf e casos-limite do prost)
+
+fn pb_left_empty(display_name) = Nil
+
+fn pb_h(x) = oct_to_hex(x)
+
+fn test_varint_150() = pb_h(pb_varint(150)) == "9601"
+
+fn test_varint_zero() = pb_h(pb_varint(0)) == "00"
+
+fn test_varint_u64_max() = pb_h(pb_varint(0 - 1)) == "ffffffffffffffffff01"
+
+fn test_varint_bit63() = pb_h(pb_varint(bit_shl(1, 63))) == "80808080808080808001"
+
+fn test_varint_int32_negative() = count(pb_varint(0 - 1920)) == 10
+
+fn test_size_varint_matches() = pb_size_varint(150) == count(pb_varint(150)) and pb_size_varint(0 - 1) == 10 and pb_size_varint(268435455) == 4 and pb_size_varint(268435456) == 5
+
+fn test_read_varint_round_trip() =
+    let x = pb_varint(0 - 1) in
+    let r = pb_read_varint(x, 0, count(x)) in
+    r.ok and r.v == 0 - 1 and r.pos == 10
+
+fn test_read_varint_truncated() = (pb_read_varint(oct_hex("8080"), 0, 2)).err == "truncado"
+
+fn test_read_varint_exceeds_64() = (pb_read_varint(oct_hex("ffffffffffffffffff02"), 0, 10)).err == "varint_invalido"
+
+fn test_zigzag() = pb_zigzag(0) == 0 and pb_zigzag(0 - 1) == 1 and pb_zigzag(1) == 2 and pb_dezigzag(3) == 0 - 2 and pb_dezigzag(pb_zigzag(0 - 123456789)) == 0 - 123456789
+
+fn test_truncations_32() = pb_u32_of(0 - 1) == 4294967295 and pb_i32_of(0 - 1) == 0 - 1 and pb_i32_of(4294967295) == 0 - 1 and pb_i32_of(2147483647) == 2147483647
+
+fn test_field_150() =
+    let r = pb_read_fields(oct_hex("089601")) in
+    r.ok and count(r.fields) == 1 and pb_u64({fields: r.fields}, 1) == 150
+
+fn test_length_larger_than_rest() = (pb_read_fields(oct_hex("0a05616263"))).err == "truncado"
+
+fn test_length_huge_rejected() = (pb_read_fields(oct_hex("0affffffffffffffff7f"))).err == "truncado"
+
+fn test_length_negative_rejected() = (pb_read_fields(oct_hex("0affffffffffffffffff01"))).err == "truncado"
+
+fn test_number_zero_rejected() = (pb_read_fields(oct_hex("0001"))).err == "numero_zero"
+
+fn test_kind_of_wire_6_rejected() = (pb_read_fields(oct_hex("0e01"))).err == "tipo_de_fio_invalido"
+
+fn test_key_above_of_u32() = (pb_read_fields(oct_hex("8080808010"))).err == "chave_invalida"
+
+fn test_fixed_unknown_skipped() =
+    let r = pb_read_fields(oct_hex("0901020304050607081d0a0b0c0d")) in
+    r.ok and count(r.fields) == 2 and pb_u64({fields: r.fields}, 1) == 578437695752307201
+
+fn test_fixed_truncated() = (pb_read_fields(oct_hex("09010203"))).err == "truncado"
+
+fn test_group_skipped() =
+    let r = pb_read_fields(oct_hex("0b080110020c089601")) in
+    r.ok and count(r.fields) == 1 and pb_u64({fields: r.fields}, 1) == 150
+
+fn test_nested_group_skipped() = let r = pb_read_fields(oct_hex("0b1b1c0c089601")) in r.ok and count(r.fields) == 1
+
+fn test_stray_group_end() = (pb_read_fields(oct_hex("0c"))).err == "fim_de_grupo_inesperado"
+
+fn test_wrong_group() = (pb_read_fields(oct_hex("0b14"))).err == "fim_de_grupo_inesperado"
+
+fn test_group_no_end() = (pb_read_fields(oct_hex("0b0801"))).err == "truncado"
+
+fn test_last_scalar_wins() =
+    let r = pb_decode(oct_hex("08010802"), [pb_f(1, "u32")], pb_left_empty) in
+    r.ok and pb_u32(r.m, 1) == 2
+
+fn test_kind_of_wire_wrong() = (pb_decode(oct_hex("0a00"), [pb_f(1, "u32")], pb_left_empty)).err == "tipo_de_fio_errado"
+
+fn test_utf8_invalid() = (pb_decode(oct_hex("0a02c328"), [pb_f(1, "str")], pb_left_empty)).err == "utf8_invalido"
+
+fn test_utf8_surrogate_rejected() = not pb_utf8_ok(oct_hex("eda080")) and pb_utf8_ok(oct_hex("ed9fbf"))
+
+fn test_utf8_overlong_rejected() = not pb_utf8_ok(oct_hex("c080")) and not pb_utf8_ok(oct_hex("e08080")) and pb_utf8_ok("olá €")
+
+fn test_utf8_above_of_10ffff() = not pb_utf8_ok(oct_hex("f4908080")) and pb_utf8_ok(oct_hex("f48fbfbf"))
+
+fn test_utf8_truncated() = not pb_utf8_ok(oct_hex("e282")) and not pb_utf8_ok(oct_hex("c3"))
+
+fn test_utf8_nul_valid() = pb_utf8_ok("\0")
+
+fn test_packed_and_unpacked() =
+    let r = pb_decode(oct_hex("0a0201020803"), [pb_f(1, "rep_enum")], pb_left_empty) in
+    r.ok and pb_rep_enum(r.m, 1) == [1, 2, 3]
+
+fn test_packed_invalid() = (pb_decode(oct_hex("0a0180"), [pb_f(1, "rep_enum")], pb_left_empty)).err == "empacotado_invalido"
+
+fn test_encode_omits_default() = pb_e_u64(1, 0) == "" and pb_e_bool(2, false) == "" and pb_e_str(3, "") == "" and pb_e_packed(4, Nil) == ""
+
+fn test_encode_empty_msg_present() = pb_h(pb_e_msg(6, "")) == "3200"
+
+fn test_encode_opt_zero() = pb_h(pb_e_opt_u64(4, true, 0)) == "2000" and pb_e_opt_u64(4, false, 0) == ""
+
+fn test_rep_str_having_empty() = pb_h(pb_e_rep_str(1, ["a", ""])) == "0a01610a00"
+
+fn test_bytes_having_nul() = pb_h(pb_e_bytes(9, oct_hex("0000ff"))) == "4a030000ff"
+
+fn test_oneof_last_variant() =
+    let m = pb_open(oct_hex("0a01011202aabb")) in
+    let o = pb_oneof(m, [1, 2]) in
+    o.n == 2 and pb_h(o.b) == "aabb"
+
+fn test_oneof_merge() =
+    let m = pb_open(oct_hex("0a0101180a0a0102")) in
+    let o = pb_oneof(m, [1, 2]) in
+    o.n == 1 and pb_h(o.b) == "0102"
+
+fn test_msg_repeated_merges() = let m = pb_open(oct_hex("0a0208010a021002")) in pb_h(pb_msg_bytes(m, 1)) == "08011002"
+
+fn test_reissue_forth_back() =
+    let x = oct_hex("089601120361626319010000000000000025020000001a00") in
+    pb_reissue((pb_read_fields(x)).fields) == x
+
+fn pb_nest(k) = if k <= 0 then "" else pb_e_msg(1, pb_nest(k - 1))
+
+fn pb_left_rec(display_name) = [pb_fm(1, "msg", "rec")]
+
+fn test_recursion_100_accepts() = (pb_decode(pb_nest(100), pb_left_rec("rec"), pb_left_rec)).ok
+
+fn test_recursion_102_rejected() = (pb_decode(pb_nest(102), pb_left_rec("rec"), pb_left_rec)).err == "limite_de_recursao"

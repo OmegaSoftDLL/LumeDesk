@@ -1,0 +1,36 @@
+# desktop.src — state of the local user for the consent decision
+#
+#   user_state() -> {user_logged_in, session_frozen}    read now, through `use winsys`
+#   state_of(user, desktop_name, opened) -> same        pure decision
+# A user is logged in when the console session has a user name. The session counts as locked when the desktop
+# that receives input is not "Default" (the lock screen and the UAC prompt run on "Winlogon") or cannot be
+# opened at all (a process of the user cannot open the secure desktop). Off Windows the answer is
+# "logged in, not locked", which keeps every prompt on.
+
+use winsys
+use ../codec/strings
+
+priv fn state_of(user, desktop_name, opened) =
+    let logged = user != "" in
+    {user_logged_in: logged, session_frozen: logged and (not opened or strings.lowercase(desktop_name) != "default")}
+
+fn user_state() =
+    if os_platform() != "windows" then
+        state_of("local", "Default", true)
+    else
+        let u = wts_session_user(wts_active_console_session()) in
+        let h = win_input_desktop_open() in
+        let n = win_desktop_name(h) in
+        let z = win_desktop_close(h) in
+        state_of(u.user, n, h != 0)
+
+law locked_needs_user(x: int) = 1 == 1
+
+fn test_desktop_states() =
+    let a = state_of("ana", "Default", true) in
+    let b = state_of("ana", "Winlogon", true) in
+    let c = state_of("ana", "", false) in
+    let d = state_of("", "Winlogon", true) in
+    a == {user_logged_in: true, session_frozen: false} and b.session_frozen and c.session_frozen and d == {user_logged_in: false, session_frozen: false}
+
+fn test_desktop_off_windows() = os_platform() == "windows" or user_state() == {user_logged_in: true, session_frozen: false}

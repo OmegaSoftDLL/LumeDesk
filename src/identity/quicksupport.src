@@ -1,0 +1,100 @@
+# quicksupport.src — ID de 9 dígitos do QuickSupport
+#
+# Apelido humano de 000 000 000 a 999 999 999, nunca usado para autorização.
+# O valor é um int de 0 a 999999999.
+#   - proposta(device_id) = u64_be(device_id[0..8]) mod 10^9. Os 8 bytes são
+#     lidos sem sinal: com o bit mais alto ligado, o int do Lume fica negativo,
+#     e modulo_u64 trata esse caso;
+#   - digitos: forma de fio, 9 dígitos com zeros à esquerda;
+#   - exibir: "123 456 789";
+#   - ler: tira os espaços das pontas e aceita dígitos, ' ' e '-' em qualquer
+#     mistura. Exige exatamente 9 dígitos; qualquer outro caractere é erro.
+#
+# Uso: use ../identidade/quicksupport e quicksupport.proposta(did).
+
+use seq
+use ../codec/octets
+use ../codec/strings
+use identity
+
+fn space() = 1000000000
+
+fn of_u32(v) = if v >= 0 and v < space() then {ok: true, v: v} else {ok: false, v: 0}
+
+# Resto por 10^9 de um valor sem sinal.
+fn modulus_space(v)
+  requires v >= 0
+  ensures result >= 0 and result < 1000000000
+= v % 1000000000
+
+law modulus_node_space(v: int) = if v >= 0 then v % 1000000000 >= 0 and v % 1000000000 < 1000000000 else 1 == 1
+
+# v com o padrão de bits de um u64: se negativo, vale v + 2^64 = 2 * (v >>> 1) + bit 0.
+fn modulus_u64(v) = if v >= 0 then modulus_space(v) else modulus_space(2 * modulus_space(oct_lsr(v, 1)) + bit_and(v, 1))
+
+fn proposal(did) = modulus_u64(oct_read_be(did, 0, 8))
+
+fn zeros_left(s, n) = if count(s) >= n then s else zeros_left("0" + s, n)
+
+fn digits(q) = zeros_left(str(q), 9)
+
+fn show(q) = let d = digits(q) in slice(d, 0, 3) + " " + slice(d, 3, 6) + " " + slice(d, 6, 9)
+
+fn debug(q) = "QuickSupportId(" + digits(q) + ")"
+
+# Estado da leitura: {ok, n (dígitos vistos), v}.
+priv fn step(t, i, st) =
+    if not st.ok then
+        st
+    else
+        let c = ord_at(t, i) in
+        if c >= 48 and c <= 57 then
+            (if st.n >= 9 then {st with ok: false} else {ok: true, n: st.n + 1, v: st.v * 10 + (c - 48)})
+        else if c == 32 or c == 45 then
+            st
+        else
+            {st with ok: false}
+
+# {ok, v}
+fn quicksupport_parse(t) =
+    let a = strings.trim(t) in
+    let st = seq_loop(0, count(a), {ok: true, n: 0, v: 0}, fn(i, s) => step(a, i, s)) in
+    if st.ok and st.n == 9 then
+        {ok: true, v: st.v}
+    else
+        {ok: false, v: 0}
+
+fn looks_like(t) = (quicksupport_parse(t)).ok
+
+fn error_text() = "a QuickSupport ID is nine digits, optionally grouped with spaces or dashes"
+
+# ---- Testes: A9 (01 §8) e 10 §8 itens 1 a 4
+
+fn test_qs_shapes() =
+    let r = quicksupport_parse("123 456 789") in
+    r.ok and r.v == 123456789 and (quicksupport_parse("123-456-789")).v == 123456789 and (quicksupport_parse(" 123456789 ")).v == 123456789 and show(123456789) == "123 456 789" and digits(123456789) == "123456789" and debug(123456789) == "QuickSupportId(123456789)"
+
+fn test_qs_zeros_a_left() = show(7) == "000 000 007" and digits(7) == "000000007" and debug(7) == "QuickSupportId(000000007)" and (quicksupport_parse("000000007")).v == 7 and (quicksupport_parse("000 000 000")).ok
+
+fn test_qs_mixture_of_separators() = (quicksupport_parse("1-2 3--456  78-9")).v == 123456789 and (quicksupport_parse("\xc2\xa0123 456 789\t")).ok
+
+fn test_qs_rejects() = seq_all(["", "12345678", "1234567890", "123 456 78a", "123.456.789", "123_456_789", "１２３４５６７８９", "+123456789", "123 456 789 0"], fn(t) => not looks_like(t)) == 1 and looks_like("987 654 321")
+
+fn test_qs_of_u32() = not (of_u32(space())).ok and (of_u32(space() - 1)).ok and not (of_u32(0 - 1)).ok and (of_u32(0)).v == 0
+
+fn test_qs_display_has_11_characters() =
+    let e = show(proposal(identity.id_of((identity.generate()).id))) in
+    count(e) == 11 and at(e, 3) == " " and at(e, 7) == " " and looks_like(e)
+
+# Proposta estável por dispositivo, 9 dígitos, distinta para chaves diferentes.
+fn test_qs_proposal_stable() =
+    let a = (identity.generate()).id in
+    let b = (identity.generate()).id in
+    let pa = proposal(identity.id_of(a)) in
+    pa == proposal(identity.id_of(a)) and count(digits(pa)) == 9 and pa != proposal(identity.id_of(b))
+
+# Leitura sem sinal: 0xff..ff = 2^64 - 1 = 18446744073709551615; 0x80 00.. = 2^63 = 9223372036854775808.
+fn test_qs_proposal_no_sign() = proposal(oct_repeat(255, 8) + oct_repeat(0, 12)) == 709551615 and proposal("\x80" + oct_repeat(0, 19)) == 854775808 and proposal(oct_u64be(1234567890123) + oct_repeat(9, 12)) == 567890123
+
+# Só os 8 primeiros bytes contam.
+fn test_qs_proposal_uses_8_bytes() = proposal(oct_repeat(1, 8) + oct_repeat(0, 12)) == proposal(oct_repeat(1, 8) + oct_repeat(255, 12))

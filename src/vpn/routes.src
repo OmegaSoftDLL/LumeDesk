@@ -1,0 +1,158 @@
+# routes.src — CIDRs, advertised routes and the route table of the general VPN
+#
+#   cidr_parse(t) -> {ok, err, c}           c = {v (4|6), b (4 or 16 bytes), bits}; "10.0.0.0/8", "fd00::/8",
+#                                           a bare address is /32 or /128
+#   cidr_text(c) ; cidr_contains(c, ip) ; cidr_equal(a, b)      ip = {v, b} (address.src)
+#   advertised_check(texts) -> {ok, err, routes}                a node's --advertise-routes, checked (§4.5)
+#   route_pick(peers, dst, exit_key) -> {found, key}            peers = [{key, mesh_ip, routes: [c], exit: bool, up: bool}]
+#
+# Selection (§4.1): the destination is a peer's mesh IP, else the longest primary route that contains it; a tie goes
+# to the peer with the lowest mesh IP (deterministic on every node). Exit-node routes (0.0.0.0/0, ::/0) count only
+# for the exit node this node chose (exit_key; "" = none).
+
+use seq
+use ../codec/octets
+use ../codec/address
+
+fn max_routes() = 64
+
+# Owner's decision (10/12/2026): the mesh is 198.19.0.0/16 (RFC 2544 benchmarking range: not CGNAT, not Tailscale,
+# not home or office LANs); the DNS is 198.19.0.53 (index 53, never given to a node).
+fn dns_ip() = address.ipv4_of(198, 19, 0, 53)
+
+# Item 81: the virtual address n (1 to 254) of a resource, in 198.19.254.0/24 (never given to a node).
+fn vip_of(n) = address.ipv4_of(198, 19, 254, n)
+
+fn mesh_v4() = {v: 4, b: chr(198) + chr(19) + chr(0) + chr(0), bits: 16}
+
+law routes_limited(n: int) = if n >= 0 and n <= 64 then n <= max_routes() else 1 == 1
+
+priv fn width(v) = if v == 4 then 32 else 128
+
+priv fn c_empty() = {v: 0, b: "", bits: 0}
+
+priv fn digits(t) = count(t) > 0 and count(t) <= 3 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1
+
+priv fn slash(t) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == "/" then i else acc)
+
+# Byte k of b with only the first `bits` bits of the whole address kept.
+priv fn masked_byte(b, k, bits) =
+    let keep = bits - 8 * k in
+    if keep >= 8 then
+        oct_on(b, k)
+    else if keep <= 0 then
+        0
+    else
+        bit_and(oct_on(b, k), 256 - bit_shl(1, 8 - keep))
+
+priv fn masked(b, bits) = seq_fold(seq_range(0, count(b)), "", fn(acc, k) => acc + chr(masked_byte(b, k, bits)))
+
+fn cidr_parse(t) =
+    let s = slash(t) in
+    let ip_t = if s < 0 then t else slice(t, 0, s) in
+    let a = address.read_ip(ip_t) in
+    if not a.ok then
+        {ok: false, err: "invalid CIDR: " + t, c: c_empty()}
+    else
+        let w = width(a.ip.v) in
+        let bt = if s < 0 then str(w) else slice(t, s + 1, count(t)) in
+        if not digits(bt) or toint(bt) > w then
+            {ok: false, err: "invalid CIDR: " + t, c: c_empty()}
+        else
+            {ok: true, err: "", c: {v: a.ip.v, b: a.ip.b, bits: toint(bt)}}
+
+priv fn v6_text(b) = seq_fold(seq_range(0, 8), "", fn(acc, k) => acc + (if k > 0 then ":" else "") + oct_to_hex(oct_slice_part(b, 2 * k, 2 * k + 2)))
+
+fn cidr_text(c) = (if c.v == 4 then address.v4_text(c.b) else v6_text(c.b)) + "/" + str(c.bits)
+
+fn cidr_contains(c, ip) = c.v == ip.v and count(ip.b) == count(c.b) and masked(ip.b, c.bits) == masked(c.b, c.bits)
+
+fn cidr_equal(a, b) = a.v == b.v and a.bits == b.bits and masked(a.b, a.bits) == masked(b.b, b.bits)
+
+# Network CIDR: no host bits set.
+fn is_network(c) = masked(c.b, c.bits) == c.b
+
+fn is_exit(c) = c.bits == 0
+
+# The two CIDRs share addresses: one contains the other's network address.
+fn overlaps(a, b) = a.v == b.v and (cidr_contains(a, {v: b.v, b: b.b}) or cidr_contains(b, {v: a.v, b: a.b}))
+
+priv fn check_one(t) =
+    let p = cidr_parse(t) in
+    if not p.ok then
+        {ok: false, err: p.err, c: p.c}
+    else if not is_network(p.c) then
+        {ok: false, err: "route " + t + " has host bits set (use " + cidr_text({p.c with b: masked(p.c.b, p.c.bits)}) + ")", c: p.c}
+    else if not is_exit(p.c) and (overlaps(p.c, mesh_v4()) or cidr_contains(p.c, dns_ip())) then
+        {ok: false, err: "route " + t + " overlaps the mesh range 198.19.0.0/16", c: p.c}
+    else
+        {ok: true, err: "", c: p.c}
+
+# --advertise-routes (comma-separated words already split) plus "0.0.0.0/0" / "::/0" from --advertise-exit-node.
+fn advertised_check(texts) =
+    if count(texts) > max_routes() then
+        {ok: false, err: "at most 64 advertised routes", routes: Nil}
+    else
+        seq_fold(texts, {ok: true, err: "", routes: Nil}, fn(acc, t) => if not acc.ok then acc else let r = check_one(t) in if not r.ok then {ok: false, err: r.err, routes: Nil} else if seq_any(acc.routes, fn(x) => cidr_equal(x, r.c)) == 1 then acc else {acc with routes: seq_concat(acc.routes, [r.c])})
+
+# ---- Route table
+
+# Address order, byte by byte (IPv4 before IPv6).
+priv fn ip_less(a, b) =
+    if count(a) != count(b) then
+        count(a) < count(b)
+    else
+        (seq_fold(seq_range(0, count(a)), {d: false, less: false}, fn(acc, k) => if acc.d or oct_on(a, k) == oct_on(b, k) then acc else {d: true, less: oct_on(a, k) < oct_on(b, k)})).less
+
+# Request 61 (high availability): a node that is up always beats one the coordinator marks offline, whatever the
+# prefix; among the same state, the longest prefix, then the lowest mesh IP. When the primary falls, the backup that
+# publishes the same network takes over at the next netmap, and gives it back when the primary returns.
+priv fn better(best, key, mesh_ip, bits, up) = not best.found or (up and not best.up) or (up == best.up and (bits > best.bits or (bits == best.bits and ip_less(mesh_ip.b, best.mesh_b))))
+
+fn route_pick(peers, dst, exit_key) =
+    let direct = seq_fold(peers, {found: false, key: ""}, fn(acc, p) => if not acc.found and p.mesh_ip.v == dst.v and p.mesh_ip.b == dst.b then {found: true, key: p.key} else acc) in
+    if direct.found then
+        direct
+    else
+        let r = seq_fold(peers, {found: false, key: "", bits: 0 - 1, mesh_b: "", up: false}, fn(acc, p) => seq_fold(p.routes, acc, fn(a2, c) => if not cidr_contains(c, dst) or (is_exit(c) and p.key != exit_key) then a2 else if better(a2, p.key, p.mesh_ip, c.bits, p.up) then {found: true, key: p.key, bits: c.bits, mesh_b: p.mesh_ip.b, up: p.up} else a2)) in
+        {found: r.found, key: r.key}
+
+# ---- Tests
+
+priv fn c(t) = (cidr_parse(t)).c
+
+priv fn ip(t) = (address.read_ip(t)).ip
+
+fn test_vrt_parse() =
+    let a = cidr_parse("10.1.0.0/16") in
+    let b = cidr_parse("fd7a:115c::/48") in
+    let h = cidr_parse("192.168.1.7") in
+    a.ok and a.c.bits == 16 and cidr_text(a.c) == "10.1.0.0/16" and b.ok and b.c.v == 6 and b.c.bits == 48 and h.ok and h.c.bits == 32 and not (cidr_parse("10.0.0.0/33")).ok and not (cidr_parse("10.0.0.0/")).ok and not (cidr_parse("10.0.0/8")).ok and not (cidr_parse("x/8")).ok and not (cidr_parse("::/129")).ok
+
+fn test_vrt_contains() =
+    cidr_contains(c("10.1.0.0/16"), ip("10.1.200.3")) and not cidr_contains(c("10.1.0.0/16"), ip("10.2.0.1")) and cidr_contains(c("0.0.0.0/0"), ip("8.8.8.8")) and not cidr_contains(c("0.0.0.0/0"), ip("::1")) and cidr_contains(c("fd00::/8"), ip("fd12::5")) and cidr_contains(c("192.168.1.0/25"), ip("192.168.1.127")) and not cidr_contains(c("192.168.1.0/25"), ip("192.168.1.128"))
+
+# 15 §8 item 8: host bits, mesh overlap, more than 64, duplicates collapse; the exit node is allowed.
+fn test_vrt_advertised() =
+    let ok = advertised_check(["192.168.1.0/24", "10.0.0.0/8", "192.168.1.0/24", "0.0.0.0/0", "::/0"]) in
+    let hb = advertised_check(["192.168.1.5/24"]) in
+    let mesh = advertised_check(["198.19.0.0/24"]) in
+    let wide = advertised_check(["198.0.0.0/8"]) in
+    let many = advertised_check(seq_map(seq_range(0, 65), fn(i) => "10." + str(i) + ".0.0/16")) in
+    ok.ok and count(ok.routes) == 4 and not hb.ok and hb.err == "route 192.168.1.5/24 has host bits set (use 192.168.1.0/24)" and not mesh.ok and not wide.ok and wide.err == "route 198.0.0.0/8 overlaps the mesh range 198.19.0.0/16" and not many.ok and many.err == "at most 64 advertised routes"
+
+# 15 §8 item 3: own mesh IP first, longest prefix, tie to the lowest mesh IP, exit routes only for the chosen exit.
+fn test_vrt_pick() =
+    let a = {key: "a", mesh_ip: ip("100.64.0.9"), routes: [c("10.0.0.0/8"), c("0.0.0.0/0")], exit: true, up: true} in
+    let b = {key: "b", mesh_ip: ip("100.64.0.3"), routes: [c("10.1.0.0/16")], exit: false, up: true} in
+    let d = {key: "d", mesh_ip: ip("100.64.0.2"), routes: [c("10.0.0.0/8")], exit: false, up: true} in
+    let ps = [a, b, d] in
+    (route_pick(ps, ip("100.64.0.9"), "")).key == "a" and (route_pick(ps, ip("10.1.2.3"), "")).key == "b" and (route_pick(ps, ip("10.9.0.1"), "")).key == "d" and not (route_pick(ps, ip("8.8.8.8"), "")).found and (route_pick(ps, ip("8.8.8.8"), "a")).key == "a" and not (route_pick(ps, ip("8.8.8.8"), "b")).found
+
+# Request 61: two routers publish 192.168.1.0/24; the lower IP wins while both are up, the other takes over when it is
+# marked offline (even against a longer prefix of an offline node).
+fn test_vrt_ha() =
+    let p1 = {key: "r1", mesh_ip: ip("100.64.0.2"), routes: [c("192.168.1.0/24")], exit: false, up: true} in
+    let p2 = {key: "r2", mesh_ip: ip("100.64.0.3"), routes: [c("192.168.1.0/24")], exit: false, up: true} in
+    let p3 = {key: "r3", mesh_ip: ip("100.64.0.4"), routes: [c("192.168.1.0/25")], exit: false, up: false} in
+    (route_pick([p1, p2], ip("192.168.1.5"), "")).key == "r1" and (route_pick([{p1 with up: false}, p2], ip("192.168.1.5"), "")).key == "r2" and (route_pick([p2, p3], ip("192.168.1.5"), "")).key == "r2"

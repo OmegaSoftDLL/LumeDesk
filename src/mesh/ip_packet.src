@@ -1,0 +1,137 @@
+# ippacote.src — o pacote IP que viaja dentro do túnel
+#
+# O socket mágico embrulha cada datagrama QUIC num IPv4/UDP mínimo:
+#   0x45 0x00 | total BE | 00 00 00 00 | TTL 64 | 17 | checksum | origem | destino
+#   porta origem BE | porta destino BE | comprimento UDP BE | checksum UDP 0 | carga
+# Carga maior que 65507 bytes é recusada ("carga_grande_demais").
+#
+# ler(b) valida como o IpPacket::parse do Rust: versão 4 com len ≥ 20,
+# 20 ≤ IHL*4 ≤ len, total == len e checksum do cabeçalho conferindo; versão 6
+# com len ≥ 40 e 40 + payload_len == len; outra versão é recusada.
+# carga_udp(p) é o udp_payload do magicsock: IPv4, protocolo 17 e comprimento
+# UDP entre 8 e os bytes restantes.
+#
+# Erros: "curto_demais", "versao_nao_suportada", "cabecalho_ipv4_invalido",
+# "tamanho_divergente", "checksum_invalido", "carga_grande_demais", "nao_udp".
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../crypto/rfc
+
+fn max_load() = 65507
+
+fn size_ipv4() = 20
+
+fn size_ipv6() = 40
+
+priv fn size_udp() = 8
+
+# ---- Contratos
+
+fn total_ipv4(payload_data)
+  requires payload_data >= 0 and payload_data <= 65507
+  ensures result <= 65535 and result >= 28
+= 20 + 8 + payload_data
+
+law payload_fits(n: int) = if n >= 0 and n <= 65507 then 28 + n <= 65535 else 1 == 1
+
+# ---- Checksum RFC 1071
+
+fn sum16(h) = seq_loop(0, (count(h) + 1) / 2, 0, fn(k, s) => s + oct_on(h, 2 * k) * 256 + (if 2 * k + 1 < count(h) then oct_on(h, 2 * k + 1) else 0))
+
+fn fold(s) = if s > 65535 then fold(bit_and(s, 65535) + bit_shr(s, 16)) else s
+
+fn checksum(h) = bit_xor(fold(sum16(h)), 65535)
+
+# ---- Construção
+
+priv fn fail(e) = {ok: false, err: e, packet: ""}
+
+# origem e destino: 4 bytes cada.
+fn ipv4_udp(origin, destination, port_o, port_d, payload_data) =
+    if count(payload_data) > max_load() then
+        fail("carga_grande_demais")
+    else
+        let total = total_ipv4(count(payload_data)) in
+        let no = "\x45\x00" + oct_u16be(total) + "\x00\x00\x00\x00\x40\x11\x00\x00" + origin + destination in
+        let head = oct_take(no, 10) + oct_u16be(checksum(no)) + oct_drop(no, 12) in
+        {ok: true, err: "", packet: head + oct_u16be(port_o) + oct_u16be(port_d) + oct_u16be(8 + count(payload_data)) + "\x00\x00" + payload_data}
+
+# ---- Leitura
+
+fn ip_packet_parse(b) =
+    let n = count(b) in
+    if n == 0 then
+        fail("curto_demais")
+    else
+        let v = bit_shr(oct_on(b, 0), 4) in
+        if v == 4 then
+            (if n < size_ipv4() then fail("curto_demais") else let ihl = bit_and(oct_on(b, 0), 15) * 4 in if ihl < size_ipv4() or ihl > n then fail("cabecalho_ipv4_invalido") else if oct_read_be(b, 2, 2) != n then fail("tamanho_divergente") else if checksum(oct_take(b, ihl)) != 0 then fail("checksum_invalido") else {ok: true, err: "", packet: b})
+        else if v == 6 then
+            (if n < size_ipv6() then fail("curto_demais") else if size_ipv6() + oct_read_be(b, 4, 2) != n then fail("tamanho_divergente") else {ok: true, err: "", packet: b})
+        else
+            fail("versao_nao_suportada")
+
+priv fn version(p) = bit_shr(oct_on(p, 0), 4)
+
+fn origin(p) = if version(p) == 4 then {v: 4, b: oct_slice_part(p, 12, 16)} else {v: 6, b: oct_slice_part(p, 8, 24)}
+
+fn destination(p) =
+    if version(p) == 4 then
+        {v: 4, b: oct_slice_part(p, 16, 20)}
+    else
+        {v: 6, b: oct_slice_part(p, 24, 40)}
+
+fn protocol(p) = if version(p) == 4 then oct_on(p, 9) else oct_on(p, 6)
+
+fn fail_udp() = {ok: false, origin: address.sock_empty(), destination: address.sock_empty(), payload_data: ""}
+
+# udp_payload do magicsock. {ok, origem, destino, carga}
+fn payload_udp(p) =
+    if version(p) != 4 or protocol(p) != 17 then
+        fail_udp()
+    else
+        let ihl = bit_and(oct_on(p, 0), 15) * 4 in
+        let u = oct_drop(p, ihl) in
+        if count(u) < size_udp() then
+            fail_udp()
+        else
+            let l = oct_read_be(u, 4, 2) in
+            if l < size_udp() or l > count(u) then
+                fail_udp()
+            else
+                {ok: true, origin: address.address_socket(origin(p), oct_read_be(u, 0, 2)), destination: address.address_socket(destination(p), oct_read_be(u, 2, 2)), payload_data: oct_slice_part(u, 8, l)}
+
+# ---- Testes
+
+priv fn ip4(t) = ((address.read_ipv4(t)).ip).b
+
+fn pac(n) = (ipv4_udp(ip4("100.64.0.1"), ip4("100.64.0.2"), 7070, 7070, oct_repeat(65, n))).packet
+
+# RFC 1071 §3: soma 0001 + f203 + f4f5 + f6f7 = ddf2 (lido do texto oficial).
+fn test_ip_checksum_rfc1071() =
+    let b = rfc.col(1071, 257, 260, 36, 40) in
+    let s = rfc.col(1071, 267, 267, 36, 40) in
+    count(b) == 8 and fold(sum16(b)) == oct_read_be(s, 0, 2) and checksum(b) == bit_xor(oct_read_be(s, 0, 2), 65535) and checksum(b + oct_u16be(checksum(b))) == 0
+
+fn test_ip_fixed_format() =
+    let p = pac(3) in
+    count(p) == 31 and oct_take(p, 10) == "\x45\x00\x00\x1f\x00\x00\x00\x00\x40\x11" and oct_slice_part(p, 20, 28) == "\x1b\x9e\x1b\x9e\x00\x0b\x00\x00" and oct_drop(p, 28) == "AAA" and checksum(oct_take(p, 20)) == 0
+
+fn test_ip_round_trip() =
+    let r = ip_packet_parse(pac(1200)) in
+    let u = payload_udp(r.packet) in
+    r.ok and version(r.packet) == 4 and protocol(r.packet) == 17 and address.ip_text(origin(r.packet)) == "100.64.0.1" and address.ip_text(destination(r.packet)) == "100.64.0.2" and u.ok and address.socket_text(u.origin) == "100.64.0.1:7070" and address.socket_text(u.destination) == "100.64.0.2:7070" and u.payload_data == oct_repeat(65, 1200)
+
+fn test_ip_payload_limit() = (ipv4_udp(ip4("1.1.1.1"), ip4("2.2.2.2"), 1, 2, oct_repeat(0, 65507))).ok and (ipv4_udp(ip4("1.1.1.1"), ip4("2.2.2.2"), 1, 2, oct_repeat(0, 65508))).err == "carga_grande_demais" and count((ipv4_udp(ip4("1.1.1.1"), ip4("2.2.2.2"), 1, 2, oct_repeat(0, 65507))).packet) == 65535
+
+priv fn swap(s, i) = oct_take(s, i) + oct_one(bit_xor(oct_on(s, i), 1)) + oct_drop(s, i + 1)
+
+fn v6(n) = "\x60\x00\x00\x00" + oct_u16be(n) + "\x11\x40" + oct_repeat(0, 32) + oct_repeat(1, n)
+
+fn test_ip_rejections() = (ip_packet_parse("")).err == "curto_demais" and (ip_packet_parse(oct_take(pac(0), 19))).err == "curto_demais" and (ip_packet_parse(pac(5) + "x")).err == "tamanho_divergente" and (ip_packet_parse(swap(pac(5), 12))).err == "checksum_invalido" and (ip_packet_parse("\x44" + oct_drop(pac(5), 1))).err == "cabecalho_ipv4_invalido" and (ip_packet_parse("\x4f" + oct_drop(pac(5), 1))).err == "cabecalho_ipv4_invalido" and (ip_packet_parse("\x50" + oct_repeat(0, 30))).err == "versao_nao_suportada" and (ip_packet_parse(v6(10))).ok and (ip_packet_parse(v6(10) + "x")).err == "tamanho_divergente" and (ip_packet_parse(oct_repeat(96, 39))).err == "curto_demais"
+
+fn test_ip_udp_payload_reject() =
+    let p = pac(4) in
+    not (payload_udp(v6(8))).ok and not (payload_udp(oct_take(p, 9) + "\x06" + oct_drop(p, 10))).ok and not (payload_udp(oct_take(p, 24) + "\x00\x07" + oct_drop(p, 26))).ok and not (payload_udp(oct_take(p, 24) + "\x00\x0d" + oct_drop(p, 26))).ok and (payload_udp(oct_take(p, 24) + "\x00\x0a" + oct_drop(p, 26))).payload_data == "AA"

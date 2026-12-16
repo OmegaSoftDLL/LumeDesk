@@ -1,0 +1,127 @@
+# verificar.src — roda check, test, prove e fmt --check (e certify, com --certify) nos .src de src/
+#
+# Uso, da raiz do projeto, no PowerShell ou no cmd (o `lume` de lá repassa ao driver nativo no WSL):
+#   lume run scripts/verificar.src [--certify] [src/arquivo.src ...]
+# Sem arquivos, verifica todos os .src de src/ em ordem de bytes. Conta como falha: CRLF no arquivo, check, test ou
+# fmt --check com erro, e prove que não prova tudo (refuted, unknown, failed ou só checagem em execução,
+# runtime_checked). Termina com "=== falhas: N" e código de saída 1 se N > 0.
+
+use seq
+use process
+
+fn lume_bin() = let e = os_getenv("LUME_BIN") in if e != "" then e else os_getenv("HOME") + "/.lume/bin/lume"
+
+fn limit_out() = 16777216
+
+fn deadline_ms() = 3600000
+
+priv fn launch(args) = os_run_capture_limit(lume_bin(), args, limit_out(), deadline_ms())
+
+# ---- Texto
+
+priv fn rev(xs) = seq_fold(xs, Nil, fn(acc, x) => Cons(x, acc))
+
+fn app(a, b) = seq_fold(rev(a), b, fn(acc, x) => Cons(x, acc))
+
+priv fn find(t, x, i) =
+    if i + count(x) > count(t) then
+        0 - 1
+    else if slice(t, i, i + count(x)) == x then
+        i
+    else
+        find(t, x, i + 1)
+
+priv fn contains(t, x) = find(t, x, 0) >= 0
+
+fn occurrences(t, x, i, n) = let k = find(t, x, i) in if k < 0 then n else occurrences(t, x, k + count(x), n + 1)
+
+fn terminates_having(t, x) = count(t) >= count(x) and slice(t, count(t) - count(x), count(t)) == x
+
+fn lines(t, i, j, acc) =
+    if j >= count(t) then
+        rev(if j > i then Cons(slice(t, i, j), acc) else acc)
+    else if at(t, j) == "\n" then
+        lines(t, j + 1, j + 1, if j > i then Cons(slice(t, i, j), acc) else acc)
+    else
+        lines(t, i, j + 1, acc)
+
+fn smaller(a, b, i) =
+    if i >= count(a) then
+        i < count(b)
+    else if i >= count(b) then
+        false
+    else if ord(at(a, i)) != ord(at(b, i)) then
+        ord(at(a, i)) < ord(at(b, i))
+    else
+        smaller(a, b, i + 1)
+
+fn insert(x, xs) = match xs
+    Nil        => Cons(x, Nil)
+    Cons(h, t) => if smaller(x, h, 0) then Cons(x, xs) else Cons(h, insert(x, t))
+
+priv fn sort(xs) = seq_fold(xs, Nil, fn(acc, x) => insert(x, acc))
+
+# ---- Arquivos de src/ (recursivo; entradas sem ponto são pastas)
+
+fn verify_files(dir) = seq_fold(lines(fs_read_dir(dir), 0, 0, Nil), Nil, fn(acc, n) => if terminates_having(n, ".src") then Cons(dir + "/" + n, acc) else if not contains(n, ".") then app(verify_files(dir + "/" + n), acc) else acc)
+
+# Nomes dos obrigações só checadas em execução: "name":"X","kind":"...","status":"runtime_checked"
+fn only_run(s, i, acc) =
+    let k = find(s, "\"status\":\"runtime_checked\"", i) in
+    if k < 0 then
+        rev(acc)
+    else
+        let n = last_name(s, 0, k, "") in
+        only_run(s, k + 1, Cons(n, acc))
+
+fn last_name(s, i, lim, last) =
+    let k = find(s, "\"name\":\"", i) in
+    if k < 0 or k >= lim then
+        last
+    else
+        let a = k + 8 in
+        let b = find(s, "\"", a) in
+        last_name(s, a, lim, if b < 0 then last else slice(s, a, b))
+
+priv fn says(x) = emit(x + chr(10))
+
+priv fn join(xs) = seq_fold(xs, "", fn(acc, x) => if acc == "" then x else acc + ", " + x)
+
+priv fn show(r) = let a = emit(r.out) in let b = emit(r.err) in r.exit_code
+
+# Verifica um arquivo; devolve quantas falhas teve.
+priv fn verify(f, certify) =
+    let c0 = says("=== " + f) in
+    let crlf = if contains(fs_read_file(f), "\r") then (let z = says("  CRLF encontrado: converta para LF") in 1) else 0 in
+    let ck = if show(launch(["check", f])) != 0 then 1 else 0 in
+    # --jobs 1, as lume verify does since 29/11/2026: verify already runs one process per file.
+    let ts = if show(launch(["test", "--jobs", "1", f])) != 0 then 1 else 0 in
+    let p = launch(["prove", f]) in
+    let s = p.out + p.err in
+    let ex = only_run(s, 0, Nil) in
+    let bad = contains(s, "\"status\":\"refuted\"") or contains(s, "\"status\":\"unknown\"") or contains(s, "\"status\":\"failed\"") in
+    let pv = if p.exit_code == 0 and contains(s, "\"ok\":true") and not bad and ex == Nil then (let z = says("  prove: ok (" + str(occurrences(s, "\"status\":\"proven\"", 0, 0)) + " provadas)") in 0) else if ex != Nil then (let z = says("  prove: FALHOU, só em execução: " + join(ex)) in 1) else (let z = says("  prove: FALHOU") in let y = says(s) in 1) in
+    let fm = if show(launch(["fmt", "--check", f])) != 0 then 1 else 0 in
+    let ce = if not certify then 0 else if (launch(["certify", f])).exit_code != 0 then (let z = says("  certify: FALHOU") in 1) else 0 in
+    crlf + ck + ts + pv + fm + ce
+
+priv fn arguments() = seq_map(seq_range(1, os_arg_count()), fn(i) => os_arg_at(i))
+
+fn main_prog() =
+    let a = arguments() in
+    let certify = a != Nil and seq_nth(a, 0) == "--certify" in
+    let resto = if certify then seq_drop(a, 1) else a in
+    let list = if resto == Nil then sort(verify_files("src")) else resto in
+    let failures = seq_fold(list, 0, fn(n, f) => n + verify(f, certify)) in
+    let z = says("=== falhas: " + str(failures)) in
+    if failures > 0 then 1 else 0
+
+fn test_vfc_text() = contains("abc", "bc") and not contains("ab", "abc") and occurrences("xaxax", "x", 0, 0) == 3 and terminates_having("a.src", ".src") and lines("a\n\nb\n", 0, 0, Nil) == ["a", "b"]
+
+fn test_vfc_order() = sort(["src/b.src", "src/a.src", "src/B.src"]) == ["src/B.src", "src/a.src", "src/b.src"]
+
+fn test_vfc_only_run() = only_run("{\"name\":\"f\",\"kind\":\"ensures\",\"status\":\"proven\"},{\"name\":\"g\",\"kind\":\"requires\",\"status\":\"runtime_checked\"}", 0, Nil) == ["g"]
+
+law occurrences_non_negative(n: int) = if n >= 0 then n + 1 > 0 else 1 == 1
+
+print str(os_exit(main_prog()))

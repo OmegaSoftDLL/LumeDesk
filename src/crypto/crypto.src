@@ -1,0 +1,494 @@
+# cripto.src — criptografia base do LumeDesk
+#
+# Camada fina sobre a biblioteca de criptografia do próprio Lume,
+# compiler/stage1/lcrypto_tls.src: SHA-256/512 (FIPS 180-4), HMAC-SHA256
+# (RFC 2104/4231), ChaCha20-Poly1305 (RFC 8439), Ed25519 (RFC 8032), X25519
+# (RFC 7748) e entropia do SO. O dono do projeto escolheu essa biblioteca em
+# 13/11/2026. Os núcleos de tempo constante dela são verificados por máquina
+# (@secret + ltv). Esta camada:
+#   - usa a API sobre str da biblioteca (lcs_*) para SHA-256, HMAC e AEAD; para
+#     SHA-512, Ed25519 e X25519, que só existem na API de listas (lct_*),
+#     converte bytes (strings do Lume) para a lista de inteiros 0..255 e de
+#     volta, sem recursão funda;
+#   - valida todo tamanho antes de chamar a biblioteca (chaves, nonces, limite
+#     de dados);
+#   - acrescenta o que o OmegaDesk exige além da RFC:
+#       * Ed25519 estrito: rejeita chave pública A e componente R de ordem
+#         pequena, como o verify_strict do ed25519-dalek (01 §10);
+#       * X25519 com segredo todo zero falha (01 §7, LowOrderPoint).
+#
+# Desempenho (compilador Linux, commit 165df75): a API lcs_* faz ~12 MB/s no
+# SHA-256 e ~13 MB/s no AEAD, com memória da ordem da saída (a de listas fazia
+# ~6 e ~2 MB/s, com ~150 bytes por byte de dados). O programador do Lume segue
+# acelerando.
+#
+# Uso: use ../cripto/cripto e cripto.sha256(x).
+
+use seq
+use lcrypto_tls
+use ../codec/octets
+use rfc
+
+# ---- Conversão bytes <-> lista de inteiros
+
+priv fn list(s) = seq_bytes(s)
+
+# Junta vizinhos dois a dois numa passada só (recursão de cauda).
+fn join_peers(xs, pend, has, acc) = match xs
+    Nil        => seq_rev(if has then Cons(pend, acc) else acc)
+    Cons(a, t) => if has then join_peers(t, "", false, Cons(pend + a, acc)) else join_peers(t, a, true, acc)
+
+# Árvore balanceada: O(n log n) e profundidade log n.
+fn unite(xs) = match xs
+    Nil        => ""
+    Cons(a, t) => if oct_null(t) then a else unite(join_peers(xs, "", false, Nil))
+
+fn crypto_bytes(xs) = unite(seq_map(xs, fn(b) => chr(b)))
+
+fn crypto_zeros(n) = oct_repeat(0, n)
+
+# ---- Hash e MAC
+
+fn crypto_sha256(s) = lcs_sha256(s)
+
+priv fn crypto_sha512_raw(s) = crypto_bytes(lct_sha512(list(s)))
+
+fn crypto_hmac_sha256(key, msg) = lcs_hmac_sha256(key, msg)
+
+# SHA-256 e HMAC-SHA256 em pedaços (arquivos grandes sem guardar tudo na memória). O estado é um valor.
+fn sha256_new() = lcs_sha256_init()
+
+fn sha256_add(st, data_bytes) = lcs_sha256_update(st, data_bytes)
+
+fn sha256_end(st) = lcs_sha256_final(st)
+
+fn hmac_new(key) = lcs_hmac_sha256_init(key)
+
+fn hmac_add(st, data_bytes) = lcs_hmac_sha256_update(st, data_bytes)
+
+fn hmac_end(st) = lcs_hmac_sha256_final(st)
+
+# ---- HKDF-SHA256 (RFC 5869) e HKDF-Expand-Label do TLS 1.3 (RFC 8446 §7.1)
+
+fn hkdf_extract(salt, ikm) = crypto_hmac_sha256(salt, ikm)
+
+fn hkdf_size_ok(n)
+  requires n >= 0
+  ensures result == 1 or result == 0
+= if n >= 1 and n <= 8160 then 1 else 0
+
+law hkdf_blocks(n: int) = if n >= 1 and n <= 8160 then (n + 31) / 32 <= 255 else 1 == 1
+
+fn hkdf_exp(prk, info, n, t, i, acc) =
+    if count(acc) >= n then
+        slice(acc, 0, n)
+    else
+        let t2 = crypto_hmac_sha256(prk, t + info + chr(i)) in
+        hkdf_exp(prk, info, n, t2, i + 1, acc + t2)
+
+# n de 1 a 255 * 32 bytes; fora disso devolve "".
+fn hkdf_expand(prk, info, n) = if hkdf_size_ok(n) == 0 then "" else hkdf_exp(prk, info, n, "", 1, "")
+
+fn label_tls13(label, context, n) = chr(n / 256 % 256) + chr(n % 256) + chr(6 + count(label)) + "tls13 " + label + chr(count(context)) + context
+
+fn hkdf_expand_label(key_material, label, context, n) = hkdf_expand(key_material, label_tls13(label, context, n), n)
+
+# ---- PBKDF2-HMAC-SHA256 (RFC 8018 §5.2; vetores do RFC 7914 §11)
+
+# XOR de duas strings do mesmo tamanho.
+priv fn xor_bytes(a, b) =
+    let n = count(a) in
+    if n == 0 then
+        ""
+    else
+        buf_to_str(seq_loop(0, n, buf_new(n), fn(i, bf) => buf_set(bf, i, bit_xor(ord_at(a, i), ord_at(b, i)))), 0, n)
+
+fn pb_iter(password, u, t, k) =
+    if k <= 0 then
+        t
+    else
+        let u2 = crypto_hmac_sha256(password, u) in
+        pb_iter(password, u2, xor_bytes(t, u2), k - 1)
+
+fn pb_block(password, salt, iter, i) =
+    let u1 = crypto_hmac_sha256(password, salt + oct_u32be(i)) in
+    pb_iter(password, u1, u1, iter - 1)
+
+fn pb_blocks(password, salt, iter, i, nb, acc) =
+    if i > nb then
+        acc
+    else
+        pb_blocks(password, salt, iter, i + 1, nb, acc + pb_block(password, salt, iter, i))
+
+# Quantos blocos de 32 bytes cobrem n bytes.
+fn pb_num_blocks(n)
+  requires n >= 1 and n <= 1024
+  ensures result >= 1 and result <= 32 and 32 * result >= n
+= (n + 31) / 32
+
+law pb_blocks_cover(n: int) = if n >= 1 and n <= 1024 then 32 * ((n + 31) / 32) >= n else 1 == 1
+
+# {ok, chave}. iter de 1 a 10 milhões; saída de 1 a 1024 bytes.
+fn crypto_pbkdf2_sha256(password, salt, iter, n) =
+    if iter < 1 or iter > 10000000 or n < 1 or n > 1024 then
+        {ok: false, key: ""}
+    else
+        {ok: true, key: oct_take(pb_blocks(password, salt, iter, 1, pb_num_blocks(n), ""), n)}
+
+# ---- ChaCha20-Poly1305 (RFC 8439): chave 32, nonce 12, tag 16
+
+# Teto de texto claro e de AAD: o maior frame do LumeDesk (sessão, 02 §5).
+priv fn max_data() = 16777216
+
+fn size_ok_aead(key, nonce, aad, n) = count(key) == 32 and count(nonce) == 12 and count(aad) <= max_data() and n >= 0 and n <= max_data()
+
+# Tamanho selado: texto + tag.
+fn size_sealed(n)
+  requires n >= 0 and n <= 16777216
+  ensures result == n + 16 and result > n
+= n + 16
+
+law sealed_larger_than_text(n: int) = if n >= 0 and n <= 16777216 then n + 16 > n else 1 == 1
+
+# {ok, dados}: dados = texto cifrado || tag.
+fn aead_seal(key, nonce, aad, text) =
+    if size_ok_aead(key, nonce, aad, count(text)) then
+        {ok: true, data_bytes: lcs_aead_seal(key, nonce, aad, text)}
+    else
+        {ok: false, data_bytes: ""}
+
+# {ok, texto}. A tag é comparada em tempo constante pela biblioteca.
+fn aead_open(key, nonce, aad, sealed) =
+    let n = count(sealed) in
+    if n < 16 then
+        {ok: false, text: ""}
+    else if size_ok_aead(key, nonce, aad, n - 16) then
+        aead_result_value(lcs_aead_open(key, nonce, aad, sealed))
+    else
+        {ok: false, text: ""}
+
+fn aead_result_value(r) = if r.ok == 1 then {ok: true, text: r.plain} else {ok: false, text: ""}
+
+# Fluxo ChaCha20 cru (RFC 8439 §2.4): usado pela proteção de cabeçalho do QUIC (RFC 9001 §5.4.4).
+fn chacha20(key, nonce, counter, data_bytes) =
+    if count(key) != 32 or count(nonce) != 12 then
+        ""
+    else
+        lcs_chacha20(key, nonce, counter, data_bytes)
+
+# ---- AES-128 (FIPS 197) e AES-128-GCM (SP 800-38D): pacotes Initial do QUIC (RFC 9001 §5.2, §5.4.3)
+
+fn aes128_gcm_seal(key, nonce, aad, text) =
+    if count(key) != 16 or count(nonce) != 12 then
+        {ok: false, data_bytes: ""}
+    else
+        {ok: true, data_bytes: lcs_aes128_gcm_seal(key, nonce, aad, text)}
+
+fn aes128_gcm_open(key, nonce, aad, sealed) =
+    if count(key) != 16 or count(nonce) != 12 or count(sealed) < 16 then
+        {ok: false, text: ""}
+    else
+        aead_result_value(lcs_aes128_gcm_open(key, nonce, aad, sealed))
+
+fn aes128_block(key, block) = if count(key) != 16 or count(block) != 16 then "" else lcs_aes128_ecb_encrypt(key, block)
+
+# ---- ECDSA P-256 com SHA-256 (FIPS 186-4; nonce determinístico do RFC 6979)
+# Chave pública 04 || X || Y (65 bytes); assinatura em DER (SEQUENCE { r, s }).
+
+fn p256_public(private) = lcs_p256_public(private)
+
+fn p256_sign(private, msg) = lcs_p256_sign(private, msg)
+
+priv fn crypto_p256_sign_rs(private, msg) = lcs_p256_sign_raw(private, msg)
+
+fn p256_verify(public, msg, signature_der) = lcs_p256_verify(public, msg, signature_der) == 1
+
+# ---- Ed25519 (RFC 8032), semente de 32 bytes
+
+fn identity_ed() = "\x01" + crypto_zeros(31)
+
+# Ordem pequena: [8]P é a identidade. Codificação que não decodifica conta como
+# inválida. Só se aplica a dados públicos (chave e R), sem exigência de tempo constante.
+fn order_small(enc) =
+    let up = lct_pt_unpack_neg(list(enc)) in
+    if up.ok == 0 then
+        true
+    else
+        let p2 = lct_pt_add(up.pt, up.pt) in
+        let p4 = lct_pt_add(p2, p2) in
+        crypto_bytes(lct_pt_pack(lct_pt_add(p4, p4))) == identity_ed()
+
+# A codificação decodifica como ponto da curva (DevicePublic::from_bytes, 01 §3.1).
+fn ed25519_dot_valid(enc) = if count(enc) != 32 then false else (lct_pt_unpack_neg(list(enc))).ok == 1
+
+fn ed25519_public(seed) =
+    if count(seed) == 32 then
+        {ok: true, key: crypto_bytes(lct_ed25519_public_key(list(seed)))}
+    else
+        {ok: false, key: ""}
+
+fn ed25519_sign(seed, msg) =
+    if count(seed) == 32 then
+        {ok: true, signature: crypto_bytes(lct_ed25519_sign(list(seed), list(msg)))}
+    else
+        {ok: false, signature: ""}
+
+# Estrita: tamanhos, S < L (na biblioteca), A e R fora da ordem pequena.
+fn ed25519_verify(key, msg, signature) =
+    if count(key) != 32 or count(signature) != 64 then
+        false
+    else if order_small(key) or order_small(oct_take(signature, 32)) then
+        false
+    else
+        lct_ed25519_verify(list(key), list(msg), list(signature)) == 1
+
+# ---- X25519 (RFC 7748): escalar cru de 32 bytes, clampado no uso
+
+fn x25519_base() = "\x09" + crypto_zeros(31)
+
+# {ok, chave}; segredo todo zero (ponto de ordem baixa) falha.
+fn x25519(scalar, u) =
+    if count(scalar) != 32 or count(u) != 32 then
+        {ok: false, key: ""}
+    else
+        x25519_result_value(lcs_x25519(scalar, u))
+
+fn x25519_result_value(r) = if oct_equal_ct(r, crypto_zeros(32)) then {ok: false, key: ""} else {ok: true, key: r}
+
+fn x25519_public(scalar) = x25519(scalar, x25519_base())
+
+# ---- Entropia do SO (com checagem de fonte morta ou travada), 1..65536 bytes
+
+fn random(n) =
+    let r = lct_random_bytes_checked(n) in
+    if r.ok == 1 then
+        {ok: true, data_bytes: crypto_bytes(r.bytes)}
+    else
+        {ok: false, data_bytes: ""}
+
+# ---- Testes: conversão
+
+fn test_cri_conversion() =
+    let s = "\0\x01\x7f\x80\xff abc" in
+    crypto_bytes(list(s)) == s and list("\0\xff") == [0, 255] and crypto_bytes(Nil) == ""
+
+fn test_cri_conversion_large() = let s = rfc.repeat("\0\xff", 524288) in count(crypto_bytes(list(s))) == 1048576
+
+# A API sobre str (lcs_*) e a de listas (lct_*) dão o mesmo resultado.
+fn test_cri_api_str_equals_list() =
+    let k = rfc.repeat("\x07", 32) in
+    let nn = "\0\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b" in
+    let m = rfc.repeat("\0\xffLumeDesk", 37) in
+    crypto_sha256(m) == crypto_bytes(lct_sha256(list(m))) and crypto_hmac_sha256(k, m) == crypto_bytes(lct_hmac_sha256(list(k), list(m))) and (aead_seal(k, nn, "aad", m)).data_bytes == crypto_bytes(lct_aead_seal_bytes(list(k), list(nn), list("aad"), list(m)))
+
+# ---- SHA-256: RFC 6234 §8.5 (TEST1, TEST2_1, TEST3, TEST4, 6, TEST8_256, TEST10_256)
+
+fn test_sha256_rfc6234_1() = crypto_sha256(rfc.c(6234, 5138, 5138)) == oct_hex(rfc.c(6234, 5425, 5426))
+
+fn test_sha256_rfc6234_2() = crypto_sha256(rfc.c(6234, 5140, 5140)) == oct_hex(rfc.c(6234, 5427, 5428))
+
+fn test_sha256_rfc6234_3_million() = crypto_sha256(rfc.repeat(rfc.c(6234, 5146, 5146), 1000000)) == oct_hex(rfc.c(6234, 5429, 5430))
+
+fn test_sha256_rfc6234_4() = crypto_sha256(rfc.repeat(rfc.c(6234, 5147, 5148), 10)) == oct_hex(rfc.c(6234, 5439, 5440))
+
+fn test_sha256_rfc6234_6() =
+    let l = rfc.chains(6234, 5443, 5444) in
+    crypto_sha256(seq_nth(l, 0)) == oct_hex(seq_nth(l, 1) + seq_nth(l, 2))
+
+fn test_sha256_rfc6234_8() = crypto_sha256(rfc.c(6234, 5206, 5206)) == oct_hex(rfc.c(6234, 5447, 5448))
+
+fn test_sha256_rfc6234_10() = crypto_sha256(rfc.c(6234, 5222, 5232)) == oct_hex(rfc.c(6234, 5451, 5452))
+
+fn test_sha256_size() = count(crypto_sha256("")) == 32 and count(crypto_sha512_raw("")) == 64
+
+# ---- HMAC-SHA256: RFC 4231 §4.2 a §4.8 (colunas 18 a 50)
+
+fn hm(ki, kf, di, df) = crypto_hmac_sha256(rfc.col(4231, ki, kf, 18, 50), rfc.col(4231, di, df, 18, 50))
+
+fn hm_esp(ri, rf) = rfc.col(4231, ri, rf, 18, 50)
+
+fn test_hmac_rfc4231_1() = hm(177, 178, 179, 179) == hm_esp(183, 184)
+
+fn test_hmac_rfc4231_2() = hm(197, 197, 198, 199) == hm_esp(203, 204)
+
+fn test_hmac_rfc4231_3() = hm(236, 237, 238, 241) == hm_esp(245, 246)
+
+fn test_hmac_rfc4231_4() = hm(260, 261, 262, 265) == hm_esp(269, 270)
+
+# Caso 5: saída truncada em 128 bits.
+fn test_hmac_rfc4231_5_truncated() = oct_take(hm(291, 292, 293, 294), 16) == hm_esp(297, 297)
+
+# Casos 6 e 7: chave de 131 bytes (> bloco), passa pelo hash.
+fn test_hmac_rfc4231_6() = hm(306, 314, 315, 318) == hm_esp(322, 323)
+
+fn test_hmac_rfc4231_7() = hm(348, 356, 357, 366) == hm_esp(370, 371)
+
+# ---- ChaCha20-Poly1305: RFC 8439 §2.8.2 e §A.5
+
+fn aead_282() = {key: rfc.hex(8439, 1277, 1278), nonce: rfc.hex(8439, 1284, 1284) + rfc.hex(8439, 1281, 1281), aad: rfc.hex(8439, 1274, 1274), text: rfc.hex(8439, 1264, 1271), sealed: rfc.hex(8439, 1325, 1332) + rfc.hex(8439, 1367, 1367)}
+
+fn test_aead_rfc8439_282_seal() =
+    let v = aead_282() in
+    let r = aead_seal(v.key, v.nonce, v.aad, v.text) in
+    r.ok and r.data_bytes == v.sealed and count(v.text) == 114
+
+fn test_aead_rfc8439_282_open() =
+    let v = aead_282() in
+    let r = aead_open(v.key, v.nonce, v.aad, v.sealed) in
+    r.ok and r.text == v.text
+
+fn test_aead_rfc8439_a5_open() =
+    let r = aead_open(rfc.hex(8439, 2360, 2361), rfc.hex(8439, 2383, 2383), rfc.hex(8439, 2386, 2386), rfc.hex(8439, 2364, 2380) + rfc.hex(8439, 2389, 2389)) in
+    r.ok and r.text == rfc.hex(8439, 2479, 2495)
+
+fn swap_byte(s, i) = oct_slice_part(s, 0, i) + oct_one(bit_xor(oct_on(s, i), 1)) + oct_drop(s, i + 1)
+
+# Adulterar o texto cifrado, a tag, a AAD ou o nonce faz a abertura falhar.
+fn test_aead_tampered_fail() =
+    let v = aead_282() in
+    let n = count(v.sealed) in
+    not (aead_open(v.key, v.nonce, v.aad, swap_byte(v.sealed, 0))).ok and not (aead_open(v.key, v.nonce, v.aad, swap_byte(v.sealed, n - 1))).ok and not (aead_open(v.key, v.nonce, swap_byte(v.aad, 0), v.sealed)).ok and not (aead_open(v.key, swap_byte(v.nonce, 11), v.aad, v.sealed)).ok
+
+fn test_aead_sizes_invalid() =
+    let k = crypto_zeros(32) in
+    let nn = crypto_zeros(12) in
+    not (aead_seal(crypto_zeros(31), nn, "", "x")).ok and not (aead_seal(k, crypto_zeros(11), "", "x")).ok and not (aead_open(k, nn, "", crypto_zeros(15))).ok and not (aead_open(crypto_zeros(33), nn, "", crypto_zeros(16))).ok
+
+fn test_aead_empty_forth_back() =
+    let k = rfc.repeat("\x42", 32) in
+    let nn = crypto_zeros(12) in
+    let s = aead_seal(k, nn, "", "") in
+    s.ok and count(s.data_bytes) == size_sealed(0) and (aead_open(k, nn, "", s.data_bytes)).ok
+
+# ---- X25519: RFC 7748 §5.2 e §6.1
+
+fn test_x25519_rfc7748_vector1() =
+    let r = x25519(rfc.hex(7748, 578, 578), rfc.hex(7748, 583, 583)) in
+    r.ok and r.key == rfc.hex(7748, 588, 588)
+
+# O u deste vetor tem o bit 255 ligado: tem de ser mascarado (RFC 7748 §5).
+fn test_x25519_rfc7748_vector2() =
+    let r = x25519(rfc.hex(7748, 591, 591), rfc.hex(7748, 596, 596)) in
+    r.ok and r.key == rfc.hex(7748, 601, 601)
+
+fn iterate(k, u, n) = if n <= 0 then k else iterate((x25519(k, u)).key, k, n - 1)
+
+fn test_x25519_rfc7748_iteration_1() = iterate(x25519_base(), x25519_base(), 1) == rfc.hex(7748, 696, 696)
+
+fn test_x25519_rfc7748_iteration_1000() = iterate(x25519_base(), x25519_base(), 1000) == rfc.hex(7748, 698, 698)
+
+fn test_x25519_rfc7748_dh() =
+    let a = rfc.hex(7748, 769, 769) in
+    let b = rfc.hex(7748, 773, 773) in
+    let pa = x25519_public(a) in
+    let pb = x25519_public(b) in
+    let ka = x25519(a, pb.key) in
+    let kb = x25519(b, pa.key) in
+    pa.key == rfc.hex(7748, 771, 771) and pb.key == rfc.hex(7748, 775, 775) and ka.ok and kb.ok and ka.key == rfc.hex(7748, 777, 777) and kb.key == ka.key
+
+# Pontos de ordem baixa (u = 0 e u = 1) dão segredo zero: LowOrderPoint.
+fn test_x25519_order_low_fail() =
+    let a = rfc.hex(7748, 769, 769) in
+    not (x25519(a, crypto_zeros(32))).ok and not (x25519(a, "\x01" + crypto_zeros(31))).ok
+
+fn test_x25519_sizes_invalid() = not (x25519(crypto_zeros(31), x25519_base())).ok and not (x25519(rfc.repeat("\x01", 32), crypto_zeros(33))).ok
+
+# ---- Ed25519: RFC 8032 §7.1 (TEST 1, 2, 3, 1024 e SHA(abc))
+
+fn ed_case_of(sk1, sk2, pk1, pk2, m1, m2, s1, s2) =
+    let sk = rfc.hex(8032, sk1, sk2) in
+    let pk = rfc.hex(8032, pk1, pk2) in
+    let m = rfc.hex(8032, m1, m2) in
+    let sig = rfc.hex(8032, s1, s2) in
+    let p = ed25519_public(sk) in
+    let a = ed25519_sign(sk, m) in
+    p.ok and p.key == pk and a.ok and a.signature == sig and ed25519_verify(pk, m, sig) and not ed25519_verify(pk, m + "\0", sig) and not ed25519_verify(pk, m, swap_byte(sig, 63)) and not ed25519_verify(pk, m, swap_byte(sig, 0))
+
+fn test_ed25519_rfc8032_test1() = ed_case_of(1307, 1308, 1311, 1312, 1315, 1314, 1317, 1320)
+
+fn test_ed25519_rfc8032_test2() = ed_case_of(1328, 1329, 1332, 1333, 1336, 1336, 1339, 1342)
+
+fn test_ed25519_rfc8032_test3() = ed_case_of(1357, 1358, 1361, 1362, 1365, 1365, 1368, 1371)
+
+fn test_ed25519_rfc8032_test1024() = count(rfc.hex(8032, 1387, 1466)) == 1023 and ed_case_of(1379, 1380, 1383, 1384, 1387, 1466, 1469, 1472)
+
+fn test_ed25519_rfc8032_sha_abc() = ed_case_of(1480, 1481, 1484, 1485, 1488, 1491, 1494, 1497)
+
+# Estrito: com A = identidade, R = identidade e S = 0, a equação sem cofator
+# vale para qualquer mensagem. A biblioteca aceita; o verify_strict rejeita, e aqui também.
+fn test_ed25519_strict_small_order() =
+    let a = identity_ed() in
+    let sig = identity_ed() + crypto_zeros(32) in
+    lct_ed25519_verify(list(a), list("qualquer"), list(sig)) == 1 and not ed25519_verify(a, "qualquer", sig) and order_small(a) and not order_small(rfc.hex(8032, 1311, 1312))
+
+# S >= L (não canônico) é rejeitado.
+fn test_ed25519_s_non_canonical() =
+    let pk = rfc.hex(8032, 1311, 1312) in
+    let sig = rfc.hex(8032, 1317, 1320) in
+    not ed25519_verify(pk, "", oct_take(sig, 32) + oct_repeat(255, 32))
+
+fn test_ed25519_invalid_sizes() = not (ed25519_public(crypto_zeros(31))).ok and not (ed25519_sign(crypto_zeros(33), "")).ok and not ed25519_verify(crypto_zeros(31), "", crypto_zeros(64)) and not ed25519_verify(rfc.hex(8032, 1311, 1312), "", crypto_zeros(63))
+
+# ---- PBKDF2: RFC 7914 §11
+
+fn test_pbkdf2_rfc7914_1() =
+    let l = rfc.chains(7914, 631, 631) in
+    let r = crypto_pbkdf2_sha256(seq_nth(l, 0), seq_nth(l, 1), 1, 64) in
+    r.ok and r.key == rfc.hex(7914, 633, 636)
+
+fn test_pbkdf2_rfc7914_2_80000() =
+    let l = rfc.chains(7914, 638, 638) in
+    let r = crypto_pbkdf2_sha256(seq_nth(l, 0), seq_nth(l, 1), 80000, 64) in
+    r.ok and r.key == rfc.hex(7914, 640, 643)
+
+fn test_pbkdf2_invalid_params() = not (crypto_pbkdf2_sha256("p", "s", 0, 32)).ok and not (crypto_pbkdf2_sha256("p", "s", 1, 0)).ok and not (crypto_pbkdf2_sha256("p", "s", 1, 1025)).ok and count((crypto_pbkdf2_sha256("p", "s", 2, 33)).key) == 33
+
+fn test_ed25519_valid_point() = ed25519_dot_valid(rfc.hex(8032, 1311, 1312)) and not ed25519_dot_valid(crypto_zeros(31)) and not ed25519_dot_valid("\x02" + crypto_zeros(31))
+
+# ---- Entropia
+
+fn test_random() =
+    let a = random(32) in
+    let b = random(32) in
+    a.ok and b.ok and count(a.data_bytes) == 32 and a.data_bytes != b.data_bytes and not (random(0)).ok and not (random(65537)).ok
+
+# ---- HKDF: RFC 5869 A.1 (SHA-256) e os rótulos do RFC 9001 A.1
+
+fn test_hkdf_rfc5869_case1() =
+    let ikm = rfc.col(5869, 521, 521, 12, 56) in
+    let salt = rfc.col(5869, 522, 522, 12, 38) in
+    let info = rfc.col(5869, 523, 523, 12, 32) in
+    let prk = rfc.col(5869, 526, 526, 12, 44) + rfc.col(5869, 527, 527, 10, 42) in
+    let okm = rfc.col(5869, 528, 528, 12, 44) + rfc.col(5869, 529, 529, 10, 42) + rfc.col(5869, 530, 530, 10, 30) in
+    count(ikm) == 22 and count(okm) == 42 and hkdf_extract(salt, ikm) == prk and hkdf_expand(prk, info, 42) == okm
+
+fn test_hkdf_quic_labels() = label_tls13("quic key", "", 16) == rfc.col(9001, 2338, 2338, 14, 50) and label_tls13("quic iv", "", 12) == rfc.col(9001, 2340, 2340, 13, 47) and label_tls13("client in", "", 32) == rfc.col(9001, 2334, 2334, 15, 53)
+
+fn test_hkdf_limits() = hkdf_expand("k", "", 0) == "" and hkdf_expand("k", "", 8161) == "" and count(hkdf_expand("k", "", 8160)) == 8160 and count(hkdf_expand("k", "", 33)) == 33
+
+# ---- ECDSA P-256: RFC 6979 A.2.5 (SHA-256, mensagens "sample" e "test")
+
+fn p256_rfc(l) = rfc.after(6979, l, "=")
+
+fn test_p256_rfc6979() =
+    let x = p256_rfc(1810) in
+    p256_public(x) == "\x04" + p256_rfc(1814) + p256_rfc(1816) and crypto_p256_sign_rs(x, "sample") == p256_rfc(1832) + p256_rfc(1833) and crypto_p256_sign_rs(x, "test") == p256_rfc(1867) + p256_rfc(1868)
+
+fn test_p256_verify() =
+    let x = p256_rfc(1810) in
+    let pub = p256_public(x) in
+    let s = p256_sign(x, "sample") in
+    p256_verify(pub, "sample", s) and not p256_verify(pub, "samplf", s) and not p256_verify("\x04" + oct_repeat(1, 64), "sample", s) and not p256_verify(pub, "sample", oct_take(s, count(s) - 1))
+
+# Incremental = de uma vez, em todos os cortes de uma mensagem de 2 blocos e meio; o estado anterior continua valendo.
+fn msg_test() = buf_to_str(seq_loop(0, 160, buf_new(160), fn(i, b) => buf_set(b, i, i * 13 % 256)), 0, 160)
+
+fn test_sha256_incremental_cuts() = seq_all(seq_range(0, 161), fn(k) => sha256_end(sha256_add(sha256_add(sha256_new(), slice(msg_test(), 0, k)), slice(msg_test(), k, 160))) == crypto_sha256(msg_test())) == 1
+
+fn test_sha256_incremental_abc() = sha256_end(sha256_add(sha256_new(), "abc")) == crypto_sha256("abc")
+
+fn test_sha256_incremental_state_value() =
+    let st = sha256_add(sha256_new(), "ab") in
+    sha256_end(sha256_add(st, "c")) == crypto_sha256("abc") and sha256_end(st) == crypto_sha256("ab")
+
+fn test_hmac_incremental() = hmac_end(hmac_add(hmac_add(hmac_new("k"), "meio "), "fim")) == crypto_hmac_sha256("k", "meio fim")

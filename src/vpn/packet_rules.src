@@ -1,0 +1,76 @@
+# packet_rules.src — packet-filter rules between the policy, the wire and the filter
+#
+#   rules_for(p, has_policy, goal, nodes) -> {ok, err, wire}
+#       coordinator side: the FilterRule list (control_vpn.src shape) for the node goal = {id, user, ips, tags},
+#       from policy.compile_to; without a policy file, one rule "everything from the tenant's mesh ranges"
+#   rules_of_wire(wire) -> [filter rule]       node side: the rules filter.src applies; a rule with a CIDR that does
+#       not parse is dropped whole (fail closed: a bad source must not widen into "anyone")
+#   allow_tenant(goal_ips) -> wire              the rule used without a policy (and when a Rust coordinator sends none)
+
+use seq
+use ../codec/address
+use ../codec/octets
+use ../policy/policy
+use routes
+
+fn mesh_v4_text() = "198.19.0.0/16"
+
+fn mesh_v6_text() = "fd87:5ff5:7a5a::/48"
+
+law port_order(a: int) = if a >= 0 and a <= 65535 then a <= 65535 else 1 == 1
+
+priv fn host_cidr(ip) = address.ip_text(ip) + (if ip.v == 4 then "/32" else "/128")
+
+priv fn protos_of(t) = if t == "tcp" then [6] else if t == "udp" then [17] else if t == "icmp" then [1, 58] else Nil
+
+# The IPv6 /48 of the network is the one of this node's own address (since 0.2.6 each network draws its own);
+# without an IPv6 address the fixed one of older networks.
+fn mesh_v6_of(ips) =
+    let v6 = seq_filter(ips, fn(ip) => ip.v == 6 and count(ip.b) == 16 and oct_on(ip.b, 0) == 253) in
+    if v6 == Nil then mesh_v6_text() else address.v6_text(oct_take((seq_nth(v6, 0)).b, 6) + oct_repeat(0, 10)) + "/48"
+
+fn allow_tenant(goal_ips) = [{srcs: [mesh_v4_text(), mesh_v6_of(goal_ips)], dsts: seq_map(goal_ips, fn(ip) => {cidr: host_cidr(ip), first: 0, last: 65535}), protos: Nil}]
+
+fn rules_for(p, has_policy, goal, nodes) =
+    if not has_policy then
+        {ok: true, err: "", wire: allow_tenant(goal.ips)}
+    else
+        let c = policy.compile_to(p, goal, nodes) in
+        if not c.ok then
+            {ok: false, err: c.err, wire: Nil}
+        else
+            {ok: true, err: "", wire: seq_map(c.rules, fn(r) => {srcs: seq_map(r.src_ips, fn(ip) => host_cidr(ip)), dsts: seq_map(goal.ips, fn(ip) => {cidr: host_cidr(ip), first: r.from, last: r.until}), protos: protos_of(r.proto)})}
+
+priv fn one_of_wire(r) =
+    let ss = seq_map(r.srcs, fn(t) => routes.cidr_parse(t)) in
+    let ds = seq_map(r.dsts, fn(d) => {p: routes.cidr_parse(d.cidr), first: d.first, last: d.last}) in
+    if seq_any(ss, fn(x) => not x.ok) == 1 or seq_any(ds, fn(x) => not x.p.ok or x.first > x.last) == 1 or ss == Nil or ds == Nil then
+        Nil
+    else
+        [{srcs: seq_map(ss, fn(x) => x.c), dsts: seq_map(ds, fn(x) => {c: x.p.c, first: x.first, last: x.last}), protos: r.protos}]
+
+fn rules_of_wire(wire) = seq_fold(wire, Nil, fn(acc, r) => seq_concat(acc, one_of_wire(r)))
+
+# ---- Tests
+
+priv fn ip(t) = (address.read_ip(t)).ip
+
+priv fn packet_rules_node(id, user, ips, tags) = {id: id, user: user, ips: seq_map(ips, fn(t) => ip(t)), tags: tags, country: ""}
+
+# 15 §8 item 1 on the coordinator side: group:ops -> tag:prod:22/tcp becomes one rule for the server.
+fn test_prl_from_policy() =
+    let p = (policy.policy_parse("{\"groups\":{\"group:ops\":[\"alice@x\"]},\"acls\":[{\"action\":\"accept\",\"proto\":\"tcp\",\"src\":[\"group:ops\"],\"dst\":[\"tag:prod:22\"]}]}")).p in
+    let srv = packet_rules_node("s", "", ["100.64.0.3"], ["tag:prod"]) in
+    let alice = packet_rules_node("a", "alice@x", ["100.64.0.1"], Nil) in
+    let r = rules_for(p, true, srv, [alice, srv]) in
+    let w = seq_nth(r.wire, 0) in
+    r.ok and count(r.wire) == 1 and w.srcs == ["100.64.0.1/32"] and w.protos == [6] and (seq_nth(w.dsts, 0)).cidr == "100.64.0.3/32" and (seq_nth(w.dsts, 0)).first == 22 and (seq_nth(w.dsts, 0)).last == 22
+
+fn test_prl_no_policy_and_wire() =
+    let w = rules_for(policy.empty(), false, packet_rules_node("s", "", ["100.64.0.3"], Nil), Nil) in
+    let rs = rules_of_wire(w.wire) in
+    let bad = rules_of_wire([{srcs: ["100.64.0.1/33"], dsts: [{cidr: "100.64.0.3/32", first: 0, last: 1}], protos: Nil}, {srcs: ["100.64.0.1/32"], dsts: [{cidr: "100.64.0.3/32", first: 9, last: 2}], protos: Nil}, {srcs: Nil, dsts: [{cidr: "100.64.0.3/32", first: 0, last: 1}], protos: Nil}]) in
+    w.ok and count(rs) == 1 and count((seq_nth(rs, 0)).srcs) == 2 and bad == Nil
+
+fn test_mesh_v6_of() =
+    mesh_v6_of([(address.read_ip("198.19.0.5")).ip, (address.read_ip("fd11:2233:4455::5")).ip]) == "fd11:2233:4455::/48" and mesh_v6_of([(address.read_ip("198.19.0.5")).ip]) == mesh_v6_text()

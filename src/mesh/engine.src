@@ -1,0 +1,1197 @@
+# motor.src — o motor sans-IO da mesh: caminhos direto/relay, timers e túnel
+#
+# Valor puro. Os tempos são inteiros em ms de um relógio monotônico, injetados
+# por quem chama; "nenhum" é -1. A entropia (épocas, tx_id, nonces do disco)
+# vem de cripto.aleatorio.
+#
+#   novo(id, lan, servidores_stun)                -> m
+#   engine_upsert(m, pub, candidatos, agora) / remover(m, did)
+#   encapsular(m, did, pacote_ip, agora)          -> {ok, err, m}
+#   receber(m, de, datagrama, agora)              -> {ok, err, m, tem, did, pacote}
+#        de = {tem: true, sock} (socket UDP) ou {tem: false} (relay)
+#   prox_timeout(m) -> instante ou -1;  engine_timeout(m, agora) -> m
+#   transmissoes(m) -> {xs, m};  eventos(m) -> {xs, m}
+# Transmissão: {direto, para (sock), relay (chave X25519), dados}.
+# Evento: {tipo, did, direto, remoto, rtt, endpoints}, tipo "conectado",
+# "fallback", "upgrade", "endpoints" ou "chave_rotacionada".
+# Erros: "par_desconhecido", "epoca_do_par_desconhecida", "contador_esgotado",
+# "falha_autenticacao", "pacote_ip_invalido", "disco:<erro do disco>".
+#
+# Defeitos de 05 §9.3 corrigidos sem mudar o fio:
+# - item 2: candidatos aprendidos por Ping/CallMeMaybe têm teto de 8 por par
+#   (sai o mais antigo) e são trocados a cada upsert, junto com os da netmap;
+# - item 3: no máximo 8 endereços reflexivos, o que limita a poluição por um
+#   par autenticado malicioso;
+# - item 4: resposta STUN só vale se vier do servidor a que o pedido foi;
+# - item 5: Ping cujo node_key difere da chave do cabeçalho não recebe Pong;
+# - item 6: par com chave de troca de ordem baixa (DH todo zero) é recusado.
+# O item 1 (fixar a origem do envio no caminho validado) é da camada de socket.
+#
+# tunnel-pq/1: engine_set_pq(m, dk) gives this node's ML-KEM-768 decapsulation key (its
+# encapsulation key went to the coordinator); engine_peer_pq_key(m, did, ek, now) the key the netmap shows for a peer.
+# With both, the pair must use LDWQ: the one of the smaller X25519 key encapsulates to the other (disco PqKey, sent
+# again every second until PqAck), the other decapsulates and answers with the confirmation, and both mix the secret
+# into the keys of the current pair of epochs. Until then nothing is sent to that peer (ready is false, encapsulate
+# answers "pq_pendente") and a classic LDWG packet from it is refused, so nobody in the middle can push the pair back
+# to X25519 alone by dropping the disco messages. A new epoch of either side means a new ML-KEM secret.
+#
+# Several links (item 70): every direct address of a peer that answered a Pong and is not the current path is kept
+# as a spare (at most max_spares(), pinged with each heartbeat, alive for trust_udp() after its last answer). When the
+# current path dies the engine moves at once to the fastest live spare instead of falling to the relay. In
+# "redundant" mode (engine_set_links) each tunnel packet also leaves by the best spare, so losing one link loses
+# nothing; the peer's anti-replay window drops the second copy ("duplicado", not counted as an attack). "off" keeps
+# one path, as before. The way out of this computer is still the system's route: the spares are the peer's addresses.
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../crypto/crypto
+use ../crypto/mlkem
+use ../identity/identity
+use stun
+use disco
+use tunnel
+use ip_packet
+use map
+
+# ---- Constantes (05 §5.1), em ms
+
+fn fallback_relay() = 1500
+
+fn probe_direct() = 500
+
+fn probe_relay() = 5000
+
+fn interval_heartbeat() = 3000
+
+fn trust_udp() = 6500
+
+fn life_probe_after() = 500
+
+fn life_pong() = 1000
+
+# Troca de rede do par (Wi-Fi): intervalo mínimo entre sondas a um endereço novo de onde ele fala.
+fn interval_roaming() = 500
+
+# Épocas antigas do par lembradas: disco reapresentado com uma delas é ignorado (auditoria 16/11/2026).
+fn max_epochs_stale() = 8
+
+# Pings já respondidos lembrados por par: o mesmo Ping reapresentado não gera Pong nem aprendizado.
+fn max_pings_seen() = 32
+
+# Pongs por par por segundo: um Ping reapresentado de origem falsa não vira refletor.
+fn max_pongs_per_second() = 32
+
+fn ping_expires() = 5000
+
+fn interval_stun() = 30000
+
+fn latency_enough() = 5
+
+fn max_learned() = 8
+
+fn max_reflexive() = 8
+
+priv fn none() = 0 - 1
+
+# ---- Contratos e leis
+
+fn interval_probe(probing)
+  requires probing == 0 or probing == 1
+  ensures result == 500 or result == 5000
+= if probing == 1 then 500 else 5000
+
+law fall_direct_on_until_2s(rx: int) = if rx >= 0 and rx <= 4611686018427387904 then rx + 500 + 1000 <= rx + 2000 else 1 == 1
+
+law fallback_before_of_2s(t: int) = if t >= 0 and t <= 4611686018427387904 then t + 1500 < t + 2000 else 1 == 1
+
+law trust_covers_two_heartbeats(t: int) = if t >= 0 and t <= 4611686018427387904 then t + 3000 + 3000 < t + 6500 else 1 == 1
+
+fn fits_learned(n)
+  requires n >= 0
+  ensures result <= 8 and result >= 0
+= if n > 8 then 8 else n
+
+# ---- Listas
+
+fn engine_snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, engine_snoc(t, v))
+
+priv fn join(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, join(t, b))
+
+priv fn nbytes(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + nbytes(t)
+
+priv fn contains(xs, v) = match xs
+    Nil        => false
+    Cons(h, t) => h == v or contains(t, v)
+
+priv fn no_first(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+
+priv fn union(a, b) = seq_fold(b, a, fn(acc, x) => if contains(acc, x) then acc else engine_snoc(acc, x))
+
+# ---- Construção
+
+fn tx_empty() = {direct: false, to: address.sock_empty(), relay: "", data_bytes: ""}
+
+priv fn ev_empty() = {type_tag: "", did: "", direct: false, remote: address.sock_empty(), rtt: 0, endpoints: Nil}
+
+fn engine_new(id, lan, stun_srv) = {id: id, lan: lan, stun_srv: stun_srv, relay_only: false, stun_pend: Nil, reflexive: Nil, next_stun: none(), peers: map_new(), keys: map_new(), txs: Nil, evs: Nil, pq_dk: "", links: "backup"}
+
+fn max_spares() = 3
+
+fn fits_spares(n)
+  requires n >= 0
+  ensures result == (n <= 3)
+= n <= max_spares()
+
+law spares_three(n: int) = if n >= 0 and n <= 3 then fits_spares(n) else 1 == 1
+
+# Item 70: "backup" (default), "redundant" or "off"; anything else keeps the current mode.
+fn engine_set_links(m, mode) =
+    if mode == "backup" or mode == "redundant" or mode == "off" then
+        {m with links: mode}
+    else
+        m
+
+priv fn spare_put(xs, to, rtt, seen) = take(seq_concat([{to: to, rtt: rtt, seen: seen}], seq_filter(xs, fn(x) => x.to != to)), max_spares())
+
+priv fn spares_alive(p, now) = seq_filter(p.spares, fn(x) => x.to != p.remote and now - x.seen < trust_udp())
+
+priv fn no_spare() = {found: false, x: {to: address.sock_empty(), rtt: 0, seen: 0}}
+
+# The fastest live spare. {found, x}
+fn engine_best_spare(m, p, now) =
+    if m.links == "off" then
+        no_spare()
+    else
+        seq_fold(spares_alive(p, now), no_spare(), fn(acc, x) => if not acc.found or x.rtt < acc.x.rtt then {found: true, x: x} else acc)
+
+# tunnel-pq/1: this node's ML-KEM-768 decapsulation key ("" = the node does not take part).
+fn engine_set_pq(m, dk) = {m with pq_dk: if count(dk) == mlkem.mlk_dk_bytes() then dk else ""}
+
+# Retry of an unanswered PqKey.
+fn pq_retry() = 1000
+
+fn with_tx(m, t) = {m with txs: engine_snoc(m.txs, t)}
+
+priv fn with_ev(m, e) = {m with evs: engine_snoc(m.evs, e)}
+
+fn engine_ev(type_tag, did) = let e = ev_empty() in {e with type_tag: type_tag, did: did}
+
+fn ev_connected(did, p) = let e = engine_ev("conectado", did) in {e with direct: p.direct, remote: p.remote}
+
+fn ev_upgrade(did, remote, rtt) = let e = engine_ev("upgrade", did) in {e with direct: true, remote: remote, rtt: rtt}
+
+priv fn ev_endpoints(eps) = let e = engine_ev("endpoints", "") in {e with endpoints: eps}
+
+fn tx_direct(to, data_bytes) = {direct: true, to: to, relay: "", data_bytes: data_bytes}
+
+fn tx_relay(key, data_bytes) = {direct: false, to: address.sock_empty(), relay: key, data_bytes: data_bytes}
+
+fn transmissions(m) = {xs: m.txs, m: {m with txs: Nil}}
+
+fn engine_event_list(m) = {xs: m.evs, m: {m with evs: Nil}}
+
+fn set_relay_only(m, b) =
+    if not b then
+        {m with relay_only: false}
+    else
+        {m with relay_only: true, lan: Nil, stun_srv: Nil, reflexive: Nil, stun_pend: Nil, next_stun: none(), peers: map_fold(m.peers, m.peers, fn(acc, d, p) => map_put(acc, d, {p with cands: Nil, learned: Nil}))}
+
+fn my_pub(m) = m.id.pub_exchange
+
+# ---- Pares
+
+priv fn peer_empty() = {pub: {sgn: "", exchange: ""}, did: "", cands: Nil, learned: Nil, direct: false, remote: address.sock_empty(), trusts: none(), rtt: none(), my_ep: "", ep_peer: "", sending: "", reception: "", counter: 0, window: tunnel.window_new(), next_probe: 0, next_hb: 0, deadline_fallback: none(), pings: Nil, emitted: false, rx: none(), tx: none(), probe_life: none(), roam: none(), kd: "", eps_stale: Nil, next_cmm: none(), pings_seen: Nil, pong_window: none(), pongs: 0, pq_ek: "", pq_ct: "", pq_ss: "", pq_for: "", pq_on: "", pq_send: "", pq_recv: "", pq_next: none(), spares: Nil}
+
+fn find_l(xs, did) = match xs
+    Nil        => {found: false, p: peer_empty()}
+    Cons(h, t) => if h.did == did then {found: true, p: h} else find_l(t, did)
+
+# Pares num mapa por DeviceId e índice chave de troca -> DeviceId (map do Lume): cada pacote procurava o
+# par numa lista, e a netmap pode ter milhares de nós (auditoria de 16/11/2026).
+priv fn find(m, did) =
+    if map_has(m.peers, did) == 1 then
+        {found: true, p: map_get_or(m.peers, did, peer_empty())}
+    else
+        {found: false, p: peer_empty()}
+
+fn per_key_l(xs, k) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.pub.exchange == k then h.did else per_key_l(t, k)
+
+fn per_key(m, k) = map_get_or(m.keys, k, "")
+
+fn per_addr_l(xs, s) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.direct and h.remote == s then h.did else per_addr_l(t, s)
+
+fn per_addr(m, s) = map_fold(m.peers, "", fn(acc, d, p) => if acc == "" and p.direct and p.remote == s then d else acc)
+
+fn swap_peer(m, p) = {m with peers: map_put(m.peers, p.did, p)}
+
+fn engine_remove(m, did) =
+    let a = find(m, did) in
+    if not a.found then
+        m
+    else
+        let r = {m with peers: map_remove(m.peers, did), keys: if map_get_or(m.keys, a.p.pub.exchange, "") == did then map_remove(m.keys, a.p.pub.exchange) else m.keys} in
+        if map_size(r.peers) == 0 then
+            {r with next_stun: none()}
+        else
+            r
+
+fn engine_path(m, did) =
+    let a = find(m, did) in
+    {found: a.found, direct: a.p.direct, remote: a.p.remote, rtt: if a.found and a.p.direct then a.p.rtt else 0 - 1}
+
+fn ready(m, did) = let a = find(m, did) in a.found and a.p.ep_peer != "" and (pq_live(a.p) or not pq_required(m, a.p))
+
+# ---- tunnel-pq/1
+
+priv fn eps(p) = p.my_ep + p.ep_peer
+
+fn pq_required(m, p) = m.pq_dk != "" and p.pq_ek != ""
+
+# The PQ keys are in place for the current pair of epochs.
+fn pq_live(p) = p.pq_send != "" and p.pq_on == eps(p) and p.ep_peer != ""
+
+priv fn bytes_less(a, b, i) =
+    if i >= count(a) or i >= count(b) then
+        count(a) < count(b)
+    else if ord(at(a, i)) != ord(at(b, i)) then
+        ord(at(a, i)) < ord(at(b, i))
+    else
+        bytes_less(a, b, i + 1)
+
+# The node of the smaller X25519 key encapsulates; the other answers.
+fn pq_initiator(m, p) = bytes_less(my_pub(m), p.pub.exchange, 0)
+
+priv fn pq_install(m, p, ss, ct) =
+    let k = tunnel.tunnel_keys_pq(m.id.exchange, my_pub(m), p.pub.exchange, p.my_ep, p.ep_peer, ss) in
+    if not k.ok then p else {p with pq_send: k.sending, pq_recv: k.reception, pq_on: eps(p), pq_ct: ct, pq_ss: ss, pq_for: eps(p), window: tunnel.window_new()}
+
+priv fn send_disco(m, p, msg) =
+    let s = disco.seal_k(msg, p.kd, my_pub(m)) in
+    if not s.ok then m else (let m1 = with_tx(m, tx_relay(p.pub.exchange, s.packet)) in if p.direct then with_tx(m1, tx_direct(p.remote, s.packet)) else m1)
+
+fn pq_start(m, did, now) =
+    let a = find(m, did) in
+    let p = a.p in
+    if not a.found or not pq_required(m, p) or not pq_initiator(m, p) or p.ep_peer == "" or pq_live(p) or (p.pq_next >= 0 and now < p.pq_next) then
+        m
+    else
+        let e = if p.pq_ct != "" and p.pq_for == eps(p) then {ok: true, key: p.pq_ss, ct: p.pq_ct} else mlkem.mlk_encaps(p.pq_ek) in
+        if not e.ok then
+            swap_peer(m, {p with pq_next: now + pq_retry()})
+        else
+            let p2 = {p with pq_ct: e.ct, pq_ss: e.key, pq_for: eps(p), pq_next: now + pq_retry()} in
+            send_disco(swap_peer(m, p2), p2, disco.disco_pq_key(p.my_ep, p.ep_peer, e.ct))
+
+# PqKey from the peer: only for this pair of epochs, only when this node is the one that answers.
+fn pq_on_key(m, did, msg) =
+    let a = find(m, did) in
+    let p = a.p in
+    if not a.found or m.pq_dk == "" or pq_initiator(m, p) or msg.tx != p.my_ep or msg.epoch != p.ep_peer then
+        m
+    else if pq_live(p) and p.pq_ct == msg.key then
+        send_disco(m, p, disco.disco_pq_ack(p.my_ep, p.ep_peer, tunnel.tunnel_pq_confirm(p.pq_ss, p.pq_ct)))
+    else
+        let d = mlkem.mlk_decaps(m.pq_dk, msg.key) in
+        if not d.ok then
+            m
+        else
+            let p2 = pq_install(m, p, d.key, msg.key) in
+            if not pq_live(p2) then m else send_disco(swap_peer(m, p2), p2, disco.disco_pq_ack(p.my_ep, p.ep_peer, tunnel.tunnel_pq_confirm(d.key, msg.key)))
+
+# PqAck: the confirmation must match the secret this node encapsulated for this pair of epochs.
+fn pq_on_ack(m, did, msg) =
+    let a = find(m, did) in
+    let p = a.p in
+    if not a.found or msg.tx != p.my_ep or msg.epoch != p.ep_peer or p.pq_ct == "" or p.pq_for != eps(p) or pq_live(p) then
+        m
+    else if not oct_equal_ct(msg.key, tunnel.tunnel_pq_confirm(p.pq_ss, p.pq_ct)) then
+        m
+    else
+        swap_peer(m, pq_install(m, p, p.pq_ss, p.pq_ct))
+
+# The ML-KEM key the netmap shows for a peer ("" = none, or not a valid key). A new key drops the old secret.
+fn engine_peer_pq_key(m, did, ek, now) =
+    let a = find(m, did) in
+    let k = if mlkem.mlk_ek_ok(ek) then ek else "" in
+    if not a.found or a.p.pq_ek == k then
+        m
+    else
+        pq_start(swap_peer(m, {a.p with pq_ek: k, pq_ct: "", pq_ss: "", pq_for: "", pq_on: "", pq_send: "", pq_recv: "", pq_next: none()}), did, now)
+
+priv fn candidates(p) = union(p.cands, p.learned)
+
+fn learn(p, s) =
+    if contains(p.cands, s) or contains(p.learned, s) then
+        p
+    else
+        let l = engine_snoc(p.learned, s) in
+        {p with learned: if nbytes(l) > max_learned() then no_first(l) else l}
+
+priv fn pending(p) = if p.tx >= 0 and p.rx >= 0 and p.tx > p.rx then p.rx else none()
+
+fn register_tx(m, did, now) =
+    let a = find(m, did) in
+    let p = a.p in
+    if a.found and p.direct then
+        swap_peer(m, {p with tx: now})
+    else
+        m
+
+fn register_rx(m, did, now) =
+    let a = find(m, did) in
+    let p = a.p in
+    if a.found and p.direct then
+        swap_peer(m, {p with rx: now, probe_life: none()})
+    else
+        m
+
+# ---- Endpoints locais e STUN
+
+fn endpoints_local(m) = union(m.lan, seq_map(m.reflexive, fn(r) => r.end))
+
+priv fn random(n) = (crypto.random(n)).data_bytes
+
+fn refresh_stun(m, now) =
+    let r = seq_fold(m.stun_srv, m, fn(acc, s) => let tx = random(12) in with_tx({acc with stun_pend: engine_snoc(acc.stun_pend, {tx: tx, srv: s, t: now})}, tx_direct(s, stun.request(tx)))) in
+    if m.stun_srv == Nil then
+        r
+    else
+        {r with next_stun: now + interval_stun()}
+
+fn set_lan(m, lan, now) = if lan == m.lan then m else endpoints_changed({m with lan: lan}, now)
+
+fn has_reflexive(xs, from) = seq_any(xs, fn(r) => r.from == from) == 1
+
+# Grava reflexivo[de] = end. {mudou, xs}
+fn per_reflexive(xs, from, end) =
+    if has_reflexive(xs, from) then
+        (if seq_any(xs, fn(r) => r.from == from and r.end == end) == 1 then {changed: false, xs: xs} else {changed: true, xs: seq_map(xs, fn(r) => if r.from == from then {from: from, end: end} else r)})
+    else if nbytes(xs) >= max_reflexive() then
+        {changed: false, xs: xs}
+    else
+        {changed: true, xs: engine_snoc(xs, {from: from, end: end})}
+
+fn endpoints_changed(m, now) =
+    let m2 = with_ev(m, ev_endpoints(endpoints_local(m))) in
+    map_fold(m2.peers, m2, fn(acc, d, p) => if not p.direct then probe(acc, d, now) else acc)
+
+fn pop_stun(xs, tx) = match xs
+    Nil        => {found: false, x: {tx: "", srv: address.sock_empty(), t: 0}, resto: Nil}
+    Cons(h, t) => if h.tx == tx then
+            {found: true, x: h, resto: t}
+        else
+            let r = pop_stun(t, tx) in
+            {found: r.found, x: r.x, resto: Cons(h, r.resto)}
+
+fn handle_stun(m, from, d, now) =
+    let r = stun.read_reply(d) in
+    if not r.ok then
+        m
+    else
+        let w = pop_stun(m.stun_pend, r.tx) in
+        if not w.found or w.x.srv != from then
+            m
+        else
+            let g = per_reflexive(m.reflexive, w.x.srv, r.sock) in
+            let m2 = {m with stun_pend: w.resto, reflexive: g.xs} in
+            if g.changed then
+                endpoints_changed(m2, now)
+            else
+                m2
+
+# ---- Sondagem
+
+priv fn ping(m, did, to, now) =
+    let a = find(m, did) in
+    if not a.found then
+        m
+    else
+        let tx = random(12) in
+        let s = disco.seal_k(disco.disco_ping(tx, my_pub(m), a.p.my_ep, 0), a.p.kd, my_pub(m)) in
+        if not s.ok then
+            m
+        else
+            let p = a.p in
+            with_tx(swap_peer(m, {p with pings: engine_snoc(p.pings, {tx: tx, to: to, t: now})}), tx_direct(to, s.packet))
+
+priv fn probe(m, did, now) =
+    let a = find(m, did) in
+    if not a.found then
+        m
+    else
+        let p = a.p in
+        let period = interval_probe(if p.deadline_fallback >= 0 then 1 else 0) in
+        let c = disco.seal_k(disco.cmm(endpoints_local(m), p.my_ep), p.kd, my_pub(m)) in
+        let m1 = if c.ok then with_tx(m, tx_relay(p.pub.exchange, c.packet)) else m in
+        let m2 = if m.relay_only then m1 else seq_fold(candidates(p), m1, fn(acc, s) => ping(acc, did, s, now)) in
+        let q = (find(m2, did)).p in
+        pq_start(swap_peer(m2, {q with next_probe: now + period}), did, now)
+
+# ---- Upsert
+
+fn peer_new(m, pub, did, cands, ep, now) =
+    let p = peer_empty() in
+    {p with kd: (disco.key_disco(m.id.exchange, pub.exchange)).k, pub: pub, did: did, cands: cands, my_ep: ep, next_probe: now, next_hb: now + interval_heartbeat(), deadline_fallback: now + fallback_relay()}
+
+fn engine_upsert(m, pub, cands0, now) =
+    let did = identity.device_id(pub.sgn) in
+    let cands = if m.relay_only then Nil else cands0 in
+    let a = find(m, did) in
+    let ap = a.p in
+    if a.found and ap.pub.exchange == pub.exchange then
+        probe(swap_peer(m, {ap with cands: cands, learned: Nil, next_probe: now}), did, now)
+    else
+        let m1 = if a.found then with_ev(engine_remove(m, did), engine_ev("chave_rotacionada", did)) else m in
+        if not (crypto.x25519(m.id.exchange, pub.exchange)).ok then
+            m1
+        else
+            let ep = crypto.random(8) in
+            if not ep.ok then
+                m1
+            else
+                let m2 = if m1.stun_srv != Nil and m1.reflexive == Nil and m1.stun_pend == Nil then refresh_stun(m1, now) else m1 in
+                probe({m2 with peers: map_put(m2.peers, did, peer_new(m2, pub, did, cands, ep.data_bytes, now)), keys: map_put(m2.keys, pub.exchange, did)}, did, now)
+
+# ---- Recepção de disco
+
+# Época nova do par: chaves novas e janela nova. O contador de envio NÃO volta a zero: a chave depende
+# das duas épocas, e uma época velha reapresentada recriaria uma chave já usada com o contador do
+# começo (nonce repetido no ChaCha20-Poly1305; achado crítico da auditoria de 16/11/2026, defeito
+# também do Rust, 05 §4.5). O receptor Rust aceita qualquer primeiro contador (05 §5, janela).
+fn learn_epoch(m, p, ep) =
+    if p.ep_peer == ep then
+        p
+    else
+        let k = tunnel.tunnel_keys(m.id.exchange, my_pub(m), p.pub.exchange, p.my_ep, ep) in
+        let stale_list = if p.ep_peer == "" then p.eps_stale else last_ones(engine_snoc(p.eps_stale, p.ep_peer), max_epochs_stale()) in
+        {p with ep_peer: ep, sending: k.sending, reception: k.reception, window: tunnel.window_new(), eps_stale: stale_list, pq_on: "", pq_send: "", pq_recv: "", pq_next: none()}
+
+priv fn drop(xs, n) = if n <= 0 then xs else match xs
+    Nil        => Nil
+    Cons(h, t) => drop(t, n - 1)
+
+priv fn take(xs, n) = if n <= 0 then Nil else match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h, take(t, n - 1))
+
+fn last_ones(xs, n) = if nbytes(xs) > n then last_ones(no_first(xs), n) else xs
+
+fn pop_ping(xs, tx) = match xs
+    Nil        => {found: false, x: {tx: "", to: address.sock_empty(), t: 0}, resto: Nil}
+    Cons(h, t) => if h.tx == tx then
+            {found: true, x: h, resto: t}
+        else
+            let r = pop_ping(t, tx) in
+            {found: r.found, x: r.x, resto: Cons(h, r.resto)}
+
+# O caminho atual está mudo: há Ping para ele sem resposta há 1 s ou mais (Notas da implementação Lume, 05).
+fn remote_muted(p, pings, from, to, now) = p.direct and from != p.remote and from == to and nbytes(seq_filter(pings, fn(x) => x.to == p.remote and now - x.t >= life_pong())) >= 2
+
+fn better(p, remote, rtt) =
+    if p.direct and p.rtt >= 0 and p.remote != remote then
+        p.rtt - rtt > latency_enough()
+    else
+        true
+
+fn handle_pong(m, did, from, tx, src, now) =
+    if not from.has then
+        m
+    else
+        let a = find(m, did) in
+        let w = pop_ping(a.p.pings, tx) in
+        if not a.found or not w.found then
+            m
+        else
+            let rtt = if now - w.x.t > 0 then now - w.x.t else 0 in
+            let remote = from.sock in
+            let g = if contains(m.lan, src) then {changed: false, xs: m.reflexive} else per_reflexive(m.reflexive, remote, src) in
+            let ap = a.p in
+            let was_relay = not ap.direct in
+            let b = better(ap, remote, rtt) or remote_muted(ap, w.resto, remote, w.x.to, now) in
+            let p1 = if b then {ap with pings: w.resto, direct: true, remote: remote, rtt: rtt} else {ap with pings: w.resto} in
+            let validates = p1.direct and (p1.remote == remote or p1.remote == w.x.to) in
+            let p2 = if validates then {p1 with trusts: now + trust_udp(), next_hb: now + interval_heartbeat(), rx: now, probe_life: none()} else p1 in
+            # Item 70: the path left behind and any other address that answered become spares.
+            let old_seen = if ap.trusts >= 0 then ap.trusts - trust_udp() else now in
+            let sp0 = if b and ap.direct and ap.remote != remote then spare_put(ap.spares, ap.remote, ap.rtt, old_seen) else ap.spares in
+            let sp1 = if p2.direct and p2.remote == remote then seq_filter(sp0, fn(x) => x.to != remote) else if remote == w.x.to then spare_put(sp0, remote, rtt, now) else sp0 in
+            let p3 = {p2 with deadline_fallback: none(), emitted: true, spares: sp1} in
+            let m1 = swap_peer({m with reflexive: g.xs}, p3) in
+            let m2 = if p2.emitted then m1 else with_ev(m1, ev_connected(did, p3)) in
+            let m3 = if was_relay and b then with_ev(m2, ev_upgrade(did, remote, rtt)) else m2 in
+            if g.changed then
+                endpoints_changed(m3, now)
+            else
+                m3
+
+# Pacote de túnel (autenticado e com janela anti-replay) vindo de um endereço que não é o do caminho
+# atual (o par trocou de rede, ou é o alias de um NAT duplo): sonda esse endereço e o atual, no máximo
+# a cada 500 ms. Ping não dispara isto: não tem anti-replay. A vida do caminho continua sendo renovada
+# por qualquer endereço (§4.4 passo 6); quem decide a troca é o Pong (remoto_mudo): do endereço que
+# foi pingado, com 2 Pings para o atual sem resposta há 1 s. No NAT duplo o atual responde.
+fn roaming(m0, did, from, now) =
+    let a0 = find(m0, did) in
+    # Item 70: an authenticated packet from a spare renews it; the roaming probe below still runs, so a dead current
+    # path is noticed within 2 s.
+    let m = if a0.found and from.has and seq_any(a0.p.spares, fn(x) => x.to == from.sock) == 1 then swap_peer(m0, {a0.p with spares: seq_map(a0.p.spares, fn(x) => if x.to == from.sock then {x with seen: now} else x)}) else m0 in
+    let a = find(m, did) in
+    let p = a.p in
+    if not a.found or not from.has or not p.direct or from.sock == p.remote or (p.roam >= 0 and now < p.roam + interval_roaming()) then
+        m
+    else
+        ping(ping(swap_peer(m, {p with roam: now}), did, from.sock, now), did, p.remote, now)
+
+fn handle_disco(m, did, rem, from, msg, now) =
+    if contains((find(m, did)).p.eps_stale, msg.epoch) then
+        m
+    else if msg.type_tag == 1 and contains((find(m, did)).p.pings_seen, msg.tx) then
+        m
+    else
+        pq_start(handle_disco_new(m, did, rem, from, msg, now), did, now)
+
+# Pong permitido? No máximo 32 por segundo por par.
+fn can_pong(p, now) = p.pong_window < 0 or now >= p.pong_window + 1000 or p.pongs < max_pongs_per_second()
+
+fn count_pong(p, now) =
+    if p.pong_window < 0 or now >= p.pong_window + 1000 then
+        {p with pong_window: now, pongs: 1}
+    else
+        {p with pongs: p.pongs + 1}
+
+fn handle_disco_new(m, did, rem, from, msg, now) = let a = find(m, did) in let changed = a.p.ep_peer != msg.epoch in let p1 = learn_epoch(m, a.p, msg.epoch) in let p2 = if from.has and p1.direct then {p1 with rx: now, probe_life: none()} else p1 in let m1 = swap_peer(m, p2) in if msg.type_tag == 4 then pq_on_key(m1, did, msg) else if msg.type_tag == 5 then pq_on_ack(m1, did, msg) else if msg.type_tag == 1 then (if not from.has or msg.key != rem or not can_pong(p2, now) then m1 else let s = disco.seal_k(disco.disco_pong(msg.tx, from.sock, p2.my_ep), p2.kd, my_pub(m)) in let p3 = count_pong({p2 with pings_seen: last_ones(engine_snoc(p2.pings_seen, msg.tx), max_pings_seen())}, now) in let m2 = swap_peer(m1, learn(p3, from.sock)) in if s.ok then with_tx(m2, tx_direct(from.sock, s.packet)) else m2) else if msg.type_tag == 2 then handle_pong(m1, did, from, msg.tx, msg.src, now) else let nums = if m.relay_only then Nil else drop(msg.numbers, nbytes(msg.numbers) - max_learned()) in let m2 = swap_peer(m1, seq_fold(nums, p2, fn(acc, s) => learn(acc, s))) in if changed then probe(m2, did, now) else if p2.next_cmm >= 0 and now < p2.next_cmm then m2 else let m3 = swap_peer(m2, {((find(m2, did)).p) with next_cmm: now + interval_roaming()}) in seq_fold(nums, m3, fn(acc, s) => ping(acc, did, s, now))
+
+# ---- Recepção
+
+priv fn nothing(m) = {ok: true, err: "", m: m, has: false, did: "", packet: ""}
+
+priv fn error_info(m, e) = {ok: false, err: e, m: m, has: false, did: "", packet: ""}
+
+fn recv_tunnel(m, from, d, now) =
+    let c = tunnel.tunnel_header(d) in
+    if not c.ok then
+        error_info(m, "falha_autenticacao")
+    else
+        let did = per_key(m, c.sender) in
+        if did == "" then
+            error_info(m, "falha_autenticacao")
+        else
+            let p = (find(m, did)).p in
+            # LDWQ opens only with the PQ key; LDWG is refused once the pair must (or already does) speak PQ.
+            let key = if c.pq then (if pq_live(p) then p.pq_recv else "") else if pq_required(m, p) or pq_live(p) then "" else p.reception in
+            if c.ep_dest != p.my_ep or p.ep_peer == "" or p.ep_peer != c.ep_rem or key == "" then
+                error_info(m, "falha_autenticacao")
+            else
+                let o = tunnel.tunnel_open(key, d, c.counter) in
+                if not o.ok then
+                    error_info(m, "falha_autenticacao")
+                else
+                    let j = tunnel.window_accept(p.window, c.counter) in
+                    if not j.ok then
+                        error_info(m, "duplicado")
+                    else
+                        let p2 = if from.has and p.direct then {p with window: j.j, rx: now, probe_life: none()} else {p with window: j.j} in
+                        let m2 = roaming(swap_peer(m, p2), did, from, now) in
+                        let ip = ip_packet.ip_packet_parse(o.text) in
+                        if not ip.ok then
+                            error_info(m2, "pacote_ip_invalido")
+                        else
+                            {ok: true, err: "", m: m2, has: true, did: did, packet: ip.packet}
+
+# Ordem obrigatória (05 §4.4): STUN, relay-only, disco, túnel.
+fn recv(m, from, d, now) =
+    if from.has and stun.e_stun(d) then
+        nothing(handle_stun(m, from.sock, d, now))
+    else if from.has and m.relay_only then
+        nothing(m)
+    else if disco.looks_like_disco(d) then
+        (let did = per_key(m, disco.sender(d)) in if did == "" then nothing(m) else let o = disco.open_k(d, ((find(m, did)).p).kd) in if not o.ok then error_info(m, "disco:" + o.err) else nothing(handle_disco(m, did, o.sender, from, o.msg, now)))
+    else
+        recv_tunnel(m, from, d, now)
+
+# ---- Envio
+
+fn encapsulate(m, did, ip, now) =
+    let a = find(m, did) in
+    if not a.found then
+        {ok: false, err: "par_desconhecido", m: m}
+    else
+        let p = a.p in
+        if p.ep_peer == "" or p.sending == "" then
+            {ok: false, err: "epoca_do_par_desconhecida", m: m}
+        else if not pq_live(p) and pq_required(m, p) then
+            {ok: false, err: "pq_pendente", m: pq_start(m, did, now)}
+        else
+            let s = if pq_live(p) then tunnel.tunnel_seal_pq(p.pq_send, my_pub(m), p.my_ep, p.ep_peer, p.counter, ip) else tunnel.tunnel_seal(p.sending, my_pub(m), p.my_ep, p.ep_peer, p.counter, ip) in
+            if not s.ok then
+                {ok: false, err: s.err, m: m}
+            else
+                let p2 = {p with counter: p.counter +% 1} in
+                if p.direct then
+                    let sp = if m.links == "redundant" then engine_best_spare(m, p, now) else no_spare() in
+                    let m1 = with_tx(swap_peer(m, {p2 with tx: now}), tx_direct(p.remote, s.packet)) in
+                    {ok: true, err: "", m: if sp.found then with_tx(m1, tx_direct(sp.x.to, s.packet)) else m1}
+                else
+                    {ok: true, err: "", m: with_tx(swap_peer(m, p2), tx_relay(p.pub.exchange, s.packet))}
+
+# ---- Timers
+
+priv fn smaller(a, b) = if a < 0 then b else if b < 0 then a else if a < b then a else b
+
+fn more_old(xs) = seq_fold(xs, none(), fn(acc, x) => smaller(acc, x.t))
+
+fn with_deadline(base, t, d) = if t < 0 then base else smaller(base, t + d)
+
+fn deadline_peer(p) =
+    let b = if not p.direct then smaller(p.next_probe, p.deadline_fallback) else let pd = pending(p) in let b1 = smaller(p.next_hb, p.trusts) in if pd < 0 then b1 else if p.probe_life < 0 then smaller(b1, pd + life_probe_after()) else smaller(b1, p.probe_life + life_pong()) in
+    with_deadline(b, more_old(p.pings), ping_expires())
+
+fn engine_next_timeout(m) =
+    let a = map_fold(m.peers, none(), fn(acc, d, p) => smaller(acc, deadline_peer(p))) in
+    let b = if map_size(m.peers) > 0 then smaller(a, m.next_stun) else a in
+    with_deadline(b, more_old(m.stun_pend), ping_expires())
+
+priv fn alive(xs, now) = seq_filter(xs, fn(x) => now - x.t < ping_expires())
+
+fn fall_to_relay(m, p, now) =
+    let q = {p with direct: false, remote: address.sock_empty(), trusts: none(), rtt: none(), deadline_fallback: none(), rx: none(), tx: none(), probe_life: none(), next_probe: now} in
+    probe(with_ev(swap_peer(m, q), engine_ev("fallback", p.did)), p.did, now)
+
+fn timeout_direct(m, p, now) =
+    let pd = pending(p) in
+    let expired = p.trusts >= 0 and now >= p.trusts in
+    let no_reply = pd >= 0 and p.probe_life >= 0 and now >= p.probe_life + life_pong() in
+    let sp = engine_best_spare(m, p, now) in
+    if (expired or no_reply) and sp.found then
+        switch_spare(m, p, sp.x, now)
+    else if expired or no_reply then
+        fall_to_relay(m, p, now)
+    else if pd >= 0 and now >= pd + life_probe_after() and p.probe_life < 0 then
+        ping(swap_peer(m, {p with probe_life: now}), p.did, p.remote, now)
+    else if now >= p.next_hb then
+        let live = if m.links == "off" then Nil else spares_alive(p, now) in
+        seq_fold(live, ping(swap_peer(m, {p with next_hb: now + interval_heartbeat(), spares: live}), p.did, p.remote, now), fn(acc, x) => ping(acc, p.did, x.to, now))
+    else
+        m
+
+# Item 70: the current path died and a spare still answers: it becomes the path at once (an "upgrade" event with
+# its address), without passing through the relay; the dead one is forgotten.
+fn switch_spare(m, p, x, now) =
+    let q = {p with remote: x.to, rtt: x.rtt, trusts: x.seen + trust_udp(), rx: none(), tx: none(), probe_life: none(), next_hb: now + interval_heartbeat(), spares: seq_filter(p.spares, fn(y) => y.to != x.to and y.to != p.remote)} in
+    ping(with_ev(swap_peer(m, q), ev_upgrade(p.did, x.to, x.rtt)), p.did, x.to, now)
+
+fn timeout_relay(m, p, now) =
+    let won = p.deadline_fallback >= 0 and now >= p.deadline_fallback in
+    let m1 = if not won then m else let q = {p with deadline_fallback: none(), emitted: true} in let ma = swap_peer(m, q) in let mb = if p.emitted then ma else with_ev(ma, ev_connected(p.did, q)) in with_ev(mb, engine_ev("fallback", p.did)) in
+    if now >= p.next_probe then
+        probe(m1, p.did, now)
+    else
+        m1
+
+fn timeout_peer(m, did, now) =
+    let a = find(m, did) in
+    if not a.found then
+        m
+    else
+        let ap = a.p in
+        let p = {ap with pings: alive(ap.pings, now)} in
+        let m1 = swap_peer(m, p) in
+        if p.direct then
+            timeout_direct(m1, p, now)
+        else
+            timeout_relay(m1, p, now)
+
+fn engine_timeout(m, now) =
+    let m1 = {m with stun_pend: alive(m.stun_pend, now)} in
+    let m2 = if m1.next_stun >= 0 and now >= m1.next_stun and map_size(m1.peers) > 0 then refresh_stun(m1, now) else m1 in
+    seq_fold(map_keys(m2.peers), m2, fn(acc, did) => timeout_peer(acc, did, now))
+
+# ---- Testes: uma rede de mentira entre dois motores (05 §8)
+
+priv fn ide(b) = (identity.of_keys(oct_repeat(b, 32), oct_repeat(b + 1, 32))).id
+
+fn pub_of(id) = identity.public(id)
+
+priv fn did_of(id) = identity.id_of(id)
+
+priv fn sk(t) = (address.read_socket(t)).sock
+
+priv fn end_a() = sk("192.168.1.10:41641")
+
+priv fn end_b() = sk("192.168.1.20:41641")
+
+fn of_udp(s) = {has: true, sock: s}
+
+fn of_relay() = {has: false, sock: address.sock_empty()}
+
+# Entrega as transmissões de x para y. Diretas só chegam se o destino é o
+# endereço de y e udp é verdadeiro; as do relay chegam se a chave é a de y.
+priv fn deliver(x, end_x, y, end_y, udp, now) =
+    let t = transmissions(x) in
+    seq_fold(t.xs, {x: t.m, y: y, packets: Nil, errors: 0}, fn(acc, tr) => if tr.direct and udp and tr.to == end_y then (let r = recv(acc.y, of_udp(end_x), tr.data_bytes, now) in {acc with y: r.m, packets: if r.has then engine_snoc(acc.packets, r.packet) else acc.packets, errors: if r.ok then acc.errors else acc.errors + 1}) else if not tr.direct and tr.relay == my_pub(y) then (let r = recv(acc.y, of_relay(), tr.data_bytes, now) in {acc with y: r.m, packets: if r.has then engine_snoc(acc.packets, r.packet) else acc.packets, errors: if r.ok then acc.errors else acc.errors + 1}) else acc)
+
+# Uma rodada nos dois sentidos.
+priv fn round(a, b, udp, now) =
+    let r1 = deliver(a, end_a(), b, end_b(), udp, now) in
+    let r2 = deliver(r1.y, end_b(), r1.x, end_a(), udp, now) in
+    {a: r2.y, b: r2.x}
+
+priv fn rounds(a, b, udp, now, n) =
+    if n == 0 then
+        {a: a, b: b}
+    else
+        let r = round(a, b, udp, now) in
+        rounds(r.a, r.b, udp, now, n - 1)
+
+priv fn forth() = ide(1)
+
+priv fn idb() = ide(5)
+
+fn peer_ab(t0) =
+    let a = engine_upsert(engine_new(forth(), [end_a()], Nil), pub_of(idb()), [end_b()], t0) in
+    let b = engine_upsert(engine_new(idb(), [end_b()], Nil), pub_of(forth()), [end_a()], t0) in
+    {a: a, b: b}
+
+fn kinds_ev(xs) = seq_map(xs, fn(e) => e.type_tag)
+
+fn ip_test(text) = (ip_packet.ipv4_udp("\x64\x40\x00\x01", "\x64\x40\x00\x02", 7070, 7070, text)).packet
+
+# 1. Hole punch: CMM pelo relay + Pings diretos levam ao caminho direto, com
+#    PathUpgraded e RTT medido (Ping de B em 0, Pong em 60); dados vão direto;
+#    o mesmo pacote de novo é replay ("duplicado": dropped, not counted as an attack).
+fn test_mot_hole_punch() =
+    let p = peer_ab(0) in
+    let r1 = deliver(p.a, end_a(), p.b, end_b(), true, 0) in
+    let r2 = deliver(r1.y, end_b(), r1.x, end_a(), true, 30) in
+    let r3 = deliver(r2.y, end_a(), r2.x, end_b(), true, 60) in
+    let b = r3.y in
+    let ev = engine_event_list(b) in
+    let c = engine_path(b, did_of(forth())) in
+    let e = encapsulate(ev.m, did_of(forth()), ip_test("ola"), 70) in
+    let t = transmissions(e.m) in
+    let pac = seq_head(seq_filter(t.xs, fn(x) => tunnel.looks_like_tunnel(x.data_bytes))) in
+    let ra = recv(r3.x, of_udp(end_b()), pac.data_bytes, 75) in
+    let rb = recv(ra.m, of_udp(end_b()), pac.data_bytes, 76) in
+    c.direct and c.remote == end_a() and contains(kinds_ev(ev.xs), "upgrade") and seq_any(ev.xs, fn(x) => x.type_tag == "upgrade" and x.rtt == 60) == 1 and e.ok and pac.direct and pac.to == end_a() and ra.ok and ra.has and ra.did == did_of(idb()) and (ip_packet.payload_udp(ra.packet)).payload_data == "ola" and not rb.ok and rb.err == "duplicado"
+
+# 2. Nada cifra antes da troca de épocas; reinício troca a época e o pacote velho é recusado.
+fn test_mot_epochs_and_restart() =
+    let p = peer_ab(0) in
+    let e0 = encapsulate(p.a, did_of(idb()), ip_test("x"), 0) in
+    let r = rounds(p.a, p.b, false, 0, 2) in
+    let e1 = encapsulate(r.a, did_of(idb()), ip_test("x"), 1) in
+    let pac = data_tunnel(e1.m) in
+    let a2 = engine_upsert(engine_new(forth(), [end_a()], Nil), pub_of(idb()), [end_b()], 2) in
+    let r2 = rounds(a2, r.b, false, 2, 2) in
+    let e2 = encapsulate(r2.a, did_of(idb()), ip_test("x"), 3) in
+    let pac2 = data_tunnel(e2.m) in
+    e0.err == "epoca_do_par_desconhecida" and e1.ok and oct_slice_part(pac, 36, 44) != oct_slice_part(pac2, 36, 44) and not (recv(r2.b, of_relay(), pac, 4)).ok and (recv(r2.b, of_relay(), pac2, 4)).has
+
+# O último pacote de túnel na fila de transmissões.
+fn data_tunnel(m) = seq_fold(seq_filter((transmissions(m)).xs, fn(x) => tunnel.looks_like_tunnel(x.data_bytes)), "", fn(acc, x) => x.data_bytes)
+
+priv fn seq_head(xs) = match xs
+    Cons(h, t) => h
+    Nil        => tx_empty()
+
+# Remover e re-adicionar o par troca a época local.
+fn test_mot_readd_changes_epoch() =
+    let p = peer_ab(0) in
+    let ep1 = (find(p.a, did_of(idb()))).p.my_ep in
+    let a2 = engine_upsert(engine_remove(p.a, did_of(idb())), pub_of(idb()), [end_b()], 5) in
+    let ep2 = (find(a2, did_of(idb()))).p.my_ep in
+    count(ep1) == 8 and ep1 != ep2 and not ready(a2, did_of(idb()))
+
+# 3. UDP bloqueado: fallback em 1,5 s; depois a sonda passa a 5 s e os Pings expiram em 5 s.
+fn test_mot_fallback_with_udp_blocked() =
+    let a0 = engine_upsert(engine_new(forth(), [end_a()], Nil), pub_of(idb()), [end_b()], 0) in
+    let t = transmissions(a0) in
+    let a2 = engine_timeout(t.m, 1500) in
+    let e = engine_event_list(a2) in
+    let p2 = (find(e.m, did_of(idb()))).p in
+    let a3 = engine_timeout(transmissions(e.m).m, 6500) in
+    let p3 = (find(a3, did_of(idb()))).p in
+    engine_next_timeout(t.m) <= 1500 and engine_next_timeout(t.m) >= 0 and kinds_ev(e.xs) == ["conectado", "fallback"] and seq_all(e.xs, fn(x) => not x.direct) == 1 and p2.next_probe == 1500 + 5000 and nbytes(p3.pings) == 1 and p3.next_probe == 6500 + 5000 and seq_filter((transmissions(t.m)).xs, fn(x) => not x.direct) == Nil and nbytes(t.xs) == 2
+
+fn direct_ab(t0) =
+    let p = peer_ab(t0) in
+    let r = rounds(p.a, p.b, true, t0, 3) in
+    {a: (engine_event_list((transmissions(r.a)).m)).m, b: (engine_event_list((transmissions(r.b)).m)).m}
+
+# 4. Caminho direto morto: ocioso, cai quando a confiança expira (6,5 s);
+#    sob tráfego, sonda em rx + 500 ms e cai em rx + 1,5 s.
+fn test_mot_dead_path() =
+    let d = direct_ab(0) in
+    let a = d.a in
+    let pa = (find(a, did_of(idb()))).p in
+    let idle = engine_timeout(a, 6499) in
+    let dropped = engine_timeout(transmissions(idle).m, 6500) in
+    let e1 = encapsulate(a, did_of(idb()), ip_test("x"), 100) in
+    let s1 = engine_timeout(transmissions(e1.m).m, 499) in
+    let s2 = engine_timeout(transmissions(s1).m, 500) in
+    let ps2 = (find(s2, did_of(idb()))).p in
+    let s3 = engine_timeout(transmissions(s2).m, 1499) in
+    let s4 = engine_timeout(transmissions(s3).m, 1500) in
+    pa.direct and pa.rx == 0 and engine_next_timeout(a) == 3000 and (engine_path(idle, did_of(idb()))).direct and not (engine_path(dropped, did_of(idb()))).direct and contains(kinds_ev((engine_event_list(dropped)).xs), "fallback") and ps2.probe_life == 500 and (engine_path(s3, did_of(idb()))).direct and not (engine_path(s4, did_of(idb()))).direct
+
+# Heartbeat a cada 3 s, enquanto o caminho está ocioso e confiável.
+fn test_mot_heartbeat() =
+    let d = direct_ab(0) in
+    let h = engine_timeout(d.a, 3000) in
+    let t = transmissions(h) in
+    nbytes(t.xs) == 1 and seq_all(t.xs, fn(x) => x.direct and x.to == end_b()) == 1 and (find(t.m, did_of(idb()))).p.next_hb == 6000
+
+# 5. STUN descobre o endereço público e o anuncia de novo.
+fn stun_srv() = sk("198.51.100.1:3478")
+
+fn test_mot_stun_reflexive() =
+    let a0 = engine_upsert(engine_new(forth(), [end_a()], [stun_srv()]), pub_of(idb()), Nil, 0) in
+    let t = transmissions(a0) in
+    let request = seq_head(seq_filter(t.xs, fn(x) => x.direct and x.to == stun_srv())) in
+    let tx = stun.tx_of(request.data_bytes) in
+    let resp = stun.stun_reply(tx, sk("203.0.113.9:6000")) in
+    let fake = recv(t.m, of_udp(sk("198.51.100.2:3478")), resp, 10) in
+    let r = recv(fake.m, of_udp(stun_srv()), resp, 10) in
+    let e = engine_event_list(r.m) in
+    let t2 = transmissions(e.m) in
+    stun.e_stun(request.data_bytes) and endpoints_local(fake.m) == [end_a()] and endpoints_local(r.m) == [end_a(), sk("203.0.113.9:6000")] and seq_any(e.xs, fn(x) => x.type_tag == "endpoints" and x.endpoints == [end_a(), sk("203.0.113.9:6000")]) == 1 and seq_any(t2.xs, fn(x) => not x.direct) == 1 and r.m.next_stun == 30000 and engine_next_timeout(engine_remove(r.m, did_of(idb()))) < 0
+
+# 6. Rotação da chave de troca descarta o estado do par.
+fn test_mot_key_rotation() =
+    let d = direct_ab(0) in
+    let fresh = {sgn: (pub_of(idb())).sgn, exchange: (pub_of(ide(9))).exchange} in
+    let a = engine_upsert(d.a, fresh, [end_b()], 50) in
+    let e = engine_event_list(a) in
+    contains(kinds_ev(e.xs), "chave_rotacionada") and not (engine_path(a, did_of(idb()))).direct and not ready(a, did_of(idb())) and per_key(a, fresh.exchange) == did_of(idb()) and per_key(a, (pub_of(idb())).exchange) == ""
+
+# 7. Nó relay-only nunca valida caminho direto; o par normal cai para o relay e os dados passam pelo relay.
+fn test_mot_relay_only() =
+    let a0 = set_relay_only(engine_new(forth(), [end_a()], [stun_srv()]), true) in
+    let a = engine_upsert(a0, pub_of(idb()), [end_b()], 0) in
+    let b = engine_upsert(engine_new(idb(), [end_b()], Nil), pub_of(forth()), [end_a()], 0) in
+    let r = rounds(a, b, true, 0, 3) in
+    let rb = engine_timeout(r.b, 1500) in
+    let ea = encapsulate(r.a, did_of(idb()), ip_test("de a"), 1600) in
+    let eb = encapsulate(rb, did_of(forth()), ip_test("de b"), 1600) in
+    let x = deliver(ea.m, end_a(), eb.m, end_b(), true, 1700) in
+    let y = deliver(x.y, end_b(), x.x, end_a(), true, 1700) in
+    let data_direct = recv(r.a, of_udp(end_b()), data_tunnel(eb.m), 1800) in
+    endpoints_local(a) == Nil and seq_all((transmissions(a)).xs, fn(t) => not t.direct) == 1 and not (engine_path(r.a, did_of(idb()))).direct and not (engine_path(rb, did_of(forth()))).direct and nbytes(x.packets) == 1 and nbytes(y.packets) == 1 and data_direct.ok and not data_direct.has
+
+# 8. Liveness conta pacote autenticado vindo de qualquer endereço do par.
+fn test_mot_liveness_via_any_alias() =
+    let d = direct_ab(0) in
+    let e = encapsulate(d.b, did_of(forth()), ip_test("x"), 200) in
+    let pac = data_tunnel(e.m) in
+    let r = recv(d.a, of_udp(sk("10.9.9.9:5555")), pac, 300) in
+    r.has and (find(r.m, did_of(idb()))).p.rx == 300 and (recv(d.a, of_relay(), pac, 400)).has and (find((recv(d.a, of_relay(), pac, 400)).m, did_of(idb()))).p.rx == 0
+
+# Correção 05 §9.3 item 5: Ping com node_key diferente do remetente não recebe Pong.
+fn test_mot_ping_with_fake_key() =
+    let p = peer_ab(0) in
+    let pb = (find(p.b, did_of(forth()))).p in
+    let fake = disco.seal(disco.disco_ping(oct_repeat(3, 12), oct_repeat(7, 32), oct_repeat(4, 8), 0), (forth()).exchange, (forth()).pub_exchange, (idb()).pub_exchange) in
+    let r = recv(transmissions(p.b).m, of_udp(end_a()), fake.packet, 1) in
+    pb.did == did_of(forth()) and r.ok and (transmissions(r.m)).xs == Nil and ready(r.m, did_of(forth()))
+
+# Correção 05 §9.3 item 2: candidatos aprendidos têm teto de 8.
+fn test_mot_candidates_limited() =
+    let p = peer_ab(0) in
+    let b0 = transmissions(p.b).m in
+    let nums = seq_map([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], fn(i) => sk("172.16.0." + str(i) + ":9")) in
+    let c = disco.seal(disco.cmm(nums, oct_repeat(4, 8)), (forth()).exchange, (forth()).pub_exchange, (idb()).pub_exchange) in
+    let r = recv(b0, of_relay(), c.packet, 1) in
+    let q = (find(r.m, did_of(forth()))).p in
+    nbytes(q.learned) == 8 and not contains(q.learned, sk("172.16.0.1:9")) and contains(q.learned, sk("172.16.0.10:9")) and nbytes(candidates(q)) == 9 and (find(engine_upsert(r.m, pub_of(forth()), [end_a()], 2), did_of(forth()))).p.learned == Nil
+
+# Correção 05 §9.3 item 6: chave de troca de ordem baixa é recusada.
+fn test_mot_low_order_key() =
+    let a = engine_upsert(engine_new(forth(), [end_a()], Nil), {sgn: (pub_of(idb())).sgn, exchange: oct_repeat(0, 32)}, [end_b()], 0) in
+    map_size(a.peers) == 0 and (encapsulate(a, did_of(idb()), ip_test("x"), 1)).err == "par_desconhecido"
+
+fn test_mot_rejections() =
+    let p = peer_ab(0) in
+    (recv(p.a, of_relay(), "lixo", 0)).err == "falha_autenticacao" and (recv(p.a, of_relay(), disco.magic() + oct_repeat(0, 70), 0)).err == "" and (recv(p.a, of_relay(), disco.magic() + (pub_of(idb())).exchange + oct_repeat(0, 40), 0)).err == "disco:cripto_falhou" and (recv(p.a, of_udp(end_b()), stun.request(oct_repeat(1, 12)), 0)).ok
+
+# ---- 05 §8 itens 9 e 10 (lib.rs:1705 e :1759)
+
+# deliver_direct do Rust: toda transmissão direta de x chega a y vindo de de_x
+# (qualquer destino); as do relay são descartadas.
+fn deliver_direct(x, of_x, y, now) =
+    let t = transmissions(x) in
+    {x: t.m, y: seq_fold(t.xs, y, fn(acc, tr) => if tr.direct then (recv(acc, of_udp(of_x), tr.data_bytes, now)).m else acc)}
+
+fn establish(a, end_a2, b, end_b2, now) =
+    let r1 = deliver_direct(a, end_a2, b, now) in
+    let r2 = deliver_direct(r1.y, end_b2, r1.x, now) in
+    {a: (engine_event_list(r2.y)).m, b: (engine_event_list(r2.x)).m}
+
+fn alice_addr() = sk("192.168.1.19:64141")
+
+fn bob_addr() = sk("192.168.1.14:7070")
+
+fn bob_lan() = sk("192.168.15.36:7070")
+
+fn peer_field(bob_ep) =
+    let a = engine_upsert(engine_new(forth(), [alice_addr()], Nil), pub_of(idb()), [bob_ep], 0) in
+    let b = engine_upsert(engine_new(idb(), [bob_ep], Nil), pub_of(forth()), [alice_addr()], 0) in
+    establish(a, alice_addr(), b, bob_ep, 0)
+
+fn has_fallback(xs) = seq_any(xs, fn(e) => e.type_tag == "fallback") == 1
+
+# Item 9: Alice manda direto, Bob responde só pelo relay; o que decide é o
+# Pong do Ping de liveness, respondido direto. O caminho não pode oscilar.
+fn round_asymmetric(s, i) =
+    let t = 500 * (i + 1) in
+    let ea = encapsulate(s.a, did_of(idb()), ip_test("a"), t) in
+    let a1 = (transmissions(ea.m)).m in
+    let eb = encapsulate(s.b, did_of(forth()), ip_test("b"), t) in
+    let pac = data_tunnel(eb.m) in
+    let rb = recv(a1, of_relay(), pac, t) in
+    let a2 = engine_timeout(rb.m, t) in
+    let r1 = deliver_direct(a2, alice_addr(), (transmissions(eb.m)).m, t) in
+    let r2 = deliver_direct(r1.y, bob_addr(), r1.x, t) in
+    let ev = engine_event_list(r2.y) in
+    {a: ev.m, b: r2.x, fallback: s.fallback or has_fallback(ev.xs), ok: s.ok and rb.has}
+
+fn test_mot_asymmetric_paths_stable() =
+    let p = peer_field(bob_addr()) in
+    let c0 = engine_path(p.a, did_of(idb())) in
+    let f = seq_fold(seq_range(0, 12), {a: p.a, b: p.b, fallback: false, ok: true}, fn(acc, i) => round_asymmetric(acc, i)) in
+    let c = engine_path(f.a, did_of(idb())) in
+    c0.direct and f.ok and not f.fallback and c.direct and c.remote == bob_addr()
+
+# Item 10: caminho ocioso, heartbeat a cada 3 s e cada Pong vindo do alias do
+# roteador, por mais tempo que a janela de confiança de 6,5 s.
+fn round_alias(s, i) =
+    let t = interval_heartbeat() * (i + 1) in
+    let a1 = engine_timeout(s.a, t) in
+    let r1 = deliver_direct(a1, alice_addr(), s.b, t) in
+    let r2 = deliver_direct(r1.y, sk("192.168.1.14:7070"), r1.x, t) in
+    let ev = engine_event_list(r2.y) in
+    {a: ev.m, b: r2.x, fallback: s.fallback or has_fallback(ev.xs)}
+
+fn test_mot_pong_from_alias_renews_trust() =
+    let p = peer_field(bob_lan()) in
+    let c0 = engine_path(p.a, did_of(idb())) in
+    let f = seq_fold(seq_range(0, 4), {a: p.a, b: p.b, fallback: false}, fn(acc, i) => round_alias(acc, i)) in
+    let c = engine_path(f.a, did_of(idb())) in
+    c0.direct and c0.remote == bob_lan() and not f.fallback and c.direct and c.remote == bob_lan()
+
+# Controle do item 9: sem o Pong do Bob, o mesmo tráfego derruba o caminho
+# direto (liveness de 500 ms + 1 s), então o teste acima não passa à toa.
+fn round_no_pong(s, i) =
+    let t = 500 * (i + 1) in
+    let ea = encapsulate(s.a, did_of(idb()), ip_test("a"), t) in
+    let a1 = (transmissions(ea.m)).m in
+    let eb = encapsulate(s.b, did_of(forth()), ip_test("b"), t) in
+    let rb = recv(a1, of_relay(), data_tunnel(eb.m), t) in
+    let a2 = engine_timeout(rb.m, t) in
+    let r1 = deliver_direct(a2, alice_addr(), (transmissions(eb.m)).m, t) in
+    let ev = engine_event_list(r1.x) in
+    {a: ev.m, b: (transmissions(r1.y)).m, fallback: s.fallback or has_fallback(ev.xs), ok: s.ok}
+
+fn test_mot_asymmetric_no_pong_drops() =
+    let p = peer_field(bob_addr()) in
+    let f = seq_fold(seq_range(0, 12), {a: p.a, b: p.b, fallback: false, ok: true}, fn(acc, i) => round_no_pong(acc, i)) in
+    f.fallback and not (engine_path(f.a, did_of(idb()))).direct
+
+# Troca de rede do par (Wi-Fi): B passa a falar de outro endereço e o antigo morre. A detecta pelo
+# tráfego vindo do endereço novo, sonda os dois e muda o caminho em até 2 s, sem cair para o relay.
+fn new_b() = sk("10.7.7.7:40000")
+
+fn deliver_to(x, of_x, y, only_to, now) =
+    let t = transmissions(x) in
+    {x: t.m, y: seq_fold(t.xs, y, fn(acc, tr) => if tr.direct and tr.to == only_to then (recv(acc, of_udp(of_x), tr.data_bytes, now)).m else acc)}
+
+fn round_roaming(s, i) =
+    let t = 100 + 250 * i in
+    let eb = encapsulate(s.b, did_of(forth()), ip_test("b"), t) in
+    let r1 = deliver_direct(eb.m, new_b(), s.a, t) in
+    let a1 = engine_timeout(r1.y, t) in
+    let r2 = deliver_to(a1, end_a(), r1.x, new_b(), t) in
+    let r3 = deliver_direct(engine_timeout(r2.y, t), new_b(), r2.x, t) in
+    let ev = engine_event_list(r3.y) in
+    let c = engine_path(ev.m, did_of(idb())) in
+    {a: ev.m, b: (transmissions(r3.x)).m, fallback: s.fallback or has_fallback(ev.xs), changed_on: if s.changed_on < 0 and c.direct and c.remote == new_b() then t else s.changed_on}
+
+fn test_mot_peer_network_change() =
+    let d = direct_ab(0) in
+    let f = seq_fold(seq_range(0, 10), {a: d.a, b: d.b, fallback: false, changed_on: 0 - 1}, fn(acc, i) => round_roaming(acc, i)) in
+    let c = engine_path(f.a, did_of(idb())) in
+    c.direct and c.remote == new_b() and f.changed_on >= 0 and f.changed_on <= 2000 and not f.fallback
+
+# ---- Auditoria da mesh (16/11/2026)
+
+priv fn disks(m) = seq_filter((transmissions(m)).xs, fn(x) => disco.looks_like_disco(x.data_bytes))
+
+fn data_of(xs) = match xs
+    Cons(h, t) => h.data_bytes
+    Nil        => ""
+
+# C1: disco antigo de B (época velha) reapresentado depois de B mudar de época não troca as chaves de A
+# e o contador de envio de A nunca volta a zero (sem nonce repetido).
+fn test_mot_old_epoch_replayed() =
+    let d = direct_ab(0) in
+    let stale = data_of(disks(ping(d.b, did_of(forth()), end_a(), 100))) in
+    let e1 = encapsulate(d.a, did_of(idb()), ip_test("x"), 110) in
+    let c1 = ((find(e1.m, did_of(idb()))).p).counter in
+    let b2 = engine_upsert(engine_remove(d.b, did_of(forth())), pub_of(forth()), [end_a()], 200) in
+    let new = data_of(disks(b2)) in
+    let a2 = (recv((transmissions(e1.m)).m, of_relay(), new, 210)).m in
+    let p2 = (find(a2, did_of(idb()))).p in
+    let a3 = (recv(a2, of_udp(sk("10.66.0.1:9")), stale, 220)).m in
+    let p3 = (find(a3, did_of(idb()))).p in
+    stale != "" and new != "" and p2.ep_peer != ((find(d.a, did_of(idb()))).p).ep_peer and p2.counter >= c1 and c1 > 0 and p3.ep_peer == p2.ep_peer and p3.sending == p2.sending and p3.counter == p2.counter
+
+# A2: CMM com 100 endereços gera no máximo 8 Pings; outro CMM em menos de 500 ms não gera nenhum.
+fn cmm_of_b(n, ep) = disco.seal_k(disco.cmm(seq_map(seq_range(0, n), fn(i) => sk("172.20." + str(i / 200) + "." + str(1 + i % 200) + ":9")), ep), ((find(direct_ab(0).b, did_of(forth()))).p).kd, (pub_of(idb())).exchange)
+
+fn pings_to(m) = nbytes(seq_filter((transmissions(m)).xs, fn(x) => x.direct and disco.looks_like_disco(x.data_bytes)))
+
+fn test_mot_cmm_limited() =
+    let d = direct_ab(0) in
+    let a0 = (transmissions(d.a)).m in
+    let ep = (find(a0, did_of(idb()))).p.ep_peer in
+    let c = cmm_of_b(100, ep) in
+    let r1 = recv(a0, of_relay(), c.packet, 500) in
+    let n1 = pings_to(r1.m) in
+    let a1 = (transmissions(r1.m)).m in
+    let r2 = recv(a1, of_relay(), (cmm_of_b(100, ep)).packet, 700) in
+    c.ok and n1 >= 1 and n1 <= max_learned() and pings_to(r2.m) == 0
+
+# B6: o mesmo Ping reapresentado não gera um segundo Pong.
+fn pings_direct_to(m, to) = seq_filter(disks(m), fn(x) => x.direct and x.to == to)
+
+fn test_mot_ping_replayed() =
+    let p = peer_ab(0) in
+    let b0 = (transmissions(p.b)).m in
+    let pg = data_of(pings_direct_to(ping(b0, did_of(forth()), end_a(), 10), end_a())) in
+    let a0 = (transmissions(p.a)).m in
+    let r1 = recv(a0, of_udp(end_b()), pg, 20) in
+    let n1 = pings_to(r1.m) in
+    let a1 = (transmissions(r1.m)).m in
+    let r2 = recv(a1, of_udp(sk("10.66.0.2:9")), pg, 30) in
+    count(pg) == 120 and n1 == 1 and pings_to(r2.m) == 0
+
+# M5: disco de remetente desconhecido é ignorado sem calcular X25519 e sem erro.
+fn test_mot_disco_from_unknown() =
+    let p = peer_ab(0) in
+    let r = recv(p.a, of_udp(sk("10.1.1.1:1")), disco.magic() + oct_repeat(42, 32) + oct_repeat(0, 40), 0) in
+    r.err == "" and not r.has
+
+# ---- tunnel-pq/1
+
+priv fn pq_keys_of(b) = mlkem.mlk_keygen_from(oct_repeat(b, 32), oct_repeat(b + 1, 32))
+
+# a and b with the ML-KEM keys each one would get from the netmap; pa/pb say who takes part.
+fn pq_pair(pa, pb) =
+    let ka = pq_keys_of(1) in
+    let kb = pq_keys_of(3) in
+    let a0 = engine_upsert(engine_new(forth(), [end_a()], Nil), pub_of(idb()), [end_b()], 0) in
+    let b0 = engine_upsert(engine_new(idb(), [end_b()], Nil), pub_of(forth()), [end_a()], 0) in
+    let a1 = if pa then engine_set_pq(a0, ka.dk) else a0 in
+    let b1 = if pb then engine_set_pq(b0, kb.dk) else b0 in
+    {a: if pb then engine_peer_pq_key(a1, did_of(idb()), kb.ek, 0) else a1, b: if pa then engine_peer_pq_key(b1, did_of(forth()), ka.ek, 0) else b1}
+
+# Both take part: over the relay the epochs, PqKey and PqAck go through, both sides reach the PQ keys, data goes as
+# LDWQ and opens; a classic LDWG packet of the same pair is refused even with the right classic key.
+fn test_mot_pq_both() =
+    let p = pq_pair(true, true) in
+    let r = rounds(p.a, p.b, false, 0, 4) in
+    let pa = (find(r.a, did_of(idb()))).p in
+    let pb = (find(r.b, did_of(forth()))).p in
+    let e = encapsulate(r.a, did_of(idb()), ip_test("pq"), 1) in
+    let pac = data_tunnel(e.m) in
+    let got = recv(r.b, of_relay(), pac, 2) in
+    let classic = tunnel.tunnel_seal(pa.sending, my_pub(r.a), pa.my_ep, pa.ep_peer, 900, ip_test("old")) in
+    pq_live(pa) and pq_live(pb) and pa.pq_send == pb.pq_recv and pa.pq_recv == pb.pq_send and ready(r.a, did_of(idb())) and e.ok
+        and oct_take(pac, 4) == "LDWQ" and got.ok and got.has and (ip_packet.payload_udp(got.packet)).payload_data == "pq"
+        and not (recv(r.b, of_relay(), classic.packet, 3)).ok
+
+# Someone in the middle drops what PqKey needs (here: b never answers): a sends nothing to b ("pq_pendente", not
+# ready) and refuses b's classic packets, so the pair never falls back to X25519 alone.
+fn test_mot_pq_no_downgrade() =
+    let kb = pq_keys_of(3) in
+    let a0 = engine_set_pq(engine_upsert(engine_new(forth(), [end_a()], Nil), pub_of(idb()), [end_b()], 0), (pq_keys_of(1)).dk) in
+    let a1 = engine_peer_pq_key(a0, did_of(idb()), kb.ek, 0) in
+    let b0 = engine_upsert(engine_new(idb(), [end_b()], Nil), pub_of(forth()), [end_a()], 0) in
+    let r = rounds(a1, b0, false, 0, 4) in
+    let ea = encapsulate(r.a, did_of(idb()), ip_test("x"), 1) in
+    let eb = encapsulate(r.b, did_of(forth()), ip_test("y"), 1) in
+    not ready(r.a, did_of(idb())) and ea.err == "pq_pendente" and eb.ok and not (recv(r.a, of_relay(), data_tunnel(eb.m), 2)).ok
+
+# Only one side has a key (a peer of an older version, or a node without ML-KEM): the pair stays on LDWG.
+fn test_mot_pq_one_side() =
+    let p = pq_pair(true, false) in
+    let r = rounds(p.a, p.b, false, 0, 3) in
+    let e = encapsulate(r.a, did_of(idb()), ip_test("z"), 1) in
+    let pac = data_tunnel(e.m) in
+    e.ok and oct_take(pac, 4) == "LDWG" and (recv(r.b, of_relay(), pac, 2)).has
+
+# A restart of b (new epoch) needs a new ML-KEM secret: the PQ keys of the old pair of epochs are dropped and new
+# ones are agreed.
+fn test_mot_pq_new_epoch() =
+    let p = pq_pair(true, true) in
+    let r = rounds(p.a, p.b, false, 0, 4) in
+    let old = (find(r.a, did_of(idb()))).p in
+    let b2 = engine_peer_pq_key(engine_set_pq(engine_upsert(engine_new(idb(), [end_b()], Nil), pub_of(forth()), [end_a()], 5), (pq_keys_of(3)).dk), did_of(forth()), (pq_keys_of(1)).ek, 5) in
+    let r2 = rounds(r.a, b2, false, 6, 4) in
+    let fresh = (find(r2.a, did_of(idb()))).p in
+    pq_live(old) and pq_live(fresh) and fresh.ep_peer != old.ep_peer and fresh.pq_send != old.pq_send and fresh.pq_ct != old.pq_ct
+
+# ---- Item 70: several links
+
+priv fn end_c() = sk("10.0.0.10:41641")
+
+priv fn joined(now) =
+    let p = peer_ab(0) in
+    let r1 = deliver(p.a, end_a(), p.b, end_b(), true, 0) in
+    let r2 = deliver(r1.y, end_b(), r1.x, end_a(), true, 30) in
+    let r3 = deliver(r2.y, end_a(), r2.x, end_b(), true, 60) in
+    {a: r3.x, b: (transmissions(r3.y)).m}
+
+priv fn with_spare(m, did, to, rtt, seen) =
+    let p = (find(m, did)).p in
+    swap_peer(m, {p with spares: [{to: to, rtt: rtt, seen: seen}]})
+
+# The path of B to A dies (no answer for 6.5 s): with a live spare B moves to it at once and pings it; without one, or
+# with links "off", or with a spare silent for too long, it falls to the relay.
+fn test_mot_spare_takes_over() =
+    let j = joined(0) in
+    let da = did_of(forth()) in
+    let t = (find(j.b, da)).p.trusts in
+    let b1 = engine_timeout(with_spare(j.b, da, end_c(), 20, t - 1000), t) in
+    let c1 = engine_path(b1, da) in
+    let tx1 = transmissions(b1) in
+    let b2 = engine_timeout(j.b, t) in
+    let b3 = engine_timeout(engine_set_links(with_spare(j.b, da, end_c(), 20, t - 1000), "off"), t) in
+    let dead = engine_timeout(with_spare(j.b, da, end_c(), 20, t - trust_udp() - 1), t) in
+    c1.direct and c1.remote == end_c() and seq_any(tx1.xs, fn(x) => x.direct and x.to == end_c() and disco.looks_like_disco(x.data_bytes)) == 1
+        and not (engine_path(b2, da)).direct and not (engine_path(b3, da)).direct and not (engine_path(dead, da)).direct
+
+# Redundant mode: one packet leaves by the path and by the spare; A takes the first copy and drops the second as
+# "duplicado" (not an authentication failure). Spares are at most max_spares(), newest first.
+fn test_mot_redundant() =
+    let j = joined(0) in
+    let da = did_of(forth()) in
+    let b = engine_set_links(with_spare(j.b, da, end_c(), 20, 70), "redundant") in
+    let e = encapsulate(b, da, ip_test("dup"), 80) in
+    let xs = seq_filter((transmissions(e.m)).xs, fn(x) => tunnel.looks_like_tunnel(x.data_bytes)) in
+    let r1 = recv(j.a, of_udp(end_b()), (seq_nth(xs, 0)).data_bytes, 81) in
+    let r2 = recv(r1.m, of_udp(end_c()), (seq_nth(xs, 1)).data_bytes, 82) in
+    let many = seq_fold([1, 2, 3, 4, 5], Nil, fn(acc, i) => spare_put(acc, sk("10.0.0." + str(i) + ":1"), i, i)) in
+    e.ok and count(xs) == 2 and (seq_nth(xs, 0)).to == end_a() and (seq_nth(xs, 1)).to == end_c() and r1.has and not r2.has and r2.err == "duplicado"
+        and count(many) == max_spares() and (seq_nth(many, 0)).to == sk("10.0.0.5:1") and (engine_set_links(b, "bogus")).links == "redundant"

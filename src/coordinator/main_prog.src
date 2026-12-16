@@ -1,0 +1,1082 @@
+# principal.src — o programa lumedesk-server, plano de controle
+#
+# Flags (também por variável de ambiente; a flag vence; "--flag valor" ou "--flag=valor"):
+#   --listen ip:porta            LUMEDESK_SERVER_LISTEN        0.0.0.0:8080
+#   --tenant <t>                 LUMEDESK_TENANT               default
+#   --ticket-secret-hex <64>     LUMEDESK_RELAY_TICKET_SECRET  obrigatório (o mesmo dos relays), ou:
+#   --ticket-secret-file <arq>   LUMEDESK_RELAY_TICKET_SECRET_FILE  os 64 hex num arquivo só do dono
+#   --relay host:porta=<64 hex>[;stun=host:porta] (repetível)  LUMEDESK_RELAYS (separados por espaço)
+#   --key-file <caminho>         LUMEDESK_SERVER_KEY_FILE      cofre do SO, conta "server"
+#   --bootstrap-user <u>         LUMEDESK_BOOTSTRAP_USER       ""
+#   --policy <arquivo>           LUMEDESK_POLICY               nenhum (recarga a quente, recarga.src)
+#   --audit-log <arquivo>        LUMEDESK_AUDIT_LOG            nenhum
+#   --coordinator-state <arq>    LUMEDESK_COORDINATOR_STATE    <config>/lumedesk/coordinator-state.json
+#   --admin-listen ip:porta      LUMEDESK_ADMIN_LISTEN         127.0.0.1:8081 (só loopback, §9 item 9)
+#   --admin-token <t>            LUMEDESK_ADMIN_TOKEN          (mínimo 32 caracteres)
+#   --admin-token-file <arq>     LUMEDESK_ADMIN_TOKEN_FILE     lido se existe; senão um token de 64 hex é sorteado e
+#                                                              gravado ali (0600); o token nunca vai para o log
+#   --state-file <arq>           LUMEDESK_STATE_FILE           nenhum (RMM só em memória); arquivo ruim impede a partida
+#   --check-only                 valida (inclusive o estado RMM), mostra a chave do servidor e sai
+# Subcomando: lumedesk-server admin [--addr H:P] (--token T | --token-file F) <comando> (rmm/cli_admin.src).
+# API admin: sem token nem arquivo de token a API fica desligada (o Rust sorteava um
+# token e o imprimia no log); endereço fora de loopback é recusado na partida.
+# Flag nova do LumeDesk: --coordinator-state guarda nós, chaves (só hash), pool e
+# gerações. As chaves de bootstrap (reutilizável, tag:default) e quicksupport (reutilizável, efêmera,
+# tag:quicksupport) só são criadas quando o estado não tem nenhuma chave; os tokens aparecem no log só
+# nessa hora. No Rust elas mudavam a cada partida e nenhum nó conseguia voltar.
+# Gateway web: etapa 15.
+
+use sysinfo
+use seq
+use winsys
+use process
+use ../codec/octets
+use ../codec/strings
+use ../codec/address
+use ../codec/wire
+use ../crypto/crypto
+use ../identity/identity
+use ../identity/storage
+use ../relay/ticketing
+use ../relay/main_prog
+use ../policy/policy
+use ../policy/reload
+use coordinator
+use names
+use session_log
+use ../vpn/routes
+use state
+use server
+use ../rmm/admin
+use ../rmm/cli_admin
+use ../rmm/rmm_state
+use ../rmm/service
+use ../rmm/vault_ext
+use geoip
+use accounts
+use mailer
+use ../rmm/links
+use ../policy/totp
+use ../panel/panel_auth
+use ../panel/panel_server
+use ../panel/panel_http
+use ../panel/oidc_idp
+use ../panel/plugins
+use ../gateway/certificate
+use fetcher
+use ../rmm/webhooks
+use ../rmm/s3
+use backup
+use std/http
+use std/tls
+use ../codec/json
+use ../codec/base64
+use ../codec/invite
+use ../rmm/update
+use ../session/disk
+use ../service/selfexe
+
+priv fn tally() = "server"
+
+priv fn code_n(ok)
+  requires ok == 0 or ok == 1
+  ensures result == 0 or result == 1
+= if ok == 1 then 0 else 1
+
+law binary_code(x: int) = if x == 1 then code_n(x) == 0 else 1 == 1
+
+# ---- Flags
+
+priv fn defaults() = {smtp_config: "", accounts_file: "", max_nodes_account: "0", geoip_csv: "", plugins_dir: "", vault_external: "", vault_token_file: "", panel_oidc_clients: "", api_clients_file: "", admin_read_token: "", admin_read_token_file: "", alert_hours: "", backup_dir: "", backup_from: "", s3_url: "", s3_region: "", s3_access: "", s3_secret_file: "", syslog: "", webhook_format: "generic", webhook_chat: "", listen: "", tenant: "", key_material: "", secret_file: "", relays: Nil, key_file: "", bootstrap: "", has_bootstrap: false, policy: "", audit: "", state: "", check_only: false, help: false, l: address.sock_empty(), admin_listen: "", admin_token: "", has_admin_token: false, admin_token_file: "", al: address.sock_empty(), rmm_file: "", panel_listen: "", panel_users: "", panel_hosts: Nil, panel_cert: "", panel_key: "", panel_sni: Nil, panel_allow: Nil, webhook_url: "", webhook_secret_file: "", oidc_issuer: "", oidc_client_id: "", oidc_secret_file: "", oidc_redirect: "", update_dir: ""}
+
+priv fn asks_value(n) = n == "--smtp-config" or n == "--accounts-file" or n == "--max-nodes-per-account" or n == "--geoip-csv" or n == "--plugins-dir" or n == "--vault-external" or n == "--vault-token-file" or n == "--panel-oidc-clients" or n == "--api-clients-file" or n == "--admin-read-token-file" or n == "--alert-hours" or n == "--backup-dir" or n == "--backup-from" or n == "--s3-url" or n == "--s3-region" or n == "--s3-access-key" or n == "--s3-secret-file" or n == "--syslog-tls" or n == "--webhook-format" or n == "--webhook-chat-id" or n == "--listen" or n == "--tenant" or n == "--ticket-secret-hex" or n == "--ticket-secret-file" or n == "--relay" or n == "--key-file" or n == "--bootstrap-user" or n == "--policy" or n == "--audit-log" or n == "--coordinator-state" or n == "--admin-listen" or n == "--admin-token" or n == "--admin-token-file" or n == "--state-file" or n == "--panel-listen" or n == "--panel-users" or n == "--panel-host" or n == "--panel-cert" or n == "--panel-sni" or n == "--panel-allow" or n == "--panel-key" or n == "--webhook-url" or n == "--webhook-secret-file" or n == "--oidc-issuer" or n == "--oidc-client-id" or n == "--oidc-client-secret-file" or n == "--oidc-redirect" or n == "--update-dir"
+
+priv fn with_value(c, n, v) =
+    if n == "--listen" then {c with listen: v}
+    else if n == "--tenant" then {c with tenant: v}
+    else if n == "--ticket-secret-hex" then {c with key_material: v}
+    else if n == "--ticket-secret-file" then {c with secret_file: v}
+    else if n == "--relay" then {c with relays: seq_concat(c.relays, [v])}
+    else if n == "--key-file" then {c with key_file: v}
+    else if n == "--bootstrap-user" then {c with bootstrap: v, has_bootstrap: true}
+    else if n == "--policy" then {c with policy: v}
+    else if n == "--audit-log" then {c with audit: v}
+    else if n == "--admin-listen" then {c with admin_listen: v}
+    else if n == "--admin-token" then {c with admin_token: v, has_admin_token: true}
+    else if n == "--admin-token-file" then {c with admin_token_file: v}
+    else if n == "--admin-read-token-file" then {c with admin_read_token_file: v}
+    else if n == "--api-clients-file" then {c with api_clients_file: v}
+    else if n == "--state-file" then {c with rmm_file: v}
+    else if n == "--update-dir" then {c with update_dir: v}
+    else if n == "--panel-listen" then {c with panel_listen: v}
+    else if n == "--panel-users" then {c with panel_users: v}
+    else if n == "--panel-oidc-clients" then {c with panel_oidc_clients: v}
+    else if n == "--vault-external" then {c with vault_external: v}
+    else if n == "--plugins-dir" then {c with plugins_dir: v}
+    else if n == "--geoip-csv" then {c with geoip_csv: v}
+    else if n == "--smtp-config" then {c with smtp_config: v}
+    else if n == "--accounts-file" then {c with accounts_file: v}
+    else if n == "--max-nodes-per-account" then {c with max_nodes_account: v}
+    else if n == "--vault-token-file" then {c with vault_token_file: v}
+    else if n == "--panel-host" then {c with panel_hosts: seq_concat(c.panel_hosts, [v])}
+    else if n == "--panel-cert" then {c with panel_cert: v}
+    else if n == "--panel-key" then {c with panel_key: v}
+    else if n == "--panel-sni" then {c with panel_sni: seq_concat(c.panel_sni, [v])}
+    else if n == "--panel-allow" then {c with panel_allow: seq_concat(c.panel_allow, seq_filter(seq_map(main_split_commas(v), fn(x) => strings.trim(x)), fn(x) => x != ""))}
+    else if n == "--backup-dir" then {c with backup_dir: v}
+    else if n == "--backup-from" then {c with backup_from: v}
+    else if n == "--s3-url" then {c with s3_url: v}
+    else if n == "--s3-region" then {c with s3_region: v}
+    else if n == "--s3-access-key" then {c with s3_access: v}
+    else if n == "--s3-secret-file" then {c with s3_secret_file: v}
+    else if n == "--syslog-tls" then {c with syslog: v}
+    else if n == "--webhook-format" then {c with webhook_format: v}
+    else if n == "--webhook-chat-id" then {c with webhook_chat: v}
+    else if n == "--alert-hours" then {c with alert_hours: v}
+    else if n == "--webhook-url" then {c with webhook_url: v}
+    else if n == "--webhook-secret-file" then {c with webhook_secret_file: v}
+    else if n == "--oidc-issuer" then {c with oidc_issuer: v}
+    else if n == "--oidc-client-id" then {c with oidc_client_id: v}
+    else if n == "--oidc-client-secret-file" then {c with oidc_secret_file: v}
+    else if n == "--oidc-redirect" then {c with oidc_redirect: v}
+    else {c with state: v}
+
+priv fn fail(e) = {ok: false, err: e, c: defaults()}
+
+priv fn read_flags(xs, c) = match xs
+    Nil        => {ok: true, err: "", c: c}
+    Cons(a, t) => let k = main_prog.equal_on(a) in
+        if k > 0 and asks_value(slice(a, 0, k)) then
+            read_flags(t, with_value(c, slice(a, 0, k), slice(a, k + 1, count(a))))
+        else if asks_value(a) then (match t
+        Nil         => fail("a value is required for '" + a + "'")
+        Cons(v, t2) => read_flags(t2, with_value(c, a, v))) else if a == "--check-only" then read_flags(t, {c with check_only: true}) else if a == "--help" or a == "-h" then read_flags(t, {c with help: true}) else fail("unexpected argument '" + a + "'")
+
+priv fn or_else(v, alt) = if v != "" then v else alt
+
+priv fn words(t) = seq_filter(coordinator_split(t), fn(x) => x != "")
+
+fn coordinator_split(t) = split_go(t, 0, 0, Nil)
+
+priv fn split_go(t, i, ini, acc) =
+    if i >= count(t) then
+        seq_rev(Cons(slice(t, ini, count(t)), acc))
+    else if at(t, i) == " " then
+        split_go(t, i + 1, i + 1, Cons(slice(t, ini, i), acc))
+    else
+        split_go(t, i + 1, ini, acc)
+
+fn state_path() =
+    let b = storage.base_config() in
+    if b.ok then
+        storage.join_path(storage.join_path(b.base, wire.dir_config()), "coordinator-state.json")
+    else
+        ""
+
+priv fn find(t, ch, i) = if i >= count(t) then 0 - 1 else if at(t, i) == ch then i else find(t, ch, i + 1)
+
+# host:porta=<64 hex da chave X25519 do relay>[;stun=host:porta]
+priv fn read_relay(t) =
+    let e = find(t, "=", 0) in
+    let pv = find(t, ";", 0) in
+    let fail_r = {ok: false, address: "", exchange: "", stun: ""} in
+    if e <= 0 then
+        fail_r
+    else
+        let addr = slice(t, 0, e) in
+        let key = if pv > e then slice(t, e + 1, pv) else slice(t, e + 1, count(t)) in
+        let resto = if pv > e then slice(t, pv + 1, count(t)) else "" in
+        let k = oct_of_hex(key) in
+        let stun = if resto == "" then "" else if count(resto) > 5 and slice(resto, 0, 5) == "stun=" then slice(resto, 5, count(resto)) else "?" in
+        if not (address.split_host_port(addr)).ok or not k.ok or count(k.v) != 32 or stun == "?" or (stun != "" and not (address.split_host_port(stun)).ok) then fail_r else {ok: true, address: addr, exchange: k.v, stun: stun}
+
+priv fn configure(args, env) =
+    let f = read_flags(args, defaults()) in
+    if not f.ok then
+        f
+    else
+        let c = f.c in
+        let lt = or_else(or_else(c.listen, env("LUMEDESK_SERVER_LISTEN")), "0.0.0.0:8080") in
+        let l = address.read_socket(lt) in
+        let rs = if c.relays != Nil then c.relays else words(env("LUMEDESK_RELAYS")) in
+        let bad = seq_filter(rs, fn(r) => not (read_relay(r)).ok) in
+        let txa = or_else(or_else(c.admin_listen, env("LUMEDESK_ADMIN_LISTEN")), "127.0.0.1:8081") in
+        let al = address.read_socket(txa) in
+        if not l.ok then
+            fail("invalid value '" + lt + "' for '--listen'")
+        else if not al.ok then
+            fail("invalid value '" + txa + "' for '--admin-listen'")
+        else if not admin.ip_loopback(address.ip_text(al.sock.ip)) then
+            fail("--admin-listen must be a loopback address (127.0.0.0/8 or ::1), got '" + txa + "'")
+        else if c.key_material != "" and c.secret_file != "" then
+            fail("the argument '--ticket-secret-hex' cannot be used with '--ticket-secret-file'")
+        else if bad != Nil then
+            fail("invalid value '" + seq_nth(bad, 0) + "' for '--relay' (expected host:port=<64 hex>[;stun=host:port])")
+        else
+            {ok: true, err: "", c: {c with listen: lt, l: l.sock, tenant: or_else(or_else(strings.trim(c.tenant), env("LUMEDESK_TENANT")), "default"), key_material: (main_prog.secret_source(c, env)).hex, secret_file: (main_prog.secret_source(c, env)).file, relays: rs, key_file: or_else(c.key_file, env("LUMEDESK_SERVER_KEY_FILE")), bootstrap: if c.has_bootstrap then c.bootstrap else env("LUMEDESK_BOOTSTRAP_USER"), policy: or_else(c.policy, env("LUMEDESK_POLICY")), audit: or_else(c.audit, env("LUMEDESK_AUDIT_LOG")), state: or_else(or_else(c.state, env("LUMEDESK_COORDINATOR_STATE")), state_path()), admin_listen: txa, al: al.sock, admin_token: if c.has_admin_token then c.admin_token else env("LUMEDESK_ADMIN_TOKEN"), admin_token_file: or_else(c.admin_token_file, env("LUMEDESK_ADMIN_TOKEN_FILE")), rmm_file: or_else(c.rmm_file, env("LUMEDESK_STATE_FILE"))}}
+
+priv fn help() = "LumeDesk coordinator (control plane)" + chr(10) + chr(10) + "Usage: lumedesk-server [OPTIONS] --ticket-secret-hex <TICKET_SECRET_HEX>" + chr(10) + chr(10) + "Options:" + chr(10) + "      --listen <LISTEN>                  [env: LUMEDESK_SERVER_LISTEN=] [default: 0.0.0.0:8080]" + chr(10) + "      --tenant <TENANT>                  [env: LUMEDESK_TENANT=] [default: default]" + chr(10) + "      --ticket-secret-hex <HEX>          [env: LUMEDESK_RELAY_TICKET_SECRET=]" + chr(10) + "      --ticket-secret-file <FILE>        [env: LUMEDESK_RELAY_TICKET_SECRET_FILE=]" + chr(10) + "      --relay <host:port=KEY[;stun=host:port]>  [env: LUMEDESK_RELAYS=]" + chr(10) + "      --key-file <KEY_FILE>              [env: LUMEDESK_SERVER_KEY_FILE=]" + chr(10) + "      --bootstrap-user <USER>            [env: LUMEDESK_BOOTSTRAP_USER=]" + chr(10) + "      --policy <FILE>                    [env: LUMEDESK_POLICY=]" + chr(10) + "      --audit-log <FILE>                 [env: LUMEDESK_AUDIT_LOG=]" + chr(10) + "      --coordinator-state <FILE>         [env: LUMEDESK_COORDINATOR_STATE=]" + chr(10) + "      --admin-listen <ADDR>              [env: LUMEDESK_ADMIN_LISTEN=] [default: 127.0.0.1:8081]" + chr(10) + "      --admin-token <TOKEN>              [env: LUMEDESK_ADMIN_TOKEN=]" + chr(10) + "      --admin-token-file <FILE>          [env: LUMEDESK_ADMIN_TOKEN_FILE=]" + chr(10) + "      --state-file <FILE>                [env: LUMEDESK_STATE_FILE=]" + chr(10) + "      --panel-listen <ADDR>              operator panel over HTTPS (needs the admin token)" + chr(10) + "      --panel-users <FILE>               operators, from `lumedesk-server panel add-user` (chmod 600)" + chr(10) + "      --panel-oidc-clients <FILE>        be an OIDC provider for other programs: lines client_id|sha256-hex-of-secret|https-redirect (chmod 600)" + chr(10) + "      --vault-external <FILE>            script vault values from OpenBao/HashiCorp Vault: lines NAME|https://host/v1/...#field (chmod 600)" + chr(10) + "      --vault-token-file <FILE>          the vault token for --vault-external (chmod 600)" + chr(10) + "      --plugins-dir <DIR>                panel plug-ins: <id>.plugin.json files with actions (scripts) and the operators allowed" + chr(10) + "      --geoip-csv <FILE>                 DB-IP Lite CSV (city or country): places nodes for country:XX policy selectors, the new-place alert and the panel map" + chr(10) + "      --smtp-config <FILE>               turns on accounts (e-mail + password): the SMTP server for the codes (host=, port=, tls=ssl|starttls, user=, password=, from=; owner-only file)" + chr(10) + "      --accounts-file <FILE>             where the accounts are kept (default: accounts.txt next to --state)" + chr(10) + "      --max-nodes-per-account <N>        machines one account may add (0 = no limit, the default)" + chr(10) + "      --panel-host <NAME>                allowed Host and certificate name (repeatable)" + chr(10) + "      --panel-cert <PEM> --panel-key <PEM>   operator certificate (default: self-signed)" + chr(10) + "      --panel-sni <names|cert|key>          another domain and its certificate, chosen by SNI (repeatable)" + chr(10) + "      --panel-allow <cidr,...>              only these networks reach the panel (repeatable; default: all)" + chr(10) + "      --webhook-url <https URL>          POST every audit event as signed JSON" + chr(10) + "      --alert-hours <FROM-TO[,UTC±H]>    audit session_off_hours for sessions started outside these hours" + chr(10) + "      --admin-read-token-file <PATH>     second admin token that may only list and show (created if missing)" + chr(10) + "      --api-clients-file <PATH>         API clients with scopes and expiry (made by `api-client add`)" + chr(10) + "      --webhook-secret-file <FILE>       HMAC key of X-LumeDesk-Signature (chmod 600)" + chr(10) + "      --webhook-format <FORMAT>          generic (signed JSON), slack, teams, discord or telegram" + chr(10) + "      --webhook-chat-id <ID>             the Telegram chat for --webhook-format telegram" + chr(10) + "      --syslog-tls <HOST:PORT>           every audit event also to a SIEM by syslog over TLS (RFC 5425, usually 6514)" + chr(10) + "      --backup-dir <dir> --backup-from <dir>  one copy a day of the state, keys and users (14 days kept)" + chr(10) + "      --s3-url <https://...>             send the audit log every hour to S3-compatible storage (with --s3-region," + chr(10) + "                                         --s3-access-key, --s3-secret-file <FILE chmod 600>)" + chr(10) + "      --oidc-issuer <https URL> --oidc-client-id <ID> [--oidc-client-secret-file <FILE>] [--oidc-redirect <URL>]" + chr(10) + "      --update-dir <DIR>                 agent releases are served only from files inside this directory" + chr(10) + "                                         panel single sign-on; allowed e-mails are oidc:<email> lines of --panel-users" + chr(10) + "Commands:" + chr(10) + "  admin ...                              admin API client" + chr(10) + "  panel add-user <NAME> [--totp]         a panel operator line (password from standard input)" + chr(10) + "      --check-only" + chr(10) + "  -h, --help"
+
+priv fn line(level, msg) = main_prog.rfc3339(os_unix_time()) + " " + level + " lumedesk_server: " + msg
+
+# ---- Execução
+
+priv fn identity_of(key_file) =
+    let r = storage.resolve_store(tally(), key_file) in
+    if not r.ok then
+        {ok: false, err: "failed to open the server key store: " + r.err, id: (identity.fail("")).id, note: ""}
+    else
+        let c = storage.load_or_create(r) in
+        if c.ok then {ok: true, err: "", id: c.id, note: r.note} else {ok: false, err: "failed to load the server identity: " + c.err, id: c.id, note: r.note}
+
+priv fn key_server(id) = oct_to_hex(id.pub_sig) + oct_to_hex(id.pub_exchange)
+
+fn min_token_admin() = 32
+
+# Token admin: flag/ambiente; senão o arquivo (lido se existe, criado 0600 com 64 hex sorteados se não existe);
+# senão a API fica desligada. {ok, err, token, nota}
+fn token_admin(c) =
+    if c.admin_token != "" then
+        (if count(c.admin_token) < min_token_admin() then {ok: false, err: "the admin token must have at least 32 characters", token: "", note: ""} else {ok: true, err: "", token: c.admin_token, note: ""})
+    else if c.admin_token_file == "" then
+        {ok: true, err: "", token: "", note: "admin API disabled: give --admin-token, LUMEDESK_ADMIN_TOKEN or --admin-token-file"}
+    else if fs_path_exists(c.admin_token_file) == 1 then
+        let t = strings.trim(fs_read_file(c.admin_token_file)) in
+        if count(t) < min_token_admin() then {ok: false, err: "the admin token in " + c.admin_token_file + " must have at least 32 characters", token: "", note: ""} else {ok: true, err: "", token: t, note: ""}
+    else
+        let a = crypto.random(32) in
+        let t = oct_to_hex(a.data_bytes) in
+        if not a.ok then
+            {ok: false, err: "failed to generate the admin token", token: "", note: ""}
+        else if fs_write_private(c.admin_token_file, t + chr(10)) != 1 then
+            {ok: false, err: "failed to write the admin token to " + c.admin_token_file, token: "", note: ""}
+        else
+            {ok: true, err: "", token: t, note: "admin token written to " + c.admin_token_file}
+
+# Chaves de bootstrap e quicksupport só num estado sem chaves; devolve os tokens para o log.
+priv fn keys_initial(c0, tenant, user_name) =
+    if map_size(c0.keys) > 0 then
+        {ok: true, c: c0, created_list: false, bootstrap: "", qs: ""}
+    else
+        let a = crypto.random(32) in
+        let b = crypto.random(32) in
+        if not a.ok or not b.ok then
+            {ok: false, c: c0, created_list: false, bootstrap: "", qs: ""}
+        else
+            let k1 = coordinator.create_key(c0, tenant, user_name, true, false, ["tag:default"], 0 - 1, a.data_bytes) in
+            let k2 = coordinator.create_key(k1.c, tenant, "", true, true, ["tag:quicksupport"], 0 - 1, b.data_bytes) in
+            {ok: k1.ok and k2.ok, c: k2.c, created_list: true, bootstrap: k1.token, qs: k2.token}
+
+priv fn execute_until(args, env, register, deadline) =
+    let f = configure(args, env) in
+    if not f.ok then
+        (let z = register(line("ERROR", f.err)) in 2)
+    else
+        let c = f.c in
+        if c.help then
+            (let z = register(help()) in 0)
+        else if c.key_material == "" and c.secret_file == "" then
+            (let z = register(line("ERROR", "--ticket-secret-hex or --ticket-secret-file (or LUMEDESK_RELAY_TICKET_SECRET / LUMEDESK_RELAY_TICKET_SECRET_FILE) is required")) in 2)
+        else
+            let sf = if c.secret_file != "" then ticketing.read_secret_file(c.secret_file) else {ok: true, err: "", hex: c.key_material} in
+            let sg = ticketing.read_key_material(sf.hex) in
+            if not sf.ok then
+                (let z = register(line("ERROR", sf.err)) in 1)
+            else if not sg.ok then
+                (let z = register(line("ERROR", "ticket_secret_hex must be exactly 64 hex characters (32 bytes)")) in 1)
+            else
+                let i = identity_of(c.key_file) in
+                let z0 = if i.note != "" then register(line("WARN", i.note)) else 0 in
+                if not i.ok then
+                    (let z = register(line("ERROR", i.err)) in 1)
+                else
+                    prepare(c, sg.key_material, i.id, register, deadline)
+
+# With an admin API (--admin-token-file, as in the network the LumeDesk window creates) the coordinator runs as a
+# service and its output is a log file: the first pre-auth keys are not written there (found in the owner's log on
+# 29/11/2026); `lumedesk admin preauth list|create` gives them to an administrator.
+fn main_prog_keys_hidden() = "pre-auth keys created (not logged: list or create them with `lumedesk admin preauth`)"
+
+fn test_main_prog_keys_hidden() = str_find(main_prog_keys_hidden(), "ldk_", 0) < 0 and str_find(main_prog_keys_hidden(), "key=", 0) < 0
+
+# mesh-range.txt (owner's decision of 10/12/2026, infra review): the address range of this network, written once next
+# to the state, owner-only, in the backups. The state carries the same IPv6 /48 as a marker ("mesh_v6"):
+#   no marker, no file  -> state from 0.2.4 keeps fd87:5ff5:7a5a::/48; a new network draws a random one (RFC 4193)
+#   marker, no file     -> refuse to start (restore mesh-range.txt from the backup)
+#   no marker, file     -> the file wins (upgrade again after a rollback to 0.2.4)
+#   marker and file     -> must agree, else refuse
+fn main_mesh_range_path(state_path) = main_state_dir_of(state_path) + "/mesh-range.txt"
+
+fn main_mesh_range_text(v6) = "# LumeDesk network range: written once, keep it in the backups\nv4=198.19.0.0/16\nv6=" + address.v6_text(v6 + oct_repeat(0, 10)) + "/48\n"
+
+# {ok, v6}: the v6= line of the file (an fd00::/8 /48), and v4= must be the one range this version supports.
+fn main_mesh_range_read(text) =
+    let ls = range_lines(text) in
+    let v6l = seq_filter(ls, fn(l) => count(l) > 3 and slice(l, 0, 3) == "v6=") in
+    let v4l = seq_filter(ls, fn(l) => count(l) > 3 and slice(l, 0, 3) == "v4=") in
+    let t = if count(v6l) == 1 then seq_nth(v6l, 0) else "" in
+    let ok_end = count(t) > 6 and slice(t, count(t) - 3, count(t)) == "/48" in
+    let ip = if ok_end then address.read_ipv6(slice(t, 3, count(t) - 3)) else {ok: false, ip: {v: 0, b: ""}} in
+    let v6 = if ip.ok then oct_take(ip.ip.b, 6) else "" in
+    let v4ok = count(v4l) == 1 and seq_nth(v4l, 0) == "v4=198.19.0.0/16" in
+    if ip.ok and v4ok and names.names_v6_ok(v6) and slice(ip.ip.b, 6, 16) == oct_repeat(0, 10) then {ok: true, v6: v6} else {ok: false, v6: ""}
+
+priv fn range_lines(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, w: ""}, fn(acc, i) => if at(t, i) == "\n" or at(t, i) == "\r" then {xs: if acc.w == "" then acc.xs else seq_concat(acc.xs, [acc.w]), w: ""} else {acc with w: acc.w + at(t, i)}) in
+    if r.w == "" then r.xs else seq_concat(r.xs, [r.w])
+
+# The decision alone (testable): {ok, err, v6, write}.
+fn main_mesh_range_pick(had_state, mark, state_v6, file_there, file, drawn) =
+    let f = if file_there then main_mesh_range_read(file) else {ok: false, v6: ""} in
+    if file_there and not f.ok then {ok: false, err: "mesh-range.txt is unreadable; restore it from the backup", v6: "", write: false}
+    else if mark and file_there then (if f.v6 == state_v6 then {ok: true, err: "", v6: f.v6, write: false} else {ok: false, err: "mesh-range.txt does not match the coordinator state; restore both from the same backup", v6: "", write: false})
+    else if mark then {ok: false, err: "the coordinator state names a network range but mesh-range.txt is missing; restore it from the backup", v6: "", write: false}
+    else if file_there then {ok: true, err: "", v6: f.v6, write: false}
+    else if had_state then {ok: true, err: "", v6: names.names_default_v6(), write: true}
+    else {ok: true, err: "", v6: drawn, write: true}
+
+priv fn main_mesh_range(c, state_path, had_state, register) =
+    let p = main_mesh_range_path(state_path) in
+    let there = fs_path_exists(p) == 1 in
+    let big = there and fs_size(p) > 4096 in
+    let rnd = crypto.random(5) in
+    let k = main_mesh_range_pick(had_state, c.v6_mark, c.v6, there and not big, if there and not big then fs_read_file(p) else "", if rnd.ok then "\xfd" + rnd.data_bytes else "") in
+    if big then {ok: false, err: "mesh-range.txt is too big", c: c}
+    else if k.ok and k.write and not names.names_v6_ok(k.v6) then {ok: false, err: "no entropy to draw the network range", c: c}
+    else if not k.ok then {ok: false, err: k.err, c: c}
+    else if k.write and fs_write_private(p, main_mesh_range_text(k.v6)) != 1 then {ok: false, err: "cannot write " + p, c: c}
+    else
+        let c1 = {c with v6: k.v6, v6_mark: true} in
+        let s = if c.v6_mark then true else state.save(c1, state_path) in
+        let z = register(line("INFO", "network range v4=198.19.0.0/16 v6=" + address.v6_text(k.v6 + oct_repeat(0, 10)) + "/48")) in
+        if s then {ok: true, err: "", c: c1} else {ok: false, err: "cannot save the coordinator state", c: c}
+
+fn test_main_mesh_range_pick() =
+    let d = names.names_default_v6() in
+    let r = "\xfd\x11\x22\x33\x44\x55" in
+    let ft = main_mesh_range_text(r) in
+    (main_mesh_range_read(ft)).v6 == r and (main_mesh_range_pick(true, false, d, false, "", r)).v6 == d and (main_mesh_range_pick(false, false, d, false, "", r)).v6 == r and (main_mesh_range_pick(false, false, d, false, "", r)).write and not (main_mesh_range_pick(true, true, r, false, "", r)).ok and (main_mesh_range_pick(true, false, d, true, ft, d)).v6 == r and not (main_mesh_range_pick(true, false, d, true, ft, d)).write and (main_mesh_range_pick(true, true, r, true, ft, d)).ok and not (main_mesh_range_pick(true, true, d, true, ft, d)).ok and not (main_mesh_range_pick(true, false, d, true, "junk", d)).ok and not (main_mesh_range_read("v4=10.0.0.0/8\nv6=fd11:2233:4455::/48\n")).ok
+
+fn main_state_dir_of(p) =
+    let i = seq_fold(seq_range(0, count(p)), 0 - 1, fn(acc, k) => if at(p, k) == "/" or at(p, k) == "\\" then k else acc) in
+    if i < 0 then "." else if i == 0 then slice(p, 0, 1) else slice(p, 0, i)
+
+priv fn main_state_dirs(d) =
+    let up = main_state_dir_of(d) in
+    let a = if up != d and up != "." and fs_path_exists(up) == 0 then fs_mkdir_private(up) else 1 in
+    if fs_path_exists(d) == 0 then
+        fs_mkdir_private(d)
+    else
+        1
+
+fn test_main_state_dir_of() = main_state_dir_of("/root/.config/lumedesk/coordinator-state.json") == "/root/.config/lumedesk" and main_state_dir_of("s.json") == "." and main_state_dir_of("/s.json") == "/" and main_state_dir_of("C:\\x\\s.json") == "C:\\x"
+
+fn prepare(c, key_material, id, register, deadline) =
+    let z1 = register(line("INFO", "coordinator identity loaded server_key=" + key_server(id))) in
+    let c0 = seq_fold(c.relays, coordinator.coordinator_new(key_material), fn(acc, r) => let x = read_relay(r) in coordinator.add_relay(acc, x.address, x.exchange, x.stun)) in
+    # Infra review (10/12/2026): the default state folder (~/.config/lumedesk) may not exist yet; create it (and its parent)
+    # owner-only. A folder that exists is never touched (its permissions stay as the operator set them).
+    let zd = if c.state == "" then 0 else main_state_dirs(main_state_dir_of(c.state)) in
+    let had_state = c.state != "" and fs_path_exists(c.state) == 1 in
+    let ld0 = if c.state == "" then {ok: true, err: "", c: c0} else state.load(c0, c.state) in
+    let ld = if not ld0.ok or c.state == "" then ld0 else main_mesh_range(ld0.c, c.state, had_state, register) in
+    if not ld.ok then
+        (let z = register(line("ERROR", "failed to load the coordinator state: " + ld.err)) in 1)
+    else
+        let k = keys_initial(ld.c, c.tenant, c.bootstrap) in
+        let z2 = if k.created_list and c.admin_token_file != "" then register(line("INFO", main_prog_keys_hidden())) else if k.created_list then register(line("INFO", "bootstrap pre-auth key (shown only now) key=" + k.bootstrap)) + register(line("INFO", "quicksupport pre-auth key (shown only now) key=" + k.qs)) else register(line("INFO", "pre-auth keys kept from the coordinator state")) in
+        let saved = if k.created_list and c.state != "" then state.save(k.c, c.state) else true in
+        let pol = if c.policy == "" then {ok: true, err: "", r: reload.reload_begin("").r} else reload.reload_begin(c.policy) in
+        let tk = token_admin(c) in
+        let rmm = rmm_state.rmm_state_load(c.rmm_file) in
+        let blocks = if c.state == "" or c.check_only or not k.ok then true else server.coord_srv_write_blocks(k.c, c.state) in
+        if not blocks then
+            (let z = register(line("ERROR", "cannot write " + server.coord_srv_blocks_path(c.state))) in 1)
+        else if not k.ok or not saved then
+            (let z = register(line("ERROR", "failed to create or save the pre-auth keys")) in 1)
+        else if not pol.ok then
+            (let z = register(line("ERROR", "policy: " + pol.err)) in 1)
+        else if not tk.ok then
+            (let z = register(line("ERROR", tk.err)) in 1)
+        else if not rmm.ok then
+            (let z = register(line("ERROR", rmm.err)) in 1)
+        else
+            let z3 = if tk.note != "" then register(line(if tk.token == "" then "WARN" else "INFO", tk.note)) else 0 in
+            let c1 = if c.policy == "" then k.c else coordinator.set_up_policy(k.c, true, pol.r.p) in
+            if c.check_only then
+                (let z = register(line("INFO", "coordinator configuration verified")) in 0)
+            else
+                (let rt = if c.admin_read_token_file == "" then {ok: true, err: "", token: "", note: ""} else token_admin({c with admin_token: "", admin_token_file: c.admin_read_token_file}) in
+                if not rt.ok then (let z = register(line("ERROR", "read-only " + rt.err)) in 1)
+                else if rt.token != "" and tk.token == "" then (let z = register(line("ERROR", "--admin-read-token-file needs the admin API on (--admin-token or --admin-token-file)")) in 1)
+                else (let zr = if rt.note != "" then register(line("INFO", "read-only " + rt.note)) else 0 in serve({c with admin_token: tk.token, admin_read_token: rt.token}, id, c1, rmm, pol.r, register, deadline)))
+
+# --oidc-issuer: single sign-on for the panel (16 §6). Discovery and the provider keys are fetched once at start
+# (std/http, certificates checked), before the loop runs; the code exchange of each sign-in runs in the fetch helper.
+priv fn oidc_config(c, hosts, users_text, port) =
+    if c.oidc_issuer == "" then
+        {ok: true, err: "", o: panel_http.oidc_off()}
+    else if not fetcher.https_only(c.oidc_issuer) or c.oidc_client_id == "" then
+        {ok: false, err: "--oidc-issuer must be https:// and --oidc-client-id is required", o: panel_http.oidc_off()}
+    else
+        let d = http_get(c.oidc_issuer + "/.well-known/openid-configuration") in
+        let v = (jsn_read(d.body)).v in
+        let tx = fn(k) => (jsn_into_text((jsn_field(v, k)).v)).v in
+        let jw = if d.ok == 1 and fetcher.https_only(tx("jwks_uri")) then http_get(tx("jwks_uri")) else {ok: 0, status: 0, headers: Nil, body: "", err: "no jwks_uri"} in
+        let pr = if c.oidc_secret_file == "" then 1 else fs_is_private(c.oidc_secret_file) in
+        let secret = if c.oidc_secret_file != "" and pr == 1 then strings.trim(fs_read_range(c.oidc_secret_file, 0, 1024)) else "" in
+        if d.ok != 1 or d.status != 200 then
+            {ok: false, err: "OIDC discovery failed: " + d.err, o: panel_http.oidc_off()}
+        else if tx("issuer") != c.oidc_issuer or not fetcher.https_only(tx("authorization_endpoint")) or not fetcher.https_only(tx("token_endpoint")) then
+            {ok: false, err: "OIDC discovery document does not match the issuer or uses plain HTTP", o: panel_http.oidc_off()}
+        else if jw.ok != 1 or jw.status != 200 then
+            {ok: false, err: "OIDC keys (jwks_uri) could not be fetched: " + jw.err, o: panel_http.oidc_off()}
+        else if pr != 1 then
+            {ok: false, err: c.oidc_secret_file + " must be readable only by its owner (chmod 600)", o: panel_http.oidc_off()}
+        else
+            let redirect = if c.oidc_redirect != "" then c.oidc_redirect else "https://" + seq_nth(hosts, 0) + ":" + str(port) + "/oidc/callback" in
+            {ok: true, err: "", o: {(panel_http.oidc_off()) with on: true, cfg: {issuer: c.oidc_issuer, authorization_endpoint: tx("authorization_endpoint"), token_endpoint: tx("token_endpoint"), client_id: c.oidc_client_id, client_secret: secret, redirect_uri: redirect}, jwks: jw.body, emails: panel_auth.oidc_emails(users_text)}}
+# --panel-listen: the operator panel over HTTPS (16 §5). The users file must be readable only by its owner; the
+# certificate is the operator's PEM pair or a self-signed one kept in <config>/<product>/panel-tls for --panel-host.
+fn main_split_commas(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, w: ""}, fn(acc, i) => if at(t, i) == "," then {xs: seq_concat(acc.xs, [acc.w]), w: ""} else {acc with w: acc.w + at(t, i)}) in
+    seq_concat(r.xs, [r.w])
+
+fn test_main_split_commas() = main_split_commas("a,b,,c") == ["a", "b", "", "c"] and main_split_commas("") == [""]
+
+# Item 98: --panel-oidc-clients <file> makes the panel an OIDC provider for other programs. The file (owner-only)
+# lists "client_id|SHA-256 of the secret in hex|https redirect_uri"; the ES256 signing key is <file>.key, made once
+# with 32 random bytes (owner-only). The issuer is https://<first --panel-host>[:port].
+fn main_idp(file, hosts, port) =
+    if file == "" then {ok: true, err: "", st: panel_http.phttp_idp_off()}
+    else if fs_is_private(file) != 1 then {ok: false, err: file + " must exist and be readable only by its owner", st: panel_http.phttp_idp_off()}
+    else
+        let cl = oidc_idp.idp_clients_parse(fs_read_file(file)) in
+        let kf = file + ".key" in
+        let old = if fs_path_exists(kf) == 1 and fs_is_private(kf) == 1 and fs_size(kf) <= 200 then oct_of_hex(strings.trim(fs_read_file(kf))) else {ok: false, v: ""} in
+        let fresh = if old.ok and count(old.v) == 32 then {ok: true, data_bytes: old.v} else crypto.random(32) in
+        let saved = if old.ok and count(old.v) == 32 then 1 else if fresh.ok then fs_write_private(kf, oct_to_hex(fresh.data_bytes) + chr(10)) else 0 in
+        let host = if hosts == Nil then "localhost" else seq_nth(hosts, 0) in
+        if cl == Nil then {ok: false, err: "no valid client line (client_id|sha256 hex|https://redirect)", st: panel_http.phttp_idp_off()}
+        else if not fresh.ok or saved != 1 then {ok: false, err: "cannot make or save the signing key " + kf, st: panel_http.phttp_idp_off()}
+        else {ok: true, err: "", st: oidc_idp.idp_new(fresh.data_bytes, "https://" + host + (if port == 443 then "" else ":" + str(port)), cl)}
+
+priv fn panel_start(c, register) =
+    if c.panel_listen == "" then
+        {ok: true, err: "", pn: {on: false, p: panel_server.panel_none()}}
+    else
+        let l = address.read_socket(c.panel_listen) in
+        let priv_ok = fs_is_private(c.panel_users) in
+        let u = if priv_ok == 1 then panel_auth.users_parse(fs_read_file(c.panel_users)) else {ok: false, err: "", users: Nil} in
+        let b = storage.base_config() in
+        let dir = storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "panel-tls") in
+        let hosts = if c.panel_hosts == Nil then ["localhost"] else c.panel_hosts in
+        if not l.ok then
+            {ok: false, err: "invalid value '" + c.panel_listen + "' for '--panel-listen'", pn: {on: false, p: panel_server.panel_none()}}
+        else if seq_any(c.panel_allow, fn(x) => not (routes.cidr_parse(x)).ok) == 1 then
+            {ok: false, err: "invalid value for '--panel-allow' (networks like 203.0.113.0/24 or 2001:db8::/32)", pn: {on: false, p: panel_server.panel_none()}}
+        else if c.panel_users == "" then
+            {ok: false, err: "--panel-users <file> is required with --panel-listen (create lines with `lumedesk-server panel add-user`)", pn: {on: false, p: panel_server.panel_none()}}
+        else if priv_ok != 1 then
+            {ok: false, err: c.panel_users + (if priv_ok < 0 then ": cannot read" else ": must be readable only by its owner (chmod 600)"), pn: {on: false, p: panel_server.panel_none()}}
+        else if not u.ok then
+            {ok: false, err: u.err, pn: {on: false, p: panel_server.panel_none()}}
+        else if u.users == Nil then
+            {ok: false, err: c.panel_users + ": no operator", pn: {on: false, p: panel_server.panel_none()}}
+        else
+            let z = if c.panel_cert == "" then fs_mkdir_private(dir) else 1 in
+            let t = certificate.load_or_generate({cert_file: c.panel_cert, keyfile: c.panel_key, dir: dir, names: hosts, now: os_unix_time()}) in
+            let alts = panel_alts(c.panel_sni) in
+            if not t.ok then
+                {ok: false, err: "TLS certificate: " + t.err, pn: {on: false, p: panel_server.panel_none()}}
+            else if not alts.ok then
+                {ok: false, err: "--panel-sni: " + alts.err, pn: {on: false, p: panel_server.panel_none()}}
+            else
+                let oc = oidc_config(c, hosts, fs_read_file(c.panel_users), l.sock.port) in
+                let idp = main_idp(c.panel_oidc_clients, hosts, l.sock.port) in
+                let plg = if c.plugins_dir == "" then {xs: Nil, errs: Nil} else plugins.plg_load_dir(c.plugins_dir) in
+                let zp = seq_fold(plg.errs, 0, fn(acc, e) => register(line("WARN", "plug-in not loaded: " + e))) in
+                let zq = if plg.xs != Nil then register(line("INFO", "plug-ins: " + str(count(plg.xs)))) else 0 in
+                let fdir = storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "fetch") in
+                let zf = fs_mkdir_private(fdir) in
+                let o = if oc.ok and idp.ok then panel_server.panel_open({users_file: c.panel_users, allow: seq_map(c.panel_allow, fn(x) => (routes.cidr_parse(x)).c), ip: main_prog.ip_of(l.sock), port: l.sock.port, users: u.users, chain: t.chain, p256: t.p256, hosts: seq_concat(hosts, alts.hosts), oidc: oc.o, fetch_exe: selfexe.sxe_path(), fetch_dir: fdir, audit: c.audit, alts: alts.xs, policy: c.policy, idp: idp.st, plugins: plg.xs}) else if not oc.ok then {ok: false, err: "OIDC: " + oc.err, p: panel_server.panel_none()} else {ok: false, err: "--panel-oidc-clients: " + idp.err, p: panel_server.panel_none()} in
+                if not o.ok then
+                    {ok: false, err: o.err + " " + c.panel_listen, pn: {on: false, p: panel_server.panel_none()}}
+                else
+                    let z2 = register(line("INFO", "panel listening listen=https://" + c.panel_listen + " certificate=" + t.fp + " operators=" + str(count(u.users)))) in
+                    {ok: true, err: "", pn: {on: true, p: o.p}}
+
+# --panel-sni "<name>[,<name>...]|<cert file>|<key file>" (repeatable): one certificate per tenant domain, chosen by the
+# TLS SNI (14 §3.7, gateway/web_tls.src). Exact names also join the allowed Host list; a "*." name covers one label.
+priv fn cut_on(t, ch) =
+    let s = seq_fold(seq_range(0, count(t)), {acc: Nil, cur: ""}, fn(st, i) => if at(t, i) == ch then {acc: seq_concat(st.acc, [st.cur]), cur: ""} else {st with cur: st.cur + at(t, i)}) in
+    seq_concat(s.acc, [s.cur])
+
+fn panel_alts(specs) =
+    seq_fold(specs, {ok: true, err: "", xs: Nil, hosts: Nil}, fn(acc, s) =>
+        let p = cut_on(s, "|") in
+        let names = if count(p) == 3 then seq_filter(seq_map(cut_on(seq_nth(p, 0), ","), fn(n) => strings.trim(n)), fn(n) => n != "") else Nil in
+        let t = if names != Nil then certificate.load_operator(seq_nth(p, 1), seq_nth(p, 2)) else {ok: false, err: "expected names|cert|key", chain: Nil, p256: "", fp: "", origin: ""} in
+        if not acc.ok then acc
+        else if not t.ok then {ok: false, err: s + ": " + t.err, xs: Nil, hosts: Nil}
+        else {ok: true, err: "", xs: seq_concat(acc.xs, [{names: names, chain: t.chain, p256: t.p256}]), hosts: seq_concat(acc.hosts, seq_filter(names, fn(n) => slice(n, 0, 2) != "*."))})
+
+# Request 123: --s3-url/--s3-region/--s3-access-key/--s3-secret-file send the audit log (--audit-log) to S3-compatible
+# storage: every s3_every_ms() the new whole lines (at most s3.s3_max_part() bytes a time) go as one object, signed
+# with SigV4, by the fetch child (never blocking the loop). What was sent is remembered in <audit>.s3offset, so a
+# restart does not send it again; a failure is tried again after s3_retry_ms(); a shorter file (rotated) starts over.
+fn s3_every_ms() = 3600000
+
+fn s3_retry_ms() = 300000
+
+priv fn s3_none() = {on: false, cfg: {url: "", region: "", access: "", secret: ""}, audit: "", offset: 0, next: 0, busy: false, job: fetcher.fetch_none(), pend: 0, dir: "", exe: ""}
+
+priv fn s3_start(c) =
+    if c.s3_url == "" then
+        {ok: true, err: "", s3: s3_none()}
+    else if not fetcher.https_only(c.s3_url) then
+        {ok: false, err: "--s3-url must be an https:// URL", s3: s3_none()}
+    else if c.audit == "" then
+        {ok: false, err: "--s3-url needs --audit-log", s3: s3_none()}
+    else if c.s3_region == "" or c.s3_access == "" or c.s3_secret_file == "" then
+        {ok: false, err: "--s3-url needs --s3-region, --s3-access-key and --s3-secret-file", s3: s3_none()}
+    else if fs_is_private(c.s3_secret_file) != 1 then
+        {ok: false, err: c.s3_secret_file + " must be a private file (chmod 600)", s3: s3_none()}
+    else
+        let secret = strings.trim(fs_read_range(c.s3_secret_file, 0, 257)) in
+        let of = c.audit + ".s3offset" in
+        let ot = if fs_path_exists(of) == 1 then strings.trim(fs_read_range(of, 0, 20)) else "" in
+        let off = if ot != "" and count(ot) <= 18 and seq_all(seq_range(0, count(ot)), fn(i) => ord(at(ot, i)) >= 48 and ord(at(ot, i)) <= 57) == 1 then toint(ot) else 0 in
+        let b = storage.base_config() in
+        let dir = storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "fetch") in
+        let z = fs_mkdir_private(dir) in
+        if secret == "" then {ok: false, err: "empty " + c.s3_secret_file, s3: s3_none()}
+        else {ok: true, err: "", s3: {(s3_none()) with on: true, cfg: {url: c.s3_url, region: c.s3_region, access: c.s3_access, secret: secret}, audit: c.audit, offset: off, dir: dir, exe: selfexe.sxe_path()}}
+
+# The part to send: from offset, whole lines only ("" when there is no complete new line).
+fn s3_part(text) =
+    let k = seq_fold(seq_range(0, count(text)), 0 - 1, fn(acc, i) => if at(text, i) == "\n" then i else acc) in
+    if k < 0 then "" else slice(text, 0, k + 1)
+
+priv fn s3_turn(s, now) =
+    if not s.on then
+        s
+    else if s.busy then
+        let p = fetcher.fetch_step(s.job, now) in
+        if not p.done then
+            {s with job: p.job}
+        else if p.result.ok and p.result.status >= 200 and p.result.status < 300 then
+            (let w = fs_write_sync(s.audit + ".s3offset", str(s.pend) + "\n") in {s with busy: false, job: p.job, offset: s.pend, next: now + s3_every_ms()})
+        else
+            {s with busy: false, job: p.job, next: now + s3_retry_ms()}
+    else if now < s.next then
+        s
+    else
+        let size = disk.disk_size(s.audit) in
+        let off = if size < s.offset then 0 else s.offset in
+        let n = if size - off > s3.s3_max_part() then s3.s3_max_part() else size - off in
+        let part = if n > 0 then s3_part(fs_read_range(s.audit, off, n)) else "" in
+        if part == "" then
+            {s with offset: off, next: now + s3_every_ms()}
+        else
+            let at_u = os_unix_time() in
+            let r = crypto.random(8) in
+            let st = fetcher.fetch_start(s.exe, s.dir, s3.s3_put(s.cfg, s3.s3_object_key(str(os_uname_field(1)), at_u, off), part, at_u), if r.ok then r.data_bytes else "", now) in
+            if st.ok and r.ok then {s with offset: off, busy: true, job: st.job, pend: off + count(part)} else {s with offset: off, next: now + s3_retry_ms()}
+
+fn test_s3_part() = s3_part("a\nb\nc") == "a\nb\n" and s3_part("abc") == "" and s3_part("") == ""
+
+# --webhook-url: every audit event of the coordinator is POSTed as signed JSON (16 §8, webhooks.src) by the fetch
+# helper in a child process; at most max_hook_jobs() deliveries run at once and failures are retried with backoff.
+fn max_hook_jobs() = 4
+
+priv fn hooks_none() = {syslog: "", on: false, url: "", key: "", q: webhooks.queue_new(), jobs: Nil, dir: "", exe: "", format: "generic", chat: ""}
+
+# Item 132: --vault-external (rmm/vault_ext.src). Both files owner-only; one HTTPS read at a time through the fetch
+# child, every entry at start and then every 5 minutes; a value is never written to disk nor to the log.
+priv fn vault_none() = {on: false, xs: Nil, token: "", i: 0, busy: false, job: fetcher.fetch_none(), next: 0, dir: "", exe: ""}
+
+priv fn vault_start(c) =
+    if c.vault_external == "" then {ok: true, err: "", vx: vault_none()}
+    else if fs_is_private(c.vault_external) != 1 then {ok: false, err: c.vault_external + " must exist and be readable only by its owner", vx: vault_none()}
+    else if c.vault_token_file == "" or fs_is_private(c.vault_token_file) != 1 then {ok: false, err: "--vault-token-file <file> (readable only by its owner) is required with --vault-external", vx: vault_none()}
+    else
+        let p = vault_ext.vext_parse(fs_read_file(c.vault_external)) in
+        let tk = strings.trim(fs_read_range(c.vault_token_file, 0, 4097)) in
+        let b = storage.base_config() in
+        let dir = storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "fetch") in
+        if not p.ok then {ok: false, err: c.vault_external + ": " + p.err, vx: vault_none()}
+        else if tk == "" or count(tk) > 4096 then {ok: false, err: c.vault_token_file + ": no token", vx: vault_none()}
+        else (let z = fs_mkdir_private(dir) in {ok: true, err: "", vx: {(vault_none()) with on: p.xs != Nil, xs: p.xs, token: tk, dir: dir, exe: selfexe.sxe_path()}})
+
+priv fn vault_turn(vx, srv, now, register) =
+    if not vx.on then {vx: vx, srv: srv}
+    else if vx.busy then
+        let p = fetcher.fetch_step(vx.job, now) in
+        if not p.done then {vx: {vx with job: p.job}, srv: srv}
+        else
+            let e = seq_nth(vx.xs, vx.i) in
+            let v = if p.result.ok and p.result.status == 200 then vault_ext.vext_value(p.result.body, e.field) else {ok: false, v: ""} in
+            let z = if v.ok then 0 else register(line("WARN", "external vault: cannot read " + e.name + (if p.result.ok then " (HTTP " + str(p.result.status) + ")" else " (" + p.result.err + ")"))) in
+            let last = vx.i + 1 >= count(vx.xs) in
+            {vx: {vx with busy: false, job: p.job, i: if last then 0 else vx.i + 1, next: if last then now + vault_ext.vext_every_ms() else now}, srv: if v.ok then {srv with rmm: service.service_vault_ext_set(srv.rmm, e.name, v.v)} else srv}
+    else if now < vx.next then {vx: vx, srv: srv}
+    else
+        let r = crypto.random(8) in
+        let s = fetcher.fetch_start(vx.exe, vx.dir, vault_ext.vext_request(seq_nth(vx.xs, vx.i), vx.token), if r.ok then r.data_bytes else "", now) in
+        if s.ok and r.ok then {vx: {vx with busy: true, job: s.job}, srv: srv} else {vx: {vx with next: now + 60000}, srv: srv}
+
+priv fn hooks_start(c) =
+    if c.syslog != "" and not (address.split_host_port(c.syslog)).ok then
+        {ok: false, err: "--syslog-tls must be host:port (syslog over TLS, RFC 5425, usually port 6514)", wh: hooks_none()}
+    else if c.webhook_url == "" and c.syslog != "" then
+        (let b = storage.base_config() in let dir = storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "fetch") in let z = fs_mkdir_private(dir) in {ok: true, err: "", wh: {(hooks_none()) with on: true, dir: dir, exe: selfexe.sxe_path(), syslog: c.syslog}})
+    else if c.webhook_url == "" then
+        {ok: true, err: "", wh: hooks_none()}
+    else if not webhooks.hook_target_ok(c.webhook_url) then
+        {ok: false, err: "--webhook-url must be an https:// URL", wh: hooks_none()}
+    else if not webhooks.hook_format_ok(c.webhook_format) then
+        {ok: false, err: "--webhook-format must be generic, slack, teams, discord or telegram", wh: hooks_none()}
+    else if c.webhook_format == "telegram" and c.webhook_chat == "" then
+        {ok: false, err: "--webhook-format telegram needs --webhook-chat-id", wh: hooks_none()}
+    else
+        let pr = if c.webhook_secret_file == "" then 0 - 2 else fs_is_private(c.webhook_secret_file) in
+        let kt = if pr == 1 then strings.trim(fs_read_range(c.webhook_secret_file, 0, 257)) else "" in
+        let k = if pr == 0 - 2 then {ok: false, err: "--webhook-secret-file is required with --webhook-url", hex: ""} else if pr < 0 then {ok: false, err: "cannot read " + c.webhook_secret_file, hex: ""} else if pr == 0 then {ok: false, err: c.webhook_secret_file + " must be readable only by its owner (chmod 600)", hex: ""} else if count(kt) < 32 or count(kt) > 256 then {ok: false, err: c.webhook_secret_file + ": the webhook secret must have 32 to 256 characters", hex: ""} else {ok: true, err: "", hex: kt} in
+        let b = storage.base_config() in
+        let dir = storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "fetch") in
+        if not k.ok then
+            {ok: false, err: k.err, wh: hooks_none()}
+        else
+            let z = fs_mkdir_private(dir) in
+            {ok: true, err: "", wh: {on: true, url: c.webhook_url, key: k.hex, q: webhooks.queue_new(), jobs: Nil, dir: dir, exe: selfexe.sxe_path(), format: c.webhook_format, chat: c.webhook_chat, syslog: c.syslog}}
+
+# ---- Accounts: the file, the sweep and the e-mail queue. The e-mail goes through the chameleon
+# (mailer.src: Python's smtplib in a child process, TLS only); at most 4 at a time, 200 waiting.
+fn main_accounts_path(c) = if c.accounts_file != "" then c.accounts_file else if c.state != "" then storage.join_path(main_state_dir_of(c.state), "accounts.txt") else ""
+
+fn main_mail_jobs() = 4
+
+fn main_mail_waiting() = 200
+
+law main_mail_bounds() = main_mail_jobs() > 0 and main_mail_waiting() >= main_mail_jobs()
+
+priv fn mail_none() = {on: false, cfg: "", dir: "", exe: "", jobs: Nil, wait: Nil, path: "", next_save: 0, next_sweep: 0}
+
+priv fn accounts_start(c) =
+    let digits = c.max_nodes_account != "" and count(c.max_nodes_account) <= 6 and seq_all(seq_range(0, count(c.max_nodes_account)), fn(i) => ord(at(c.max_nodes_account, i)) >= 48 and ord(at(c.max_nodes_account, i)) <= 57) == 1 in
+    let path = main_accounts_path(c) in
+    let text = if path != "" and fs_path_exists(path) == 1 and fs_size(path) <= 268435456 then fs_read_file(path) else "" in
+    let b = storage.base_config() in
+    let dir = storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "fetch") in
+    if not digits then {ok: false, err: "--max-nodes-per-account must be a whole number", a: accounts.acc_new(""), ml: mail_none(), max: 0}
+    else if c.smtp_config == "" then {ok: true, err: "", a: accounts.acc_parse(text, ""), ml: {(mail_none()) with path: path}, max: toint(c.max_nodes_account)}
+    else if fs_path_exists(c.smtp_config) != 1 or fs_size(c.smtp_config) > 65536 then {ok: false, err: "cannot read " + c.smtp_config, a: accounts.acc_new(""), ml: mail_none(), max: 0}
+    else if fs_is_private(c.smtp_config) != 1 then {ok: false, err: c.smtp_config + " holds the SMTP password: it must be readable only by its owner", a: accounts.acc_new(""), ml: mail_none(), max: 0}
+    else
+        let k = mailer.mlr_config_ok(fs_read_file(c.smtp_config)) in
+        if not k.ok then {ok: false, err: c.smtp_config + ": " + k.err, a: accounts.acc_new(""), ml: mail_none(), max: 0}
+        else (let z = fs_mkdir_private(dir) in {ok: true, err: "", a: accounts.acc_parse(text, ""), ml: {on: true, cfg: absolute(c.smtp_config), dir: dir, exe: selfexe.sxe_path(), jobs: Nil, wait: Nil, path: path, next_save: 0, next_sweep: 0}, max: toint(c.max_nodes_account)})
+
+priv fn mail_turn(ml, srv0, now, register) =
+    let t = server.coord_srv_take_mails(srv0) in
+    let wait = seq_take(seq_concat(ml.wait, if ml.on then t.xs else Nil), main_mail_waiting()) in
+    let room = main_mail_jobs() - count(ml.jobs) in
+    let n = if room < 0 then 0 else if room > count(wait) then count(wait) else room in
+    let started = seq_fold(seq_take(wait, n), ml.jobs, fn(acc, m) => let r = crypto.random(8) in let s = if r.ok then mailer.mlr_start(ml.exe, ml.dir, ml.cfg, m, r.data_bytes, now) else {ok: false, err: "no randomness", job: fetcher.fetch_none()} in if s.ok then seq_concat(acc, [s.job]) else (let z = register(line("WARN", "account e-mail not started: " + s.err)) in acc)) in
+    let polled = seq_fold(started, Nil, fn(acc, j) => let p = fetcher.fetch_step(j, now) in if not p.done then seq_concat(acc, [p.job]) else (let z = register(line(if p.result.ok then "INFO" else "WARN", if p.result.ok then "account e-mail sent" else "account e-mail failed: " + p.result.err)) in acc)) in
+    let s1 = if now >= ml.next_sweep then server.coord_srv_accounts_swept(t.srv, os_unix_time()) else t.srv in
+    let save = s1.acc_dirty and ml.path != "" and now >= ml.next_save in
+    let ok = if save then fs_write_private(ml.path, accounts.acc_text(s1.acc)) == 1 else true in
+    let z = if save and not ok then register(line("ERROR", "cannot write the accounts file " + ml.path)) else 0 in
+    {ml: {ml with jobs: polled, wait: seq_drop(wait, n), next_save: if save then now + 2000 else ml.next_save, next_sweep: if now >= ml.next_sweep then now + 60000 else ml.next_sweep}, srv: if save and ok then server.coord_srv_accounts_saved(s1) else s1}
+
+priv fn hooks_turn(wh, srv, now) =
+    let t = server.take_hooks(srv) in
+    if not wh.on then
+        {wh: wh, srv: t.srv}
+    else
+        let q1 = seq_fold(t.xs, wh.q, fn(q, e) => let ev = {kind: e.kind, tenant: "", device: e.actor, severity: e.outcome, detail: e.detail, at_unix: e.at_unix} in let qa = if wh.url == "" then q else webhooks.queue_push(q, wh.url, webhooks.hook_body_as(wh.format, wh.chat, ev), now) in if wh.syslog == "" then qa else webhooks.queue_push(qa, "syslogs://" + wh.syslog, webhooks.syslog_frame(ev, "lumedesk-coordinator"), now)) in
+        let busy = seq_map(wh.jobs, fn(j) => j.id) in
+        let due = seq_filter(webhooks.queue_due(q1, now), fn(x) => seq_any(busy, fn(b) => b == x.id) == 0) in
+        let room = max_hook_jobs() - count(wh.jobs) in
+        let started = seq_fold(seq_take(due, if room < 0 then 0 else room), {jobs: wh.jobs, q: q1}, fn(acc, x) => let r = crypto.random(8) in let at = os_unix_time() in let s = fetcher.fetch_start(wh.exe, wh.dir, {method: "POST", url: x.target, headers: [{k: "Content-Type", v: "application/json"}, {k: "X-LumeDesk-Signature", v: webhooks.hook_signature(wh.key, at, x.body)}], body: x.body, ms: 10000}, if r.ok then r.data_bytes else "", now) in if s.ok and r.ok then {acc with jobs: seq_concat(acc.jobs, [{id: x.id, job: s.job}])} else {acc with q: webhooks.queue_result(acc.q, x.id, false, now)}) in
+        let polled = seq_fold(started.jobs, {jobs: Nil, q: started.q}, fn(acc, j) => let p = fetcher.fetch_step(j.job, now) in if not p.done then {acc with jobs: seq_concat(acc.jobs, [{id: j.id, job: p.job}])} else {acc with q: webhooks.queue_result(acc.q, j.id, p.result.ok and p.result.status >= 200 and p.result.status < 300, now)}) in
+        {wh: {wh with q: polled.q, jobs: polled.jobs}, srv: t.srv}
+priv fn absolute(p) =
+    if count(p) > 0 and (at(p, 1) == ":" or at(p, 0) == "/" or at(p, 0) == "\\") then
+        p
+    else
+        storage.join_path(fs_current_dir(), p)
+
+priv fn serve(c, id, coord, rmm, pol, register, deadline) =
+    let cfg = {server.coord_srv_config(id, main_prog.ip_of(c.l), c.l.port, coord.key_material) with api_clients: if c.api_clients_file != "" and fs_path_exists(c.api_clients_file) == 1 and fs_size(c.api_clients_file) <= 262144 then admin.admin_clients_parse(fs_read_file(c.api_clients_file)) else Nil, admin_read_token: c.admin_read_token, state_file: c.state, update_dir: if c.update_dir == "" then "" else absolute(c.update_dir), audit_file: c.audit, admin_ip: if c.admin_token == "" then "" else main_prog.ip_of(c.al), admin_port: c.al.port, admin_token: c.admin_token, rmm_file: c.rmm_file} in
+    let a = server.coord_srv_open(cfg, coord) in
+    if not a.ok then
+        (let z = register(line("ERROR", "failed to bind " + address.socket_text(c.l) + ": " + a.err)) in 1)
+    else
+        let z = register(line("INFO", "lumedesk-server listening listen=" + address.socket_text(c.l))) in
+        let za = if c.admin_token != "" then register(line("INFO", "admin API listening listen=" + address.socket_text(c.al))) else 0 in
+        let pn = panel_start(c, register) in
+        let hs = hooks_start(c) in
+        let s3s = s3_start(c) in
+        let vs = vault_start(c) in
+        let geo = geoip.geo_load(c.geoip_csv) in
+        let ac = accounts_start(c) in
+        let zg = if c.geoip_csv != "" and geo.ok then register(line("INFO", "geoip: " + str(geo.db.n) + " IPv4 ranges")) else 0 in
+        let ah = if c.alert_hours == "" then {ok: true, h: session_log.slog_hours_off()} else session_log.slog_hours_parse(c.alert_hours) in
+        if not geo.ok then
+            (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", "geoip: " + geo.err)) in 2)
+        else if not ac.ok then
+            (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", "accounts: " + ac.err)) in 2)
+        else if not vs.ok then
+            (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", "external vault: " + vs.err)) in 2)
+        else if not pn.ok or not hs.ok or not s3s.ok or not ah.ok then
+            (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", if not pn.ok then "panel: " + pn.err else if not hs.ok then "webhooks: " + hs.err else if not ah.ok then "invalid value for '--alert-hours' (e.g. 08-18 or 08-18,UTC-3)" else "s3: " + s3s.err)) in 1)
+        else
+            let z3 = if hs.wh.on then register(line("INFO", "webhooks to " + c.webhook_url)) else 0 in
+            let za3 = if ac.ml.on then register(line("INFO", "accounts on: " + str(accounts.acc_count(ac.a)) + " accounts, e-mail through the chameleon (Python smtplib)")) else 0 in
+            let s = main_prog_loop({(server.coord_srv_accounts(a.srv, ac.a, ac.ml.on, ac.max)) with c: if c.geoip_csv == "" then a.srv.c else coordinator.coordinator_with_geo(a.srv.c, geo.db), rmm: rmm.s, links: rmm.ls, slog: session_log.slog_with_hours(a.srv.slog, ah.h)}, {ml: ac.ml, pn: pn.pn, wh: hs.wh, s3: s3s.s3, bk: {dir: c.backup_dir, from: c.backup_from, last: "", next: 0}, vx: vs.vx}, pol, c.policy != "", register, deadline) in
+            let y = server.coord_srv_shut(s.srv) in
+            let yp = if s.ex.pn.on then panel_server.panel_close(s.ex.pn.p) else 0 in
+            0
+
+# Política: tick a cada 2 s (recarga.src); mudou -> netmap recalculado e deltas empurrados.
+priv fn main_prog_loop(srv0, ex, pol, has_pol, register, deadline) =
+    if deadline >= 0 and server.coord_srv_now_ms() >= deadline then
+        {srv: srv0, pol: pol, ex: ex}
+    else
+        let pn = ex.pn in
+        let s0 = server.coord_srv_step(srv0, if pn.on or ex.wh.jobs != Nil or ex.vx.busy then 20 else 1000) in
+        let ps = if pn.on then panel_server.panel_step(pn.p, s0, 0) else {p: pn.p, csrv: s0} in
+        let hk = hooks_turn(ex.wh, ps.csrv, server.coord_srv_now_ms()) in
+        let s1 = hk.srv in
+        let t = if has_pol then reload.reload_tick(pol, os_unix_time() * 1000) else {r: pol, changed: false, audit: Nil} in
+        let s2 = if t.changed then server.distribute({s1 with c: coordinator.set_up_policy(s1.c, true, t.r.p)}) else s1 in
+        let s3 = seq_fold(t.audit, s2, fn(acc, e) => let z = register(line(if e.outcome == "ok" then "INFO" else "WARN", e.kind + ": " + e.detail)) in server.do_audit(acc, e.kind, e.outcome, "", e.detail)) in
+        let b = backup_turn(ex.bk, s3, server.coord_srv_now_ms()) in
+        let vt = vault_turn(ex.vx, b.srv, server.coord_srv_now_ms(), register) in
+        let mt = mail_turn(ex.ml, vt.srv, server.coord_srv_now_ms(), register) in
+        main_prog_loop(mt.srv, {ml: mt.ml, pn: {pn with p: ps.p}, wh: hk.wh, s3: s3_turn(ex.s3, server.coord_srv_now_ms()), bk: b.bk, vx: vt.vx}, t.r, has_pol, register, deadline)
+
+# "admin" como primeiro argumento: cliente da API admin (rmm/cli_admin.src); a saída já traz as quebras de linha.
+fn execute_admin(args) = let r = cli_admin.cli_admin_execute(args, os_unix_time()) in let z = emit(r.output) in r.code_n
+
+# "panel add-user <name> [--totp]": reads the password from standard input (one line, never from the command line,
+# which other users can see) and prints the line to append to the --panel-users file, plus the otpauth URI when
+# --totp asks for a second factor (16 §5).
+fn panel_kib() = 19456
+
+fn panel_passes() = 2
+
+fn panel_user_line(name, password, salt, totp_text) = panel_auth.user_line_argon(name, password, salt, panel_kib(), panel_passes(), totp_text)
+
+priv fn read_line(acc) =
+    let r = os_fd_read_some(0, 1) in
+    if r.n == 0 - 2 then
+        let z = os_sleep_ms(20) in
+        read_line(acc)
+    else if r.n <= 0 or r.data == chr(10) then
+        acc
+    else
+        read_line(if r.data == chr(13) then acc else acc + r.data)
+
+fn execute_panel(args) =
+    let name = if count(args) >= 2 then seq_nth(args, 1) else "" in
+    let totp_on = seq_any(args, fn(a) => a == "--totp") == 1 in
+    if count(args) < 2 or seq_nth(args, 0) != "add-user" then
+        (let e = emit("usage: lumedesk-server panel add-user <name> [--totp]   (the password is read from standard input)" + chr(10)) in 2)
+    else
+        let p = emit("password for " + name + " (at least 12 characters): ") in
+        let pw = read_line("") in
+        let s = crypto.random(16) in
+        let t = if totp_on then totp.generate_key_material() else {ok: true, text: ""} in
+        if count(pw) < 12 then
+            (let e = emit(chr(10) + "error: the password must have at least 12 characters" + chr(10)) in 1)
+        else if not s.ok or not t.ok then
+            (let e = emit(chr(10) + "error: no entropy" + chr(10)) in 1)
+        else
+            let l = panel_user_line(name, pw, s.data_bytes, t.text) in
+            if not l.ok then
+                (let e = emit(chr(10) + "error: invalid name (letters, digits, - . _ @)" + chr(10)) in 1)
+            else
+                let o = emit(chr(10) + l.line + chr(10) + (if totp_on then totp.uri("LumeDesk panel " + name, t.text) + chr(10) else "")) in
+                0
+
+# "fetch <file>": the HTTPS helper that fetcher.src starts (16 §6, §8). It reads the private request file, removes
+# it, does the blocking std/http call (system roots, host name checked) and prints one JSON line with the answer.
+fn execute_fetch(args) =
+    let file = if args == Nil then "" else seq_nth(args, 0) in
+    let priv_ok = if file == "" then 0 - 1 else fs_is_private(file) in
+    let text = if priv_ok == 1 then fs_read_file(file) else "" in
+    let z = if priv_ok == 1 then fs_remove(file) else 0 in
+    let v = (jsn_read(text)).v in
+    let url = (jsn_into_text((jsn_field(v, "url")).v)).v in
+    let body = b64_decode((jsn_into_text((jsn_field(v, "body_b64")).v)).v) in
+    let ms = jsn_into_u64((jsn_field(v, "ms")).v) in
+    let hs = seq_map(jsn_items((jsn_field(v, "headers")).v), fn(h) => {k: (jsn_into_text((jsn_field(h, "k")).v)).v, v: (jsn_into_text((jsn_field(h, "v")).v)).v}) in
+    let answer = fn(ok, st, b, e) => emit("{\"ok\":" + (if ok then "true" else "false") + ",\"status\":" + str(st) + ",\"body_b64\":" + jsn_quotes(b64_encode(b)) + ",\"err\":" + jsn_quotes(e) + "}" + chr(10)) in
+    if priv_ok != 1 then
+        (let w = answer(false, 0, "", "request file missing or not private") in 1)
+    else if fetcher.syslog_tls(url) and body.ok then
+        # Request 123: syslog over TLS; the server sends nothing back, so the answer is only whether it was sent.
+        let hp = address.split_host_port(slice(url, 10, count(url))) in
+        let r = if hp.ok then tls_request(hp.host, hp.port, body.data_bytes, if ms.ok and ms.v > 0 and ms.v <= 60000 then ms.v else 5000) else {ok: 0, data: "", err: "invalid syslogs:// host:port"} in
+        let w = answer(r.ok == 1 or r.err == "timeout", if r.ok == 1 then 200 else 0, "", r.err) in
+        0
+    else if not fetcher.https_only(url) or not body.ok then
+        (let w = answer(false, 0, "", "only https:// requests are made") in 1)
+    else
+        let r = http_request((jsn_into_text((jsn_field(v, "method")).v)).v, url, hs, body.data_bytes, if ms.ok and ms.v > 0 and ms.v <= 60000 then ms.v else 10000) in
+        let w = answer(r.ok == 1, if r.ok == 1 then r.status else 0, if r.ok == 1 then r.body else "", r.err) in
+        0
+
+# "release keygen --out <file>" and "release sign --key-file <file> --file <binary> --version <v> --platform <p>"
+# (16 §9): the release key lives with the owner, never on the coordinator. sign prints the manifest values and the
+# ready "admin update publish" command; the coordinator then serves the file only if size and SHA-256 match.
+priv fn opt(args, name) = seq_fold(seq_range(0, count(args)), "", fn(acc, i) => if acc == "" and seq_nth(args, i) == name and i + 1 < count(args) then seq_nth(args, i + 1) else acc)
+
+# "invite --server <public host:port> --server-key <128 hex> --token <ldk_... | ldl_...>": one code to give people
+# (`lumedesk --join ldi_...`, codec/invite.src). Nothing secret is added: the token is the one being shared.
+fn execute_invite(args) =
+    let k = oct_of_hex(opt(args, "--server-key")) in
+    let t = opt(args, "--token") in
+    if opt(args, "--server") == "" or not k.ok or count(k.v) != 64 or (slice(t, 0, 4) != "ldk_" and slice(t, 0, 4) != "ldl_") then
+        (let e = emit("usage: lumedesk invite --server <public host:port> --server-key <128 hex> --token <ldk_... or ldl_...>" + chr(10)) in 2)
+    else
+        (let o = emit(invite.invite_encode(opt(args, "--server"), k.v, t) + chr(10)) in 0)
+
+fn execute_release(args) =
+    let sub = if args == Nil then "" else seq_nth(args, 0) in
+    if sub == "keygen" and opt(args, "--out") != "" then
+        let s = crypto.random(32) in
+        let out = opt(args, "--out") in
+        if not s.ok then (let e = emit("error: no entropy" + chr(10)) in 1)
+        else if fs_path_exists(out) == 1 then (let e = emit("error: " + out + " already exists (never overwritten)" + chr(10)) in 1)
+        else if fs_write_private(out, oct_to_hex(s.data_bytes) + chr(10)) != 1 then (let e = emit("error: cannot write " + out + chr(10)) in 1)
+        else (let o = emit("release public key (agents: --release-key): " + oct_to_hex(update.update_public(s.data_bytes)) + chr(10)) in 0)
+    else if sub == "sign" and opt(args, "--key-file") != "" and opt(args, "--file") != "" and opt(args, "--version") != "" and opt(args, "--platform") != "" then
+        let kf = opt(args, "--key-file") in
+        let seed = oct_of_hex(strings.trim(if fs_is_private(kf) == 1 then fs_read_file(kf) else "")) in
+        let bin = opt(args, "--file") in
+        let size = disk.disk_size(bin) in
+        if not seed.ok or count(seed.v) != 32 then (let e = emit("error: " + kf + " must be a private file (chmod 600) with the 64-hex release seed" + chr(10)) in 1)
+        else if size <= 0 or size > update.max_publish() then (let e = emit("error: " + bin + " must exist and be at most " + str(update.max_publish()) + " bytes" + chr(10)) in 1)
+        else if not update.version_valid(opt(args, "--version")) then (let e = emit("error: --version must be dotted digits" + chr(10)) in 1)
+        else
+            let m = {product: "lumedesk-agent", platform: opt(args, "--platform"), version: opt(args, "--version"), size: size, sha256: update.update_digest(fs_read_file(bin))} in
+            let sig = update.manifest_sign(m, seed.v) in
+            let o = emit("sha256: " + oct_to_hex(m.sha256) + chr(10) + "size: " + str(size) + chr(10) + "signature: " + oct_to_hex(sig) + chr(10) + "copy the file to the coordinator, then:" + chr(10) + "  lumedesk-server admin --token-file <file> update publish --platform " + m.platform + " --version " + m.version + " --size " + str(size) + " --sha256 " + oct_to_hex(m.sha256) + " --signature " + oct_to_hex(sig) + " --path <absolute path on the coordinator>" + chr(10)) in
+            0
+    else
+        (let e = emit("usage: lumedesk-server release keygen --out <file>" + chr(10) + "       lumedesk-server release sign --key-file <file> --file <binary> --version <v> --platform <p>" + chr(10)) in 2)
+
+# "secret --out <file>": a new ticket secret (32 random bytes, 64 hex) in an owner-only file, for the first start of
+# a server whose coordinator and relay read it with --ticket-secret-file. Never overwrites and never prints the value.
+fn execute_secret(args) =
+    let out = opt(args, "--out") in
+    let s = crypto.random(32) in
+    if out == "" or count(args) != 2 then (let e = emit("usage: lumedesk-server secret --out <file>" + chr(10)) in 2)
+    else if not s.ok then (let e = emit("error: no entropy" + chr(10)) in 1)
+    else if fs_path_exists(out) == 1 then (let e = emit("error: " + out + " already exists (never overwritten)" + chr(10)) in 1)
+    else if fs_write_private(out, oct_to_hex(s.data_bytes) + chr(10)) != 1 then (let e = emit("error: cannot write " + out + chr(10)) in 1)
+    else (let o = emit("ticket secret written to " + out + " (owner-only; the value is not shown)" + chr(10)) in 0)
+
+# "kit --server <host:port> --key-file <server.key> --out <file> [--tenant T] [--expires-in SECS] [--quicksupport]
+#  [--token-file F | --token T] [--addr A]": the invite of a ready installer (request of 10/12/2026). It creates a
+# reusable pre-auth key through the admin API (tag:default, or ephemeral tag:quicksupport) that expires after
+# kit_default_secs() unless --expires-in says otherwise, and writes the ldi_ invite to an owner-only file. Put that file,
+# named lumedesk.invite, beside lumedesk-setup-<version>.exe: the person only installs and the ID appears. The token
+# and the invite are never printed.
+# The file is as good as a password (infra review, 10/12/2026): 7 days by default, never more than 30.
+fn kit_default_secs() = 604800
+
+fn kit_max_secs() = 2592000
+
+law kit_validity_capped(s: int) = if s > 2592000 then s > kit_max_secs() else 1 == 1
+
+priv fn kit_flag(args, name) = seq_any(args, fn(a) => a == name) == 1
+
+priv fn kit_admin_args(args, tenant, secs, qs) =
+    let kind = if qs then ["--ephemeral", "--tag", "tag:quicksupport"] else ["--tag", "tag:default"] in
+    let pass = seq_fold(["--addr", "--token", "--token-file"], Nil, fn(acc, n) => if opt(args, n) != "" then seq_concat(acc, [n, opt(args, n)]) else acc) in
+    seq_concat(seq_concat(["preauth", "create", "--tenant", tenant, "--reusable", "--expires-in", str(secs)], kind), pass)
+
+fn execute_kit(args) =
+    let server = opt(args, "--server") in
+    let out = opt(args, "--out") in
+    let kf = opt(args, "--key-file") in
+    let tenant = if opt(args, "--tenant") != "" then opt(args, "--tenant") else "default" in
+    let secs = if opt(args, "--expires-in") != "" then toint(opt(args, "--expires-in")) else kit_default_secs() in
+    if server == "" or out == "" or kf == "" or secs <= 0 or secs > kit_max_secs() then
+        (let e = emit("usage: lumedesk-server kit --server <public host:port> --key-file <server.key> --out <file> [--tenant T] [--expires-in SECS, at most 2592000 = 30 days] [--quicksupport] [--token-file F]" + chr(10)) in 2)
+    else if fs_path_exists(kf) != 1 then (let e = emit("error: " + kf + " does not exist (the coordinator creates it on its first start)" + chr(10)) in 1)
+    else if fs_path_exists(out) == 1 then (let e = emit("error: " + out + " already exists (never overwritten)" + chr(10)) in 1)
+    else
+        let id = identity_of(kf) in
+        let r = cli_admin.cli_admin_execute(kit_admin_args(args, tenant, secs, kit_flag(args, "--quicksupport")), os_unix_time()) in
+        let token = strings.trim(r.output) in
+        let k = oct_of_hex(key_server(id.id)) in
+        if not id.ok then (let e = emit("error: " + id.err + chr(10)) in 1)
+        else if r.code_n != 0 or (slice(token, 0, 4) != "ldk_" and slice(token, 0, 4) != "ldl_") then (let e = emit("error: the admin API did not create the key: " + (if slice(r.output, 0, 6) == "error:" then strings.trim(r.output) else "unexpected answer") + chr(10)) in 1)
+        else if fs_write_private(out, invite.invite_encode(server, k.v, token) + chr(10)) != 1 then (let e = emit("error: cannot write " + out + chr(10)) in 1)
+        else (let o = emit("kit invite written to " + out + " (tenant " + tenant + ", valid for " + str(secs / 3600) + " hours" + (if kit_flag(args, "--quicksupport") then ", quick support" else "") + ")." + (if kit_flag(args, "--quicksupport") then " Rename it support.invite and put it beside lumedesk.exe: running `lumedesk support` there shows the ID and password with nothing to install." else " Rename it lumedesk.invite and put it beside lumedesk-setup.exe.") + " It is the key to the network: never send it by plain message." + chr(10)) in 0)
+
+fn test_kit_admin_args() =
+    let a = kit_admin_args(["--token-file", "/data/admin.token"], "acme", 86400, false) in
+    let b = kit_admin_args(Nil, "default", 60, true) in
+    a == ["preauth", "create", "--tenant", "acme", "--reusable", "--expires-in", "86400", "--tag", "tag:default", "--token-file", "/data/admin.token"] and b == ["preauth", "create", "--tenant", "default", "--reusable", "--expires-in", "60", "--ephemeral", "--tag", "tag:quicksupport"]
+
+# Item 141: `lumedesk-server api-client add <name> --scopes read,scripts --days 90 --file <path>` makes a token, prints
+# it once and appends only its SHA-256 to the file (no secret in it: a hash cannot be used as a token), read with
+# --api-clients-file at start. Scopes: read, scripts, devices, access, all; --days 0 = never expires.
+fn execute_api_client(args, now) =
+    let opt = fn(n, d) => seq_fold(seq_range(0, count(args)), d, fn(acc, i) => if seq_nth(args, i) == n and i + 1 < count(args) then seq_nth(args, i + 1) else acc) in
+    let name = if count(args) >= 2 then seq_nth(args, 1) else "" in
+    let file = opt("--file", "") in
+    let scopes = opt("--scopes", "read") in
+    let days = toint(opt("--days", "90")) in
+    let ok_name = count(name) >= 1 and count(name) <= 64 and seq_all(seq_range(0, count(name)), fn(i) => let o = ord(at(name, i)) in (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or at(name, i) == "-" or at(name, i) == "_" or at(name, i) == ".") == 1 in
+    let rnd = crypto.random(32) in
+    if count(args) < 2 or seq_nth(args, 0) != "add" or file == "" then
+        (let e = emit("usage: lumedesk-server api-client add <name> --file <path> [--scopes read,scripts,devices,access,scim,all] [--days 90]" + chr(10)) in 2)
+    else if not ok_name then
+        (let e = emit("error: invalid name (letters, digits, - . _)" + chr(10)) in 1)
+    else if days < 0 or days > 3650 then
+        (let e = emit("error: --days must be 0 (never) to 3650" + chr(10)) in 1)
+    else if not rnd.ok then
+        (let e = emit("error: no entropy" + chr(10)) in 1)
+    else
+        let token = "lda_" + oct_to_hex(rnd.data_bytes) in
+        let line = name + "|" + oct_to_hex(crypto.crypto_sha256(token)) + "|" + scopes + "|" + str(if days == 0 then 0 else now + days * 86400) in
+        if not (admin.admin_client_line(line)).ok then
+            (let e = emit("error: unknown scope in " + scopes + chr(10)) in 1)
+        else
+            let old = if fs_path_exists(file) == 1 then fs_read_file(file) else "" in
+            let w = fs_write_private(file, old + (if old == "" or slice(old, count(old) - 1, count(old)) == chr(10) then "" else chr(10)) + line + chr(10)) in
+            if w != 1 then (let e = emit("error: cannot write " + file + chr(10)) in 1)
+            else (let o = emit("API client " + name + " added to " + file + " (restart the coordinator to load it)." + chr(10) + "Token, shown only now: " + token + chr(10)) in 0)
+
+fn execute() = coordinator_execute_with(main_prog.arguments())
+
+# The coordinator role with an explicit argument list (the single app passes what follows `lumedesk coordinator`).
+fn coordinator_execute_with(args) =
+    if args != Nil and seq_nth(args, 0) == "fetch" then
+        execute_fetch(seq_drop(args, 1))
+    else if args != Nil and seq_nth(args, 0) == "mail" then
+        mailer.mlr_main(seq_drop(args, 1))
+    else if args != Nil and seq_nth(args, 0) == "panel" then
+        execute_panel(seq_drop(args, 1))
+    else if args != Nil and seq_nth(args, 0) == "release" then
+        execute_release(seq_drop(args, 1))
+    else if args != Nil and seq_nth(args, 0) == "kit" then
+        execute_kit(seq_drop(args, 1))
+    else if args != Nil and seq_nth(args, 0) == "secret" then
+        execute_secret(seq_drop(args, 1))
+    else if args != Nil and seq_nth(args, 0) == "invite" then
+        execute_invite(seq_drop(args, 1))
+    else if args != Nil and seq_nth(args, 0) == "admin" then
+        execute_admin(seq_drop(args, 1))
+    else if args != Nil and seq_nth(args, 0) == "api-client" then
+        execute_api_client(seq_drop(args, 1), os_unix_time())
+    else
+        execute_until(args, main_prog.environment, main_prog.to_stdout, 0 - 1)
+
+# ---- Testes
+
+priv fn no_env(n) = ""
+
+priv fn key_material_hex() = oct_to_hex(oct_repeat(7, 32))
+
+fn relay_ok() = "relay.example:8443=" + oct_to_hex(oct_repeat(5, 32)) + ";stun=relay.example:3478"
+
+fn test_prc_defaults() =
+    let f = configure(["--ticket-secret-hex", key_material_hex()], no_env) in
+    f.ok and address.socket_text(f.c.l) == "0.0.0.0:8080" and f.c.tenant == "default" and f.c.relays == Nil and not f.c.check_only
+
+fn test_prc_flags_and_env() =
+    let e = main_prog.env_of([{n: "LUMEDESK_RELAYS", v: relay_ok() + " r2:1=" + oct_to_hex(oct_repeat(6, 32))}, {n: "LUMEDESK_TENANT", v: "acme"}]) in
+    let f = configure(["--listen=127.0.0.1:9000", "--policy", "p.hujson", "--audit-log", "a.jsonl", "--coordinator-state", "s.json", "--bootstrap-user", "alice@x"], e) in
+    let g = configure(["--relay", relay_ok(), "--tenant", "beta"], e) in
+    f.ok and address.socket_text(f.c.l) == "127.0.0.1:9000" and count(f.c.relays) == 2 and f.c.tenant == "acme" and f.c.policy == "p.hujson" and f.c.state == "s.json" and f.c.bootstrap == "alice@x" and count(g.c.relays) == 1 and g.c.tenant == "beta"
+
+fn test_prc_relay() =
+    let r = read_relay(relay_ok()) in
+    r.ok and r.address == "relay.example:8443" and r.stun == "relay.example:3478" and count(r.exchange) == 32 and not (read_relay("semchave")).ok and not (read_relay("h:1=abcd")).ok and not (read_relay("h=" + oct_to_hex(oct_repeat(1, 32)))).ok and not (read_relay(relay_ok() + "x")).ok and (configure(["--relay", "lixo"], no_env)).err == "invalid value 'lixo' for '--relay' (expected host:port=<64 hex>[;stun=host:port])"
+
+priv fn store() = fn(l) => 0
+
+priv fn dir() =
+    let x = fs_mkdir_private(".tmp/t_principal_srv_" + str(os_getpid())) in
+    ".tmp/t_principal_srv_" + str(os_getpid())
+
+# Códigos de saída; --check-only com identidade em arquivo, estado novo: cria as chaves e grava o estado;
+# na segunda vez as chaves vêm do estado.
+fn test_prc_run() =
+    let d = dir() in
+    let base = ["--ticket-secret-hex", key_material_hex(), "--key-file", d + "/server.key", "--coordinator-state", d + "/estado.json", "--check-only"] in
+    let first_one = execute_until(base, no_env, store(), 0) in
+    let l1 = state.load(coordinator.coordinator_new(""), d + "/estado.json") in
+    let second = execute_until(base, no_env, store(), 0) in
+    let l2 = state.load(coordinator.coordinator_new(""), d + "/estado.json") in
+    execute_until(Nil, no_env, store(), 0) == 2 and execute_until(["--ticket-secret-hex", "zz"], no_env, store(), 0) == 1 and execute_until(["--banana"], no_env, store(), 0) == 2 and execute_until(["-h"], no_env, store(), 0) == 0 and first_one == 0 and map_size(l1.c.keys) == 2 and second == 0 and map_keys(l2.c.keys) == map_keys(l1.c.keys)
+
+# Política inválida impede a partida.
+fn test_prc_invalid_policy() =
+    let d = dir() in
+    let w = fs_write_sync(d + "/ruim.hujson", "{\"grants\":[]}") in
+    execute_until(["--ticket-secret-hex", key_material_hex(), "--key-file", d + "/s2.key", "--coordinator-state", d + "/e2.json", "--policy", d + "/ruim.hujson", "--check-only"], no_env, store(), 0) == 1
+
+# API admin: padrão 127.0.0.1:8081; fora de loopback recusado; token curto recusado; arquivo de token criado e relido;
+# sem token a API fica desligada.
+fn test_prc_admin() =
+    let d = dir() in
+    let f = configure(["--ticket-secret-hex", key_material_hex()], no_env) in
+    let afile = d + "/admin.token" in
+    let a = token_admin({f.c with admin_token_file: afile}) in
+    let b = token_admin({f.c with admin_token_file: afile}) in
+    f.ok and address.socket_text(f.c.al) == "127.0.0.1:8081" and (configure(["--admin-listen", "0.0.0.0:8081"], no_env)).err == "--admin-listen must be a loopback address (127.0.0.0/8 or ::1), got '0.0.0.0:8081'" and (configure(["--admin-listen=[::1]:9"], no_env)).ok and not (token_admin({f.c with admin_token: "curto"})).ok and (token_admin(f.c)).token == "" and a.ok and count(a.token) == 64 and b.token == a.token and b.note == "" and execute_until(["--ticket-secret-hex", key_material_hex(), "--key-file", d + "/s3.key", "--coordinator-state", d + "/e3.json", "--admin-token", "x", "--check-only"], no_env, store(), 0) == 1
+
+# --state-file: estado RMM corrompido impede a partida (também no --check-only); arquivo bom é aceito.
+fn test_prc_state_file() =
+    let d = dir() in
+    let w = fs_write_sync(d + "/rmm-ruim.json", "{\"version\":7}") in
+    let ok = rmm_state.rmm_state_save(service.service_new(), links.links_new(), d + "/rmm-bom.json") in
+    let base = ["--ticket-secret-hex", key_material_hex(), "--key-file", d + "/s4.key", "--coordinator-state", d + "/e4.json", "--check-only"] in
+    (configure(["--state-file", "x.json"], no_env)).c.rmm_file == "x.json" and execute_until(seq_concat(base, ["--state-file", d + "/rmm-ruim.json"]), no_env, store(), 0) == 1 and ok and execute_until(seq_concat(base, ["--state-file", d + "/rmm-bom.json"]), no_env, store(), 0) == 0 and execute_until(seq_concat(base, ["--state-file", d + "/nao-existe.json"]), no_env, store(), 0) == 0
+
+# --ticket-secret-file also works in the coordinator: --check-only passes with a private file, fails
+# with an open one, and the two secret flags together are refused.
+fn test_main_ticket_secret_file() =
+    let d = "/tmp/lumedesk-main-sf-" + str(os_getpid()) in
+    let m = fs_mkdir_private(d) in
+    let sf = d + "/ticket.hex" in
+    let w = fs_write_private(sf, key_material_hex() + chr(10)) in
+    let base = ["--ticket-secret-file", sf, "--key-file", d + "/s.key", "--coordinator-state", d + "/e.json", "--check-only"] in
+    let ok_run = execute_until(base, no_env, store(), 0) in
+    let c = fs_chmod(sf, 420) in
+    let open_run = execute_until(base, no_env, store(), 0) in
+    let both = configure(["--ticket-secret-hex", key_material_hex(), "--ticket-secret-file", sf], no_env) in
+    let z = seq_map([sf, d + "/s.key", d + "/e.json"], fn(p) => fs_remove(p)) in
+    let r = fs_rmdir(d) in
+    w == 1 and ok_run == 0 and open_run == 1 and not both.ok
+
+# 16 §5: the line written by `panel add-user` is read back by the panel and logs in with the same password.
+fn test_main_panel_user_line() =
+    let l = panel_user_line("ops", "a long panel password", oct_repeat(4, 16), "") in
+    let u = panel_auth.users_parse(l.line) in
+    let g = panel_auth.panel_login(panel_auth.auth_new(), u.users, "ops", "a long panel password", "", 1000, oct_repeat(2, 64)) in
+    l.ok and u.ok and g.ok and not (panel_user_line("bad name", "a long panel password", oct_repeat(4, 16), "")).ok
+
+# ---- Request 136: one backup of the network's state per UTC day (--backup-dir ROOT --backup-from DIR; `lumedesk
+# network create` sets both to the service folder). Checked every backup_check_ms(); the result is audited.
+fn backup_check_ms() = 3600000
+
+priv fn backup_turn(bk, srv, now) =
+    if bk.dir == "" or bk.from == "" or now < bk.next then
+        {bk: bk, srv: srv}
+    else if not backup.bku_due(bk.last, os_unix_time()) then
+        {bk: {bk with next: now + backup_check_ms()}, srv: srv}
+    else
+        let r = backup.bku_snapshot(bk.from, bk.dir, os_unix_time()) in
+        {bk: {bk with last: if r.ok then r.day else bk.last, next: now + backup_check_ms()}, srv: server.do_audit(srv, "server_backup", if r.ok then "ok" else "error", "", r.day + ": " + str(r.copied) + " files" + (if r.err == "" then "" else " (" + r.err + ")"))}

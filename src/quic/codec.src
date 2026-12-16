@@ -1,0 +1,592 @@
+# codec.src — codificação do QUIC v1 sem criptografia (RFC 9000 §12.4, §16-§19)
+#
+# - Inteiro de tamanho variável (§16): 1, 2, 4 ou 8 bytes, valores até 2^62 - 1.
+# - Número de pacote (§17.1, A.2, A.3): quantos bytes usar e como reconstruir
+#   o número completo a partir do truncado.
+# - Frames (§19): tudo o que o LumeDesk usa (não há datagramas QUIC). Cada
+#   comprimento lido do fio é conferido contra os bytes restantes antes de
+#   copiar (regras de segurança do CONTRIBUTING.md); tipo de frame com codificação não mínima é
+#   erro (§12.4).
+# - Cabeçalhos (§17.2, §17.3): a parte que se lê antes de tirar a proteção
+#   de cabeçalho, até o início do número do pacote.
+# - Parâmetros de transporte (§18), com os padrões e os limites do RFC.
+#
+# Erros (nomes dos códigos de erro do §20.1, em minúsculas):
+# "frame_encoding_error", "transport_parameter_error", "protocol_violation",
+# e "pacote_malformado" para cabeçalhos.
+# Sem prefixo: codec.var, codec.ler_var, codec.ler_frames...
+
+use seq
+use ../codec/octets
+use ../crypto/rfc
+
+fn max_var() = 4611686018427387903
+
+# ---- Contratos
+
+fn size_var(v)
+  requires v >= 0 and v <= 4611686018427387903
+  ensures result == 1 or result == 2 or result == 4 or result == 8
+= if v < 64 then 1 else if v < 16384 then 2 else if v < 1073741824 then 4 else 8
+
+law var_fits(v: int) = if v >= 0 and v < 16384 then v < 65536 else 1 == 1
+
+law pn_window(bits: int) = if bits == 8 or bits == 16 or bits == 24 or bits == 32 then bits / 8 >= 1 and bits / 8 <= 4 else 1 == 1
+
+# ---- Inteiro de tamanho variável
+
+fn vint(v) =
+    let n = size_var(v) in
+    if n == 1 then
+        chr(v)
+    else if n == 2 then
+        oct_u16be(bit_or(v, 16384))
+    else if n == 4 then
+        oct_u32be(bit_or(v, 2147483648))
+    else
+        oct_u64be(bit_or(v, 0 - 4611686018427387904))
+
+fn fail_var(i) = {ok: false, v: 0, i: i, n: 0}
+
+# {ok, v, i (posição depois), n (bytes usados)}
+fn read_var(b, i) =
+    if i >= count(b) then
+        fail_var(i)
+    else
+        let p = oct_on(b, i) in
+        let n = bit_shl(1, bit_shr(p, 6)) in
+        if i + n > count(b) then
+            fail_var(i)
+        else
+            let v = if n == 1 then p else bit_and(oct_read_be(b, i, n), bit_shl(1, 8 * n - 2) - 1) in
+            {ok: true, v: v, i: i + n, n: n}
+
+# ---- Número de pacote
+
+# Bytes para mandar full_pn sabendo o maior confirmado (-1 = nenhum) (A.2).
+fn bytes_pn(full, larger_acked) =
+    let missing = if larger_acked < 0 then full + 1 else full - larger_acked in
+    if missing < 128 then
+        1
+    else if missing < 32768 then
+        2
+    else if missing < 8388608 then
+        3
+    else
+        4
+
+# Reconstrói o número completo (A.3).
+fn decode_pn(larger, truncated, bits) =
+    let expected = larger + 1 in
+    let window = bit_shl(1, bits) in
+    let half = window / 2 in
+    let mask = window - 1 in
+    let candidate = bit_or(bit_and(expected, 0 - window), truncated) in
+    if candidate <= expected - half and candidate < bit_shl(1, 62) - window then
+        candidate + window
+    else if candidate > expected + half and candidate >= window then
+        candidate - window
+    else
+        candidate
+
+# ---- Frames
+
+fn f_padding() = 0
+
+fn f_ping() = 1
+
+fn f_ack() = 2
+
+fn f_ack_ecn() = 3
+
+fn f_reset_stream() = 4
+
+fn f_stop_sending() = 5
+
+fn f_crypto() = 6
+
+fn f_new_token() = 7
+
+fn f_max_data() = 16
+
+fn f_max_stream_data() = 17
+
+fn f_max_streams_bidi() = 18
+
+fn f_max_streams_uni() = 19
+
+fn f_data_blocked() = 20
+
+fn f_stream_data_blocked() = 21
+
+fn f_streams_blocked_bidi() = 22
+
+fn f_streams_blocked_uni() = 23
+
+fn f_new_connection_id() = 24
+
+fn f_retire_connection_id() = 25
+
+fn f_path_challenge() = 26
+
+fn f_path_response() = 27
+
+fn f_close_transport() = 28
+
+fn f_close_application() = 29
+
+fn f_handshake_done() = 30
+
+fn e_stream(t) = t >= 8 and t <= 15
+
+# Frame: registro com os campos de todos os tipos.
+fn fr(type_tag) = {type_tag: type_tag, stream: 0, offset: 0, data_bytes: "", fin: false, larger: 0, delay: 0, first_one: 0, ranges: Nil, ect0: 0, ect1: 0, ce: 0, error_info: 0, kind_frame: 0, ratio: "", max: 0, seq: 0, retire: 0, cid: "", token: "", n: 0}
+
+fn codec_ping() = fr(f_ping())
+
+fn padding(n) = let f = fr(f_padding()) in {f with n: n}
+
+fn crypto_frame(off, data_bytes) = let f = fr(f_crypto()) in {f with offset: off, data_bytes: data_bytes}
+
+fn stream(id, off, data_bytes, fin) =
+    let f = fr(8) in
+    {f with stream: id, offset: off, data_bytes: data_bytes, fin: fin}
+
+# ACK: maior, atraso, primeira faixa e as faixas seguintes [{gap, len}].
+fn ack(larger, delay, first_one, ranges) =
+    let f = fr(f_ack()) in
+    {f with larger: larger, delay: delay, first_one: first_one, ranges: ranges}
+
+fn max_data(m) = let f = fr(f_max_data()) in {f with max: m}
+
+fn max_stream_data(id, m) = let f = fr(f_max_stream_data()) in {f with stream: id, max: m}
+
+fn reset_stream(id, error_info, final) =
+    let f = fr(f_reset_stream()) in
+    {f with stream: id, error_info: error_info, max: final}
+
+fn stop_sending(id, error_info) = let f = fr(f_stop_sending()) in {f with stream: id, error_info: error_info}
+
+fn close_transport(error_info, kind_frame, ratio) =
+    let f = fr(f_close_transport()) in
+    {f with error_info: error_info, kind_frame: kind_frame, ratio: ratio}
+
+fn close_application(error_info, ratio) =
+    let f = fr(f_close_application()) in
+    {f with error_info: error_info, ratio: ratio}
+
+fn handshake_done() = fr(f_handshake_done())
+
+fn new_connection_id(seq, retire, cid, token) =
+    let f = fr(f_new_connection_id()) in
+    {f with seq: seq, retire: retire, cid: cid, token: token}
+
+fn path_challenge(d) = let f = fr(f_path_challenge()) in {f with data_bytes: d}
+
+fn path_response(d) = let f = fr(f_path_response()) in {f with data_bytes: d}
+
+fn ranges_bytes(xs) = seq_fold(xs, "", fn(acc, x) => acc + vint(x.gap) + vint(x.len))
+
+# STREAM sempre com OFF (se offset > 0) e LEN.
+fn codec_encode(f) =
+    let t = f.type_tag in
+    if t == f_padding() then
+        oct_repeat(0, if f.n > 0 then f.n else 1)
+    else if t == f_ping() or t == f_handshake_done() then
+        vint(t)
+    else if t == f_ack() or t == f_ack_ecn() then
+        vint(t) + vint(f.larger) + vint(f.delay) + vint(seq_len(f.ranges)) + vint(f.first_one) + ranges_bytes(f.ranges) + (if t == f_ack_ecn() then vint(f.ect0) + vint(f.ect1) + vint(f.ce) else "")
+    else if t == f_reset_stream() then
+        vint(t) + vint(f.stream) + vint(f.error_info) + vint(f.max)
+    else if t == f_stop_sending() then
+        vint(t) + vint(f.stream) + vint(f.error_info)
+    else if t == f_crypto() then
+        vint(t) + vint(f.offset) + vint(count(f.data_bytes)) + f.data_bytes
+    else if t == f_new_token() then
+        vint(t) + vint(count(f.token)) + f.token
+    else if e_stream(t) then
+        vint(8 + (if f.offset > 0 then 4 else 0) + 2 + (if f.fin then 1 else 0)) + vint(f.stream) + (if f.offset > 0 then vint(f.offset) else "") + vint(count(f.data_bytes)) + f.data_bytes
+    else if t == f_max_data() or t == f_data_blocked() or t == f_max_streams_bidi() or t == f_max_streams_uni() or t == f_streams_blocked_bidi() or t == f_streams_blocked_uni() then
+        vint(t) + vint(f.max)
+    else if t == f_max_stream_data() or t == f_stream_data_blocked() then
+        vint(t) + vint(f.stream) + vint(f.max)
+    else if t == f_new_connection_id() then
+        vint(t) + vint(f.seq) + vint(f.retire) + chr(count(f.cid)) + f.cid + f.token
+    else if t == f_retire_connection_id() then
+        vint(t) + vint(f.seq)
+    else if t == f_path_challenge() or t == f_path_response() then
+        vint(t) + f.data_bytes
+    else if t == f_close_transport() then
+        vint(t) + vint(f.error_info) + vint(f.kind_frame) + vint(count(f.ratio)) + f.ratio
+    else if t == f_close_application() then
+        vint(t) + vint(f.error_info) + vint(count(f.ratio)) + f.ratio
+    else
+        ""
+
+fn encode_all(fs) = seq_fold(fs, "", fn(acc, f) => acc + codec_encode(f))
+
+# ---- Leitura de frames
+
+fn error_fr() = {ok: false, f: fr(0), i: 0}
+
+# Lê k inteiros seguidos. {ok, vs, i}
+fn vars(b, i, k) =
+    if k == 0 then
+        {ok: true, vs: Nil, i: i}
+    else
+        let a = read_var(b, i) in
+        if not a.ok then
+            {ok: false, vs: Nil, i: i}
+        else
+            let r = vars(b, a.i, k - 1) in
+            {ok: r.ok, vs: Cons(a.v, r.vs), i: r.i}
+
+priv fn nth(xs, k) = match xs
+    Cons(h, t) => if k == 0 then h else nth(t, k - 1)
+    Nil        => 0
+
+fn bytes_at(b, i, n) =
+    if n < 0 or n > count(b) - i then
+        {ok: false, d: "", i: i}
+    else
+        {ok: true, d: oct_slice_part(b, i, i + n), i: i + n}
+
+fn read_ranges(b, i, k, acc) =
+    if k == 0 then
+        {ok: true, xs: acc, i: i}
+    else
+        let v = vars(b, i, 2) in
+        if not v.ok then
+            {ok: false, xs: Nil, i: i}
+        else
+            read_ranges(b, v.i, k - 1, seq_append_um(acc, {gap: nth(v.vs, 0), len: nth(v.vs, 1)}))
+
+fn seq_append_um(xs, x) = match xs
+    Nil        => Cons(x, Nil)
+    Cons(h, t) => Cons(h, seq_append_um(t, x))
+
+priv fn correct(f, i) = {ok: true, f: f, i: i}
+
+priv fn read_ack(b, i, t) =
+    let v = vars(b, i, 4) in
+    if not v.ok then
+        error_fr()
+    else
+        let n = nth(v.vs, 2) in
+        if n > count(b) then
+            error_fr()
+        else
+            let fx = read_ranges(b, v.i, n, Nil) in
+            if not fx.ok then
+                error_fr()
+            else
+                let f = ack(nth(v.vs, 0), nth(v.vs, 1), nth(v.vs, 3), fx.xs) in
+                if t == f_ack() then
+                    correct(f, fx.i)
+                else
+                    let e = vars(b, fx.i, 3) in
+                    if not e.ok then
+                        error_fr()
+                    else
+                        correct({f with type_tag: f_ack_ecn(), ect0: nth(e.vs, 0), ect1: nth(e.vs, 1), ce: nth(e.vs, 2)}, e.i)
+
+fn read_stream(b, i, t) =
+    let id = read_var(b, i) in
+    if not id.ok then
+        error_fr()
+    else
+        let off = if bit_and(t, 4) != 0 then read_var(b, id.i) else {ok: true, v: 0, i: id.i, n: 0} in
+        if not off.ok then
+            error_fr()
+        else
+            let has_len = bit_and(t, 2) != 0 in
+            let ln = if has_len then read_var(b, off.i) else {ok: true, v: count(b) - off.i, i: off.i, n: 0} in
+            if not ln.ok then
+                error_fr()
+            else
+                let d = bytes_at(b, ln.i, ln.v) in
+                if not d.ok or off.v + ln.v > max_var() then
+                    error_fr()
+                else
+                    correct(stream(id.v, off.v, d.d, bit_and(t, 1) != 0), d.i)
+
+fn read_one_var(b, i, t, assembles) =
+    let a = read_var(b, i) in
+    if a.ok then
+        correct(assembles(a.v), a.i)
+    else
+        error_fr()
+
+fn read_two_var(b, i, assembles) =
+    let v = vars(b, i, 2) in
+    if v.ok then
+        correct(assembles(nth(v.vs, 0), nth(v.vs, 1)), v.i)
+    else
+        error_fr()
+
+fn with_max(t, m) = let f = fr(t) in {f with max: m}
+
+fn read_close(b, i, t) =
+    let v = vars(b, i, if t == f_close_transport() then 3 else 2) in
+    if not v.ok then
+        error_fr()
+    else
+        let n = if t == f_close_transport() then nth(v.vs, 2) else nth(v.vs, 1) in
+        let d = bytes_at(b, v.i, n) in
+        if not d.ok then
+            error_fr()
+        else if t == f_close_transport() then
+            correct(close_transport(nth(v.vs, 0), nth(v.vs, 1), d.d), d.i)
+        else
+            correct(close_application(nth(v.vs, 0), d.d), d.i)
+
+fn read_ncid(b, i) =
+    let v = vars(b, i, 2) in
+    if not v.ok or v.i >= count(b) then
+        error_fr()
+    else
+        let n = oct_on(b, v.i) in
+        if n < 1 or n > 20 or nth(v.vs, 1) > nth(v.vs, 0) then
+            error_fr()
+        else
+            let c = bytes_at(b, v.i + 1, n) in
+            if not c.ok then
+                error_fr()
+            else
+                let tk = bytes_at(b, c.i, 16) in
+                if tk.ok then
+                    correct(new_connection_id(nth(v.vs, 0), nth(v.vs, 1), c.d, tk.d), tk.i)
+                else
+                    error_fr()
+
+fn count_zeros(b, i) = if i < count(b) and oct_on(b, i) == 0 then count_zeros(b, i + 1) else i
+
+priv fn read_body(b, i, t) =
+    if t == f_padding() then
+        (let j = count_zeros(b, i) in correct(padding(j - i + 1), j))
+    else if t == f_ping() or t == f_handshake_done() then
+        correct(fr(t), i)
+    else if t == f_ack() or t == f_ack_ecn() then
+        read_ack(b, i, t)
+    else if t == f_reset_stream() then
+        (let v = vars(b, i, 3) in if v.ok then correct(reset_stream(nth(v.vs, 0), nth(v.vs, 1), nth(v.vs, 2)), v.i) else error_fr())
+    else if t == f_stop_sending() then
+        read_two_var(b, i, fn(a, c) => stop_sending(a, c))
+    else if t == f_crypto() then
+        (let v = vars(b, i, 2) in if not v.ok then error_fr() else let d = bytes_at(b, v.i, nth(v.vs, 1)) in if d.ok and nth(v.vs, 0) + nth(v.vs, 1) <= max_var() then correct(crypto_frame(nth(v.vs, 0), d.d), d.i) else error_fr())
+    else if t == f_new_token() then
+        (let a = read_var(b, i) in if not a.ok or a.v == 0 then error_fr() else let d = bytes_at(b, a.i, a.v) in if d.ok then (let f = fr(t) in correct({f with token: d.d}, d.i)) else error_fr())
+    else if e_stream(t) then
+        read_stream(b, i, t)
+    else if t == f_max_data() or t == f_data_blocked() or t == f_max_streams_bidi() or t == f_max_streams_uni() or t == f_streams_blocked_bidi() or t == f_streams_blocked_uni() then
+        read_one_var(b, i, t, fn(v) => with_max(t, v))
+    else if t == f_max_stream_data() or t == f_stream_data_blocked() then
+        read_two_var(b, i, fn(a, c) => let f = fr(t) in {f with stream: a, max: c})
+    else if t == f_new_connection_id() then
+        read_ncid(b, i)
+    else if t == f_retire_connection_id() then
+        read_one_var(b, i, t, fn(v) => let f = fr(t) in {f with seq: v})
+    else if t == f_path_challenge() or t == f_path_response() then
+        (let d = bytes_at(b, i, 8) in if d.ok then (let f = fr(t) in correct({f with data_bytes: d.d}, d.i)) else error_fr())
+    else if t == f_close_transport() or t == f_close_application() then
+        read_close(b, i, t)
+    else
+        error_fr()
+
+# Lê todos os frames de um payload. {ok, err, fs}
+fn read_frames_of(b, i, acc) =
+    if i >= count(b) then
+        {ok: true, err: "", fs: acc}
+    else
+        let t = read_var(b, i) in
+        if not t.ok or t.n != size_var(t.v) then
+            {ok: false, err: "frame_encoding_error", fs: Nil}
+        else
+            let r = read_body(b, t.i, t.v) in
+            if not r.ok then
+                {ok: false, err: "frame_encoding_error", fs: Nil}
+            else
+                read_frames_of(b, r.i, seq_append_um(acc, r.f))
+
+fn read_frames(b) = if count(b) == 0 then {ok: false, err: "protocol_violation", fs: Nil} else read_frames_of(b, 0, Nil)
+
+# ---- Cabeçalhos (antes de tirar a proteção)
+
+fn t_initial() = 0
+
+fn t_0rtt() = 1
+
+fn t_handshake() = 2
+
+fn t_retry() = 3
+
+fn head_empty() = {ok: false, long: false, type_tag: 0, version: 0, dcid: "", scid: "", token: "", length: 0, pn_off: 0, end: 0}
+
+# Pacote longo: tipo, versão, CIDs (≤ 20 bytes), token (Initial), Length.
+# Curto: o DCID tem o tamanho que o receptor escolheu (dcid_curto).
+# fim = onde o pacote acaba (vários pacotes longos podem vir no mesmo datagrama).
+fn read_header(b, dcid_short) =
+    if count(b) < 1 then
+        head_empty()
+    else
+        let p = oct_on(b, 0) in
+        if bit_and(p, 128) == 0 then
+            (if count(b) < 1 + dcid_short + 1 then head_empty() else let c = head_empty() in {c with ok: true, dcid: oct_slice_part(b, 1, 1 + dcid_short), pn_off: 1 + dcid_short, end: count(b)})
+        else if count(b) < 7 then
+            head_empty()
+        else
+            let see = oct_read_be(b, 1, 4) in
+            let dl = oct_on(b, 5) in
+            if dl > 20 or count(b) < 7 + dl then
+                head_empty()
+            else
+                let sl = oct_on(b, 6 + dl) in
+                if sl > 20 or count(b) < 7 + dl + sl then
+                    head_empty()
+                else
+                    let i0 = 7 + dl + sl in
+                    let type_tag = bit_and(bit_shr(p, 4), 3) in
+                    let base = {ok: true, long: true, type_tag: type_tag, version: see, dcid: oct_slice_part(b, 6, 6 + dl), scid: oct_slice_part(b, 7 + dl, i0), token: "", length: 0, pn_off: 0, end: count(b)} in
+                    if see == 0 or type_tag == t_retry() then
+                        {base with pn_off: i0}
+                    else
+                        let tk = if type_tag == t_initial() then (let a = read_var(b, i0) in if not a.ok then {ok: false, d: "", i: i0} else bytes_at(b, a.i, a.v)) else {ok: true, d: "", i: i0} in
+                        if not tk.ok then
+                            head_empty()
+                        else
+                            let ln = read_var(b, tk.i) in
+                            if not ln.ok or ln.v > count(b) - ln.i then
+                                head_empty()
+                            else
+                                {base with token: tk.d, length: ln.v, pn_off: ln.i, end: ln.i + ln.v}
+
+# ---- Parâmetros de transporte (§18.2)
+
+fn tp_default() = {odcid: "", has_odcid: false, max_idle: 0, reset_token: "", max_udp: 65527, max_data: 0, bidi_local: 0, bidi_remote: 0, uni: 0, streams_bidi: 0, streams_uni: 0, ack_exp: 3, max_ack_delay: 25, no_migration: false, cid_limit: 2, iscid: "", has_iscid: false, rscid: "", has_rscid: false}
+
+fn tp_peer(id, v) = vint(id) + vint(count(v)) + v
+
+fn tp_int(id, v) = tp_peer(id, vint(v))
+
+# Só os parâmetros com valor diferente do padrão (e os CIDs presentes).
+fn encode_tp(t) = (if t.has_odcid then tp_peer(0, t.odcid) else "") + (if t.max_idle > 0 then tp_int(1, t.max_idle) else "") + (if t.reset_token != "" then tp_peer(2, t.reset_token) else "") + (if t.max_udp != 65527 then tp_int(3, t.max_udp) else "") + (if t.max_data > 0 then tp_int(4, t.max_data) else "") + (if t.bidi_local > 0 then tp_int(5, t.bidi_local) else "") + (if t.bidi_remote > 0 then tp_int(6, t.bidi_remote) else "") + (if t.uni > 0 then tp_int(7, t.uni) else "") + (if t.streams_bidi > 0 then tp_int(8, t.streams_bidi) else "") + (if t.streams_uni > 0 then tp_int(9, t.streams_uni) else "") + (if t.ack_exp != 3 then tp_int(10, t.ack_exp) else "") + (if t.max_ack_delay != 25 then tp_int(11, t.max_ack_delay) else "") + (if t.no_migration then tp_peer(12, "") else "") + (if t.cid_limit != 2 then tp_int(14, t.cid_limit) else "") + (if t.has_iscid then tp_peer(15, t.iscid) else "") + (if t.has_rscid then tp_peer(16, t.rscid) else "")
+
+fn int_of(v) = let a = read_var(v, 0) in if a.ok and a.i == count(v) then {ok: true, v: a.v} else {ok: false, v: 0}
+
+fn error_tp() = {ok: false, err: "transport_parameter_error", tp: tp_default()}
+
+fn apply_tp(t, id, v) =
+    if id == 0 then
+        (if count(v) > 20 then error_tp() else {ok: true, err: "", tp: {t with odcid: v, has_odcid: true}})
+    else if id == 2 then
+        (if count(v) != 16 then error_tp() else {ok: true, err: "", tp: {t with reset_token: v}})
+    else if id == 12 then
+        (if count(v) != 0 then error_tp() else {ok: true, err: "", tp: {t with no_migration: true}})
+    else if id == 15 then
+        (if count(v) > 20 then error_tp() else {ok: true, err: "", tp: {t with iscid: v, has_iscid: true}})
+    else if id == 16 then
+        (if count(v) > 20 then error_tp() else {ok: true, err: "", tp: {t with rscid: v, has_rscid: true}})
+    else if id == 13 or id > 16 then
+        {ok: true, err: "", tp: t}
+    else
+        let n = int_of(v) in
+        if not n.ok then
+            error_tp()
+        else
+            let x = n.v in
+            if id == 1 then
+                {ok: true, err: "", tp: {t with max_idle: x}}
+            else if id == 3 then
+                (if x < 1200 then error_tp() else {ok: true, err: "", tp: {t with max_udp: x}})
+            else if id == 4 then
+                {ok: true, err: "", tp: {t with max_data: x}}
+            else if id == 5 then
+                {ok: true, err: "", tp: {t with bidi_local: x}}
+            else if id == 6 then
+                {ok: true, err: "", tp: {t with bidi_remote: x}}
+            else if id == 7 then
+                {ok: true, err: "", tp: {t with uni: x}}
+            else if id == 8 then
+                (if x > 1152921504606846976 then error_tp() else {ok: true, err: "", tp: {t with streams_bidi: x}})
+            else if id == 9 then
+                (if x > 1152921504606846976 then error_tp() else {ok: true, err: "", tp: {t with streams_uni: x}})
+            else if id == 10 then
+                (if x > 20 then error_tp() else {ok: true, err: "", tp: {t with ack_exp: x}})
+            else if id == 11 then
+                (if x >= 16384 then error_tp() else {ok: true, err: "", tp: {t with max_ack_delay: x}})
+            else if id == 14 then
+                (if x < 2 then error_tp() else {ok: true, err: "", tp: {t with cid_limit: x}})
+            else
+                {ok: true, err: "", tp: t}
+
+fn read_tp_of(b, i, t, seen) =
+    if i >= count(b) then
+        {ok: true, err: "", tp: t}
+    else
+        let id = read_var(b, i) in
+        if not id.ok then
+            error_tp()
+        else
+            let ln = read_var(b, id.i) in
+            if not ln.ok then
+                error_tp()
+            else
+                let d = bytes_at(b, ln.i, ln.v) in
+                if not d.ok or seq_any(seen, fn(x) => x == id.v) == 1 then
+                    error_tp()
+                else
+                    let a = apply_tp(t, id.v, d.d) in
+                    if not a.ok then
+                        a
+                    else
+                        read_tp_of(b, d.i, a.tp, Cons(id.v, seen))
+
+# Repetir um parâmetro é erro (§7.4); desconhecidos são ignorados (§18.1).
+fn read_tp(b) = read_tp_of(b, 0, tp_default(), Nil)
+
+# ---- Testes (RFC 9000 §16 e A.2/A.3; RFC 9001 A.2)
+
+fn test_qc_var_rfc9000() = (read_var(rfc.hex_0x(9000, 8295, 0), 0)).v == 151288809941952652 and (read_var(rfc.hex_0x(9000, 8297, 0), 0)).v == 494878333 and (read_var(rfc.hex_0x(9000, 8297, 1), 0)).v == 15293 and (read_var(rfc.hex_0x(9000, 8298, 0), 0)).v == 37 and (read_var(rfc.hex_0x(9000, 8299, 0), 0)).v == 37 and vint(151288809941952652) == rfc.hex_0x(9000, 8295, 0) and vint(494878333) == rfc.hex_0x(9000, 8297, 0) and vint(15293) == rfc.hex_0x(9000, 8297, 1) and vint(37) == rfc.hex_0x(9000, 8298, 0)
+
+fn test_qc_var_limits() = count(vint(63)) == 1 and count(vint(64)) == 2 and count(vint(16383)) == 2 and count(vint(16384)) == 4 and count(vint(1073741823)) == 4 and count(vint(1073741824)) == 8 and (read_var(vint(max_var()), 0)).v == max_var() and not (read_var("\x40", 0)).ok and not (read_var("", 0)).ok and (read_var(vint(300), 0)).n == 2
+
+fn n0x(l, k) = oct_read_be(rfc.hex_0x(9000, l, k), 0, count(rfc.hex_0x(9000, l, k)))
+
+fn test_qc_number_of_packet() = decode_pn(n0x(8386, 0), n0x(8387, 0), 16) == n0x(8387, 1) and bytes_pn(n0x(8334, 1), n0x(8334, 0)) == 2 and bytes_pn(n0x(8339, 0), n0x(8334, 0)) == 3 and bytes_pn(0, 0 - 1) == 1 and decode_pn(0 - 1, 0, 8) == 0
+
+fn crypto_rfc9001() = rfc.hex(9001, 2388, 2395)
+
+fn test_qc_frame_crypto_rfc9001() = let r = read_frames(crypto_rfc9001()) in r.ok and seq_len(r.fs) == 1 and (match r.fs
+    Cons(f, t) => f.type_tag == f_crypto() and f.offset == 0 and count(f.data_bytes) == 241 and oct_on(f.data_bytes, 0) == 1 and codec_encode(f) == crypto_rfc9001()
+    Nil        => false)
+
+# Os parâmetros de transporte do ClientHello do RFC 9001 A.2 (extensão 0x39).
+fn tp_rfc9001() =
+    let ch = crypto_rfc9001() in
+    let i = rfc.rfc_find(ch, "\x00\x39\x00\x32", 0) in
+    oct_slice_part(ch, i + 4, i + 4 + 50)
+
+fn test_qc_tp_rfc9001() =
+    let r = read_tp(tp_rfc9001()) in
+    let t = r.tp in
+    r.ok and t.max_idle == 30000 and t.max_data == max_var() and t.bidi_local == 65535 and t.bidi_remote == 65535 and t.uni == 65535 and t.streams_bidi == 16 and t.streams_uni == 16 and t.has_iscid and t.iscid == oct_hex("8394c8f03e515708") and t.max_udp == 65527 and t.ack_exp == 3
+
+fn test_qc_tp_forth_back_e_errors() =
+    let t0 = tp_default() in
+    let t = {t0 with max_idle: 30000, max_data: 8388608, bidi_local: 4194304, bidi_remote: 4194304, uni: 4194304, streams_bidi: 100, streams_uni: 100, has_iscid: true, iscid: "abcd", max_udp: 1200, cid_limit: 4} in
+    (read_tp(encode_tp(t))).tp == t and not (read_tp(tp_int(3, 1199))).ok and not (read_tp(tp_int(10, 21))).ok and not (read_tp(tp_int(11, 16384))).ok and not (read_tp(tp_int(1, 5) + tp_int(1, 6))).ok and not (read_tp(tp_peer(2, "curto"))).ok and (read_tp(tp_peer(99, "x") + tp_int(1, 7))).tp.max_idle == 7 and not (read_tp(vint(1) + vint(5) + "ab")).ok
+
+fn test_qc_header_initial_rfc9001() =
+    let h = read_header(rfc.hex(9001, 2401, 2401) + oct_repeat(0, 1178), 0) in
+    h.ok and h.long and h.type_tag == t_initial() and h.version == 1 and h.dcid == oct_hex("8394c8f03e515708") and h.scid == "" and h.token == "" and h.length == 1182 and h.pn_off == 18 and h.end == 18 + 1182
+
+fn test_qc_header_short_e_rejections() =
+    let c = read_header(rfc.after(9001, 2539, "unprotected header =") + "x", 0) in
+    c.ok and not c.long and c.pn_off == 1 and not (read_header("\xc0\x00\x00\x00\x01\x15", 0)).ok and not (read_header(rfc.hex(9001, 2401, 2401), 0)).ok and not (read_header("", 0)).ok
+
+fn test_qc_frames_forth_back() =
+    let fs = [codec_ping(), ack(100, 5, 3, [{gap: 1, len: 2}]), crypto_frame(10, "abc"), stream(4, 0, "xy", true), stream(4, 7, "z", false), max_data(9999), max_stream_data(4, 77), reset_stream(8, 3, 100), stop_sending(8, 2), new_connection_id(2, 1, "cid1", oct_repeat(5, 16)), path_challenge("12345678"), close_transport(10, 6, "bye"), close_application(0, "done"), handshake_done()] in
+    let r = read_frames(encode_all(fs)) in
+    r.ok and seq_len(r.fs) == seq_len(fs) and r.fs == fs
+
+fn test_qc_frames_rejections() = (read_frames("")).err == "protocol_violation" and (read_frames("\x40\x01")).err == "frame_encoding_error" and not (read_frames(vint(6) + vint(0) + vint(10) + "abc")).ok and not (read_frames("\x2f")).ok and not (read_frames(vint(24) + vint(1) + vint(2) + "\x04abcd" + oct_repeat(0, 16))).ok and not (read_frames(vint(24) + vint(1) + vint(0) + "\x15" + oct_repeat(0, 37))).ok and (read_frames("\x00\x00\x00\x01")).ok

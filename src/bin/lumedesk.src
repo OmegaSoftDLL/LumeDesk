@@ -1,0 +1,148 @@
+# lumedesk — the single LumeDesk app: one program installed the same way on every computer
+#
+#   lumedesk [options]                  this computer as a node: mesh, VPN, remote access to it, RMM (the default)
+#   lumedesk connect <target> [opts]    open a window on another computer (LAN ip:port, mesh name or QuickSupport ID)
+#   lumedesk support [opts]             quick support: show a 9-digit ID and a temporary password, ask before access
+#   lumedesk coordinator [opts]         run the mesh coordinator on this computer (one per network; also panel, RMM)
+#   lumedesk relay [opts]               run a relay (for networks where direct connections fail)
+#   lumedesk admin | panel | release    coordinator tools (API client, panel users, signed agent releases)
+#   lumedesk play <file.ldrec>          play a session recording
+#   lumedesk mcp [opts]                 let an AI agent see and use trusted computers (MCP over stdio)
+#   lumedesk install [opts]             install LumeDesk
+#   lumedesk uninstall [--purge]        remove it
+#   lumedesk service install [opts]     install this computer's node as a Windows service (starts with Windows)
+#
+# Every role is the code of the separate binaries (src/app/*_app.src, coordinator/main_prog, relay/main_prog); this file
+# only reads the first word and passes the rest on. The node is the default, so the service worker can start it with
+# just its saved options, and the coordinator's HTTPS helper calls `lumedesk fetch <file>`.
+
+use sysinfo
+use seq
+use ../app/node_app
+use ../app/client_app
+use ../app/support_app
+use ../app/player_app
+use ../app/mcp_app
+use ../app/installer
+use ../app/gui_app
+use ../app/netsetup
+use ../app/account_app
+use ../service/conout
+use ../coordinator/main_prog
+use ../relay/main_prog
+use ../rmm/wake
+use ../vpn/wg_import
+use ../session/seckey
+use net
+
+fn app_help() = "LumeDesk — remote access, mesh VPN and RMM in one app" + chr(10) + chr(10) + "Usage: lumedesk [COMMAND] [OPTIONS]" + chr(10) + chr(10) + "Commands:" + chr(10) + "  (none)        this computer as a node: mesh, VPN, remote access, RMM (see `lumedesk --help-node`)" + chr(10) + "  connect       open a window on another computer (or @name from the address book)" + chr(10) + "  account       e-mail account: register, verify, login, join [--remote-only], find <ID>, recover, reset, logout" + chr(10) + "  network       create | setup | restore: this computer becomes the server of a network (setup asks domain, panel, certificate, first admin; restore puts back a daily backup)" + chr(10) + "  book          address book: list | add <name> <target> [--tag t] | remove <name>" + chr(10) + "  wol           wake a machine of this local network: wol <MAC> <broadcast>" + chr(10) + "  import-wg     how to move a WireGuard network here: import-wg <wg.conf> (keys are not read)" + chr(10) + "  status        this computer and the others in the network: direct/relay, latency, resources (--json)" + chr(10) + "  phone         phones with the WireGuard app: phone add <name> --endpoint <host:port> --out <file.conf> | list | remove" + chr(10) + "  tpm           seal this computer's identity to its TPM: tpm on | off | status (as administrator)" + chr(10) + "  passkeys      let a technician's security key sign in here during a session: passkeys prepare (administrator) | on | off | status" + chr(10) + "  support       quick support with a 9-digit ID" + chr(10) + "  coordinator   run the mesh coordinator (one per network)" + chr(10) + "  relay         run a relay" + chr(10) + "  admin         coordinator admin API client" + chr(10) + "  panel         panel users (coordinator)" + chr(10) + "  release       sign agent releases (offline key)" + chr(10) + "  invite        make a one-code invite (ldi_...) for `lumedesk --join`" + chr(10) + "  play          play a session recording" + chr(10) + "  mcp           MCP server for AI agents" + chr(10) + "  install       install LumeDesk on this computer (Program Files, service, starts with Windows)" + chr(10) + "  uninstall     remove LumeDesk from this computer (--purge also deletes its data)" + chr(10) + "  service       install | uninstall | start | stop (Windows service)" + chr(10) + chr(10) + "Each command has its own --help."
+
+fn app_route(xs) =
+    let first = if xs == Nil then "" else seq_nth(xs, 0) in
+    let rest = seq_drop(xs, 1) in
+    if first == "--help" or first == "-h" or first == "help" then {role: "help", args: Nil}
+    else if first == "--help-node" then {role: "node", args: ["--help"]}
+    else if first == "connect" then {role: "client", args: rest}
+    else if first == "account" then {role: "account", args: rest}
+    else if first == "book" then {role: "book", args: rest}
+    else if first == "wol" then {role: "wol", args: rest}
+    else if first == "import-wg" then {role: "import-wg", args: rest}
+    else if first == "status" then {role: "status", args: rest}
+    else if first == "phone" then {role: "phone", args: rest}
+    else if first == "tpm" then {role: "tpm", args: rest}
+    else if first == "passkeys" then {role: "passkeys", args: rest}
+    else if first == "security-key" then {role: "security-key", args: rest}
+    else if seckey.skey_plugin_arg(first) then {role: "passkey-plugin", args: Nil}
+    else if first == "support" then {role: "support", args: rest}
+    else if first == "coordinator" then {role: "coordinator", args: rest}
+    else if first == "admin" or first == "panel" or first == "release" or first == "fetch" or first == "mail" or first == "invite" or first == "api-client" then {role: "coordinator", args: xs}
+    else if first == "relay" then {role: "relay", args: rest}
+    else if first == "play" then {role: "play", args: rest}
+    else if first == "mcp" then {role: "mcp", args: rest}
+    else if first == "install" then {role: "install", args: rest}
+    else if first == "network" then {role: "network", args: rest}
+    else if first == "uninstall" then {role: "uninstall", args: rest}
+    else if first == "purge-system" then {role: "purge-system", args: rest}
+    else {role: "node", args: xs}
+
+# Double-clicked download (no arguments, outside the install folder): the install menu.
+# `gui` (the Start menu shortcut) opens the main window, `tray` (at logon) only its icon; `install-gui --elevated` is the copy the UAC prompt started.
+fn app_main(xs0) =
+    let xs = installer.ins_take_asker(installer.ins_take_user_dir(xs0)) in
+    if installer.ins_double_click(xs) then
+        gui_app.gui_installer_main(Nil)
+    else if xs != Nil and seq_nth(xs, 0) == "install-gui" then
+        gui_app.gui_installer_main(seq_drop(xs, 1))
+    else if xs == ["gui"] then
+        gui_app.gui_main_window("")
+    else if xs == ["tray"] then
+        gui_app.gui_tray_main()
+    else if xs == [client_app.client_help_arg()] then
+        client_app.client_shortcuts_help_main()
+    else if count(xs) == 1 and count(seq_nth(xs, 0)) > 11 and slice(seq_nth(xs, 0), 0, 11) == "lumedesk://" then
+        gui_app.gui_url_main(seq_nth(xs, 0))
+    else
+        app_dispatch(xs)
+
+fn app_dispatch(xs) =
+    let r = app_route(xs) in
+    if r.role == "help" then (let o = con_out(app_help() + chr(10)) in 0)
+    else if r.role == "client" then client_app.client_app_main(r.args)
+    else if r.role == "account" then account_app.acct_main(r.args)
+    else if r.role == "book" then client_app.client_book_main(r.args)
+    else if r.role == "wol" then app_wol(r.args)
+    else if r.role == "import-wg" then app_import_wg(r.args)
+    else if r.role == "status" then node_app.node_status_main(r.args)
+    else if r.role == "phone" then node_app.node_phone_main(r.args)
+    else if r.role == "tpm" then node_app.node_tpm_main(r.args)
+    else if r.role == "passkeys" then seckey.skey_passkeys_main(r.args)
+    else if r.role == "security-key" then seckey.skey_helper_main(r.args)
+    else if r.role == "passkey-plugin" then seckey.skey_plugin_main()
+    else if r.role == "support" then support_app.support_app_main(r.args)
+    else if r.role == "coordinator" then coordinator_execute_with(r.args)
+    else if r.role == "relay" then relay_execute_with(r.args)
+    else if r.role == "play" then player_app.player_app_main(r.args)
+    else if r.role == "mcp" then mcp_app.mcp_app_main(r.args)
+    else if r.role == "install" then installer.ins_install_main(r.args)
+    else if r.role == "network" and r.args != Nil and seq_nth(r.args, 0) == "create" then netsetup.net_create_main(seq_drop(r.args, 1))
+    else if r.role == "network" and r.args != Nil and seq_nth(r.args, 0) == "setup" then netsetup.net_setup_main(seq_drop(r.args, 1))
+    else if r.role == "network" and r.args != Nil and seq_nth(r.args, 0) == "restore" then netsetup.net_restore_main(seq_drop(r.args, 1))
+    else if r.role == "network" and r.args != Nil and seq_nth(r.args, 0) == "export-two" then netsetup.net_export_two_main(seq_drop(r.args, 1))
+    else if r.role == "network" and r.args != Nil and seq_nth(r.args, 0) == "import-two" then netsetup.net_import_two_main(seq_drop(r.args, 1))
+    else if r.role == "network" and r.args != Nil and seq_nth(r.args, 0) == "vpn" then netsetup.net_vpn_main(seq_drop(r.args, 1))
+    else if r.role == "network" and r.args != Nil and seq_nth(r.args, 0) == "settings" then netsetup.net_settings_main(seq_drop(r.args, 1))
+    else if r.role == "uninstall" then installer.ins_uninstall_main(r.args)
+    else if r.role == "purge-system" then installer.ins_purge_system_main()
+    else node_app.node_app_main(r.args)
+
+fn test_app_route() =
+    (app_route(["connect", "pc.lume"])).role == "client" and (app_route(["connect", "pc.lume"])).args == ["pc.lume"] and (app_route(["admin", "devices"])).args == ["admin", "devices"] and (app_route(["fetch", "f"])).role == "coordinator" and (app_route(["--listen", "0.0.0.0:7070"])).role == "node" and (app_route(["service", "run"])).role == "node" and (app_route(Nil)).role == "node" and (app_route(["--help"])).role == "help" and (app_route(["book", "list"])).args == ["list"] and (app_route(["install", "--quiet"])).role == "install" and (app_route(["uninstall"])).role == "uninstall" and (app_route(["-Embedding"])).role == "passkey-plugin" and (app_route(["passkeys", "on"])).args == ["on"]
+
+print str(os_exit(app_main(seq_map(seq_range(1, os_arg_count()), fn(i) => os_arg_at(i)))))
+
+# Request 113: `lumedesk wol <mac> <broadcast>` sends the Wake-on-LAN magic packet (net_wol) on this computer's
+# local network; the panel runs it on a machine next to the one that is off (rmm/wake.src).
+# Item 145: `lumedesk import-wg <wg.conf>` prints how to move that WireGuard network to LumeDesk (vpn/wg_import.src).
+fn app_import_wg(xs) =
+    let path = if count(xs) == 1 then seq_nth(xs, 0) else "" in
+    if path == "" then
+        (let e = emit("usage: lumedesk import-wg <wg.conf>" + chr(10)) in 2)
+    else if fs_path_exists(path) != 1 then
+        (let e = emit("error: " + path + " not found" + chr(10)) in 1)
+    else if fs_size(path) > wg_import.wgi_max_bytes() then
+        (let e = emit("error: the file is larger than " + str(wg_import.wgi_max_bytes()) + " bytes" + chr(10)) in 1)
+    else
+        let r = wg_import.wgi_parse(fs_read_file(path)) in
+        if not r.ok then (let e = emit("error: " + r.err + chr(10)) in 1) else (let o = emit(wg_import.wgi_plan(r)) in 0)
+
+fn app_wol(xs) =
+    let mac = if count(xs) == 2 then wake.wak_mac(seq_nth(xs, 0)) else "" in
+    let net = if count(xs) == 2 then wake.wak_net24(seq_nth(xs, 1)) else "" in
+    if mac == "" or net == "" or not app_ends_255(seq_nth(xs, 1)) then
+        (let e = emit("usage: lumedesk wol <MAC> <local broadcast address, e.g. 192.168.1.255>" + chr(10)) in 2)
+    else if net_wol(mac, seq_nth(xs, 1)) == 1 then
+        (let o = emit("magic packet sent to " + mac + " via " + seq_nth(xs, 1) + chr(10)) in 0)
+    else
+        (let e = emit("error: the magic packet could not be sent" + chr(10)) in 1)
+
+priv fn app_ends_255(t) = count(t) > 4 and slice(t, count(t) - 4, count(t)) == ".255"

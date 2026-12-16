@@ -1,0 +1,18 @@
+# conout.src — text for the person at a terminal, safe when there is no terminal
+#
+#   con_out(text) -> int
+#
+# On Windows a program started by the UAC prompt, by a shortcut or by "Installed apps" has no standard output, and
+# there the Lume's emit ends the process at once with exit code 3 (found on the owner's PC on 29/11/2026: the network
+# was never created, setup.log stopped at the line just before the first emit). Appending to
+# /dev/stdout writes to the same place when it exists and answers 0 when it does not.
+# Only for the short messages of commands (install, network, help): the append waits for the reader of a pipe, so the
+# agent's and the client's running logs keep emit.
+
+fn con_out(text) = if os_platform() == "windows" then fs_append_sync("/dev/stdout", text) else let e = emit(text) in 1
+
+priv fn con_result(wrote) = if wrote == 1 then 1 else 0
+
+law con_result_bit(w: int) = if w == 1 then con_result(w) == 1 else con_result(w) == 0
+
+fn test_con_out() = con_out("") >= 0 and con_result(0) == 0

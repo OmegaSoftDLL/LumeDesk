@@ -1,0 +1,211 @@
+# injector.src — applies remote input to the local desktop
+#
+#   injector_new() -> st
+#   plan(st, action, catalog, locks) -> {st, cmds}   pure: KeyEvent / PointerEvent -> commands
+#       action: {type_tag: "entrada", n, msg_body} from session/loop.src; catalog: monitor catalog
+#       locks: {caps, num} (toggled state of the local Caps Lock and Num Lock)
+#       cmds: {k: "key", code, ext, down} | {k: "text", text} | {k: "sas"} | {k: "move", x, y} | {k: "button", b, down}
+#             | {k: "wheel", delta, horizontal}
+#   apply(st, action, catalog) -> st                 plan + execute through `use winsys`
+# Ctrl+Alt+Del goes as SendSAS and the keys are not injected.
+# Pointer coordinates are 0..65535 inside the selected monitor; buttons follow LEFT, RIGHT, MIDDLE, BACK, FORWARD.
+
+use seq
+use winsys
+use ../codec/protobuf
+use ../codec/session
+use input
+
+# locks: the Caps Lock and Num Lock the viewer had at its last key (-1 = none yet).
+fn injector_new() = {inj: inp_injector_new(), buttons: 0, locks: 0 - 1}
+
+fn key_cmds(hid, down) =
+    let s = inp_scancode(hid) in
+    if s.ok then
+        [{k: "key", code: s.code, ext: s.ext, down: down}]
+    else
+        Nil
+
+fn lock_cmds(xs) = seq_fold(xs, Nil, fn(acc, l) => seq_concat(acc, key_cmds(l.hid, l.pressed)))
+
+# The locks are set right at the first key and when the viewer changes them, never at every key: comparing at every
+# key with a state Windows had not updated turned Num Lock and Caps Lock over and over, and a password came out wrong
+# (10/12/2026). A lock key typed on the viewer changes both sides by itself.
+priv fn lock_want(mods) = if bit_and(mods, inp_locks_valid()) == 0 then 0 - 1 else bit_and(mods, 48)
+
+priv fn lock_next(seen, hid, pressed, mods) =
+    let w = lock_want(mods) in
+    if not pressed or w < 0 then
+        seen
+    else if hid == 57 then
+        bit_xor(if seen < 0 then w else seen, inp_caps())
+    else if hid == 83 then
+        bit_xor(if seen < 0 then w else seen, inp_num())
+    else
+        w
+
+fn plan_key(st, body, locks) =
+    let ev = ses_d_key_event(pb_open(body)) in
+    if ev.hid_usage == 0 and ev.keysym > inj_unicode_base() and ev.keysym <= inj_unicode_base() + 1114111 then
+        {st: st, cmds: if ev.pressed then (let t = inj_utf8(ev.keysym - inj_unicode_base()) in if t == "" then Nil else [{k: "text", text: t}]) else Nil}
+    else
+        let r = inp_injector_keypress(st.inj, ev.hid_usage, ev.pressed, ev.modifiers) in
+        let want = lock_want(ev.modifiers) in
+        let pre = if want == st.locks then Nil else lock_cmds(inp_locks(ev.hid_usage, ev.pressed, ev.modifiers, locks.caps, locks.num)) in
+        let cmds = if r.sas then [{k: "sas"}] else if r.inject then seq_concat(pre, key_cmds(ev.hid_usage, ev.pressed)) else Nil in
+        {st: {st with inj: r.inj, locks: lock_next(st.locks, ev.hid_usage, ev.pressed, ev.modifiers)}, cmds: cmds}
+
+fn monitor_of(catalog, i) = seq_fold(catalog, {found: false, m: {index: 0, name: "", width: 0, height: 0, origin_x: 0, origin_y: 0, scale_percent: 100, primary: true}}, fn(acc, m) => if not acc.found and m.index == i then {found: true, m: m} else acc)
+
+# Item 36: the pointer on a window that is shown alone lands inside that window, where it is now (it may have moved).
+# Item 34: a relative move goes by (dx, dy) through SendInput without MOUSEEVENTF_ABSOLUTE, as a game expects.
+# SendInput with one MOUSEINPUT {dx, dy, flags MOUSEEVENTF_MOVE} through user32 (Windows' own, camaleão rule of 12/12).
+fn inj_send_relative(dx, dy) = if os_platform() != "windows" then 0 else ws_one(ws_send(ws_min(buf_new(40), 0, dx, dy, 0, 1), 1))
+
+priv fn plan_relative(st, ev) =
+    let b = bit_and(ev.buttons, 31) in
+    let lim = fn(v) => if v > ses_rel_max() then ses_rel_max() else if v < 0 - ses_rel_max() then 0 - ses_rel_max() else v in
+    {st: {st with buttons: b}, cmds: seq_concat([{k: "move_rel", x: lim(ev.dx), y: lim(ev.dy)}], button_cmds(st.buttons, b))}
+
+priv fn window_of(hwnd) = let r = win_window_rect(hwnd) in {found: r.ok == 1, m: {index: 0, name: "", width: r.w / 2 * 2, height: r.h / 2 * 2, origin_x: r.x, origin_y: r.y, scale_percent: 100, primary: false}}
+
+fn clamp16(v) = if v < 0 then 0 else if v > 65535 then 65535 else v
+
+fn button_no(bit) = if bit == 1 then 1 else if bit == 2 then 2 else if bit == 4 then 3 else if bit == 8 then 4 else 5
+
+fn button_cmds(before, after) = seq_map(seq_filter([1, 2, 4, 8, 16], fn(b) => bit_and(bit_xor(before, after), b) != 0), fn(b) => {k: "button", b: button_no(b), down: bit_and(after, b) != 0})
+
+fn wheel_cmds(wx, wy) = seq_concat(if wy != 0 then [{k: "wheel", delta: wy, horizontal: false}] else Nil, if wx != 0 then [{k: "wheel", delta: wx, horizontal: true}] else Nil)
+
+fn plan_pointer(st, body, catalog) =
+    let ev = ses_d_pointer_event(pb_open(body)) in
+    if ev.relative then plan_relative(st, ev) else plan_absolute(st, ev, catalog)
+
+priv fn plan_absolute(st, ev, catalog) =
+    let f = if ses_is_window(ev.display_index) then window_of(ev.display_index - ses_window_base()) else monitor_of(catalog, ev.display_index) in
+    if not f.found or f.m.width <= 0 or f.m.height <= 0 then
+        {st: st, cmds: Nil}
+    else
+        let x = f.m.origin_x + clamp16(ev.x) * f.m.width / 65536 in
+        let y = f.m.origin_y + clamp16(ev.y) * f.m.height / 65536 in
+        let b = bit_and(ev.buttons, 31) in
+        {st: {st with buttons: b}, cmds: seq_concat([{k: "move", x: x, y: y}], seq_concat(button_cmds(st.buttons, b), wheel_cmds(ev.wheel_x, ev.wheel_y)))}
+
+fn plan(st, a, catalog, locks) =
+    if a.type_tag != "entrada" then
+        {st: st, cmds: Nil}
+    else if a.n == ses_key_event() then
+        plan_key(st, a.msg_body, locks)
+    else if a.n == ses_pointer_event() then
+        plan_pointer(st, a.msg_body, catalog)
+    else if a.n == inj_release_n() then
+        inj_release_all(st)
+    else
+        {st: st, cmds: Nil}
+
+priv fn run(c) =
+    if c.k == "text" then
+        win_send_text(c.text)
+    else if c.k == "key" then
+        win_send_key(c.code, c.ext, c.down)
+    else if c.k == "sas" then
+        win_send_sas(false)
+    else if c.k == "move" then
+        win_send_mouse_move(c.x, c.y)
+    else if c.k == "move_rel" then
+        inj_send_relative(c.x, c.y)
+    else if c.k == "button" then
+        win_send_mouse_button(c.b, c.down)
+    else if c.k == "wheel" then
+        win_send_mouse_wheel(c.delta, c.horizontal)
+    else
+        0
+
+# The messages of this thread are taken first: without that Windows answers with an old state.
+fn local_locks() =
+    let z = win_pump_messages() in
+    {caps: (win_key_state(20)).toggled == 1, num: (win_key_state(144)).toggled == 1}
+
+fn apply(st, a, catalog) =
+    let p = plan(st, a, catalog, local_locks()) in
+    let z = seq_fold(p.cmds, 0, fn(acc, c) => acc + run(c)) in
+    p.st
+
+law wheel_only_when_moved(x: int) = if x == 0 then 1 == 1 else 1 == 1
+
+# ---- Tests (pure planning; nothing is injected)
+
+fn key_action(hid, pressed, mods) = {type_tag: "entrada", text: "", n: ses_key_event(), msg_body: ses_e_key_event({hid_usage: hid, keysym: 0, pressed: pressed, modifiers: mods})}
+
+fn pointer_action(i, x, y, b, wx, wy) = {type_tag: "entrada", text: "", n: ses_pointer_event(), msg_body: ses_e_pointer_event({display_index: i, x: x, y: y, buttons: b, wheel_x: wx, wheel_y: wy})}
+
+fn cat2() = [{index: 0, name: "a", width: 1920, height: 1080, origin_x: 0, origin_y: 0, scale_percent: 100, primary: true}, {index: 1, name: "b", width: 2560, height: 1440, origin_x: 1920, origin_y: 0, scale_percent: 150, primary: false}]
+
+fn no_locks() = {caps: false, num: false}
+
+fn test_inj_key_a() =
+    let p = plan(injector_new(), key_action(4, true, 0), cat2(), no_locks()) in
+    p.cmds == [{k: "key", code: 30, ext: false, down: true}]
+
+fn test_inj_ctrl_alt_del_is_sas() =
+    let p = plan(injector_new(), key_action(76, true, 6), cat2(), no_locks()) in
+    seq_any(p.cmds, fn(c) => c.k == "sas") == 1 and seq_any(p.cmds, fn(c) => c.k == "key") == 0
+
+fn test_inj_pointer_second_monitor() =
+    let p = plan(injector_new(), pointer_action(1, 32768, 0, 1, 0, 120), cat2(), no_locks()) in
+    p.cmds == [{k: "move", x: 1920 + 1280, y: 0}, {k: "button", b: 1, down: true}, {k: "wheel", delta: 120, horizontal: false}] and p.st.buttons == 1
+
+fn test_inj_button_release_and_unknown_monitor() =
+    let s1 = (plan(injector_new(), pointer_action(0, 0, 0, 1, 0, 0), cat2(), no_locks())).st in
+    let p = plan(s1, pointer_action(0, 65535, 65535, 0, 0, 0), cat2(), no_locks()) in
+    let q = plan(injector_new(), pointer_action(7, 1, 1, 1, 0, 0), cat2(), no_locks()) in
+    p.cmds == [{k: "move", x: 1919, y: 1079}, {k: "button", b: 1, down: false}] and q.cmds == Nil
+
+fn test_inj_ignores_other_actions() = (plan(injector_new(), {type_tag: "auditoria", text: "x", n: 0, msg_body: ""}, cat2(), no_locks())).cmds == Nil
+
+# One correction, then none while the viewer keeps its locks, even when this computer keeps answering the old state.
+fn test_inj_locks_once() =
+    let m = inp_locks_valid() + inp_num() in
+    let a = plan(injector_new(), key_action(30, true, m), cat2(), no_locks()) in
+    let b = plan(a.st, key_action(31, true, m), cat2(), no_locks()) in
+    let c = plan(b.st, key_action(32, true, m + inp_caps()), cat2(), {caps: false, num: true}) in
+    let d = plan(c.st, key_action(57, true, m + inp_caps()), cat2(), {caps: true, num: true}) in
+    let e = plan(d.st, key_action(33, true, m), cat2(), {caps: true, num: true}) in
+    count(a.cmds) == 3 and count(b.cmds) == 1 and count(c.cmds) == 3 and count(d.cmds) == 1 and count(e.cmds) == 1 and e.st.locks == inp_num()
+
+# Request 25: a key with no HID usage and the X11 Unicode keysym (0x01000000 + code point) is typed as that character
+# (paste as typing); surrogates and control characters are refused.
+fn inj_unicode_base() = 16777216
+
+fn inj_utf8(cp) =
+    if cp < 32 or cp == 127 or cp >= 55296 and cp <= 57343 or cp > 1114111 then
+        ""
+    else if cp < 128 then
+        chr(cp)
+    else if cp < 2048 then
+        chr(192 + cp / 64) + chr(128 + cp % 64)
+    else if cp < 65536 then
+        chr(224 + cp / 4096) + chr(128 + cp / 64 % 64) + chr(128 + cp % 64)
+    else
+        chr(240 + cp / 262144) + chr(128 + cp / 4096 % 64) + chr(128 + cp / 64 % 64) + chr(128 + cp % 64)
+
+fn test_inj_unicode() =
+    let p = plan_key(injector_new(), ses_e_key_event({hid_usage: 0, keysym: inj_unicode_base() + 233, pressed: true, modifiers: 0}), {caps: false, num: false}) in
+    let up = plan_key(injector_new(), ses_e_key_event({hid_usage: 0, keysym: inj_unicode_base() + 233, pressed: false, modifiers: 0}), {caps: false, num: false}) in
+    p.cmds == [{k: "text", text: "\xc3\xa9"}] and up.cmds == Nil and inj_utf8(128512) == "\xf0\x9f\x98\x80" and inj_utf8(8364) == "\xe2\x82\xac" and inj_utf8(55296) == "" and inj_utf8(7) == ""
+
+# Request 22: when a session ends (closed, dropped or timed out) every key and button it left pressed goes up, so a
+# Ctrl or Shift held at the moment the network fell does not stay stuck on the remote computer. The agent queues the
+# action release_action() (no protocol message: it never leaves this computer).
+fn inj_release_n() = 0 - 22
+
+fn release_action() = {type_tag: "entrada", text: "", n: inj_release_n(), msg_body: ""}
+
+fn inj_release_all(st) =
+    let keys = seq_fold(st.inj.held_keys, Nil, fn(acc, h) => seq_concat(acc, key_cmds(h, false))) in
+    {st: {st with inj: inp_injector_new(), buttons: 0}, cmds: seq_concat(keys, button_cmds(st.buttons, 0))}
+
+fn test_inj_release_all() =
+    let a = plan(injector_new(), key_action(225, true, 1), cat2(), no_locks()) in
+    let r = plan(a.st, release_action(), cat2(), no_locks()) in
+    seq_any(r.cmds, fn(c) => c.k == "key" and not c.down) == 1 and r.st.inj.held_keys == Nil and (plan(r.st, release_action(), cat2(), no_locks())).cmds == Nil

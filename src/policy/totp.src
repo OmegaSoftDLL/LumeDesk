@@ -1,0 +1,111 @@
+# totp.src — TOTP (RFC 6238, HMAC-SHA256, 6 dígitos, passo de 30 s) e o segredo do agente
+#
+#   codigo(chave, unix_s) -> 0..999999
+#   contadores_casados(chave, codigo, unix_s) -> contadores (ts/30) com o código, janela ±1 passo, crescentes
+#   ler_codigo(texto) -> {ok, n}            exatamente 6 dígitos ASCII depois do trim
+#   segredo_de_texto(texto) -> {ok, chave}  Base32 sem padding, tolera espaços, '-', '=' e minúsculas; ≥ 10 bytes
+#   gerar_segredo() -> {ok, texto}          20 bytes do CSPRNG em Base32 (32 caracteres)
+#   rotulo_arquivo(s); uri(nome, segredo_texto)
+# A comparação do código é feita sem desvio dependente do segredo (ct_eq).
+
+use seq
+use ../codec/octets
+use ../codec/strings
+use ../codec/base32
+use ../crypto/crypto
+
+priv fn step_s() = 30
+
+fn min_key_material() = 10
+
+fn size_key_material_generated() = 20
+
+priv fn max_label() = 48
+
+fn counter(unix_s)
+  requires unix_s >= 0
+  ensures result >= 0 and result <= unix_s
+= unix_s / 30
+
+fn trunc(tag) =
+    let off = bit_and(oct_on(tag, 31), 15) in
+    let bin = bit_or(bit_or(bit_shl(bit_and(oct_on(tag, off), 127), 24), bit_shl(oct_on(tag, off + 1), 16)), bit_or(bit_shl(oct_on(tag, off + 2), 8), oct_on(tag, off + 3))) in
+    bin % 1000000
+
+fn code_n(key, unix_s) = trunc(crypto.crypto_hmac_sha256(key, oct_u64be(counter(if unix_s < 0 then 0 else unix_s))))
+
+law code_six_digits(t: int) = if t >= 0 then counter(t) >= 0 else 1 == 1
+
+# Instantes [t − 30 (saturado), t, t + 30], nesta ordem; contadores casados sem repetição consecutiva.
+fn counters_matched(key, code_num, t) =
+    let ts = [if t >= 30 then t - 30 else 0, t, t + 30] in
+    let matched = seq_filter(ts, fn(x) => ct_eq(code_n(key, x), code_num) == 1) in
+    let cs = seq_map(matched, fn(x) => counter(x)) in
+    seq_rev(seq_fold(cs, Nil, fn(acc, c) => match acc
+        Cons(h, r) => if h == c then acc else Cons(c, acc)
+        Nil        => [c]))
+
+priv fn totp_verify(key, code_num, t) = counters_matched(key, code_num, t) != Nil
+
+priv fn digit(c) = c >= 48 and c <= 57
+
+fn read_code(s) =
+    let t = strings.trim(s) in
+    if count(t) == 6 and seq_all(seq_range(0, 6), fn(i) => digit(ord(at(t, i)))) == 1 then {ok: true, n: toint(t)} else {ok: false, n: 0}
+
+fn clear(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = ord(at(s, i)) in
+        if c == 32 or c == 9 or c == 10 or c == 13 or c == 45 or c == 61 then
+            clear(s, i + 1, acc)
+        else
+            clear(s, i + 1, acc + chr(if c >= 97 and c <= 122 then c - 32 else c))
+
+fn key_material_of_text(s) =
+    let d = base32.decode_msg(clear(s, 0, "")) in
+    if d.ok and count(d.data_bytes) >= min_key_material() then {ok: true, key: d.data_bytes} else {ok: false, key: ""}
+
+fn generate_key_material() =
+    let a = crypto.random(size_key_material_generated()) in
+    if a.ok then {ok: true, text: base32.base32_encode(a.data_bytes)} else {ok: false, text: ""}
+
+# Troca tudo fora de [A-Za-z0-9._-] por '_' (um por caractere Unicode), corta em 48, vazio vira "node".
+fn label_file(s) =
+    let cs = seq_filter(seq_range(0, count(s)), fn(i) => bit_and(ord(at(s, i)), 192) != 128) in
+    let t = seq_fold(seq_take(cs, max_label()), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 95 or c == 45 then chr(c) else "_")) in
+    if t == "" then "node" else t
+
+fn uri(display_name, key_material) = "otpauth://totp/LumeDesk:" + label_file(display_name) + "?secret=" + key_material + "&issuer=LumeDesk&algorithm=SHA256&digits=6&period=30"
+
+# ---- Testes
+
+fn key_rfc() = "12345678901234567890123456789012"
+
+# RFC 6238 Apêndice B (SHA-256), truncado aos 6 últimos dígitos.
+fn test_totp_rfc6238() =
+    let k = key_rfc() in
+    code_n(k, 59) == 119246 and code_n(k, 1111111109) == 84774 and code_n(k, 1111111111) == 62674 and code_n(k, 1234567890) == 819424 and code_n(k, 2000000000) == 698825
+
+# 17: chave 32 × 0x42, t = 1 744 070 490: o código 777880 casa dois contadores.
+fn test_totp_collision() = let k = oct_repeat(66, 32) in count(counters_matched(k, 777880, 1744070490)) == 2
+
+# Janela ±1 passo; fora dela não casa; perto de t = 0 não repete contador.
+fn test_totp_window() =
+    let k = key_rfc() in
+    let c = code_n(k, 1000) in
+    totp_verify(k, c, 1000) and totp_verify(k, c, 1029) and totp_verify(k, c, 1000 - 30) and not totp_verify(k, c, 1000 + 90) and count(counters_matched(k, code_n(k, 0), 10)) == 1
+
+# 21: segredo gerado tem 20 bytes; minúsculas, espaços e '=' tolerados; curto e inválido recusados.
+fn test_totp_key_material() =
+    let g = generate_key_material() in
+    let d = key_material_of_text(g.text) in
+    let k = base32.base32_encode(oct_repeat(7, 20)) in
+    let loose = key_material_of_text(strings.lowercase(slice(k, 0, 4)) + " " + slice(k, 4, 16) + "-" + slice(k, 16, count(k)) + "==") in
+    g.ok and count(g.text) == 32 and d.ok and count(d.key) == 20 and loose.ok and loose.key == oct_repeat(7, 20) and not (key_material_of_text("short")).ok and not (key_material_of_text("not base32 !!")).ok
+
+# 21: URI, código e rótulo de arquivo.
+fn test_totp_uri_code_label() =
+    let u = uri("Office PC", "ABC") in
+    slice(u, 0, 41) == "otpauth://totp/LumeDesk:Office_PC?secret=" and (read_code(" 012345 ")).n == 12345 and (read_code(" 012345 ")).ok and not (read_code("12345")).ok and not (read_code("12345a")).ok and label_file("ID abc/def") == "ID_abc_def" and label_file("") == "node" and count(label_file(oct_repeat(97, 60))) == 48 and label_file("ção") == "__o"

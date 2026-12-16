@@ -1,0 +1,147 @@
+# coord_teste.src — um coordenador mínimo, só para testes
+#
+# Não é o coordenador do LumeDesk (etapa 13). Atende vários nós num laço com
+# epoll: Noise IK com o prólogo de controle, EnrollRequest -> EnrollResponse
+# (self, pares do mesmo tenant, um relay com ticket), NetmapBatch para os outros
+# nós quando alguém entra ou muda de endpoints, RelayTicketResponse com tickets
+# novos e eco do Keepalive. Endereços: 100.64.0.<n> e fd7a:115c:a1e0::<n>, na
+# ordem de chegada; nome = hostname em minúsculas com espaços trocados por "-".
+#
+#   servir_ate(cfg, prazo_ms) com cfg = test_coordinator_config(id, ip, porta, relay_addr, relay_pub, segredo)
+
+use seq
+use netctl
+use ../codec/octets
+use ../codec/strings
+use ../codec/wire
+use ../codec/protobuf
+use ../codec/control
+use ../noise/noise
+use ../relay/ticketing
+use client
+use connection
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+law port_validates(p: int) = if p >= 1 and p <= 65535 then p > 0 else 1 == 1
+
+fn test_coordinator_config(id, ip, port, relay_addr, relay_pub, key_material) = {id: id, ip: ip, port: port, relay_addr: relay_addr, relay_pub: relay_pub, key_material: key_material}
+
+priv fn conn_empty() = {fd: 0 - 1, phase: 0, buf: "", session: noise.session_empty(), node: ctl_node_empty(), idx: 0}
+
+priv fn label(h) = seq_fold(seq_bytes(strings.lowercase(h)), "", fn(acc, b) => acc + (if b == 32 then "-" else chr(b)))
+
+priv fn find(st, fd) = seq_fold(st.conns, {found: false, c: conn_empty()}, fn(acc, c) => if c.fd == fd then {found: true, c: c} else acc)
+
+priv fn swap(st, c) = {st with conns: seq_map(st.conns, fn(x) => if x.fd == c.fd then c else x)}
+
+priv fn close_conn(st, c) =
+    let a = epoll_del(st.ep, c.fd) in
+    let b = net_close(c.fd) in
+    {st with conns: seq_filter(st.conns, fn(x) => x.fd != c.fd)}
+
+# Escreve um envelope numa conexão e guarda o nonce novo.
+priv fn write(st, c, n, msg_body) =
+    let w = noise.noise_write(c.session, ctl_e_envelope(n, msg_body)) in
+    let z = connection.write_everything(c.fd, w.frame) in
+    swap(st, {c with session: w.session})
+
+fn relay_info(st, c) = {host_port: st.cfg.relay_addr, exchange_key: st.cfg.relay_pub, ticket: ticketing.bytes((ticketing.do_emit_random(st.cfg.key_material, c.node.exchange_key, st.cfg.relay_pub, os_unix_time() + 300)).t), stun_address: ""}
+
+fn others(st, c) = seq_filter(st.conns, fn(x) => x.fd != c.fd and x.phase == 2)
+
+fn announce(st, c, delta) = seq_fold(others(st, c), st, fn(acc, x) => let a = find(acc, x.fd) in write(acc, a.c, ctl_netmap_batch(), ctl_e_netmap_batch({deltas: [delta]})))
+
+priv fn enroll(st, c, req) =
+    let i = st.next in
+    let n0 = ctl_node_empty() in
+    let node = {n0 with signing_key: c.node.signing_key, exchange_key: c.node.exchange_key, tenant: "acme", hostname: label(req.hostname), fqdn: label(req.hostname) + ".lume", ipv4: "100.64.0." + str(i), ipv6: "fd7a:115c:a1e0::" + str(i), endpoints: req.endpoints} in
+    let c1 = {c with phase: 2, node: node, idx: i} in
+    let st1 = swap({st with next: i + 1}, c1) in
+    let mesh_peers = seq_map(others(st1, c1), fn(x) => x.node) in
+    let st2 = write(st1, c1, ctl_enroll_response(), ctl_e_enroll_response({protocol_version: 1, has_self_node: true, self_node: node, peers: mesh_peers, relays: [relay_info(st1, c1)], peer_count: seq_len(mesh_peers)})) in
+    announce(st2, c1, ctl_delta_upsert(node))
+
+priv fn msg_text(st, c, e) =
+    if c.phase == 1 then
+        (if e.n == ctl_enroll_request() then enroll(st, c, ctl_d_enroll_request(pb_open(e.msg_body))) else close_conn(st, c))
+    else if e.n == ctl_endpoint_update() then
+        (let u = ctl_d_endpoint_update(pb_open(e.msg_body)) in let node = c.node in let c1 = {c with node: {node with endpoints: u.endpoints}} in announce(swap(st, c1), c1, ctl_delta_endpoints({signing_key: node.signing_key, endpoints: u.endpoints})))
+    else if e.n == ctl_relay_ticket_request() then
+        write(st, c, ctl_relay_ticket_response(), ctl_e_relay_ticket_response({relays: [relay_info(st, c)]}))
+    else if e.n == ctl_keepalive() then
+        write(st, c, ctl_keepalive(), e.msg_body)
+    else
+        st
+
+priv fn process_input(st, fd) =
+    let a = find(st, fd) in
+    if not a.found then
+        st
+    else
+        let c = a.c in
+        if c.phase == 0 then
+            (if count(c.buf) < noise.size_msg1() then st else let h = noise.accept(st.cfg.id, wire.prologue_control(), oct_take(c.buf, noise.size_msg1())) in if not h.ok then close_conn(st, c) else let z = connection.write_everything(c.fd, h.msg2) in let n0 = c.node in process_input(swap(st, {c with phase: 1, buf: oct_drop(c.buf, noise.size_msg1()), session: h.session, node: {n0 with signing_key: h.mesh_peer.sgn, exchange_key: h.mesh_peer.exchange}}), fd))
+        else
+            let x = client.client_extract(c.buf) in
+            if x.st == 0 then
+                st
+            else if x.st == 2 then
+                close_conn(st, c)
+            else
+                let l = noise.read_body(c.session, x.msg_body) in
+                if not l.ok then
+                    close_conn(st, c)
+                else
+                    let e = ctl_d_envelope(l.text) in
+                    if not e.ok then
+                        close_conn(st, c)
+                    else
+                        process_input(msg_text(swap(st, {c with buf: x.resto, session: l.session}), {c with buf: x.resto, session: l.session}, e), fd)
+
+priv fn parse(st, fd) =
+    let a = find(st, fd) in
+    if not a.found then
+        st
+    else
+        let r = net_recv_some(fd, 65536) in
+        let c = a.c in
+        if r.n > 0 then
+            process_input(swap(st, {c with buf: c.buf + r.data}), fd)
+        else if r.n == 0 - 2 then
+            st
+        else
+            close_conn(st, c)
+
+priv fn accept(st) =
+    let fd = net_tcp_accept(st.lfd) in
+    if fd < 0 then
+        st
+    else
+        let nb = net_set_nonblocking(fd, 1) in
+        let z = epoll_add(st.ep, fd, fd, epoll_in()) in
+        let c = conn_empty() in
+        {st with conns: Cons({c with fd: fd}, st.conns)}
+
+priv fn test_coordinator_loop(st, deadline) =
+    if now_ms() >= deadline then
+        st
+    else
+        let w = epoll_wait_ev(st.ep, 50) in
+        let st1 = if w.tag < 0 then st else if w.tag == st.lfd then accept(st) else parse(st, w.tag) in
+        test_coordinator_loop(st1, deadline)
+
+fn test_coordinator_serve_until(cfg, deadline) =
+    let lfd = net_tcp_listen_addr(cfg.ip, cfg.port) in
+    if lfd < 0 then
+        9
+    else
+        let nb = net_set_nonblocking(lfd, 1) in
+        let ep = epoll_create_fd() in
+        let a = epoll_add(ep, lfd, lfd, epoll_in()) in
+        let st = test_coordinator_loop({cfg: cfg, lfd: lfd, ep: ep, conns: Nil, next: 1}, deadline) in
+        let z = seq_fold(st.conns, 0, fn(acc, c) => acc + net_close(c.fd)) in
+        let y = net_close(lfd) + net_close(ep) in
+        0
+
+fn test_coord_label() = label("Alice Desk") == "alice-desk" and label("bob") == "bob"

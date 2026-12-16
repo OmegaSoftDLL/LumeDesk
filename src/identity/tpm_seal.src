@@ -1,0 +1,83 @@
+# tpm_seal.src — the identity key bound to this computer's TPM (item 87)
+#
+# The TPM cannot hold an Ed25519 or X25519 key, so the identity secret (65 bytes) is sealed instead: it is encrypted
+# with an RSA-2048 key that lives inside the TPM and never leaves it ("Microsoft Platform Crypto Provider", ncrypt.dll,
+# Windows' own, camaleão rule of 12/12; only integer and pointer arguments). The stored secret becomes
+# "LDTPM1" ‖ ciphertext: copied to another computer, or with the TPM cleared, it does not open, and storage.src
+# refuses it instead of making a new identity.
+#
+#   tpm_sealed(data) -> bool
+#   tpm_seal(plain) -> {ok, err, data}        tpm_unseal(data) -> {ok, err, plain}
+#   tpm_available() -> bool
+
+use seq
+use winsys
+
+fn tpm_magic() = "LDTPM1"
+
+fn tpm_key_name() = "LumeDesk-identity"
+
+fn tpm_plain_max() = 190
+
+law tpm_oaep_fits() = tpm_plain_max() <= 256 - 2 * 32 - 2
+
+fn tpm_sealed(d) = count(d) > count(tpm_magic()) and slice(d, 0, count(tpm_magic())) == tpm_magic()
+
+priv fn machine_key() = 32
+
+priv fn bad_keyset() = 2148073494
+
+priv fn provider_open() =
+    let ph = buf_new(8) in
+    let name = ws_wstr("Microsoft Platform Crypto Provider") in
+    let r = if os_platform() != "windows" then 0 - 1 else ws_call("ncrypt.dll", "NCryptOpenStorageProvider", ws_l3(buf_addr(ph), buf_addr(name), 0)) in
+    let keep = buf_len(name) in
+    {ok: r == 0, h: if r == 0 then ws_u64(ph, 0) else 0}
+
+priv fn free(h) = if h == 0 then 0 else ws_call("ncrypt.dll", "NCryptFreeObject", ws_l1(h))
+
+# The key of LumeDesk in the TPM, created the first time.
+priv fn key_open(prov, create) =
+    let pk = buf_new(8) in
+    let kn = ws_wstr(tpm_key_name()) in
+    let r = ws_call("ncrypt.dll", "NCryptOpenKey", [prov, buf_addr(pk), buf_addr(kn), 0, machine_key()]) in
+    if r == 0 then (let keep = buf_len(kn) in {ok: true, h: ws_u64(pk, 0)})
+    else if r != bad_keyset() or not create then {ok: false, h: 0}
+    else
+        let alg = ws_wstr("RSA") in
+        let c = ws_call("ncrypt.dll", "NCryptCreatePersistedKey", [prov, buf_addr(pk), buf_addr(alg), buf_addr(kn), 0, machine_key()]) in
+        let f = if c == 0 then ws_call("ncrypt.dll", "NCryptFinalizeKey", ws_l2(ws_u64(pk, 0), 0)) else 1 in
+        let keep = buf_len(alg) + buf_len(kn) in
+        if c == 0 and f == 0 then {ok: true, h: ws_u64(pk, 0)} else (let z = if c == 0 then free(ws_u64(pk, 0)) else 0 in {ok: false, h: 0})
+
+# BCRYPT_OAEP_PADDING_INFO {pszAlgId = L"SHA256", pbLabel = NULL, cbLabel = 0}; alg must stay alive with it.
+priv fn oaep(alg) = ws_putn(buf_new(24), 0, buf_addr(alg), 0, 8)
+
+# NCryptEncrypt or NCryptDecrypt (flag NCRYPT_PAD_OAEP_FLAG) with the TPM key.
+priv fn crypt(fname, input, create) =
+    let p = provider_open() in
+    let k = if p.ok then key_open(p.h, create) else {ok: false, h: 0} in
+    if not k.ok then (let z = free(p.h) in {ok: false, out: "", err: if p.ok then "the TPM key of LumeDesk cannot be opened" else "no TPM (Microsoft Platform Crypto Provider) on this computer"})
+    else
+        let alg = ws_wstr("SHA256") in
+        let pad = oaep(alg) in
+        let inb = buf_from_str(input) in
+        let out = buf_new(512) in
+        let got = buf_new(8) in
+        let r = ws_call("ncrypt.dll", fname, [k.h, buf_addr(inb), buf_len(inb), buf_addr(pad), buf_addr(out), 512, buf_addr(got), 4]) in
+        let n = ws_u32(got, 0) in
+        let keep = buf_len(alg) + buf_len(pad) + buf_len(inb) in
+        let z = free(k.h) + free(p.h) in
+        if r != 0 or n <= 0 or n > 512 then {ok: false, out: "", err: fname + " failed (code " + str(r) + ")"} else {ok: true, out: buf_to_str(out, 0, n), err: ""}
+
+fn tpm_available() = let p = provider_open() in let z = free(p.h) in p.ok
+
+fn tpm_seal(plain) =
+    if count(plain) < 1 or count(plain) > tpm_plain_max() then {ok: false, err: "nothing to seal", data: ""}
+    else (let c = crypt("NCryptEncrypt", plain, true) in {ok: c.ok, err: c.err, data: if c.ok then tpm_magic() + c.out else ""})
+
+fn tpm_unseal(d) =
+    if not tpm_sealed(d) or count(d) > count(tpm_magic()) + 512 then {ok: false, err: "not sealed by a TPM", plain: ""}
+    else (let c = crypt("NCryptDecrypt", slice(d, count(tpm_magic()), count(d)), false) in {ok: c.ok, err: if c.ok then "" else "sealed to the TPM of another computer, or the TPM was cleared: " + c.err, plain: c.out})
+
+fn test_tpm_format() = tpm_sealed("LDTPM1x") and not tpm_sealed("LDTPM1") and not tpm_sealed("abc") and not (tpm_unseal("plain")).ok and not (tpm_seal("")).ok

@@ -1,0 +1,72 @@
+# teste_servico_windows.src — ciclo de vida do serviço Windows e worker na sessão do usuário
+#
+# Rode num terminal aberto como ADMINISTRADOR, na pasta do projeto, com o Lume nativo do Windows:
+#   C:\Lume\bin\lume.exe run scripts/teste_servico_windows.src
+# Passos: compila o lumedesk-agent; service install; service start; confere RUNNING no SCM; espera o worker aparecer
+# na sessão do console (lumedesk-agent.exe numa sessão > 0, lançado pelo serviço como SYSTEM); service stop;
+# service uninstall (sempre, mesmo se um passo falhar). Sem privilégio de administrador o install falha e o teste
+# para com "rode como administrador".
+
+use seq
+use process
+use winsys
+
+priv fn says(x) = emit(x + chr(10))
+
+priv fn dir_test() = ".tmp/servico_windows"
+
+priv fn exe() = dir_test() + "/lumedesk-agent.exe"
+
+priv fn lume() = "C:" + chr(92) + "Lume" + chr(92) + "bin" + chr(92) + "lume.exe"
+
+priv fn launch(cmd, args) = os_run_capture_limit(cmd, args, 1048576, 600000)
+
+priv fn agent(args) = (launch(fs_native_path(exe()), args)).exit_code
+
+fn name_service() = "LumeDeskAgent"
+
+# Espera até o prazo um lumedesk-agent.exe numa sessão > 0 (o worker); devolve o pid ou -1.
+fn wait_worker(session, deadline) =
+    let p = win_find_session_process("lumedesk-agent.exe", session) in
+    if p > 0 then
+        p
+    else if os_monotonic_ns() / 1000000 >= deadline then
+        0 - 1
+    else
+        let z = os_sleep_ms(500) in
+        wait_worker(session, deadline)
+
+priv fn fail(xs, cond, display_name) = if cond then xs else Cons(display_name, xs)
+
+priv fn join(xs) = seq_fold(xs, "", fn(acc, x) => if acc == "" then x else x + ", " + acc)
+
+fn cycle() =
+    let i = agent(["service", "install"]) in
+    if i != 0 then
+        Cons("install (rode como administrador)", Nil)
+    else
+        let s = agent(["service", "start"]) in
+        let st = svc_state(name_service()) in
+        let z = says("SCM: " + st) in
+        let console = wts_active_console_session() in
+        let w = wait_worker(console, os_monotonic_ns() / 1000000 + 20000) in
+        let y = if w > 0 then says("worker na sessão " + str(console) + ", pid " + str(w)) else 0 in
+        let p = agent(["service", "stop"]) in
+        let u = agent(["service", "uninstall"]) in
+        let orphan = win_find_session_process("lumedesk-agent.exe", console) > 0 in
+        fail(fail(fail(fail(fail(fail(Nil, s == 0, "start"), st == "running", "RUNNING"), w > 0, "worker"), p == 0, "stop"), u == 0, "uninstall"), not orphan, "worker-orfao")
+
+fn main_prog() =
+    let m = fs_mkdir(".tmp") + fs_mkdir(dir_test()) in
+    let b = launch(lume(), ["build", "src/bin/lumedesk-agent.src", "-o", exe()]) in
+    if fs_path_exists(exe()) == 0 then
+        let z = says("Falha ao compilar o lumedesk-agent.") in let e = emit(b.out + b.err) in 1
+    else
+        let f = cycle() in
+        if f == Nil then (let z = says("resultado = OK") in 0) else (let z = says("resultado = FALHOU: " + join(f)) in 1)
+
+fn test_tsw_failures() = join(fail(fail(Nil, false, "a"), true, "b")) == "a" and join(fail(fail(Nil, false, "a"), false, "b")) == "a, b"
+
+law deadline_positive(t: int) = if t >= 0 then t + 20000 > t else 1 == 1
+
+print str(os_exit(main_prog()))

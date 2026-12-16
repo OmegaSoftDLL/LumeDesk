@@ -1,0 +1,809 @@
+# vpn_io.src — the general VPN on a mesh node: TUN <-> data plane <-> tunnel
+#
+#   vpn_open(me, exit_key) -> {ok, err, warn, io}  me = the node's peer record (socket ms.me); opens "lumedesk0" with the
+#                                                 mesh IPv4/10, MTU 1280, up, non-blocking
+#   vpn_peers_of(node) -> [plane peer]            the netmap as the data plane sees it (vpn/1 peers, primary routes)
+#   vpn_turn(io, node, now_ms) -> {io, node, log} reads what the TUN has, sends it into the tunnel, writes what the
+#                                                 tunnel delivered for the VPN back to the TUN
+#   vpn_close(io) -> 0
+#
+# The TUN works on Linux (/dev/net/tun, CAP_NET_ADMIN) and on Windows, where the Lume's use tun loads the signed Wintun
+# driver through the chameleon (lchameleon), the exception the owner approved on 22/11/2026 (15 §10 item 1, 13 §1);
+# both need administrator rights.
+
+use seq
+use tun
+use sysinfo
+use ../codec/address
+use ../codec/octets
+use ../codec/strings
+use ../codec/control
+use ../mesh/node
+use routes
+use filter
+use packet_rules
+use vpn_plane
+use dns_server
+use ../service/selfexe
+use ../mesh/socket
+use dns
+use wireguard
+use wg_nat
+use utcp
+use socks5
+use ../crypto/crypto
+use ../codec/wire
+use tq_bridge
+
+# The adapter's name as Windows' network connections show it; Linux names are short and lower-case by custom.
+fn tun_name() = if os_platform() == "windows" then "LumeDesk" else "lumedesk0"
+
+fn tun_mtu() = 1280
+
+fn max_per_turn() = 256
+
+law turn_limited(n: int) = if n >= 0 and n < 256 then n + 1 <= max_per_turn() else 1 == 1
+
+priv fn cidrs(texts) = seq_fold(texts, Nil, fn(acc, t) => let p = routes.cidr_parse(t) in if p.ok then seq_concat(acc, [p.c]) else acc)
+
+priv fn ips_of(p) = seq_filter([p.ipv4, p.ipv6], fn(ip) => ip.v != 0)
+
+fn vpn_peers_of(n) = seq_map(n.ms.mesh_peers, fn(p) => {key: address.ip_text(p.ipv4), ips: ips_of(p), routes: cidrs(p.vpn.primary_routes), vpn: ctl_vpn_capable(p.vpn.capabilities), up: seq_any(p.vpn.capabilities, fn(x) => x == "offline/1") == 0})
+
+priv fn names_of(n) = seq_concat(seq_map(n.ms.mesh_peers, fn(p) => {fqdn: p.fqdn, v4: if p.ipv4.v == 4 then [p.ipv4.b] else Nil, v6: if p.ipv6.v == 6 then [p.ipv6.b] else Nil}), vio_resource_names(n.ms.me.vpn.resources, seq_map(n.ms.mesh_peers, fn(p) => p.fqdn)))
+
+# Item 81 (a service with its own name): each resource this machine may reach (item 68, "name|address|ports") whose
+# address is one IP also answers as <name>.lume in the *.lume DNS: lowercase letters, digits and "-" (spaces become
+# "-"), 1 to 63 bytes. A computer of the network with the same name keeps it; a subnet or a bad name gets no name.
+fn vio_resource_slug(name) =
+    let s = seq_fold(seq_range(0, count(name)), "", fn(acc, i) => let o = ord(at(name, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else if (o >= 97 and o <= 122) or (o >= 48 and o <= 57) or o == 45 then at(name, i) else if o == 32 then "-" else "")) in
+    if count(s) < 1 or count(s) > 63 or at(s, 0) == "-" or at(s, count(s) - 1) == "-" then "" else s
+
+# Item 81: an IPv4 resource answers in the DNS its own virtual address of 198.19.254.0/24 (vpn_plane rewrites it to the
+# real one); the number comes from the name (so it stays when the list changes), the next free one on a clash.
+fn vio_resource_entries(resources, taken) =
+    seq_fold(resources, Nil, fn(acc, r) => let f = vio_bar_split(r) in let slug = if count(f) == 3 then vio_resource_slug(seq_nth(f, 0)) else "" in let ip = if count(f) == 3 then address.read_ipv4(seq_nth(f, 1)) else {ok: false, ip: {v: 0, b: ""}} in let ip6 = if count(f) == 3 then address.read_ipv6(seq_nth(f, 1)) else {ok: false, ip: {v: 0, b: ""}} in let fq = slug + ".lume" in if slug == "" or (not ip.ok and not ip6.ok) or seq_any(taken, fn(t) => t == fq) == 1 or seq_any(acc, fn(e) => e.fqdn == fq) == 1 then acc else seq_concat(acc, [{fqdn: fq, has4: ip.ok, real: ip.ip, vip: if ip.ok then routes.vip_of(vio_vip_free(acc, vio_vip_hash(slug), 0)) else ip.ip, v6: if ip6.ok then [ip6.ip.b] else Nil}]))
+
+fn vio_vip_hash(s) = 1 + seq_fold(seq_range(0, count(s)), 7, fn(h, i) => (h * 31 + ord(at(s, i))) % 65521) % 254
+
+priv fn vio_vip_free(acc, n, tries) =
+    if tries >= 254 or seq_any(acc, fn(e) => e.has4 and ord(at(e.vip.b, 3)) == n) == 0 then
+        n
+    else
+        vio_vip_free(acc, n % 254 + 1, tries + 1)
+
+fn vio_resource_names(resources, taken) = seq_map(vio_resource_entries(resources, taken), fn(e) => {fqdn: e.fqdn, v4: if e.has4 then [e.vip.b] else Nil, v6: e.v6})
+
+fn vio_resource_vips(resources, taken) = seq_map(seq_filter(vio_resource_entries(resources, taken), fn(e) => e.has4), fn(e) => {vip: e.vip, real: e.real})
+
+priv fn vio_bar_split(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
+
+fn test_vio_resource_names() =
+    let xs = vio_resource_names(["ERP Prod|10.0.0.5|443", "nas|10.0.0.9|*", "lan|10.0.0.0/24|*", "x|10.0.0.7|22", "ERP prod|10.0.0.6|80"], ["nas.lume"]) in
+    let vs = vio_resource_vips(["ERP Prod|10.0.0.5|443", "nas|10.0.0.9|*", "x|10.0.0.7|22"], ["nas.lume"]) in
+    seq_map(xs, fn(e) => e.fqdn) == ["erp-prod.lume", "x.lume"] and (seq_nth(xs, 0)).v4 == [(seq_nth(vs, 0)).vip.b] and slice((seq_nth(vs, 0)).vip.b, 0, 3) == chr(198) + chr(19) + chr(254)
+        and (seq_nth(vs, 0)).real.b == chr(10) + chr(0) + chr(0) + chr(5) and count(vs) == 2 and (seq_nth(vs, 0)).vip != (seq_nth(vs, 1)).vip and vio_resource_slug("-bad") == "" and vio_resource_slug("Caixa 2") == "caixa-2"
+
+# The data plane of this node: my addresses and approved routes, the filter the coordinator sent (allow-tenant when
+# none came, e.g. from a Rust coordinator), the exit node chosen by its mesh IP ("" = none).
+priv fn plane_of(me, exit_key) =
+    let mine = {ips: ips_of(me), routes: cidrs(seq_filter(me.vpn.primary_routes, fn(t) => t != "0.0.0.0/0" and t != "::/0")), is_exit: seq_any(me.vpn.primary_routes, fn(t) => t == "0.0.0.0/0") == 1} in
+    let fw = if me.vpn.packet_filter == Nil then packet_rules.allow_tenant(ips_of(me)) else me.vpn.packet_filter in
+    vpn_plane.plane_new(mine, packet_rules.rules_of_wire(fw), exit_key, 0)
+
+priv fn io_fail(e) = {ok: false, err: e, warn: "", io: {t: tun_fail(e), buf: buf_new(4), v: plane_of({ipv4: address.ip_empty(), ipv6: address.ip_empty(), vpn: ctl_vpn_empty()}, ""), exit_key: "", filter_seen: Nil, dns_seen: Nil, wg: vio_wg_off(), user: false, tcp: utcp.utcp_new(), tcp_out: Nil, sk: vio_sk_off(), want: Nil, os_routes: Nil, excl: Nil, shields: false, bcast: false, cap_file: "", cap_buf: "", cap_left: 0, flow_file: "", flow_at: 0, hc: vio_hc_new(), tq: tq_bridge.tqb_new(), tq_out: false, tq_in: false, tq_peers: Nil}}
+
+# Windows: the installer puts the signed wintun.dll next to lumedesk.exe in Program Files; the
+# Lume loads it through the chameleon only from LUME_WINTUN_DLL or System32 / Program Files\WireGuard, so the node
+# points the variable at its own copy when there is one.
+fn vio_wintun_path(exe) =
+    let k = seq_fold(seq_range(0, count(exe)), 0 - 1, fn(acc, i) => if at(exe, i) == "\\" or at(exe, i) == "/" then i else acc) in
+    (if k < 0 then "." else slice(exe, 0, k)) + "\\wintun.dll"
+
+priv fn point_wintun() =
+    if os_platform() != "windows" then
+        0
+    else
+        let p = vio_wintun_path(selfexe.sxe_path()) in
+        if fs_path_exists(p) == 1 and os_getenv("LUME_WINTUN_DLL") == "" then
+            os_setenv("LUME_WINTUN_DLL", p)
+        else
+            0
+
+fn test_vio_wintun_path() = vio_wintun_path("C:\\Program Files\\LumeDesk\\lumedesk.exe") == "C:\\Program Files\\LumeDesk\\wintun.dll" and vio_wintun_path("lumedesk.exe") == ".\\wintun.dll"
+
+# The mesh IPv6 address as a single address (/128), as Tailscale does: the mesh's whole /48 is also Tailscale's, so it is
+# never claimed here; the peers' /128 routes come with the Lume's IPv6 routes. Without IPv6 on the
+# computer the VPN goes on with IPv4 and the reason goes to the log ("" = set, or nothing to set).
+priv fn set_ipv6(t, me) = if me.ipv6.v != 6 then "" else vpn_io_v6_warn(tun_set_ipv6(t, address.ip_text(me.ipv6), 128))
+
+# Win32 1168 (ERROR_NOT_FOUND) when IPv6 is turned off on the computer: seen on a test PC (10/12/2026). Nothing breaks,
+# the mesh runs over IPv4; the log says so in plain words.
+fn vpn_io_v6_warn(e) =
+    if e == "" then
+        ""
+    else if vpn_io_has(e, "1168") then
+        "IPv6 is turned off on this computer; the VPN works over IPv4 only (" + e + ")"
+    else
+        e
+
+priv fn vpn_io_has(s, w) = count(w) > 0 and count(s) >= count(w) and seq_any(seq_range(0, count(s) - count(w) + 1), fn(i) => slice(s, i, i + count(w)) == w) == 1
+
+fn test_vpn_io_v6_warn() = vpn_io_v6_warn("") == "" and slice(vpn_io_v6_warn("CreateUnicastIpAddressEntry (IPv6) failed (Win32 error 1168)"), 0, 23) == "IPv6 is turned off on t" and vpn_io_v6_warn("x") == "x"
+
+# ---- The adapter's health (11/12/2026)
+#
+# On a test PC the Windows adapter stayed "up" and dropped every packet ("General failure" on ping) after a while: the
+# ring between Windows and this program had stopped. So every 5 s a 12-byte question goes from a socket of this node to
+# the mesh's own DNS (198.19.0.53), which this program answers through the adapter, both ways. Three in a row without
+# an answer, after the adapter had worked, and it is opened again.
+fn vio_hc_new() = {fd: 0 - 1, at: 0, misses: 0, ok: false}
+
+fn vio_hc_question() = "LD\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+fn vio_hc_dead(hc) = hc.ok and hc.misses >= 3
+
+priv fn hc_fd(hc) =
+    if hc.fd >= 0 then
+        hc
+    else
+        let fd = net_udp_bind_addr("0.0.0.0", 0) in
+        let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+        {hc with fd: fd}
+
+priv fn hc_turn(hc0, now) =
+    let hc = hc_fd(hc0) in
+    if hc.fd < 0 then
+        hc
+    else
+        let d = net_udp_recv_from(hc.fd, 512) in
+        let h = if slice(d, 0, 2) == "LD" then {hc with misses: 0, ok: true} else hc in
+        if now < h.at then
+            h
+        else
+            let z = net_udp_send_to(h.fd, "198.19.0.53", 53, vio_hc_question()) in
+            {h with at: now + 5000, misses: if h.misses < 100 then h.misses + 1 else h.misses}
+
+priv fn hc_reopen(io, n, now) =
+    let c = if io.t.ok == 1 then tun_close(io.t) else 0 in
+    let o = vpn_open(n.ms.me, io.exit_key) in
+    let hc = {io.hc with misses: 0, at: now + 30000} in
+    if o.ok then
+        {io: {io with t: o.io.t, want: Nil, os_routes: Nil, hc: hc}, log: ["the adapter " + tun_name() + " had stopped; it was opened again"]}
+    else
+        {io: {io with t: o.io.t, want: Nil, os_routes: Nil, hc: hc}, log: ["the adapter " + tun_name() + " had stopped and did not open: " + o.err]}
+
+priv fn health(io, n, now) =
+    if os_platform() != "windows" or io.user then
+        {io: io, log: Nil}
+    else if io.t.ok != 1 then
+        (if now < io.hc.at then {io: io, log: Nil} else hc_reopen(io, n, now))
+    else
+        let hc = hc_turn(io.hc, now) in
+        if vio_hc_dead(hc) then hc_reopen({io with hc: hc}, n, now) else {io: {io with hc: hc}, log: Nil}
+
+fn test_vio_hc() =
+    let a = dns_server.dns_answer(vio_hc_question(), Nil) in
+    count(vio_hc_question()) == 12 and a.reply and slice(a.data, 0, 2) == "LD" and not vio_hc_dead(vio_hc_new()) and vio_hc_dead({fd: 3, at: 0, misses: 3, ok: true}) and not vio_hc_dead({fd: 3, at: 0, misses: 2, ok: true}) and not vio_hc_dead({fd: 3, at: 0, misses: 9, ok: false})
+
+fn vpn_open(me, exit_key) =
+    let w = point_wintun() in
+    if me.ipv4.v != 4 then
+        io_fail("the node has no mesh IPv4 address yet")
+    else
+        let t = tun_open(tun_name()) in
+        if t.ok != 1 then
+            io_fail("cannot open " + tun_name() + ": " + t.err)
+        else
+            let a = tun_set_ipv4(t, address.ip_text(me.ipv4), 16) in
+            let m = tun_set_mtu(t, tun_mtu()) in
+            let u = tun_set_up(t) in
+            let nb = tun_set_nonblocking(t) in
+            let e = if a != "" then a else if m != "" then m else u in
+            if e != "" or nb != 1 then
+                (let z = tun_close(t) in io_fail(if e != "" then e else "cannot make " + tun_name() + " non-blocking"))
+            else
+                let w6 = set_ipv6(t, me) in
+                # Item 73: on Windows the OS sends every *.lume question to the node's DNS (NRPT rule), and only those;
+                # the rest of DNS is untouched. Linux needs systemd-resolved.
+                let wd = if os_platform() == "windows" then tun_nrpt_add(".lume", address.ip_text(routes.dns_ip())) else "" in
+                {ok: true, err: "", warn: if w6 != "" then w6 else if wd != "" then "*.lume names: " + wd else "", io: {t: t, buf: buf_new(65536), v: plane_of(me, exit_key), exit_key: exit_key, filter_seen: me.vpn.packet_filter, dns_seen: Nil, wg: vio_wg_off(), user: false, tcp: utcp.utcp_new(), tcp_out: Nil, sk: vio_sk_off(), want: Nil, os_routes: Nil, excl: Nil, shields: false, bcast: false, cap_file: "", cap_buf: "", cap_left: 0, flow_file: "", flow_at: 0, hc: vio_hc_new(), tq: tq_bridge.tqb_new(), tq_out: false, tq_in: false, tq_peers: Nil}}
+
+priv fn key_ip(n, key) = seq_fold(n.ms.mesh_peers, {found: false, ip: address.ip_empty()}, fn(acc, p) => if not acc.found and address.ip_text(p.ipv4) == key then {found: true, ip: p.ipv4} else acc)
+
+priv fn send_all(n, xs, now) = seq_fold(xs, n, fn(acc, x) => let w = key_ip(acc, x.key) in if not w.found then acc else (node.node_send_ip(acc, w.ip, x.data, now)).node)
+
+priv fn to_tun(io, xs) = seq_fold(xs, 0, fn(acc, d) => let b = buf_from_str(d) in let w = tun_write(io.t, b, count(d)) in acc + (if w == count(d) then 0 else 1))
+
+priv fn read_tun(io, n, now, k, log) =
+    if k >= max_per_turn() or io.t.ok != 1 then
+        {io: io, node: n, log: log}
+    else
+        let r = tun_read(io.t, io.buf) in
+        if r <= 0 then
+            {io: io, node: n, log: if r < 0 then seq_concat(log, ["read error on " + tun_name()]) else log}
+        else
+            let pkt = buf_to_str(io.buf, 0, r) in
+            let tk = if io.tq_in or io.tq_out then tq_bridge.tqb_take(io.tq, pkt, now) else {b: io.tq, hit: false, tun: Nil} in
+            if tk.hit then
+                read_tun(vio_cap_packet(tq_tun({io with tq: tk.b}, tk.tun, now), pkt), n, now, k + 1, log)
+            else if io.wg.on and count(pkt) >= 20 and wireguard.wg_is_phone(io.wg.st, slice(pkt, 16, 20)) then
+                read_tun(vio_cap_packet(to_phone(io, pkt, now), pkt), n, now, k + 1, log)
+            else
+                let o = vpn_plane.plane_out(io.v, pkt, now) in
+                let f = if io.tq_out then tq_front(io, pkt, o, now) else {ok: false, io: io} in
+                if f.ok then read_tun(vio_cap_packet({f.io with v: o.v}, pkt), n, now, k + 1, log)
+                else
+                    let d = deliver({io with v: o.v}, o.to_tun, now) in
+                    read_tun(vio_cap_packet(d.io, pkt), send_all(n, o.to_peer, now), now, k + 1, log)
+
+# The netmap may have changed since the last turn: peers, names, and our own filter or routes (a vpn_self event).
+priv fn refresh(io0, n) =
+    let io = if io0.user then io0 else vio_split_apply(io0, n.ms.me.vpn.split_dns) in
+    let v0 = vpn_plane.plane_vips(vpn_plane.plane_names(vpn_plane.plane_peers(io.v, vpn_peers_of(n)), names_of(n)), vio_resource_vips(n.ms.me.vpn.resources, seq_map(n.ms.mesh_peers, fn(p) => p.fqdn))) in
+    if n.ms.me.vpn.packet_filter == io.filter_seen then {io with v: v0} else {io with v: vpn_plane.plane_vips(vpn_plane.plane_broadcast(vpn_plane.plane_shields(vpn_plane.plane_names(vpn_plane.plane_peers(plane_of(n.ms.me, io.exit_key), vpn_peers_of(n)), names_of(n)), io.shields), io.bcast), vio_resource_vips(n.ms.me.vpn.resources, seq_map(n.ms.mesh_peers, fn(p) => p.fqdn))), filter_seen: n.ms.me.vpn.packet_filter}
+
+fn vpn_turn(io0, n0, now) =
+    let h = health(io0, n0, now) in
+    let o = if h.io.t.ok == 1 then os_sync(refresh(h.io, n0), n0) else if h.io.user then {io: refresh(h.io, n0), log: Nil} else {io: h.io, log: Nil} in
+    let r = read_tun(o.io, n0, now, 0, seq_concat(h.log, o.log)) in
+    let i = node.node_recv_ip(r.node) in
+    let s = seq_fold(i.xs, {io: r.io, bad: 0}, fn(acc, x) => let c = tq_carried(acc.io, x, now) in if c.hit then {io: c.io, bad: acc.bad} else (let p = vpn_plane.plane_in(acc.io.v, address.ip_text(x.origin), x.packet, now) in let d = deliver({acc.io with v: p.v}, p.to_tun, now) in {io: vio_cap_packet(d.io, x.packet), bad: acc.bad + d.bad})) in
+    let w = wg_turn(s.io, i.node, now, 0) in
+    let k = sk_turn(w.io, w.node, now) in
+    let q = tq_turn(k.io, k.node, now) in
+    {io: cap_flush(flows_turn(q.io, now)), node: q.node, log: r.log}
+
+# ---- Item 72: TCP carried between nodes as a reliable stream (tcp-proxy/1; vpn/tcpq.src, vpn/tq_bridge.src)
+#
+# Every node with the adapter takes such streams (it announces tcp-proxy/1): the destination is checked with the data
+# plane as if the program's SYN had arrived, and the connection is made on its own adapter with the sender's address,
+# so the packet filter, the system's firewall and the client address are what they would be without it. With
+# --tcp-proxy the node also sends its own new TCP connections this way, to peers that announce tcp-proxy/1; the
+# rest of the traffic, and connections to other peers, go as packets as before.
+fn vio_with_tcp_proxy(io, out_on) = {io with tq_out: out_on and io.t.ok == 1, tq_in: io.t.ok == 1}
+
+priv fn tq_peers_of(n) = seq_map(seq_filter(n.ms.mesh_peers, fn(p) => seq_any(p.vpn.capabilities, fn(c) => c == wire.cap_tcp_proxy()) == 1), fn(p) => address.ip_text(p.ipv4))
+
+# Packets the bridge made for this computer's adapter: its own answers go as they are; the far side's must pass the
+# data plane as packets from that peer (filter, spoofing).
+priv fn tq_tun(io, xs, now) = seq_fold(xs, io, fn(acc, e) =>
+    if e.key == "" then (let z = to_tun(acc, [e.pkt]) in acc)
+    else (let p = vpn_plane.plane_in(acc.v, e.key, e.pkt, now) in let z = to_tun(acc, p.to_tun) in {acc with v: p.v}))
+
+# A new connection (SYN, no ACK) that the data plane sends to exactly one peer that takes streams: kept here.
+priv fn tq_front(io, pkt, o, now) =
+    let h = utcp.utcp_head(pkt) in
+    if not h.ok or bit_and(h.flags, 18) != 2 or count(o.to_peer) != 1 then {ok: false, io: io}
+    else
+        let e = seq_nth(o.to_peer, 0) in
+        let real = utcp.utcp_head(e.data) in
+        let rnd = crypto.random(8) in
+        if not real.ok or not rnd.ok or seq_any(io.tq_peers, fn(k) => k == e.key) == 0 then {ok: false, io: io}
+        else
+            let f = tq_bridge.tqb_front(io.tq, pkt, e.key, real.dst, real.dport, now, oct_read_be(rnd.data_bytes, 0, 4), oct_read_be(rnd.data_bytes, 4, 4)) in
+            if f.ok then {ok: true, io: {io with tq: f.b}} else {ok: false, io: io}
+
+# A frame of a stream: UDP to tcpq.tq_port() of our mesh address, sent from the peer's own mesh address.
+priv fn tq_carried(io, x, now) =
+    let pk = x.packet in
+    let mine = my_v4(io) in
+    if not (io.tq_in or io.tq_out) or count(pk) < 28 or x.origin.v != 4 or mine == "" then {hit: false, io: io}
+    else if ord(at(pk, 9)) != 17 or slice(pk, 12, 16) != x.origin.b or slice(pk, 16, 20) != mine then {hit: false, io: io}
+    else
+        let u = tq_bridge.tqb_unwrap(pk) in
+        if not u.ok then {hit: false, io: io}
+        else
+            let key = address.ip_text(x.origin) in
+            let fr = tq_bridge.tqb_frame(io.tq, key, u.frame, now) in
+            {hit: true, io: seq_fold(fr.opens, {io with tq: fr.b}, fn(acc, o) => tq_start(acc, o, now))}
+
+priv fn tq_start(io, o, now) =
+    let chk = if io.tq_in then vpn_plane.plane_in(io.v, o.key, tq_bridge.tqb_syn(o.src, o.sport, o.dst, o.dport), now) else {v: io.v, to_tun: Nil, why: "off"} in
+    let rnd = crypto.random(4) in
+    let ok = chk.to_tun != Nil and rnd.ok in
+    let s = tq_bridge.tqb_start(io.tq, o, ok, now, if rnd.ok then oct_read_be(rnd.data_bytes, 0, 4) else 0) in
+    tq_tun({io with v: chk.v, tq: s.b}, s.tun, now)
+
+priv fn tq_turn(io0, n, now) =
+    if not (io0.tq_in or io0.tq_out) then {io: io0, node: n}
+    else
+        let io = {io0 with tq_peers: tq_peers_of(n)} in
+        let r = tq_bridge.tqb_turn(io.tq, now) in
+        let io2 = tq_tun({io with tq: r.b}, r.tun, now) in
+        let mine = my_v4(io2) in
+        {io: io2, node: if mine == "" then n else seq_fold(r.frames, n, fn(acc, f) => let w = key_ip(acc, f.key) in if not w.found then acc else (node.node_send_ip(acc, w.ip, tq_bridge.tqb_carrier(mine, w.ip.b, f.frame), now)).node)}
+
+# ---- Item 78: the WireGuard gateway for phones (vpn/wireguard.src, vpn/wg_nat.src)
+#
+# --wg-listen <port> opens a UDP port for the official WireGuard app. The phones are listed in phones.txt (written by
+# "lumedesk phone add", re-read every wg_reload_ms()); the gateway's key is kept in wireguard.key, both in the
+# service's configuration folder. A phone's packets to the network leave with this computer's mesh address
+# (wg_nat), so the network's filters treat the phone as this computer; DNS for *.lume is answered here; packets for
+# this computer itself go to its adapter, and a /32 route per phone brings the answers back.
+fn vio_wg_off() = {on: false, fd: 0 - 1, st: wireguard.wg_off(), nat: wg_nat.wgn_new(), peers_file: "", text: "", at: 0, routes: Nil}
+
+fn wg_reload_ms() = 10000
+
+fn vio_wg_key_of(text) = let h = oct_of_hex(text) in if h.ok and count(h.v) == 32 then h.v else ""
+
+fn vio_with_wireguard(io, port_text, key_file, peers_file) =
+    let port = if port_text == "" then 0 else toint(port_text) in
+    if port < 1 or port > 65535 then io
+    else
+        let old = if fs_path_exists(key_file) == 1 and fs_size(key_file) <= 256 then vio_wg_key_of(trim_nl(fs_read_file(key_file))) else "" in
+        let fresh = if old != "" then {ok: true, data_bytes: old} else crypto.random(32) in
+        let saved = if old != "" then 1 else if fresh.ok then fs_write_sync(key_file, oct_to_hex(fresh.data_bytes) + chr(10)) else 0 in
+        let fd = if fresh.ok and saved == 1 then net_udp_bind_addr("0.0.0.0", port) else 0 - 1 in
+        let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+        if fd < 0 then io
+        else wg_reload({io with wg: {(vio_wg_off()) with on: true, fd: fd, st: wireguard.wg_new(fresh.data_bytes, Nil), peers_file: peers_file}}, 0)
+
+priv fn trim_nl(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => if ord(at(t, i)) <= 32 then acc else acc + at(t, i))
+
+# Re-read phones.txt when it changed, and keep one /32 route per phone towards this adapter.
+priv fn wg_reload(io, now) =
+    let f = io.wg.peers_file in
+    let text = if fs_path_exists(f) == 1 and fs_size(f) <= 1048576 then fs_read_file(f) else "" in
+    if text == io.wg.text and io.wg.at != 0 then {io with wg: {io.wg with at: now + wg_reload_ms()}}
+    else
+        let st = wireguard.wg_set_peers(io.wg.st, wireguard.wg_peers_parse(text)) in
+        let me = seq_filter(io.v.me.ips, fn(x) => x.v == 4) in
+        let gw = if me == Nil then "" else address.ip_text(seq_nth(me, 0)) in
+        let want = if gw == "" then Nil else seq_map(st.peers, fn(p) => {cidr: address.ip_text({v: 4, b: p.ip}) + "/32", gw: gw}) in
+        let rows = route_list() in
+        let ix = tun_index(rows) in
+        let d = vio_route_diff(io.wg.routes, want) in
+        let z = seq_fold(d.del, 0, fn(acc, r) => route_del(r.cidr, r.gw, ix)) in
+        let added = if ix < 0 then Nil else seq_filter(d.add, fn(r) => route_add(r.cidr, r.gw, ix) == 1) in
+        let kept = seq_filter(io.wg.routes, fn(r) => seq_any(d.del, fn(x) => same_route(x, r)) == 0) in
+        {io with wg: {io.wg with st: st, text: text, at: now + wg_reload_ms(), routes: seq_concat(kept, added)}}
+
+priv fn to_phone(io, pkt, now) =
+    let r = wireguard.wg_send(io.wg.st, pkt, now) in
+    let z = if r.ok then net_udp_send_to(io.wg.fd, r.ep.ip, r.ep.port, r.data) else 0 in
+    {io with wg: {io.wg with st: r.st}}
+
+# Packets for this computer's adapter: an answer to a phone's translated flow, or a packet addressed to a phone,
+# goes to that phone; the rest is written to the adapter. {io, bad}
+priv fn deliver(io, xs, now) = seq_fold(xs, {io: io, bad: 0}, fn(acc, d) => deliver_one(acc, d, now))
+
+priv fn deliver_one(acc, d, now) =
+    let u = if acc.io.sk.on then utcp.utcp_input(acc.io.tcp, d, now) else {t: acc.io.tcp, hit: false, pkts: Nil} in
+    if u.hit then {io: {acc.io with tcp: u.t, tcp_out: seq_concat(acc.io.tcp_out, u.pkts)}, bad: acc.bad}
+    else if acc.io.user then {io: acc.io, bad: acc.bad}
+    else if not acc.io.wg.on then {io: acc.io, bad: acc.bad + to_tun(acc.io, [d])}
+    else
+        let t = wg_nat.wgn_in(acc.io.wg.nat, d, now) in
+        if t.hit then {io: to_phone({acc.io with wg: {acc.io.wg with nat: t.t}}, t.pkt, now), bad: acc.bad}
+        else if count(d) >= 20 and wireguard.wg_is_phone(acc.io.wg.st, slice(d, 16, 20)) then {io: to_phone(acc.io, d, now), bad: acc.bad}
+        else {io: acc.io, bad: acc.bad + to_tun(acc.io, [d])}
+
+# One packet a phone sent: to this computer -> the adapter; to the *.lume DNS -> answered here; to the network ->
+# translated and sent like a packet of this computer.
+priv fn from_phone(acc, pkt, now) =
+    let me = seq_filter(acc.io.v.me.ips, fn(x) => x.v == 4) in
+    let gw = if me == Nil then "" else (seq_nth(me, 0)).b in
+    let dst = slice(pkt, 16, 20) in
+    if gw == "" then acc
+    else if dst == gw then {io: acc.io, node: acc.node, bad: acc.bad + to_tun(acc.io, [pkt])}
+    else if dst == (routes.dns_ip()).b then (let o = vpn_plane.plane_out(acc.io.v, pkt, now) in let d = deliver({acc.io with v: o.v}, o.to_tun, now) in {io: d.io, node: acc.node, bad: acc.bad})
+    else
+        let t = wg_nat.wgn_out(acc.io.wg.nat, pkt, gw, now) in
+        let io1 = {acc.io with wg: {acc.io.wg with nat: t.t}} in
+        if t.pkt == "" then {acc with io: io1}
+        else (let o = vpn_plane.plane_out(io1.v, t.pkt, now) in let d = deliver({io1 with v: o.v}, o.to_tun, now) in {io: d.io, node: send_all(acc.node, o.to_peer, now), bad: acc.bad})
+
+# ---- Items 79 and 77: the network without the virtual adapter (vpn/utcp.src, vpn/socks5.src)
+#
+# vpn_open_userspace: the same data plane as vpn_open, with no adapter: packets for this computer are not written
+# anywhere, except the ones of its own user-space TCP connections. --socks5 <port> listens on 127.0.0.1:<port>; each
+# CONNECT becomes one of those connections. At most vio_sk_max() clients at once, vio_sk_max_buf() bytes queued
+# towards each; a client that does not finish the SOCKS exchange in 20 s is closed.
+fn vpn_open_userspace(me, exit_key) =
+    if me.ipv4.v != 4 then io_fail("the node has no mesh IPv4 address yet")
+    else (let f = io_fail("") in {ok: true, err: "", warn: "", io: {f.io with v: plane_of(me, exit_key), exit_key: exit_key, filter_seen: me.vpn.packet_filter, user: true}})
+
+fn vio_sk_max() = 64
+
+fn vio_sk_max_buf() = 1048576
+
+fn vio_sk_off() = {on: false, fd: 0 - 1, open: false, user: "", pass: "", cl: Nil, exp: Nil}
+
+fn vio_sk_close(sk) =
+    if not sk.on then
+        0
+    else
+        seq_fold(sk.exp, seq_fold(sk.cl, if sk.fd >= 0 then net_close(sk.fd) else 0, fn(acc, c) => acc + net_close(c.fd)), fn(acc, e) => acc + net_close(e.fd))
+
+# socks5.txt: "user|password". Absent: made once with a random password (only administrators read the folder).
+fn vio_sk_creds(file) =
+    let t = if fs_path_exists(file) == 1 and fs_size(file) <= 1024 then fs_read_file(file) else "" in
+    let line = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => if ord(at(t, i)) < 32 then acc else acc + at(t, i)) in
+    let k = seq_fold(seq_range(0, count(line)), 0 - 1, fn(acc, i) => if acc < 0 and at(line, i) == "|" then i else acc) in
+    if k > 0 and k < count(line) - 1 then {ok: true, user: slice(line, 0, k), pass: slice(line, k + 1, count(line))}
+    else
+        let r = crypto.random(18) in
+        let pass = if r.ok then oct_to_hex(r.data_bytes) else "" in
+        if pass != "" and fs_write_sync(file, "lumedesk|" + pass + chr(10)) == 1 then {ok: true, user: "lumedesk", pass: pass} else {ok: false, user: "", pass: ""}
+
+fn vio_with_socks(io, port_text, open, creds_file) =
+    let port = if port_text == "" then 0 else toint(port_text) in
+    let cr = if open then {ok: true, user: "", pass: ""} else vio_sk_creds(creds_file) in
+    if port < 1 or port > 65535 or not cr.ok then io
+    else
+        let fd = net_tcp_listen_addr("127.0.0.1", port) in
+        let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+        if fd < 0 then io else {io with sk: {io.sk with on: true, fd: fd, open: open, user: cr.user, pass: cr.pass}}
+
+# Item 77: --expose "8443=web.lume:443,2222=198.19.0.9:22" opens each public TCP port on every address of this
+# computer and carries each connection to that computer of the network, as a connection of this computer (the
+# network's filters decide, as for anything else it sends). Up to vio_expose_max() ports; the clients count in
+# vio_sk_max(). Returns {io, err}: a bad entry or a port that does not open is an error for the operator.
+fn vio_expose_max() = 8
+
+fn vio_expose_parse(text) =
+    let items = seq_filter(vio_bar_split_by(text, ","), fn(x) => x != "") in
+    let one = fn(x) => (let eq = vio_index(x, "=") in let col = vio_last(x, ":") in if eq < 1 or col <= eq + 1 then {ok: false, port: 0, host: "", tport: 0} else {ok: true, port: toint(slice(x, 0, eq)), host: slice(x, eq + 1, col), tport: toint(slice(x, col + 1, count(x)))}) in
+    let es = seq_map(items, one) in
+    if count(es) > vio_expose_max() or seq_any(es, fn(e) => not e.ok or e.port < 1 or e.port > 65535 or e.tport < 1 or e.tport > 65535 or e.host == "") == 1 then {ok: false, xs: Nil} else {ok: true, xs: es}
+
+fn vio_bar_split_by(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == sep then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
+
+fn vio_index(t, ch) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == ch then i else acc)
+
+fn vio_last(t, ch) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if at(t, i) == ch then i else acc)
+
+fn test_vio_expose_parse() =
+    let a = vio_expose_parse("8443=web.lume:443,2222=198.19.0.9:22") in
+    a.ok and count(a.xs) == 2 and (seq_nth(a.xs, 0)).port == 8443 and (seq_nth(a.xs, 0)).host == "web.lume" and (seq_nth(a.xs, 1)).tport == 22 and not (vio_expose_parse("8443=web.lume")).ok and not (vio_expose_parse("x=web.lume:1")).ok and (vio_expose_parse("")).xs == Nil
+
+fn vio_with_expose(io, text) =
+    let p = vio_expose_parse(text) in
+    if text == "" then {io: io, err: ""}
+    else if not p.ok then {io: io, err: "invalid --expose (like 8443=web.lume:443,2222=nas.lume:22; at most 8)"}
+    else
+        let ls = seq_map(p.xs, fn(e) => let fd = net_tcp_listen_addr("0.0.0.0", e.port) in let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in {fd: fd, host: e.host, tport: e.tport, port: e.port}) in
+        let bad = seq_filter(ls, fn(l) => l.fd < 0) in
+        if bad != Nil then
+            (let z = seq_fold(ls, 0, fn(acc, l) => if l.fd >= 0 then acc + net_close(l.fd) else acc) in {io: io, err: "cannot listen on TCP port " + str((seq_nth(bad, 0)).port)})
+        else {io: {io with sk: {io.sk with on: true, exp: ls}}, err: ""}
+
+priv fn my_v4(io) = let me = seq_filter(io.v.me.ips, fn(x) => x.v == 4) in if me == Nil then "" else (seq_nth(me, 0)).b
+
+priv fn lookup_v4(io, host) =
+    let h = strings.lowercase(host) in
+    let goal = if count(h) > 6 and slice(h, count(h) - 6, count(h)) == ".omega" then slice(h, 0, count(h) - 6) + ".lume" else h in
+    seq_fold(io.v.names, "", fn(acc, e) => if acc == "" and strings.lowercase(e.fqdn) == goal and e.v4 != Nil then seq_nth(e.v4, 0) else acc)
+
+priv fn exp_accept(io, now) = seq_fold(io.sk.exp, io, fn(acc, e) => exp_accept_one(acc, e, now))
+
+priv fn exp_accept_one(acc, e, now) =
+    if count(acc.sk.cl) >= vio_sk_max() then acc
+    else
+        let fd = net_tcp_accept(e.fd) in
+        if fd < 0 then acc
+        else
+            let nb = net_set_nonblocking(fd, 1) in
+            {acc with sk: {acc.sk with cl: seq_concat(acc.sk.cl, [{fd: fd, ph: "expose", buf: "", out: "", id: "", until: now + 20000, eof: false, host: e.host, tport: e.tport, socks: false}])}}
+
+priv fn sk_accept(io, now, k) =
+    if k >= 8 or count(io.sk.cl) >= vio_sk_max() or io.sk.fd < 0 then io
+    else
+        let fd = net_tcp_accept(io.sk.fd) in
+        if fd < 0 then io
+        else
+            let nb = net_set_nonblocking(fd, 1) in
+            sk_accept({io with sk: {io.sk with cl: seq_concat(io.sk.cl, [{fd: fd, ph: if io.sk.open then "greet_open" else "greet", buf: "", out: "", id: "", until: now + 20000, eof: false, host: "", tport: 0, socks: true}])}}, now, k + 1)
+
+# One client: read what it sent, move its SOCKS exchange or its bytes on, write what waits for it. {io, c}
+priv fn sk_client(io, c0, now) =
+    let r = if c0.ph == "dead" or count(c0.buf) >= sk_buf_cap(c0) then {n: 0 - 2, data: ""} else net_recv_some(c0.fd, 16384) in
+    let c = if r.n > 0 then {c0 with buf: c0.buf + r.data} else if r.n == 0 then {c0 with eof: true} else c0 in
+    let s = sk_step(io, c, now) in
+    let k = if s.c.out == "" then 0 else net_send_some(s.c.fd, s.c.out) in
+    let c2 = if k > 0 then {s.c with out: slice(s.c.out, k, count(s.c.out))} else s.c in
+    if k < 0 or (c2.ph != "pipe" and now > c2.until) or (c2.ph == "dead" and c2.out == "") then
+        (let z = net_close(c2.fd) in {io: {s.io with tcp: if c2.id != "" then utcp.utcp_close(s.io.tcp, c2.id) else s.io.tcp}, c: {c2 with ph: "gone"}})
+    else {io: s.io, c: c2}
+
+priv fn sk_buf_cap(c) = if c.ph == "pipe" then 65536 else socks5.sk5_max_buf()
+
+priv fn sk_step(io, c, now) =
+    if c.ph == "greet" or c.ph == "greet_open" then
+        let g = socks5.sk5_greeting(c.buf, c.ph == "greet_open") in
+        if g.more then {io: io, c: if c.eof or count(c.buf) >= socks5.sk5_max_buf() then {c with ph: "dead"} else c}
+        else {io: io, c: {c with buf: slice(c.buf, g.used, count(c.buf)), out: c.out + g.answer, ph: if not g.ok then "dead" else if g.method == 2 then "auth" else "req"}}
+    else if c.ph == "auth" then
+        let a = socks5.sk5_auth(c.buf, io.sk.user, io.sk.pass) in
+        if a.more then {io: io, c: if c.eof then {c with ph: "dead"} else c}
+        else {io: io, c: {c with buf: slice(c.buf, a.used, count(c.buf)), out: c.out + a.answer, ph: if a.ok then "req" else "dead"}}
+    else if c.ph == "req" then
+        let q = socks5.sk5_request(c.buf) in
+        if q.more then {io: io, c: if c.eof then {c with ph: "dead"} else c}
+        else if not q.ok then {io: io, c: {c with out: c.out + socks5.sk5_reply(q.code), ph: "dead"}}
+        else
+            let ip = if q.ip != "" then q.ip else lookup_v4(io, q.host) in
+            let iss = crypto.random(4) in
+            let o = if ip == "" or my_v4(io) == "" or not iss.ok then {ok: false, t: io.tcp, id: "", pkts: Nil} else utcp.utcp_connect(io.tcp, my_v4(io), ip, q.port, now, oct_read_be(iss.data_bytes, 0, 4)) in
+            if not o.ok then {io: io, c: {c with out: c.out + socks5.sk5_reply(socks5.sk5_host_unreachable()), ph: "dead"}}
+            else {io: {io with tcp: o.t, tcp_out: seq_concat(io.tcp_out, o.pkts)}, c: {c with buf: slice(c.buf, q.used, count(c.buf)), id: o.id, ph: "connecting"}}
+    else if c.ph == "expose" then
+        let ip = if (address.read_ipv4(c.host)).ok then ((address.read_ipv4(c.host)).ip).b else lookup_v4(io, c.host) in
+        let iss = crypto.random(4) in
+        let o = if ip == "" or my_v4(io) == "" or not iss.ok then {ok: false, t: io.tcp, id: "", pkts: Nil} else utcp.utcp_connect(io.tcp, my_v4(io), ip, c.tport, now, oct_read_be(iss.data_bytes, 0, 4)) in
+        if not o.ok then {io: io, c: {c with ph: "dead"}}
+        else {io: {io with tcp: o.t, tcp_out: seq_concat(io.tcp_out, o.pkts)}, c: {c with id: o.id, ph: "connecting"}}
+    else if c.ph == "connecting" then
+        let st = utcp.utcp_state(io.tcp, c.id) in
+        if st == "est" then {io: io, c: {c with out: if c.socks then c.out + socks5.sk5_reply(socks5.sk5_ok()) else c.out, ph: "pipe"}}
+        else if st == "syn_sent" then {io: io, c: if c.eof then {c with ph: "dead"} else c}
+        else (let rd = utcp.utcp_read(io.tcp, c.id) in {io: {io with tcp: rd.t}, c: {c with out: if c.socks then c.out + socks5.sk5_reply(socks5.sk5_refused()) else c.out, id: "", ph: "dead"}})
+    else if c.ph == "pipe" then
+        let w = if c.buf == "" then {t: io.tcp, took: 0} else utcp.utcp_write(io.tcp, c.id, c.buf) in
+        let t1 = if c.eof and count(c.buf) == w.took then utcp.utcp_close(w.t, c.id) else w.t in
+        let rd = if count(c.out) >= vio_sk_max_buf() then {t: t1, data: "", eof: false, dead: false} else utcp.utcp_read(t1, c.id) in
+        let gone = rd.dead or rd.eof in
+        {io: {io with tcp: rd.t}, c: {c with buf: slice(c.buf, w.took, count(c.buf)), out: c.out + rd.data, ph: if gone then "dead" else "pipe", id: if rd.dead then "" else c.id}}
+    else {io: io, c: c}
+
+priv fn sk_turn(io0, n, now) =
+    if not io0.sk.on then {io: io0, node: n}
+    else
+        let io1 = exp_accept(sk_accept(io0, now, 0), now) in
+        let s = seq_fold(io1.sk.cl, {io: io1, cl: Nil}, fn(acc, c) => let r = sk_client(acc.io, c, now) in {io: r.io, cl: if r.c.ph == "gone" then acc.cl else seq_concat(acc.cl, [r.c])}) in
+        let tk = utcp.utcp_tick(s.io.tcp, now) in
+        let io2 = {s.io with tcp: tk.t, sk: {s.io.sk with cl: s.cl}} in
+        let out = seq_concat(io2.tcp_out, tk.pkts) in
+        let f = seq_fold(out, {io: {io2 with tcp_out: Nil}, node: n}, fn(acc, pkt) => let o = vpn_plane.plane_out(acc.io.v, pkt, now) in let d = deliver({acc.io with v: o.v}, o.to_tun, now) in {io: d.io, node: send_all(acc.node, o.to_peer, now)}) in
+        f
+
+priv fn wg_turn(io0, n, now, k) =
+    let io = if io0.wg.on and now >= io0.wg.at then wg_reload(io0, now) else io0 in
+    if not io.wg.on or k >= max_per_turn() then {io: io, node: n}
+    else
+        let d = net_udp_recv_from(io.wg.fd, 2048) in
+        if d == "" then {io: io, node: n}
+        else
+            let ep = {ip: net_last_peer_ip(), port: net_last_peer_port()} in
+            let rnd = if count(d) == 148 and ord(at(d, 0)) == 1 then (let r = crypto.random(36) in if r.ok then r.data_bytes else "") else "" in
+            let r = wireguard.wg_receive(io.wg.st, d, ep, now, rnd) in
+            let z = if r.reply != "" then net_udp_send_to(io.wg.fd, ep.ip, ep.port, r.reply) else 0 in
+            let out = seq_fold(r.packets, {io: {io with wg: {io.wg with st: r.st}}, node: n, bad: 0}, fn(acc, pkt) => from_phone(acc, pkt, now)) in
+            wg_turn(out.io, out.node, now, k + 1)
+
+# Item 83: --capture <file.pcap> writes every packet that crosses the VPN interface, both ways, as a pcap file with
+# raw IP packets (link type 101), for Wireshark or tcpdump -r. It stops by itself after vio_cap_max_bytes(); the
+# file is the operator's choice and is written by the service account only. Packets are kept in memory for one turn
+# and written together, so the turn is not slowed by one write per packet.
+fn vio_cap_max_bytes() = 104857600
+
+law vio_cap_bounded(n: int) = if n >= 0 and n <= 104857600 then n <= vio_cap_max_bytes() else 1 == 1
+
+fn vio_cap_header() = oct_u32le(2712847316) + chr(2) + chr(0) + chr(4) + chr(0) + oct_u32le(0) + oct_u32le(0) + oct_u32le(65535) + oct_u32le(101)
+
+fn vio_cap_record(data, unix_us) = oct_u32le(unix_us / 1000000) + oct_u32le(unix_us % 1000000) + oct_u32le(count(data)) + oct_u32le(count(data)) + data
+
+fn vio_with_capture(io, file) =
+    if file == "" then io
+    else if fs_write_sync(file, vio_cap_header()) != 1 then io
+    else {io with cap_file: file, cap_buf: "", cap_left: vio_cap_max_bytes() - 24}
+
+fn vio_cap_packet(io, data) =
+    if io.cap_file == "" or count(data) == 0 then io
+    else (let rec = vio_cap_record(data, os_unix_time() * 1000000) in if count(rec) > io.cap_left then {io with cap_left: 0} else {io with cap_buf: io.cap_buf + rec, cap_left: io.cap_left - count(rec)})
+
+priv fn cap_flush(io) =
+    if io.cap_buf == "" then io
+    else (let w = fs_append_sync(io.cap_file, io.cap_buf) in {io with cap_buf: "", cap_file: if io.cap_left == 0 or w != 1 then "" else io.cap_file})
+
+fn test_vio_capture() =
+    let r = vio_cap_record("E\0", 1500000) in
+    count(vio_cap_header()) == 24 and slice(vio_cap_header(), 0, 4) == "\xd4\xc3\xb2\xa1" and slice(vio_cap_header(), 20, 24) == "e\0\0\0" and count(r) == 18 and slice(r, 0, 4) == "\x01\0\0\0" and slice(r, 4, 8) == "\x20\xa1\x07\0" and slice(r, 8, 12) == "\x02\0\0\0"
+
+# Item 76: --flow-log <file> appends the flows of the last minute (vpn_plane.plane_flows_take); the file is the
+# operator's choice, written by the service account only.
+fn vio_with_flows(io, file) =
+    if file == "" then
+        io
+    else
+        {io with flow_file: file, flow_at: 0, v: vpn_plane.plane_flows(io.v, true)}
+
+priv fn flows_turn(io, now) =
+    if io.flow_file == "" or now < io.flow_at then io
+    else (let t = vpn_plane.plane_flows_take(io.v, os_unix_time()) in let w = if t.lines == Nil then 0 else fs_append_sync(io.flow_file, seq_fold(t.lines, "", fn(acc, l) => acc + l + "\n")) in {io with v: t.v, flow_at: now + 60000})
+
+# ---- Routes in the operating system (15 §4.5)
+#
+# Every approved IPv4 subnet route of a vpn/1 peer goes into this computer's routing table through the TUN, with the
+# advertising peer's mesh IP as the gateway (inside the TUN's own 198.19.0.0/16, so the kernel sends it to the TUN and
+# the data plane picks the peer). Defense in depth on what the coordinator already checked: only network CIDRs, never
+# the exit routes (0.0.0.0/0 needs the exclusions of 15 §4.5, not done yet), never anything that touches the mesh range
+# or 198.19.0.53. A route this computer already has with the same destination and prefix (its own LAN) is left
+# alone and logged, so a peer can never take the local network away. The same CIDR from two peers goes to the lowest
+# mesh IP (the data plane's tie rule). The table is changed only when the wanted set changes, and every route this node
+# added is removed when the VPN closes. Windows needs the TUN's interface index, read from the route of the mesh
+# range; IPv6 routes wait for the Lume.
+
+priv fn ip_num(t) =
+    let p = routes.cidr_parse(t) in
+    if not p.ok or p.c.v != 4 then
+        0
+    else
+        seq_fold(seq_range(0, 4), 0, fn(acc, i) => acc * 256 + ord(at(p.c.b, i)))
+
+priv fn route_ok(c) = c.v == 4 and not routes.is_exit(c) and routes.is_network(c) and not routes.overlaps(c, routes.mesh_v4()) and not routes.cidr_contains(c, routes.dns_ip())
+
+# The routes this node wants in the OS table: [{cidr, gw}], one per CIDR, sorted by CIDR text.
+fn vio_os_routes(peers) =
+    # Request 61: an up gateway beats one marked offline; between equals, the lowest mesh IP (as route_pick).
+    let all = seq_fold(seq_filter(peers, fn(p) => p.vpn), Nil, fn(acc, p) => seq_fold(seq_filter(p.routes, fn(c) => route_ok(c)), acc, fn(a2, c) => seq_concat(a2, [{cidr: routes.cidr_text(c), gw: p.key, up: p.up}]))) in
+    let won = seq_fold(all, Nil, fn(acc, r) => if seq_any(acc, fn(o) => o.cidr == r.cidr and ((o.up and not r.up) or (o.up == r.up and ip_num(o.gw) <= ip_num(r.gw)))) == 1 then acc else seq_concat(seq_filter(acc, fn(o) => o.cidr != r.cidr), [r])) in
+    seq_map(won, fn(r) => {cidr: r.cidr, gw: r.gw})
+
+priv fn same_route(a, b) = a.cidr == b.cidr and a.gw == b.gw
+
+# What to add and what to remove to go from the installed routes to the wanted ones.
+fn vio_route_diff(installed, wanted) = {add: seq_filter(wanted, fn(w) => seq_any(installed, fn(i) => same_route(i, w)) == 0), del: seq_filter(installed, fn(i) => seq_any(wanted, fn(w) => same_route(i, w)) == 0)}
+
+# The TUN's interface index from net_interfaces() ({name, index, ...}, Lume 28/11) by its name; -1 when absent.
+fn vio_iface_index(ifaces, name) = seq_fold(ifaces, 0 - 1, fn(acc, i) => if acc < 0 and i.name == name then i.index else acc)
+
+# Fallback: the route of the mesh range 198.19.0.0/16 that tun_set_ipv4 created (-1 when absent).
+fn vio_tun_ifindex(rows) = seq_fold(rows, 0 - 1, fn(acc, r) => if acc < 0 and r.dest == "198.19.0.0" and r.prefix == 16 then r.ifindex else acc)
+
+# A wanted route whose destination and prefix this computer already routes another way (its own LAN, say).
+fn vio_conflicts(rows, wanted) = seq_filter(wanted, fn(w) => seq_any(rows, fn(r) => r.dest + "/" + str(r.prefix) == w.cidr and r.gateway != w.gw) == 1)
+
+# The TUN's index: by name in net_interfaces(), else from the mesh route in the table.
+priv fn tun_index(rows) =
+    let a = vio_iface_index(net_interfaces(), tun_name()) in
+    if a >= 0 then
+        a
+    else
+        vio_tun_ifindex(rows)
+priv fn os_apply(io, wanted) =
+    let rows = route_list() in
+    let ix = tun_index(rows) in
+    if os_platform() == "windows" and ix < 0 then
+        {io: {io with want: wanted}, log: ["subnet routes not applied: " + tun_name() + " was not found in the route table"]}
+    else
+        let bad = vio_conflicts(rows, wanted) in
+        let ok = seq_filter(wanted, fn(w) => seq_any(bad, fn(b) => b.cidr == w.cidr) == 0) in
+        let d = vio_route_diff(io.os_routes, ok) in
+        let dl = seq_fold(d.del, Nil, fn(acc, r) => if route_del(r.cidr, r.gw, ix) == 1 then acc else seq_concat(acc, ["cannot remove the route " + r.cidr + " via " + r.gw])) in
+        let added = seq_filter(d.add, fn(r) => route_add(r.cidr, r.gw, ix) == 1) in
+        let failed = seq_filter(d.add, fn(r) => seq_any(added, fn(a) => same_route(a, r)) == 0) in
+        let kept = seq_filter(io.os_routes, fn(i) => seq_any(d.del, fn(r) => same_route(i, r)) == 0) in
+        let log = seq_concat(seq_concat(seq_concat(dl, seq_map(added, fn(r) => "route " + r.cidr + " via " + r.gw)), seq_map(failed, fn(r) => "cannot add the route " + r.cidr + " via " + r.gw)), seq_map(bad, fn(r) => "route " + r.cidr + " from " + r.gw + " ignored: this computer already routes it")) in
+        {io: {io with want: wanted, os_routes: seq_concat(kept, added)}, log: log}
+
+# ---- Request 63: the exit node in the operating system (15 §4.5 exclusions), as Tailscale does on Windows.
+# With an exit node chosen (--exit-node) that is up and publishes 0.0.0.0/0, the OS sends everything to the TUN with
+# 0.0.0.0/1 and 128.0.0.0/1 (more specific than the default route, which is never deleted, so closing the VPN
+# always gives the network back). The mesh's own traffic must not go into the tunnel it carries: the coordinator,
+# the relays and every direct peer path get a /32 route through the original default gateway. The local network
+# stays reachable, because its connected routes are more specific than /1.
+fn vio_exit_routes(peers, exit_key) =
+    if exit_key == "" or seq_any(peers, fn(p) => p.key == exit_key and p.vpn and p.up and seq_any(p.routes, fn(c) => c.v == 4 and routes.is_exit(c)) == 1) == 0 then
+        Nil
+    else
+        [{cidr: "0.0.0.0/1", gw: exit_key}, {cidr: "128.0.0.0/1", gw: exit_key}]
+
+priv fn ipv4_or_dns(host) =
+    if (address.read_ipv4(host)).ok then
+        host
+    else
+        (let r = dns_resolve_first(host) in if (address.read_ipv4(r)).ok then r else "")
+
+# The IPv4 addresses of the underlay the mesh uses: coordinator, relays, direct paths (no duplicates, no mesh range).
+fn vio_underlay(n) =
+    let hp = fn(t) => let s = address.split_host_port(t) in if s.ok then ipv4_or_dns(s.host) else "" in
+    let ctl = hp(n.ctl.address) in
+    let rel = seq_map(n.relays, fn(r) => hp(r.grant.host_port)) in
+    let direct = seq_map(seq_filter(n.ms.mesh_peers, fn(p) => (socket.path(n.ms, p.id)).direct), fn(p) => address.ip_text((socket.path(n.ms, p.id)).remote.ip)) in
+    seq_fold(seq_concat(seq_concat([ctl], rel), direct), Nil, fn(acc, ip) => if ip == "" or not (address.read_ipv4(ip)).ok or seq_any(acc, fn(x) => x == ip) == 1 or slice(ip, 0, 4) == "100." then acc else seq_concat(acc, [ip]))
+
+# The default route that is not the TUN: {found, gw, ix}.
+fn vio_default_gw(rows, tun_ix) = seq_fold(rows, {found: false, gw: "", ix: 0 - 1}, fn(acc, r) => if not acc.found and r.dest == "0.0.0.0" and r.prefix == 0 and r.ifindex != tun_ix and r.gateway != "" and r.gateway != "0.0.0.0" then {found: true, gw: r.gateway, ix: r.ifindex} else acc)
+
+# Exclusions wanted now (empty without exit routes); applied before the /1 routes, removed after them.
+priv fn excl_sync(io, n, rows, tun_ix, exit_on) =
+    let want = if not exit_on then Nil else (let d = vio_default_gw(rows, tun_ix) in if not d.found then Nil else seq_map(vio_underlay(n), fn(ip) => {cidr: ip + "/32", gw: d.gw, ix: d.ix})) in
+    let gone = seq_filter(io.excl, fn(e) => seq_any(want, fn(w) => w.cidr == e.cidr and w.gw == e.gw) == 0) in
+    let fresh = seq_filter(want, fn(w) => seq_any(io.excl, fn(e) => w.cidr == e.cidr and w.gw == e.gw) == 0) in
+    let z = seq_fold(gone, 0, fn(acc, e) => route_del(e.cidr, e.gw, e.ix)) in
+    let added = seq_filter(fresh, fn(w) => route_add(w.cidr, w.gw, w.ix) == 1) in
+    {io: {io with excl: seq_concat(seq_filter(io.excl, fn(e) => seq_any(gone, fn(g) => g.cidr == e.cidr) == 0), added)}, log: seq_map(added, fn(w) => "exit node: " + w.cidr + " stays outside the tunnel")}
+
+fn test_vio_exit() =
+    let peers = [{key: "100.64.0.9", routes: [(routes.cidr_parse("0.0.0.0/0")).c], vpn: true, up: true}, {key: "100.64.0.3", routes: [(routes.cidr_parse("10.0.0.0/8")).c], vpn: true, up: true}] in
+    let rows = [{dest: "0.0.0.0", prefix: 0, gateway: "192.168.0.1", ifindex: 7}, {dest: "198.19.0.0", prefix: 16, gateway: "", ifindex: 40}] in
+    count(vio_exit_routes(peers, "100.64.0.9")) == 2 and vio_exit_routes(peers, "100.64.0.3") == Nil and vio_exit_routes(peers, "") == Nil and vio_exit_routes([{(seq_nth(peers, 0)) with up: false}], "100.64.0.9") == Nil and (vio_default_gw(rows, 40)).gw == "192.168.0.1" and (vio_default_gw(rows, 40)).ix == 7 and not (vio_default_gw(rows, 7)).found
+
+priv fn os_sync(io, n) =
+    let peers = vpn_peers_of(n) in
+    let ex = vio_exit_routes(peers, io.exit_key) in
+    let wanted = seq_concat(vio_os_routes(peers), ex) in
+    if wanted == io.want then
+        {io: io, log: Nil}
+    else
+        let rows = route_list() in
+        let e = excl_sync(io, n, rows, tun_index(rows), ex != Nil) in
+        let a = os_apply(e.io, wanted) in
+        {io: a.io, log: seq_concat(e.log, a.log)}
+
+fn vpn_close(io) =
+    let ix = tun_index(route_list()) in
+    let z = seq_fold(io.os_routes, 0, fn(acc, r) => route_del(r.cidr, r.gw, ix)) in
+    let z2 = seq_fold(io.excl, 0, fn(acc, e) => route_del(e.cidr, e.gw, e.ix)) in
+    let z3 = if io.hc.fd >= 0 then net_close(io.hc.fd) else 0 in
+    let z4 = if os_platform() == "windows" then tun_nrpt_del() else "" in
+    let z5 = vio_split_apply(io, Nil) in
+    let z6 = if io.wg.on then (let ix2 = tun_index(route_list()) in let a = seq_fold(io.wg.routes, 0, fn(acc, r) => route_del(r.cidr, r.gw, ix2)) in net_close(io.wg.fd)) else 0 in
+    let z7 = vio_sk_close(io.sk) in
+    if io.t.ok == 1 then tun_close(io.t) else 0
+
+# Items 73 and 80 (split DNS on Windows): one NRPT rule per domain of the policy's "split_dns" ("domain|servers",
+# field 204), named "dns-<domain with - for .>": rules that left the list are
+# deleted, new or changed ones written once per change of the list (io.dns_seen), never on every turn; the effect can
+# be checked with "Get-DnsClientNrptRule". Other systems keep only *.lume (systemd-resolved is not done yet).
+fn vio_split_rule(domain) =
+    let s = seq_fold(seq_range(0, count(domain)), "", fn(acc, i) => let o = ord(at(domain, i)) in acc + (if (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 45 then at(domain, i) else "-")) in
+    "dns-" + (if count(s) > 60 then slice(s, 0, 60) else s)
+
+priv fn split_parts(x) =
+    let k = seq_fold(seq_range(0, count(x)), 0 - 1, fn(acc, i) => if acc < 0 and at(x, i) == "|" then i else acc) in
+    if k <= 0 then {domain: "", servers: ""} else {domain: slice(x, 0, k), servers: slice(x, k + 1, count(x))}
+
+fn vio_split_apply(io, want) =
+    if want == io.dns_seen or os_platform() != "windows" then {io with dns_seen: want}
+    else
+        let gone = seq_filter(io.dns_seen, fn(x) => seq_any(want, fn(y) => y == x) == 0) in
+        let z = seq_fold(gone, 0, fn(acc, x) => let e = tun_nrpt_del_named(vio_split_rule((split_parts(x)).domain)) in acc) in
+        let added = seq_filter(want, fn(x) => seq_any(io.dns_seen, fn(y) => y == x) == 0) in
+        let w = seq_fold(added, 0, fn(acc, x) => let p = split_parts(x) in if p.domain == "" or p.servers == "" then acc else (let e = tun_nrpt_add_named(vio_split_rule(p.domain), "." + p.domain, p.servers) in acc)) in
+        {io with dns_seen: want}
+
+fn test_vio_split_rule() = vio_split_rule("corp.local") == "dns-corp-local" and count(vio_split_rule(oct_repeat(97, 200))) == 64
+
+# Off Linux root the TUN cannot open, and the refusal says why (no silent failure).
+fn test_vio_refusals() =
+    let me = {ipv4: address.ip_empty(), ipv6: address.ip_empty(), vpn: ctl_vpn_empty()} in
+    let a = vpn_open(me, "") in
+    not a.ok and a.err == "the node has no mesh IPv4 address yet"
+
+priv fn cs(texts) = cidrs(texts)
+
+# 15 §4.5: subnet routes of vpn/1 peers go to the OS table via the peer's mesh IP; exit routes, host bits, the mesh
+# range, 198.19.0.53, IPv6 and peers without vpn/1 never do; the same CIDR goes to the lowest mesh IP.
+fn test_vio_os_routes() =
+    let peers = [{key: "100.64.0.9", routes: cs(["10.1.0.0/16", "0.0.0.0/0", "192.168.5.0/24", "fd00::/8"]), vpn: true, up: true}, {key: "100.64.0.3", routes: cs(["10.1.0.0/16", "198.19.0.0/17", "198.19.4.0/24"]), vpn: true, up: true}, {key: "100.64.0.2", routes: cs(["172.16.0.0/12"]), vpn: false, up: true}] in
+    let w = vio_os_routes(peers) in
+    count(w) == 2 and seq_any(w, fn(r) => r.cidr == "10.1.0.0/16" and r.gw == "100.64.0.3") == 1 and seq_any(w, fn(r) => r.cidr == "192.168.5.0/24" and r.gw == "100.64.0.9") == 1
+
+# Only the difference is applied; a route that moved to another peer is removed and added again.
+fn test_vio_route_diff() =
+    let a = {cidr: "10.1.0.0/16", gw: "100.64.0.3"} in
+    let b = {cidr: "192.168.5.0/24", gw: "100.64.0.9"} in
+    let b2 = {cidr: "192.168.5.0/24", gw: "100.64.0.4"} in
+    let d = vio_route_diff([a, b], [a, b2]) in
+    count(d.add) == 1 and (seq_nth(d.add, 0)).gw == "100.64.0.4" and count(d.del) == 1 and (seq_nth(d.del, 0)).gw == "100.64.0.9" and vio_route_diff([a], [a]) == {add: Nil, del: Nil}
+
+# The TUN's index by name in net_interfaces(); a missing name answers -1 (the route table is then used).
+fn test_vio_iface_index() = vio_iface_index([{name: "eth0", index: 2}, {name: "lumedesk0", index: 9}], "lumedesk0") == 9 and vio_iface_index([{name: "eth0", index: 2}], "lumedesk0") == 0 - 1 and vio_iface_index(Nil, "x") == 0 - 1
+# The TUN's index comes from the mesh route; a peer route equal to a route this computer already has is a conflict.
+fn test_vio_table() =
+    let rows = [{dest: "0.0.0.0", mask: "0.0.0.0", prefix: 0, gateway: "192.168.0.1", ifindex: 7, metric: 25}, {dest: "192.168.0.0", mask: "255.255.255.0", prefix: 24, gateway: "0.0.0.0", ifindex: 7, metric: 281}, {dest: "198.19.0.0", mask: "255.255.0.0", prefix: 16, gateway: "0.0.0.0", ifindex: 42, metric: 5}] in
+    let c = vio_conflicts(rows, [{cidr: "192.168.0.0/24", gw: "100.64.0.9"}, {cidr: "10.9.0.0/16", gw: "100.64.0.9"}]) in
+    vio_tun_ifindex(rows) == 42 and vio_tun_ifindex(Nil) == 0 - 1 and count(c) == 1 and (seq_nth(c, 0)).cidr == "192.168.0.0/24"
+
+# Request 62: shields up (as Tailscale's): nothing new comes in from the VPN, whatever the policy allows; the answers
+# to connections this computer opened still come back. Remote access sessions have their own switch (--paused).
+fn vio_shields(io, on) = {io with shields: on, v: vpn_plane.plane_shields(io.v, on)}
+
+fn vio_broadcast(io, on) = {io with bcast: on, v: vpn_plane.plane_broadcast(io.v, on)}

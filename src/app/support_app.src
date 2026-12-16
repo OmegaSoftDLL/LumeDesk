@@ -1,0 +1,138 @@
+# lumedesk-quicksupport — the single executable the end user runs to receive help.
+#
+#   lumedesk-quicksupport --server <host:port> --server-key <128 hex> --preauth-key <ldk_...> [options]
+#   (or LUMEDESK_SERVER, LUMEDESK_SERVER_KEY, LUMEDESK_PREAUTH_KEY)
+#
+# Joins the mesh with an ephemeral identity, shows the 9-digit ID and the temporary password, asks on the console
+# before anyone sees the screen ([y]es / [n]o / [a]lways for 5 minutes) and serves one technician at a time.
+# Screen capture and input injection go through `use winsys` (media/screen.src, media/injector.src); --view-only
+# ignores the remote keyboard and mouse. Closing the window ends support: the coordinator drops the ephemeral node
+# and frees the ID.
+
+use seq
+use process
+use ../codec/address
+use ../codec/strings
+use ../control/client
+use ../quicksupport/console
+use ../quicksupport/password
+use ../quicksupport/host
+use ../media/screen
+use ../media/injector
+use ../media/desktop
+use ../identity/identity
+use ../identity/storage
+use ../service/selfexe
+use ../quicksupport/elevate
+
+priv fn say(t) = emit(t)
+
+priv fn fps_int(t) =
+    let i = seq_fold(seq_range(0, count(t)), count(t), fn(acc, k) => if acc == count(t) and at(t, k) == "." then k else acc) in
+    let n = toint(slice(t, 0, i)) in
+    if n < 1 then 1 else if n > 240 then 240 else n
+
+priv fn config(c, pub, bind, keep) = {server_pub: pub, server: c.server, credential: c.preauth, display_name: c.display_name, bind: bind, relay_only: c.relay_only, size_password: password.size_default(), consent_s: c.consent_timeout_s, view_only: c.view_only, bitrate_bps: c.bitrate_mbps * 1000000, max_fps: fps_int(c.fps), source: screen.source(), user_state: desktop.user_state, keep_id: keep}
+
+# Lines typed on the console: stdin is read without blocking; end of input refuses every pending prompt.
+# Request 21: a line "/admin" asks for administrator rights (elevate.src); every other line goes to the host.
+fn split_lines(buf, h) = split_go(buf, h, false)
+
+priv fn split_go(buf, h, admin) =
+    let i = seq_fold(seq_range(0, count(buf)), 0 - 1, fn(acc, k) => if acc < 0 and at(buf, k) == "\n" then k else acc) in
+    let line = if i < 0 then "" else slice(buf, 0, i) in
+    if i < 0 then {buf: buf, h: h, admin: admin}
+    else if elevate.elv_is_admin_line(line) then split_go(slice(buf, i + 1, count(buf)), h, true)
+    else split_go(slice(buf, i + 1, count(buf)), host.line_console(h, line), admin)
+
+fn read_console(st) =
+    if not st.stdin_open then
+        st
+    else
+        let r = os_fd_read_some(0, 4096) in
+        if r.n > 0 then
+            let s = split_lines(st.buf + r.data, st.h) in
+            {st with buf: s.buf, h: s.h, admin: st.admin or s.admin}
+        else if r.n == 0 or r.n == 0 - 1 then
+            {st with stdin_open: false, h: host.console_closed(st.h)}
+        else
+            st
+
+fn inject(st, actions) = {st with inj: seq_fold(actions, st.inj, fn(acc, a) => injector.apply(acc, a, st.catalog))}
+
+# The stand-alone lumedesk-quicksupport takes the support options directly; the single app needs "support" first.
+priv fn standalone_exe(p) = seq_any(seq_range(0, count(p)), fn(i) => slice(p, i, i + 12) == "quicksupport") == 1
+
+# Request 21: start an elevated copy with the same identity and leave once UAC accepts; if the person says no (or
+# nothing can be handed off), this copy keeps running as it was.
+priv fn elevate_now(st) =
+    let w = if st.material != "" then elevate.elv_write(st.material, os_unix_time()) else {ok: false, path: "", key_hex: ""} in
+    let e = if w.ok then win_run_elevated(exe_path(), elevate.elv_args(if standalone_exe(strings.lowercase(exe_path())) then "" else "support", st.args, w.path, w.key_hex)) else {ok: 0} in
+    if e.ok == 1 then
+        (let z = say("Restarting with administrator rights; the ID stays the same.\n") in let x = os_exit(0) in st)
+    else
+        (let r = if w.ok then fs_remove(w.path) else 0 in let z = say(if w.ok then "Administrator rights were not granted; support goes on as before.\n" else "This support session has no saved ID to keep; start it again as administrator.\n") in {st with admin: false})
+
+fn loop_forever(st0) =
+    let st = if st0.admin then elevate_now(st0) else st0 in
+    let s1 = read_console({st with h: host.host_step(st.h, 20)}) in
+    let o = host.host_output(s1.h) in
+    let z = seq_fold(o.xs, 0, fn(acc, t) => let w = say(t) in acc) in
+    loop_forever(inject({s1 with h: o.h}, o.inputs))
+
+# 10 §9 item 2: the same 9-digit ID every run. The support identity lives in the OS credential store (or the config
+# folder) under "support", apart from the node's; --new-id uses a fresh one that is never saved. If the store cannot
+# be read, support still starts with a fresh identity (the ID is a nickname, never authorization: 01 §3.3).
+priv fn kept_identity(c) =
+    if c.handoff != "" then
+        (let t = elevate.elv_take(c.handoff, c.handoff_key, os_unix_time()) in let i = identity.of_key_material(t.material) in let z = if t.ok and i.ok then 0 else emit("could not keep the same ID (" + (if t.ok then i.err else t.err) + "); using a new one\n") in {has: t.ok and i.ok, id: if t.ok and i.ok then i.id else (identity.fail("")).id})
+    else if c.new_id then
+        {has: false, id: (identity.fail("")).id}
+    else
+        let r = storage.resolve_store("support", "") in
+        let i = if r.ok then storage.load_or_create(r) else {ok: false, err: r.err, id: (identity.fail("")).id} in
+        {has: i.ok, id: i.id}
+
+# Quick support without typing anything (audit item 4): with no --join/--server on the command line or in the
+# environment, an invite in "support.invite" next to the executable is used (made with `lumedesk invite`; at most
+# 1 KiB is read). The person helped only runs the program, sees the ID and the password, and answers the prompt.
+priv fn exe_path() =
+    let p = selfexe.sxe_path() in
+    if count(p) > 2 and (at(p, 1) == ":" or at(p, 0) == "/" or at(p, 0) == chr(92)) then
+        p
+    else
+        fs_current_dir() + "/" + p
+
+priv fn bundled_invite_path() = let d = storage.parent(exe_path()) in storage.join_path(d, "support.invite")
+
+priv fn with_bundled_invite(xs) =
+    let named = seq_any(xs, fn(x) => x == "--join" or x == "--server" or slice(x, 0, 7) == "--join=" or slice(x, 0, 9) == "--server=") == 1 in
+    if named or os_getenv("LUMEDESK_SERVER") != "" or fs_path_exists(bundled_invite_path()) != 1 then xs
+    else seq_concat(["--join", strings.trim(fs_read_range(bundled_invite_path(), 0, 1024))], xs)
+
+priv fn run(xs0) =
+    let xs = with_bundled_invite(xs0) in
+    let a = console.read_args(xs, fn(k) => os_getenv(k)) in
+    if not a.ok then
+        {ok: false, err: a.err}
+    else
+        let k = client.key_server(a.c.server_key) in
+        let b = address.read_socket(a.c.listen) in
+        if not k.ok then
+            {ok: false, err: "invalid --server-key: expected 128 hex digits"}
+        else if not b.ok then
+            {ok: false, err: "invalid --listen address"}
+        else
+            let keep = kept_identity(a.c) in
+            let cfg = config(a.c, k.pub, b.sock, keep) in
+            let e = host.enter(cfg) in
+            if not e.ok then
+                {ok: false, err: "failed to join the support mesh: " + e.err + (if e.message != "" then " (" + e.message + ")" else "")}
+            else
+                loop_forever({h: e.h, inj: injector.injector_new(), catalog: cfg.source.displays, buf: "", stdin_open: true, admin: false, args: xs0, material: if keep.has then identity.key_material(keep.id) else ""})
+
+fn support_app_main(xs) = let r = run(xs) in if r.ok then 0 else let z = emit("error: " + r.err + "\n") in 1
+
+fn test_support_admin_line() = let s = split_lines("hello\n/admin\nrest", host_stub()) in s.admin and s.buf == "rest"
+
+priv fn host_stub() = {prompt: {has: true, key: "", until: 0, t: 0}, conns: Nil}

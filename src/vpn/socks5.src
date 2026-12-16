@@ -1,0 +1,99 @@
+# socks5.src — the SOCKS5 messages (RFC 1928, user/password RFC 1929), without I/O (item 79)
+#
+# "lumedesk --socks5 <port>" lets a browser or any program reach the network's computers with no virtual adapter:
+# the node listens on 127.0.0.1 only and carries each CONNECT over its own user-space TCP (vpn/utcp.src), as one
+# more packet of this computer, so the network's filters apply as usual. Only CONNECT (no BIND, no UDP ASSOCIATE),
+# to an IPv4 address or a *.lume name (answered from the network map, never from the outside DNS).
+#
+# A user and password (RFC 1929) are asked by default, from socks5.txt ("user|password"), so another account on the
+# same computer cannot use this computer's place in the network; --socks5-open drops the question, for a computer
+# with a single user and programs that know no SOCKS password (Chrome).
+#
+#   sk5_greeting(buf, open) -> {more, ok, method, used, answer}
+#   sk5_auth(buf, user, pass) -> {more, ok, used, answer}
+#   sk5_request(buf) -> {more, ok, code, ip, host, port, used}     ip = 4 bytes, or "" with host = a name
+#   sk5_reply(code) -> bytes
+
+use seq
+use ../codec/octets
+
+fn sk5_ok() = 0
+
+fn sk5_general_failure() = 1
+
+fn sk5_not_allowed() = 2
+
+fn sk5_host_unreachable() = 4
+
+fn sk5_refused() = 5
+
+fn sk5_ttl_expired() = 6
+
+fn sk5_command_not_supported() = 7
+
+fn sk5_address_not_supported() = 8
+
+fn sk5_max_buf() = 600
+
+law sk5_header_bounded() = sk5_max_buf() >= 3 + 255 + 2 + 4 and sk5_max_buf() <= 1024
+
+priv fn more() = {more: true, ok: false, method: 0, used: 0, answer: ""}
+
+# The client's methods; we answer 0x02 (user/password), or 0x00 when open, or 0xFF (no acceptable method).
+fn sk5_greeting(b, open) =
+    if count(b) < 2 then more()
+    else if ord(at(b, 0)) != 5 then {more: false, ok: false, method: 255, used: 0, answer: "\x05\xff"}
+    else
+        let n = ord(at(b, 1)) in
+        if count(b) < 2 + n then more()
+        else
+            let ms = slice(b, 2, 2 + n) in
+            let has = fn(m) => seq_any(seq_range(0, n), fn(i) => ord(at(ms, i)) == m) == 1 in
+            let pick = if not open and has(2) then 2 else if open and has(0) then 0 else if open and has(2) then 2 else 255 in
+            {more: false, ok: pick != 255, method: pick, used: 2 + n, answer: "\x05" + chr(pick)}
+
+fn sk5_auth(b, user, pass) =
+    if count(b) < 2 then {more: true, ok: false, used: 0, answer: ""}
+    else if ord(at(b, 0)) != 1 then {more: false, ok: false, used: 0, answer: "\x01\x01"}
+    else
+        let ul = ord(at(b, 1)) in
+        if count(b) < 3 + ul then {more: true, ok: false, used: 0, answer: ""}
+        else
+            let pl = ord(at(b, 2 + ul)) in
+            if count(b) < 3 + ul + pl then {more: true, ok: false, used: 0, answer: ""}
+            else
+                let u = slice(b, 2, 2 + ul) in
+                let p = slice(b, 3 + ul, 3 + ul + pl) in
+                let good = user != "" and pass != "" and oct_equal_ct(oct_u64be(count(u)) + u, oct_u64be(count(user)) + user) and oct_equal_ct(p, pass) in
+                {more: false, ok: good, used: 3 + ul + pl, answer: if good then "\x01\0" else "\x01\x01"}
+
+fn sk5_request(b) =
+    let wait = {more: true, ok: false, code: 0, ip: "", host: "", port: 0, used: 0} in
+    let fail = fn(code) => {more: false, ok: false, code: code, ip: "", host: "", port: 0, used: 0} in
+    if count(b) < 5 then wait
+    else if ord(at(b, 0)) != 5 then fail(sk5_general_failure())
+    else if ord(at(b, 1)) != 1 then fail(sk5_command_not_supported())
+    else
+        let atyp = ord(at(b, 3)) in
+        if atyp == 1 then
+            (if count(b) < 10 then wait else {more: false, ok: true, code: 0, ip: slice(b, 4, 8), host: "", port: oct_read_be(b, 8, 2), used: 10})
+        else if atyp == 3 then
+            let n = ord(at(b, 4)) in
+            if count(b) < 5 + n + 2 then wait
+            else if n == 0 then fail(sk5_general_failure())
+            else {more: false, ok: true, code: 0, ip: "", host: slice(b, 5, 5 + n), port: oct_read_be(b, 5 + n, 2), used: 7 + n}
+        else fail(sk5_address_not_supported())
+
+fn sk5_reply(code) = "\x05" + chr(code) + "\0\x01\0\0\0\0\0\0"
+
+fn test_sk5_messages() =
+    let g = sk5_greeting("\x05\x02\x00\x02", false) in
+    let go = sk5_greeting("\x05\x01\x00", true) in
+    let gno = sk5_greeting("\x05\x01\x00", false) in
+    let a = sk5_auth("\x01" + chr(3) + "bob" + chr(6) + "secret", "bob", "secret") in
+    let bad = sk5_auth("\x01" + chr(3) + "bob" + chr(5) + "secre", "bob", "secret") in
+    let r4 = sk5_request("\x05\x01\x00\x01\xc6\x13\x00\x09\x00\x16") in
+    let rn = sk5_request("\x05\x01\x00\x03" + chr(11) + "office.lume" + chr(1) + chr(187)) in
+    let bind = sk5_request("\x05\x02\x00\x01\0\0\0\0\0\0") in
+    let v6 = sk5_request("\x05\x01\x00\x04" + oct_repeat(0, 18)) in
+    g.ok and g.method == 2 and g.used == 4 and go.ok and go.method == 0 and not gno.ok and gno.answer == "\x05\xff" and a.ok and a.answer == "\x01\0" and not bad.ok and r4.ok and r4.port == 22 and r4.ip == "\xc6\x13\0\x09" and rn.ok and rn.host == "office.lume" and rn.port == 443 and bind.code == sk5_command_not_supported() and v6.code == sk5_address_not_supported() and (sk5_request("\x05\x01")).more and count(sk5_reply(0)) == 10

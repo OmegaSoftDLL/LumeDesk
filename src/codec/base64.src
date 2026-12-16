@@ -1,0 +1,70 @@
+# base64.src — Base64 (RFC 4648 §4, alfabeto padrão com '='), para o handshake WebSocket
+#
+#   b64_codificar(dados) -> texto
+#   b64_decodificar(texto) -> {ok, dados}   estrito: tamanho múltiplo de 4, '=' só no fim, bits de sobra em zero
+# Prefixo: b64_.
+
+use seq
+use octets
+
+fn b64_alphabet() = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn b64_c(i) = at(b64_alphabet(), i)
+
+fn b64_group(s, i) =
+    let n = count(s) - i in
+    let b0 = ord(at(s, i)) in
+    let b1 = if n > 1 then ord(at(s, i + 1)) else 0 in
+    let b2 = if n > 2 then ord(at(s, i + 2)) else 0 in
+    b64_c(b0 / 4) + b64_c(bit_and(b0, 3) * 16 + b1 / 16) + (if n > 1 then b64_c(bit_and(b1, 15) * 4 + b2 / 64) else "=") + (if n > 2 then b64_c(bit_and(b2, 63)) else "=")
+
+fn b64_encode(s) = oct_unite(seq_map(seq_range(0, (count(s) + 2) / 3), fn(k) => b64_group(s, 3 * k)))
+
+fn b64_value(c) =
+    if c >= 65 and c <= 90 then
+        c - 65
+    else if c >= 97 and c <= 122 then
+        c - 71
+    else if c >= 48 and c <= 57 then
+        c + 4
+    else if c == 43 then
+        62
+    else if c == 47 then
+        63
+    else
+        0 - 1
+
+fn b64_dec_group(t, i, latest) =
+    let v = seq_map(seq_range(0, 4), fn(j) => b64_value(ord(at(t, i + j)))) in
+    let p2 = at(t, i + 2) == "=" in
+    let p3 = at(t, i + 3) == "=" in
+    let v0 = seq_nth(v, 0) in
+    let v1 = seq_nth(v, 1) in
+    let v2 = seq_nth(v, 2) in
+    let v3 = seq_nth(v, 3) in
+    if v0 < 0 or v1 < 0 or (p2 and not p3) or (not latest and (p2 or p3)) or (not p2 and v2 < 0) or (not p3 and v3 < 0) then
+        {ok: false, b: ""}
+    else if p2 then
+        (if bit_and(v1, 15) != 0 then {ok: false, b: ""} else {ok: true, b: chr(v0 * 4 + v1 / 16)})
+    else if p3 then
+        (if bit_and(v2, 3) != 0 then {ok: false, b: ""} else {ok: true, b: chr(v0 * 4 + v1 / 16) + chr(bit_and(v1, 15) * 16 + v2 / 4)})
+    else
+        {ok: true, b: chr(v0 * 4 + v1 / 16) + chr(bit_and(v1, 15) * 16 + v2 / 4) + chr(bit_and(v2, 3) * 64 + v3)}
+
+fn b64_decode(t) =
+    let n = count(t) in
+    if n % 4 != 0 then
+        {ok: false, data_bytes: ""}
+    else
+        let gs = seq_map(seq_range(0, n / 4), fn(k) => b64_dec_group(t, 4 * k, k == n / 4 - 1)) in
+        if seq_all(gs, fn(g) => g.ok) == 1 then {ok: true, data_bytes: oct_unite(seq_map(gs, fn(g) => g.b))} else {ok: false, data_bytes: ""}
+
+law b64_size(n: int) = if n >= 0 then (n + 2) / 3 * 4 >= n else 1 == 1
+
+# ---- Testes (RFC 4648 §10)
+
+fn test_b64_rfc4648() = b64_encode("") == "" and b64_encode("f") == "Zg==" and b64_encode("fo") == "Zm8=" and b64_encode("foo") == "Zm9v" and b64_encode("foob") == "Zm9vYg==" and b64_encode("fooba") == "Zm9vYmE=" and b64_encode("foobar") == "Zm9vYmFy"
+
+fn test_b64_forth_back() = seq_all(["", "f", "fo", "foo", "foob", "fooba", "foobar", "\x00\xff\x10\x80"], fn(s) => (b64_decode(b64_encode(s))).data_bytes == s and (b64_decode(b64_encode(s))).ok) == 1
+
+fn test_b64_strict() = not (b64_decode("Zg=")).ok and not (b64_decode("Zh==")).ok and not (b64_decode("Zm9=")).ok and not (b64_decode("Z===")).ok and not (b64_decode("Zg==Zg==")).ok and not (b64_decode("Zm9v!A==")).ok and not (b64_decode("Zm 9v")).ok and (b64_decode("dGhlIHNhbXBsZSBub25jZQ==")).data_bytes == "the sample nonce"

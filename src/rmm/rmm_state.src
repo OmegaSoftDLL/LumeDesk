@@ -1,0 +1,498 @@
+# estado_rmm.src — persistência do RMM
+#
+#   serializar(s, ls) -> texto JSON no formato PersistedState do Rust (enums etiquetados, Option = null)
+#   restaurar(texto) -> {ok, err, s, ls}         todos os inventários voltam offline (§4.12)
+#   salvar(s, ls, caminho) -> ok                 fs_write_private: temporário 0600, fsync e renomeação atômica
+#   carregar(caminho) -> {ok, err, s, ls}        ausente = vazio; erro: "state file: <caminho>: <motivo>"
+# s: estado de servico.src; ls: links de links.src.
+#
+# Diferenças do Rust:
+#   - item 7: "version" diferente de 1 recusa o arquivo.
+#   - item 6: nenhum segredo vai para o arquivo: "token_hex" sai vazio (o MAC é recalculado da chave dos links) e
+#     "preauth_key" sai só com o prefixo ("ldk_<prefixo>_"); um arquivo do Rust com o token e a chave inteiros é lido
+#     do mesmo jeito (só o prefixo é usado).
+#   - leitura com falha fechada: DeviceId, shell, intervalo, kind, severidade, limites (max_percent <= 100, horários
+#     até 31/12/9999, next_run_id) são conferidos; qualquer registro inválido recusa o arquivo inteiro.
+#   - o template de alerta é guardado por tenant (chave "tenant\0id", ver admin.src); um arquivo do Rust (chave = id)
+#     é migrado para o tenant dono de cada camada.
+
+use sysinfo
+use seq
+use map
+use fs
+use ../codec/octets
+use ../codec/strings
+use ../codec/json
+use ../codec/control
+use ../identity/identity
+use ../coordinator/keys
+use service
+use alerting
+use links
+
+priv fn version() = 1
+
+priv fn max_file() = 67108864
+
+fn max_hour() = 253402300799
+
+law rmm_state_version_one(x: int) = version() == 1
+
+# ---- Escrita
+
+priv fn q(s) = jsn_quotes(s)
+
+fn rmm_state_b(x) = if x then "true" else "false"
+
+fn n(x) = jsn_u64_text(x)
+
+fn opt_txt(s) = if s == "" then "null" else q(s)
+
+priv fn txts(xs) = "[" + seq_fold(xs, "", fn(a, s) => (if a == "" then "" else a + ",") + q(s)) + "]"
+
+priv fn join(xs) = "[" + seq_fold(xs, "", fn(a, s) => if a == "" then s else a + "," + s) + "]"
+
+fn obj(pairs) = "{" + seq_fold(pairs, "", fn(a, p) => (if a == "" then "" else a + ",") + q(p.k) + ":" + p.v) + "}"
+
+fn kv(k, v) = {k: k, v: v}
+
+fn shell_name(x) = if x == 1 then "WinPs" else if x == 2 then "PsCore" else if x == 3 then "Bash" else "Cmd"
+
+fn interval_name(i) =
+    if i == "hourly" then
+        "Hourly"
+    else if i == "daily" then
+        "Daily"
+    else if i == "weekly" then
+        "Weekly"
+    else
+        "Monthly"
+
+fn sev_name(s) = if s == "info" then "Info" else if s == "critical" then "Critical" else "Warning"
+
+fn state_name(e) = if e == "open" then "Open" else "Resolved"
+
+fn drive_json(d) = obj([kv("name", q(d.name)), kv("filesystem", q(d.filesystem)), kv("total_bytes", n(d.total_bytes)), kv("used_bytes", n(d.used_bytes))])
+
+fn nic_json(x) = obj([kv("name", q(x.name)), kv("mac_address", q(x.mac_address)), kv("addresses", txts(x.addresses))])
+
+fn wu_json(r) =
+    let w = r.windows_update in
+    if r.has_windows_update then obj([kv("pending_security_updates", n(w.pending_security_updates)), kv("pending_optional_updates", n(w.pending_optional_updates)), kv("reboot_required", rmm_state_b(w.reboot_required)), kv("last_scan_unix_secs", n(w.last_scan_unix_secs)), kv("reboot_reasons", txts(w.reboot_reasons)), kv("scanned", rmm_state_b(w.scanned))]) else obj([kv("pending_security_updates", "0"), kv("pending_optional_updates", "0"), kv("reboot_required", "false"), kv("last_scan_unix_secs", "0"), kv("reboot_reasons", "[]"), kv("scanned", "false")])
+
+fn inv_json(i) =
+    let r = i.rel in
+    obj([kv("device_id", q(i.did)), kv("tenant_id", q(i.tenant)), kv("site_id", opt_txt(i.site)), kv("device_name", q(i.display_name)), kv("alias", opt_txt(i.alias)), kv("notes", opt_txt(i.notes)), kv("agent_version", q(r.agent_version)), kv("security", q(r.security)), kv("platform", q(r.platform)), kv("os_architecture", q(r.architecture)), kv("os_description", q(r.os_description)), kv("os_version", q(r.os_version)), kv("os_build", q(r.os_build)), kv("is_64_bit", rmm_state_b(r.is_64_bit)), kv("cpu_model", q(r.cpu_model)), kv("processor_count", n(r.processor_count)), kv("cpu_utilization_pct", n(r.cpu_utilization_pct)), kv("used_memory_bytes", n(r.used_memory_bytes)), kv("total_memory_bytes", n(r.total_memory_bytes)), kv("drives", join(seq_map(r.drives, fn(d) => drive_json(d)))), kv("nics", join(seq_map(r.nics, fn(x) => nic_json(x)))), kv("mac_addresses", txts(seq_filter(seq_map(r.nics, fn(x) => x.mac_address), fn(m) => m != ""))), kv("current_user", opt_txt(r.current_user)), kv("uptime_secs", n(r.uptime_secs)), kv("running_processes", txts(r.running_processes)), kv("running_services", txts(r.running_services)), kv("custom_fields", "{}"), kv("windows_update", wu_json(r)), kv("is_online", rmm_state_b(i.online)), kv("last_online_unix_secs", n(i.last_online)), kv("collected_at_unix_secs", n(r.collected_at_unix_secs)), kv("first_seen_unix_secs", n(i.first))])
+
+fn script_json(sc) = obj([kv("script_id", q(sc.id)), kv("name", q(sc.display_name)), kv("shell", q(shell_name(sc.shell))), kv("content", q(sc.contents))])
+
+fn schedule_json(agt) = obj([kv("schedule_id", q(agt.id)), kv("name", q(agt.display_name)), kv("tenant_id", q(agt.tenant)), kv("saved_script_id", q(agt.script)), kv("interval", q(interval_name(agt.period))), kv("start_at_unix_secs", n(agt.start)), kv("next_run_unix_secs", n(agt.upcoming)), kv("last_run_unix_secs", if agt.latest < 0 then "null" else n(agt.latest)), kv("run_on_next_connect", rmm_state_b(agt.on_conn)), kv("device_ids", txts(agt.devs)), kv("site_ids", txts(agt.sites))])
+
+fn res_json(r) =
+    let x = r.res in
+    obj([kv("device_id", q(r.did)), kv("hostname", q(r.hostname)), kv("received_at_unix_secs", n(r.received)), kv("outcome", obj([kv("run_id", n(x.run_id)), kv("script_id", q(x.script_id)), kv("exit_code", str(x.exit_code)), kv("stdout", q(x.stdout)), kv("stderr", q(x.stderr)), kv("started_at_unix_secs", n(x.started_at_unix_secs)), kv("duration_ms", n(x.duration_ms)), kv("timed_out", rmm_state_b(x.timed_out)), kv("failed_to_start", rmm_state_b(x.failed_to_start)), kv("error", q(x.error))]))])
+
+fn kind_json(t) =
+    if t.k == "cpu" then obj([kv("CpuThreshold", obj([kv("max_percent", n(t.max))]))])
+    else if t.k == "memory" then obj([kv("MemoryThreshold", obj([kv("max_percent", n(t.max))]))])
+    else if t.k == "disk" then obj([kv("DiskThreshold", obj([kv("mount_point", q(t.goal)), kv("max_percent", n(t.max))]))])
+    else if t.k == "process" then obj([kv("ProcessRunning", obj([kv("process_name", q(t.goal))]))])
+    else if t.k == "service" then obj([kv("ServiceRunning", obj([kv("service_name", q(t.goal))]))])
+    else if t.k == "script" then obj([kv("ScriptExitCode", obj([kv("script_id", q(t.goal)), kv("expected_exit_code", str(t.code_n))]))])
+    else obj([kv("OfflineFor", obj([kv("max_offline_secs", n(t.max))]))])
+
+fn check_json(c) = obj([kv("check_id", q(c.id)), kv("name", q(c.display_name)), kv("kind", kind_json(c.type_tag)), kv("severity", q(sev_name(c.sev))), kv("failures_before_alert", n(c.failures))])
+
+fn layer_json(l) = obj([kv("checks", obj(map_fold(l.checks, Nil, fn(acc, id, c) => seq_concat(acc, [kv(id, check_json(c))])))), kv("scheduled_script_ids", "[]"), kv("alert_template_id", opt_txt(l.template)), kv("auto_approve_security_patches", "null")])
+
+priv fn pos_nul(t, i) = if i >= count(t) then count(t) else if at(t, i) == "\0" then i else pos_nul(t, i + 1)
+
+fn before_nul(k) = slice(k, 0, pos_nul(k, 0))
+
+fn after_nul(k) = let p = pos_nul(k, 0) in if p < count(k) then slice(k, p + 1, count(k)) else ""
+
+# sites: {tenant: {site: camada}}; a chave interna é "tenant\0site".
+fn sites_json(m) =
+    let ts = map_fold(m, map_new(), fn(acc, k, l) => map_put(acc, before_nul(k), seq_concat(map_get_or(acc, before_nul(k), Nil), [kv(after_nul(k), layer_json(l))]))) in
+    obj(map_fold(ts, Nil, fn(acc, t, xs) => seq_concat(acc, [kv(t, obj(xs))])))
+
+fn action_json(a) =
+    if a.k == "run" then
+        obj([kv("RunScript", obj([kv("script_id", q(a.v))]))])
+    else
+        obj([kv("WebhookNotify", obj([kv("endpoint_url", q(a.v))]))])
+
+fn template_json(t) = obj([kv("template_id", q(t.id)), kv("name", q(t.display_name)), kv("on_failure_actions", join(seq_map(t.fail, fn(a) => action_json(a)))), kv("on_resolution_actions", join(seq_map(t.resolution, fn(a) => action_json(a))))])
+
+fn alert_json(a) = obj([kv("alert_id", q(a.alert_id)), kv("device_id", q(a.dev)), kv("check_id", q(a.check_id)), kv("severity", q(sev_name(a.sev))), kv("state", q(state_name(a.state))), kv("consecutive_failures", n(a.failures)), kv("opened_at_ms", n(a.open_ms)), kv("resolved_at_ms", if a.resolved_ms < 0 then "null" else n(a.resolved_ms))])
+
+fn pos_two_dots(t, i) = if i >= count(t) then count(t) else if at(t, i) == ":" then i else pos_two_dots(t, i + 1)
+
+fn sequence_json(k, v) =
+    let p = pos_two_dots(k, 0) in
+    "[" + q(slice(k, 0, p)) + "," + q(slice(k, if p < count(k) then p + 1 else p, count(k))) + "," + n(v) + "]"
+
+fn link_json(l) = obj([kv("link_id", q(l.link_id)), kv("tenant_id", q(l.tenant)), kv("site_id", q(l.site)), kv("installer_target", q("any")), kv("expires_at_unix_secs", n(l.expires)), kv("max_uses", n(l.max_usages)), kv("current_uses", n(l.usages)), kv("token_hex", q(""))])
+
+priv fn serialize(s, ls) =
+    let cs = s.layers in
+    obj([kv("version", n(version())), kv("lan", obj(map_fold(s.lan, Nil, fn(acc, d, xs) => seq_concat(acc, [kv(d, join(seq_map(xs, fn(e) => obj([kv("mac", q(e.mac)), kv("ip", q(e.ip)), kv("first", n(e.first)), kv("last", n(e.last))]))))])))), kv("vault", obj(map_fold(s.vault, Nil, fn(acc, k, v) => seq_concat(acc, [kv(k, q(v))])))), kv("inventories", join(map_fold(s.invs, Nil, fn(acc, d, i) => seq_concat(acc, [inv_json(i)])))), kv("scripts", join(seq_map(alerting.sort(map_keys(s.scripts)), fn(id) => script_json(map_get_or(s.scripts, id, service.script_empty()))))), kv("scheduler", obj([kv("schedules", join(seq_map(s.schedule_list, fn(agt) => schedule_json(agt)))), kv("next_run_id", n(s.next_run)), kv("pending_offline_runs", obj(map_fold(s.queue, Nil, fn(acc, d, xs) => seq_concat(acc, [kv(d, txts(xs))]))))])), kv("results", join(seq_map(seq_rev(s.result_list), fn(r) => res_json(r)))), kv("layers", obj([kv("tenants", obj(map_fold(cs.tenants, Nil, fn(acc, t, l) => seq_concat(acc, [kv(t, layer_json(l))])))), kv("sites", sites_json(cs.sites)), kv("devices", join(map_fold(cs.devs, Nil, fn(acc, d, l) => seq_concat(acc, ["[" + q(d) + "," + layer_json(l) + "]"]))))])), kv("templates", obj(map_fold(s.templates, Nil, fn(acc, k, t) => seq_concat(acc, [kv(k, template_json(t))])))), kv("evaluator", obj([kv("alerts", join(map_fold(s.evl.alerting, Nil, fn(acc, k, a) => seq_concat(acc, [alert_json(a)])))), kv("failure_streaks", join(map_fold(s.evl.failures, Nil, fn(acc, k, v) => seq_concat(acc, [sequence_json(k, v)]))))])), kv("alert_details", obj(map_fold(s.details, Nil, fn(acc, k, d) => seq_concat(acc, [kv(k, obj([kv("detail", q(d.detail_item)), kv("actions", txts(d.action_list)), kv("check_name", q(d.display_name))]))])))), kv("links", join(map_fold(ls.links, Nil, fn(acc, k, l) => seq_concat(acc, [link_json(l)])))), kv("link_bindings", obj(map_fold(ls.links, Nil, fn(acc, k, l) => seq_concat(acc, [kv(k, obj([kv("preauth_key", q("ldk_" + l.prefix + "_")), kv("tenant", q(l.tenant)), kv("site_id", q(l.site))]))])))), kv("link_enrollments", join(map_fold(ls.enrolled, Nil, fn(acc, d, l) => seq_concat(acc, ["[" + q(d) + "," + q(l) + "]"])))), kv("next_run_id", n(s.next_run))])
+
+# ---- Leitura (falha fechada)
+
+priv fn field(v, k) = (jsn_field(v, k)).v
+
+priv fn has(v, k) = (jsn_field(v, k)).found
+
+priv fn txt(v, k) = (jsn_into_text(field(v, k))).v
+
+fn is_txt(v, k) = (jsn_into_text(field(v, k))).ok
+
+priv fn whole(v) = match v
+    JNum(c, x, t) => if c == "u" or c == "i" then x else 0
+    JNull         => 0
+    JBool(x)      => 0
+    JText(s)      => 0
+    JList(xs)     => 0
+    JObj(ps)      => 0
+
+fn is_int(v) = match v
+    JNum(c, x, t) => c == "u" or c == "i"
+    JNull         => false
+    JBool(x)      => false
+    JText(s)      => false
+    JList(xs)     => false
+    JObj(ps)      => false
+
+fn is_null(v) = jsn_kind(v) == "null"
+
+priv fn num(v, k) = whole(field(v, k))
+
+# u64 até 2^62: valores maiores (ou o padrão de bits negativo de um u64 > 2^63) saturam.
+fn u64(v, k) = service.u64_sat(num(v, k))
+
+priv fn bol(v, k) = match field(v, k)
+    JBool(x)      => x
+    JNull         => false
+    JNum(c, x, t) => false
+    JText(s)      => false
+    JList(xs)     => false
+    JObj(ps)      => false
+
+priv fn list_txt(v, k) = seq_map(jsn_items(field(v, k)), fn(x) => (jsn_into_text(x)).v)
+
+fn opt(v, k) = if is_null(field(v, k)) then "" else txt(v, k)
+
+fn id_ok(t) = (identity.read_id(t)).ok
+
+fn id_canon(t) = identity.id_text((identity.read_id(t)).id)
+
+fn hour_ok(x) = x >= 0 and x <= max_hour()
+
+priv fn shell_of(t) =
+    if t == "WinPs" then
+        1
+    else if t == "PsCore" then
+        2
+    else if t == "Bash" then
+        3
+    else if t == "Cmd" then
+        4
+    else
+        0
+
+priv fn interval_of(t) =
+    if t == "Hourly" then
+        "hourly"
+    else if t == "Daily" then
+        "daily"
+    else if t == "Weekly" then
+        "weekly"
+    else if t == "Monthly" then
+        "monthly"
+    else
+        ""
+
+fn sev_of(t) =
+    if t == "Info" then
+        "info"
+    else if t == "Warning" then
+        "warning"
+    else if t == "Critical" then
+        "critical"
+    else
+        ""
+
+priv fn state_of(t) = if t == "Open" then "open" else if t == "Resolved" then "resolved" else ""
+
+priv fn fail(m) = {ok: false, err: m, v: 0}
+
+fn good(v) = {ok: true, err: "", v: v}
+
+# Junta uma lista de resultados {ok, err, v}: o primeiro erro vence.
+fn all(xs, f) = seq_fold(xs, {ok: true, err: "", v: Nil}, fn(acc, x) => if not acc.ok then acc else let r = f(x) in if r.ok then {acc with v: seq_concat(acc.v, [r.v])} else {ok: false, err: r.err, v: Nil})
+
+fn read_drive(x) = {name: txt(x, "name"), filesystem: txt(x, "filesystem"), total_bytes: u64(x, "total_bytes"), used_bytes: u64(x, "used_bytes")}
+
+fn read_nic(x) = {name: txt(x, "name"), mac_address: txt(x, "mac_address"), addresses: list_txt(x, "addresses")}
+
+fn read_wu(w) = {pending_security_updates: u64(w, "pending_security_updates"), pending_optional_updates: u64(w, "pending_optional_updates"), reboot_required: bol(w, "reboot_required"), last_scan_unix_secs: u64(w, "last_scan_unix_secs"), reboot_reasons: list_txt(w, "reboot_reasons"), scanned: bol(w, "scanned")}
+
+fn read_inv(x) =
+    let d = txt(x, "device_id") in
+    if not id_ok(d) or not is_txt(x, "tenant_id") or not is_txt(x, "device_name") then
+        fail("invalid inventory record")
+    else
+        let w = field(x, "windows_update") in
+        let wu = read_wu(w) in
+        let has_wu = jsn_kind(w) == "obj" and (wu.scanned or wu.reboot_required or wu.pending_security_updates > 0 or wu.pending_optional_updates > 0 or wu.last_scan_unix_secs > 0 or wu.reboot_reasons != Nil) in
+        let cpu = u64(x, "cpu_utilization_pct") in
+        let rel = {(ctl_d_inventory(service.pb_open_empty())) with collected_at_unix_secs: u64(x, "collected_at_unix_secs"), hostname: txt(x, "device_name"), platform: txt(x, "platform"), os_description: txt(x, "os_description"), os_version: txt(x, "os_version"), os_build: txt(x, "os_build"), architecture: txt(x, "os_architecture"), is_64_bit: bol(x, "is_64_bit"), cpu_model: txt(x, "cpu_model"), processor_count: u64(x, "processor_count"), cpu_utilization_pct: if cpu > 100 then 100 else cpu, total_memory_bytes: u64(x, "total_memory_bytes"), used_memory_bytes: u64(x, "used_memory_bytes"), drives: seq_map(jsn_items(field(x, "drives")), fn(y) => read_drive(y)), nics: seq_map(jsn_items(field(x, "nics")), fn(y) => read_nic(y)), current_user: opt(x, "current_user"), uptime_secs: u64(x, "uptime_secs"), agent_version: txt(x, "agent_version"), has_windows_update: has_wu, windows_update: wu, running_processes: list_txt(x, "running_processes"), running_services: list_txt(x, "running_services")} in
+        good({notes: opt(x, "notes"), did: id_canon(d), tenant: txt(x, "tenant_id"), site: opt(x, "site_id"), display_name: txt(x, "device_name"), alias: opt(x, "alias"), has_rel: rel.collected_at_unix_secs > 0 or rel.platform != "", rel: rel, online: false, last_online: u64(x, "last_online_unix_secs"), first: u64(x, "first_seen_unix_secs"), received: 0})
+
+fn read_script(x) =
+    let sh = shell_of(txt(x, "shell")) in
+    if sh == 0 or txt(x, "script_id") == "" then
+        fail("invalid script record")
+    else
+        good({id: txt(x, "script_id"), display_name: txt(x, "name"), shell: sh, contents: txt(x, "content")})
+
+fn read_schedule(x) =
+    let iv = interval_of(txt(x, "interval")) in
+    let last = field(x, "last_run_unix_secs") in
+    let ds = list_txt(x, "device_ids") in
+    if iv == "" or txt(x, "schedule_id") == "" or not hour_ok(num(x, "start_at_unix_secs")) or not hour_ok(num(x, "next_run_unix_secs")) or not (is_null(last) or hour_ok(whole(last))) or seq_any(ds, fn(d) => not id_ok(d)) == 1 then
+        fail("invalid schedule record")
+    else
+        good({id: txt(x, "schedule_id"), display_name: txt(x, "name"), tenant: txt(x, "tenant_id"), script: txt(x, "saved_script_id"), period: iv, start: num(x, "start_at_unix_secs"), upcoming: num(x, "next_run_unix_secs"), latest: if is_null(last) then 0 - 1 else whole(last), on_conn: bol(x, "run_on_next_connect"), devs: seq_map(ds, fn(d) => id_canon(d)), sites: list_txt(x, "site_ids")})
+
+fn read_result_value(x) =
+    let o = field(x, "outcome") in
+    if not id_ok(txt(x, "device_id")) or jsn_kind(o) != "obj" then
+        fail("invalid script result record")
+    else
+        good({did: id_canon(txt(x, "device_id")), hostname: txt(x, "hostname"), received: u64(x, "received_at_unix_secs"), res: {run_id: u64(o, "run_id"), script_id: txt(o, "script_id"), exit_code: num(o, "exit_code"), stdout: txt(o, "stdout"), stderr: txt(o, "stderr"), started_at_unix_secs: u64(o, "started_at_unix_secs"), duration_ms: u64(o, "duration_ms"), timed_out: bol(o, "timed_out"), failed_to_start: bol(o, "failed_to_start"), error: txt(o, "error")}})
+
+fn pct_ok(x) = x >= 0 and x <= 100
+
+fn read_kind(k) =
+    let ps = jsn_pairs(k) in
+    if count(ps) != 1 then
+        fail("invalid check kind")
+    else
+        let display_name = jsn_pair_key(seq_nth(ps, 0)) in
+        let v = jsn_pair_value(seq_nth(ps, 0)) in
+        let mx = num(v, "max_percent") in
+        if display_name == "CpuThreshold" and pct_ok(mx) then good(alerting.t_cpu(mx))
+        else if display_name == "MemoryThreshold" and pct_ok(mx) then good(alerting.t_memory(mx))
+        else if display_name == "DiskThreshold" and pct_ok(mx) and txt(v, "mount_point") != "" then good(alerting.t_disco(txt(v, "mount_point"), mx))
+        else if display_name == "ProcessRunning" and txt(v, "process_name") != "" then good(alerting.t_process(txt(v, "process_name")))
+        else if display_name == "ServiceRunning" and txt(v, "service_name") != "" then good(alerting.t_service(txt(v, "service_name")))
+        else if display_name == "ScriptExitCode" and txt(v, "script_id") != "" and is_int(field(v, "expected_exit_code")) then good(alerting.t_script(txt(v, "script_id"), num(v, "expected_exit_code")))
+        else if display_name == "OfflineFor" and num(v, "max_offline_secs") > 0 then good(alerting.t_offline(num(v, "max_offline_secs")))
+        else fail("invalid check kind")
+
+fn read_check(x) =
+    let k = read_kind(field(x, "kind")) in
+    let sv = sev_of(txt(x, "severity")) in
+    let f = num(x, "failures_before_alert") in
+    if not k.ok then k else if sv == "" or txt(x, "check_id") == "" or f < 0 or f > 4294967295 then fail("invalid check record") else good(alerting.check(txt(x, "check_id"), txt(x, "name"), k.v, sv, f))
+
+fn key_tpl(tenant, id) = if id == "" then "" else if pos_nul(id, 0) < count(id) then id else tenant + "\0" + id
+
+# Camada: {checks, template}; o template de um arquivo do Rust é migrado para "tenant\0id".
+fn read_layer(x, tenant) =
+    let cs = all(seq_map(jsn_pairs(field(x, "checks")), fn(p) => jsn_pair_value(p)), fn(c) => read_check(c)) in
+    if not cs.ok then fail(cs.err) else good({checks: seq_fold(cs.v, map_new(), fn(m, c) => map_put(m, c.id, c)), template: key_tpl(tenant, opt(x, "alert_template_id")), id_original: opt(x, "alert_template_id")})
+
+fn no_original(l) = {checks: l.checks, template: l.template}
+
+fn read_action(a) =
+    let ps = jsn_pairs(a) in
+    let display_name = if count(ps) == 1 then jsn_pair_key(seq_nth(ps, 0)) else "" in
+    let v = if count(ps) == 1 then jsn_pair_value(seq_nth(ps, 0)) else JNull in
+    if display_name == "RunScript" and txt(v, "script_id") != "" then
+        good({k: "run", v: txt(v, "script_id")})
+    else if display_name == "WebhookNotify" and is_txt(v, "endpoint_url") then
+        good({k: "webhook", v: txt(v, "endpoint_url")})
+    else
+        fail("invalid template action")
+
+fn read_template(x) =
+    let f = all(jsn_items(field(x, "on_failure_actions")), fn(a) => read_action(a)) in
+    let r = all(jsn_items(field(x, "on_resolution_actions")), fn(a) => read_action(a)) in
+    if not f.ok then f else if not r.ok then r else if txt(x, "template_id") == "" then fail("invalid alert template") else good({id: txt(x, "template_id"), display_name: txt(x, "name"), fail: f.v, resolution: r.v})
+
+fn read_alert(x) =
+    let sv = sev_of(txt(x, "severity")) in
+    let st = state_of(txt(x, "state")) in
+    let res = field(x, "resolved_at_ms") in
+    if sv == "" or st == "" or not id_ok(txt(x, "device_id")) or txt(x, "check_id") == "" then
+        fail("invalid alert record")
+    else
+        let d = id_canon(txt(x, "device_id")) in
+        good({alert_id: alerting.key(d, txt(x, "check_id")), dev: d, check_id: txt(x, "check_id"), sev: sv, state: st, failures: u64(x, "consecutive_failures"), open_ms: u64(x, "opened_at_ms"), resolved_ms: if is_null(res) then 0 - 1 else service.u64_sat(whole(res))})
+
+fn read_sequence(x) =
+    let it = jsn_items(x) in
+    let d = (jsn_into_text(seq_nth(it, 0))).v in
+    if count(it) != 3 or not id_ok(d) then fail("invalid failure streak") else good({k: alerting.key(id_canon(d), (jsn_into_text(seq_nth(it, 1))).v), v: service.u64_sat(whole(seq_nth(it, 2)))})
+
+fn read_link(x, bs) =
+    let id = txt(x, "link_id") in
+    let bd = field(bs, id) in
+    let pk = keys.split(txt(bd, "preauth_key")) in
+    if id == "" or jsn_kind(bd) != "obj" or not pk.ok or pk.prefix == "" then
+        fail("invalid deployment link record")
+    else
+        good({link_id: id, tenant: txt(x, "tenant_id"), site: txt(x, "site_id"), expires: u64(x, "expires_at_unix_secs"), max_usages: u64(x, "max_uses"), usages: u64(x, "current_uses"), prefix: pk.prefix})
+
+fn peer_txt(x) =
+    let it = jsn_items(x) in
+    {a: (jsn_into_text(seq_nth(it, 0))).v, b: (jsn_into_text(seq_nth(it, 1))).v, ok: count(it) == 2}
+
+# Templates do Rust (chave = id) são copiados para "tenant\0id" de cada camada que os usa.
+fn migrate_templates(tpls, usages) = seq_fold(usages, tpls, fn(m, u) => if u.key == "" or map_has(m, u.key) == 1 or map_has(m, u.original) == 0 then m else map_put(m, u.key, map_get_or(m, u.original, {id: "", display_name: "", fail: Nil, resolution: Nil})))
+
+fn only_per_tenant(tpls) = map_fold(tpls, map_new(), fn(m, k, t) => if pos_nul(k, 0) < count(k) then map_put(m, k, t) else m)
+
+fn restore_v(j) =
+    let invs = all(jsn_items(field(j, "inventories")), fn(x) => read_inv(x)) in
+    let scs = all(jsn_items(field(j, "scripts")), fn(x) => read_script(x)) in
+    let sch = field(j, "scheduler") in
+    let agts = all(jsn_items(field(sch, "schedules")), fn(x) => read_schedule(x)) in
+    let rs = all(jsn_items(field(j, "results")), fn(x) => read_result_value(x)) in
+    let ly = field(j, "layers") in
+    let tns = all(jsn_pairs(field(ly, "tenants")), fn(p) => let c = read_layer(jsn_pair_value(p), jsn_pair_key(p)) in if c.ok then good({k: jsn_pair_key(p), l: c.v}) else c) in
+    let sts = all(seq_flatten(seq_map(jsn_pairs(field(ly, "sites")), fn(pt) => seq_map(jsn_pairs(jsn_pair_value(pt)), fn(ps) => {t: jsn_pair_key(pt), s: jsn_pair_key(ps), v: jsn_pair_value(ps)}))), fn(x) => let c = read_layer(x.v, x.t) in if c.ok then good({k: x.t + "\0" + x.s, l: c.v}) else c) in
+    let tpls = all(jsn_pairs(field(j, "templates")), fn(p) => let t = read_template(jsn_pair_value(p)) in if t.ok then good({k: jsn_pair_key(p), t: t.v}) else t) in
+    let als = all(jsn_items(field(field(j, "evaluator"), "alerts")), fn(x) => read_alert(x)) in
+    let fs = all(jsn_items(field(field(j, "evaluator"), "failure_streaks")), fn(x) => read_sequence(x)) in
+    let bs = field(j, "link_bindings") in
+    let lks = all(jsn_items(field(j, "links")), fn(x) => read_link(x, bs)) in
+    let ies = seq_map(jsn_items(field(j, "link_enrollments")), fn(x) => peer_txt(x)) in
+    let next = larger(num(j, "next_run_id"), num(sch, "next_run_id")) in
+    let errors = seq_filter([invs, scs, agts, rs, tns, sts, tpls, als, fs, lks], fn(r) => not r.ok) in
+    if errors != Nil then
+        fail((seq_nth(errors, 0)).err)
+    else if next < 0 or next > 4611686018427387903 then
+        fail("invalid next_run_id")
+    else if seq_any(ies, fn(e) => not e.ok or not id_ok(e.a)) == 1 then
+        fail("invalid link enrollment")
+    else
+        let im = seq_fold(invs.v, map_new(), fn(m, i) => map_put(m, i.did, i)) in
+        let dvs = all(jsn_items(field(ly, "devices")), fn(x) => let it = jsn_items(x) in let d = (jsn_into_text(seq_nth(it, 0))).v in if count(it) != 2 or not id_ok(d) then fail("invalid device layer") else let c = read_layer(seq_nth(it, 1), (map_get_or(im, id_canon(d), service.inv_new("", ""))).tenant) in if c.ok then good({k: id_canon(d), l: c.v}) else c) in
+        if not dvs.ok then
+            fail(dvs.err)
+        else
+            let usages = seq_map(seq_concat(seq_concat(tns.v, sts.v), dvs.v), fn(x) => {key: x.l.template, original: x.l.id_original}) in
+            let t0 = seq_fold(tpls.v, map_new(), fn(m, x) => map_put(m, x.k, x.t)) in
+            let s0 = service.service_new() in
+            good({s: {s0 with lan: lan_of(field(j, "lan")), vault: seq_fold(jsn_pairs(field(j, "vault")), map_new(), fn(m, p) => let v = (jsn_into_text(jsn_pair_value(p))).v in if service.service_vault_name_ok(jsn_pair_key(p)) and v != "" and count(v) <= 4096 and map_size(m) < service.service_vault_max() then map_put(m, jsn_pair_key(p), v) else m), invs: im, scripts: seq_fold(scs.v, map_new(), fn(m, x) => map_put(m, x.id, x)), schedule_list: agts.v, queue: seq_fold(jsn_pairs(field(sch, "pending_offline_runs")), map_new(), fn(m, p) => if id_ok(jsn_pair_key(p)) then map_put(m, id_canon(jsn_pair_key(p)), list_txt(JObj([p]), jsn_pair_key(p))) else m), result_list: seq_take(seq_rev(rs.v), service.max_results()), next_run: larger(next, 1), layers: {(alerting.layers()) with tenants: seq_fold(tns.v, map_new(), fn(m, x) => map_put(m, x.k, no_original(x.l))), sites: seq_fold(sts.v, map_new(), fn(m, x) => map_put(m, x.k, no_original(x.l))), devs: seq_fold(dvs.v, map_new(), fn(m, x) => map_put(m, x.k, no_original(x.l)))}, templates: only_per_tenant(migrate_templates(t0, usages)), evl: {failures: seq_fold(fs.v, map_new(), fn(m, x) => map_put(m, x.k, x.v)), alerting: seq_fold(als.v, map_new(), fn(m, a) => map_put(m, a.alert_id, a))}, details: seq_fold(jsn_pairs(field(j, "alert_details")), map_new(), fn(m, p) => let d = jsn_pair_value(p) in map_put(m, jsn_pair_key(p), {detail_item: txt(d, "detail"), action_list: list_txt(d, "actions"), display_name: txt(d, "check_name")})), dirty: false}, ls: {links: seq_fold(lks.v, map_new(), fn(m, l) => map_put(m, l.link_id, l)), enrolled: seq_fold(ies, map_new(), fn(m, e) => map_put(m, id_canon(e.a), e.b))}})
+
+# Item 117: the neighbours seen per machine; anything malformed is skipped, and the limits of service.src hold.
+priv fn lan_of(v) = seq_fold(seq_take(jsn_pairs(v), 100000), map_new(), fn(m, p) => let xs = seq_filter(seq_map(seq_take(jsn_items(jsn_pair_value(p)), service.service_lan_max()), fn(e) => {mac: txt(e, "mac"), ip: txt(e, "ip"), first: num(e, "first"), last: num(e, "last")}), fn(e) => service.service_lan_mac_ok(e.mac) and e.ip != "") in if xs == Nil then m else map_put(m, jsn_pair_key(p), xs))
+
+priv fn larger(a, b) = if a > b then a else b
+
+priv fn restore(t) =
+    let j = jsn_read(t) in
+    if not j.ok then
+        {ok: false, err: j.err, s: service.service_new(), ls: links.links_new()}
+    else if jsn_kind(j.v) != "obj" or not is_int(field(j.v, "version")) then
+        {ok: false, err: "missing field `version`", s: service.service_new(), ls: links.links_new()}
+    else if num(j.v, "version") != version() then
+        {ok: false, err: "unsupported state version " + str(num(j.v, "version")) + " (expected 1)", s: service.service_new(), ls: links.links_new()}
+    else
+        let r = restore_v(j.v) in
+        if r.ok then {ok: true, err: "", s: r.v.s, ls: r.v.ls} else {ok: false, err: r.err, s: service.service_new(), ls: links.links_new()}
+
+fn rmm_state_save(s, ls, path) = fs_write_private(path, serialize(s, ls)) == 1
+
+fn rmm_state_load(path) =
+    if path == "" or fs_path_exists(path) == 0 then
+        {ok: true, err: "", s: service.service_new(), ls: links.links_new()}
+    else
+        let nbytes = fs_size(path) in
+        let r = if nbytes > max_file() then {ok: false, err: "file larger than 64 MiB", s: service.service_new(), ls: links.links_new()} else restore(fs_read_file(path)) in
+        if r.ok then r else {r with err: "state file: " + path + ": " + r.err}
+
+# ---- Testes (critério 15)
+
+fn d1() = admin_did(1)
+
+fn admin_did(b) = identity.id_text(identity.device_id(oct_repeat(b, 32)))
+
+priv fn rel(host, root) = {(ctl_d_inventory(service.pb_open_empty())) with hostname: host, platform: "Linux", agent_version: "1.0", collected_at_unix_secs: 150, cpu_utilization_pct: 10, total_memory_bytes: 100, used_memory_bytes: 50, drives: [{name: "/", filesystem: "ext4", total_bytes: 100, used_bytes: root}], nics: [{name: "eth0", mac_address: "00:11:22:33:44:55", addresses: ["192.168.1.10/24"]}], current_user: "ana", running_processes: ["sshd"]}
+
+fn key_l() = links.key_of(oct_repeat(9, 32))
+
+# Estado com tudo: alias, site, check, template, script, alerta aberto, agenda, fila, resultado e link usado.
+fn filled() =
+    let s0 = service.did_connect(service.service_new(), d1(), "acme", "web01", "hq", 1, 100) in
+    let s1 = (service.save_script(s0, "clean-tmp", "Clean tmp", 3, "rm -rf /tmp/x")).s in
+    let ck = alerting.check("disk", "Disco", alerting.t_disco("/", 85), "critical", 1) in
+    let s2 = {s1 with invs: map_put(s1.invs, d1(), {(service.inv(s1, d1())) with alias: "caixa"}), layers: alerting.template_tenant(alerting.per_tenant(s1.layers, "acme", ck), "acme", "acme\0tpl"), templates: map_put(s1.templates, "acme\0tpl", {id: "tpl", display_name: "Disk", fail: [{k: "run", v: "clean-tmp"}], resolution: [{k: "webhook", v: "https://hooks.example/ok"}]})} in
+    let s3 = (service.report(s2, d1(), "acme", rel("web01", 93), 200)).s in
+    let s4 = (service.do_schedule(s3, {id: "", display_name: "Nightly HQ", tenant: "acme", script: "clean-tmp", period: "monthly", start: 20, upcoming: 0, latest: 0 - 1, on_conn: true, devs: [d1()], sites: ["hq"]}, 20)).s in
+    let s5 = (service.result_value({s4 with queue: map_put(s4.queue, d1(), ["clean-tmp"])}, d1(), {run_id: 1, script_id: "clean-tmp", exit_code: 0, stdout: "ok", stderr: "", started_at_unix_secs: 1, duration_ms: 42, timed_out: false, failed_to_start: false, error: ""}, 300)).s in
+    let l = links.links_create(links.links_new(), key_l(), "acme", "site-rj", "0123456789abcdef", 10000, 1, "\x01\x02\x03\x04\x05\x06") in
+    let r = links.redeem(l.ls, key_l(), d1(), l.token, 50) in
+    {s: s5, ls: r.ls, token: l.token}
+
+# 15: tudo sobrevive à ida e volta; inventário offline; resolução por alias e id; link com current_uses=1:
+# o instalador volta depois de expirado e outro dispositivo bate na cota.
+fn test_est_rmm_round_trip() =
+    let c = filled() in
+    let r = restore(serialize(c.s, c.ls)) in
+    let s = r.s in
+    let i = service.inv(s, d1()) in
+    let a = map_get_or(s.evl.alerting, alerting.key(d1(), "disk"), alerting.alert_empty()) in
+    let agt = seq_nth(s.schedule_list, 0) in
+    let back = links.redeem(r.ls, key_l(), d1(), c.token, 20000) in
+    let other = links.redeem(r.ls, key_l(), admin_did(2), c.token, 60) in
+    r.ok and not i.online and i.alias == "caixa" and i.site == "hq" and i.display_name == "web01" and i.rel.total_memory_bytes == 100 and (seq_nth(i.rel.drives, 0)).used_bytes == 93 and (seq_nth(i.rel.nics, 0)).mac_address == "00:11:22:33:44:55" and i.rel.current_user == "ana" and (service.resolve_ref(s, "caixa")).did == d1() and (service.resolve_ref(s, d1())).ok and a.state == "open" and a.sev == "critical" and map_has(s.scripts, "clean-tmp") == 1 and (map_get_or(s.scripts, "clean-tmp", service.script_empty())).shell == 3 and agt.id == "sched-nightly-hq" and agt.period == "monthly" and agt.latest == 0 - 1 and agt.devs == [d1()] and map_get_or(s.queue, d1(), Nil) == ["clean-tmp"] and (seq_nth(s.result_list, 0)).res.duration_ms == 42 and s.next_run == c.s.next_run and service.template_of(s, "acme\0tpl") == service.template_of(c.s, "acme\0tpl") and (alerting.effective(s.layers, "acme", "hq", d1())).checks == (alerting.effective(c.s.layers, "acme", "hq", d1())).checks and map_get_or(s.details, alerting.key(d1(), "disk"), {detail_item: "", action_list: Nil, display_name: ""}) == map_get_or(c.s.details, alerting.key(d1(), "disk"), {detail_item: "", action_list: Nil, display_name: ""}) and back.ok and other.err == links.link_error("Link max uses reached") and status_offline(s)
+
+fn status_offline(s) = service.status(s, d1(), 300) == "offline"
+
+# §9 item 6: o arquivo não tem o token do link nem o segredo da pré-chave.
+fn test_est_rmm_no_secret() =
+    let c = filled() in
+    let t = serialize(c.s, c.ls) in
+    let mac = slice(c.token, 17, count(c.token)) in
+    not contains(t, mac) and contains(t, "\"token_hex\":\"\"") and contains(t, "\"preauth_key\":\"ldk_0123456789abcdef_\"")
+
+priv fn contains(t, x) = contains_go(t, x, 0)
+
+priv fn contains_go(t, x, i) =
+    if i + count(x) > count(t) then
+        false
+    else if slice(t, i, i + count(x)) == x then
+        true
+    else
+        contains_go(t, x, i + 1)
+
+# §9 item 7 e falha fechada: versão errada, JSON ruim, enum desconhecido, DeviceId inválido, start_at absurdo.
+fn test_est_rmm_rejections() =
+    let base = serialize(service.service_new(), links.links_new()) in
+    let agt = "{\"version\":1,\"inventories\":[],\"scripts\":[],\"scheduler\":{\"schedules\":[{\"schedule_id\":\"s\",\"name\":\"n\",\"tenant_id\":\"t\",\"saved_script_id\":\"x\",\"interval\":\"Daily\",\"start_at_unix_secs\":18446744073709551615,\"next_run_unix_secs\":0,\"last_run_unix_secs\":null,\"run_on_next_connect\":true,\"device_ids\":[],\"site_ids\":[]}],\"next_run_id\":1,\"pending_offline_runs\":{}}}" in
+    (restore(base)).ok and (restore("{\"version\":2}")).err == "unsupported state version 2 (expected 1)" and not (restore("{")).ok and (restore("{}")).err == "missing field `version`" and (restore("{\"version\":1,\"scripts\":[{\"script_id\":\"a\",\"name\":\"a\",\"shell\":\"Zsh\",\"content\":\"x\"}]}")).err == "invalid script record" and (restore("{\"version\":1,\"inventories\":[{\"device_id\":\"nope\",\"tenant_id\":\"t\",\"device_name\":\"h\"}]}")).err == "invalid inventory record" and (restore(agt)).err == "invalid schedule record" and (restore("{\"version\":1,\"layers\":{\"tenants\":{\"t\":{\"checks\":{\"c\":{\"check_id\":\"c\",\"name\":\"\",\"kind\":{\"CpuThreshold\":{\"max_percent\":101}},\"severity\":\"Info\",\"failures_before_alert\":1}}}}}}")).err == "invalid check kind"
+
+# Arquivo do Rust: template pela chave "tpl" vira "acme\0tpl"; preauth_key inteira só dá o prefixo; token_hex ignorado.
+fn test_est_rmm_file_rust() =
+    let t = "{\"version\":1,\"inventories\":[],\"scripts\":[{\"script_id\":\"clean-tmp\",\"name\":\"C\",\"shell\":\"Bash\",\"content\":\"rm\"}],\"scheduler\":{\"schedules\":[],\"next_run_id\":3,\"pending_offline_runs\":{}},\"results\":[],\"layers\":{\"tenants\":{\"acme\":{\"checks\":{},\"scheduled_script_ids\":[],\"alert_template_id\":\"tpl\",\"auto_approve_security_patches\":null}},\"sites\":{},\"devices\":[]},\"templates\":{\"tpl\":{\"template_id\":\"tpl\",\"name\":\"D\",\"on_failure_actions\":[{\"RunScript\":{\"script_id\":\"clean-tmp\"}}],\"on_resolution_actions\":[]}},\"evaluator\":{\"alerts\":[],\"failure_streaks\":[]},\"alert_details\":{},\"links\":[{\"link_id\":\"a1b2c3d4e5f6\",\"tenant_id\":\"acme\",\"site_id\":\"rj\",\"installer_target\":\"any\",\"expires_at_unix_secs\":10000,\"max_uses\":1,\"current_uses\":0,\"token_hex\":\"ff\"}],\"link_bindings\":{\"a1b2c3d4e5f6\":{\"preauth_key\":\"odk_abcdef0123456789_segredo\",\"tenant\":\"acme\",\"site_id\":\"rj\"}},\"link_enrollments\":[],\"next_run_id\":2}" in
+    let r = restore(t) in
+    let tp = service.template_of(r.s, (alerting.effective(r.s.layers, "acme", "", "x")).template) in
+    r.ok and tp.has and tp.fail == [{k: "run", v: "clean-tmp"}] and map_has(r.s.templates, "tpl") == 0 and (map_get_or(r.ls.links, "a1b2c3d4e5f6", links.link_empty())).prefix == "abcdef0123456789" and r.s.next_run == 3
+
+priv fn dir() = let x = fs_mkdir_private(".tmp/t_estado_rmm_" + str(os_getpid())) in ".tmp/t_estado_rmm_" + str(os_getpid())
+
+# Arquivo: ausente = vazio; gravado e relido; corrompido -> "state file: <caminho>: ...".
+fn test_est_rmm_file() =
+    let d = dir() in
+    let c = filled() in
+    let ok = rmm_state_save(c.s, c.ls, d + "/rmm.json") in
+    let l = rmm_state_load(d + "/rmm.json") in
+    let w = fs_write_sync(d + "/ruim.json", "{\"version\":1,") in
+    let bad = rmm_state_load(d + "/ruim.json") in
+    (rmm_state_load(d + "/nao-existe.json")).ok and ok and l.ok and map_size(l.s.invs) == 1 and not bad.ok and slice(bad.err, 0, 12 + count(d) + 10) == "state file: " + d + "/ruim.json"

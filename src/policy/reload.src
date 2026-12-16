@@ -1,0 +1,112 @@
+# recarga.src — política do coordenador (--policy) com recarga a quente
+#
+#   iniciar(caminho) -> {ok, err, r}       no início, política inválida ou ilegível impede o coordenador de subir
+#   reload_tick(r, agora_ms) -> {r, mudou, auditoria}   a cada POLICY_POLL_INTERVAL = 2 s
+#   r.p: a política em vigor
+# Mudou -> policy_loaded "reloaded"; inválida, grande demais ou sumida -> policy_rejected com o erro, e a
+# política anterior continua valendo; recriada -> recarrega.
+# Diferença do Rust: a mudança é detectada pelo SHA-256 do conteúdo, não só pelo mtime
+# (o Rust não via uma edição que preservasse o mtime). O arquivo acima de 1 MiB é recusado antes de ler.
+
+use fs
+use sysinfo
+use policy
+use ../crypto/crypto
+
+fn interval_ms() = 2000
+
+priv fn max_file() = 1048576
+
+priv fn aud(kind, outcome, target, detail) = {kind: kind, outcome: outcome, target: target, detail: detail}
+
+fn read_file(path) =
+    if fs_path_exists(path) == 0 then
+        {ok: false, err: "cannot read policy file: not found", text: ""}
+    else if fs_is_dir(path) == 1 then
+        {ok: false, err: "cannot read policy file: it is a directory", text: ""}
+    else if fs_size(path) > max_file() then
+        {ok: false, err: "cannot read policy file: larger than 1 MiB", text: ""}
+    else
+        {ok: true, err: "", text: fs_read_file(path)}
+
+fn reload_begin(path) =
+    let a = read_file(path) in
+    let empty = {path: path, hash: "", p: policy.empty(), next: 0} in
+    if not a.ok then
+        {ok: false, err: a.err, r: empty}
+    else
+        let l = policy.policy_parse(a.text) in
+        if not l.ok then {ok: false, err: l.err, r: empty} else {ok: true, err: "", r: {empty with hash: crypto.crypto_sha256(a.text), p: l.p}}
+
+fn reload_tick(r, now) =
+    if now < r.next then
+        {r: r, changed: false, audit: Nil}
+    else
+        let r1 = {r with next: now + interval_ms()} in
+        let a = read_file(r.path) in
+        if not a.ok then
+            (if r.hash == "" then {r: r1, changed: false, audit: Nil} else {r: {r1 with hash: ""}, changed: false, audit: [aud("policy_rejected", "failed", r.path, a.err)]})
+        else
+            let h = crypto.crypto_sha256(a.text) in
+            if h == r.hash then
+                {r: r1, changed: false, audit: Nil}
+            else
+                let l = policy.policy_parse(a.text) in
+                if l.ok then {r: {r1 with hash: h, p: l.p}, changed: true, audit: [aud("policy_loaded", "ok", r.path, "reloaded")]} else {r: {r1 with hash: h}, changed: false, audit: [aud("policy_rejected", "failed", r.path, l.err)]}
+
+law interval_two_s(x: int) = interval_ms() == 2000
+
+# ---- Testes
+
+priv fn dir_test() = ".tmp/t_recarga_" + str(os_getpid())
+
+fn afile() = let x = fs_mkdir_private(dir_test()) in dir_test() + "/policy.hujson"
+
+priv fn write(t) = let c = afile() in let x = fs_write_sync(c, t) in c
+
+fn sessions(n) = "{\"sessions\":[" + (if n == 0 then "" else "{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"*\"]}") + "]}"
+
+# Início com política inválida falha; válida carrega.
+fn test_rcg_start() =
+    let c = write("{ nao json") in
+    let bad = reload_begin(c) in
+    let c2 = write(sessions(1)) in
+    let good = reload_begin(c2) in
+    not bad.ok and good.ok and count(good.r.p.sessions) == 1 and not (reload_begin(dir_test() + "/sumiu.hujson")).ok
+
+# Mudança recarrega; inválida é recusada e mantém a anterior; antes de 2 s não olha.
+fn test_rcg_cycle() =
+    let c = write(sessions(1)) in
+    let r0 = (reload_begin(c)).r in
+    let equal = reload_tick(r0, 0) in
+    let x = write(sessions(0)) in
+    let too_early = reload_tick(equal.r, 1000) in
+    let changed = reload_tick(too_early.r, 2000) in
+    let y = write("{\"grants\":[]}") in
+    let bad = reload_tick(changed.r, 4000) in
+    not equal.changed and equal.audit == Nil and not too_early.changed and changed.changed and count(changed.r.p.sessions) == 0 and (seq_nth(changed.audit, 0)).kind == "policy_loaded" and not bad.changed and (seq_nth(bad.audit, 0)).kind == "policy_rejected" and bad.r.p == changed.r.p
+
+# §9.2-5: conteúdo trocado com o mesmo tamanho também é detectado (pelo hash).
+fn test_rcg_same_size() =
+    let c = write("{\"groups\":{\"group:a\":[\"x\"]}}") in
+    let r0 = (reload_begin(c)).r in
+    let x = write("{\"groups\":{\"group:b\":[\"x\"]}}") in
+    let t = reload_tick(r0, 0) in
+    t.changed and (seq_nth(t.r.p.groups, 0)).display_name == "group:b"
+
+# Arquivo apagado: policy_rejected uma vez, política mantida; recriado: recarrega.
+fn test_rcg_deleted_e_recreated() =
+    let c = write(sessions(1)) in
+    let r0 = (reload_begin(c)).r in
+    let x = fs_remove(c) in
+    let a = reload_tick(r0, 0) in
+    let b = reload_tick(a.r, 2000) in
+    let y = write(sessions(1)) in
+    let d = reload_tick(b.r, 4000) in
+    (seq_nth(a.audit, 0)).kind == "policy_rejected" and count(a.r.p.sessions) == 1 and b.audit == Nil and d.changed
+
+# Arquivo acima de 1 MiB é recusado sem ler.
+fn test_rcg_large_too_much() =
+    let c = write("{}" + buf_to_str(seq_loop(0, 1048577, buf_new(1048577), fn(i, b) => buf_set(b, i, 32)), 0, 1048577)) in
+    let r = reload_begin(c) in
+    not r.ok and r.err == "cannot read policy file: larger than 1 MiB"

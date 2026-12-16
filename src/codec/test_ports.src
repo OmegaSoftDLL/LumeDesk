@@ -1,0 +1,50 @@
+# portas_teste.src — portas dos testes de rede, sem sobreposição entre módulos e entre testes
+#
+# Cada módulo tinha o seu esquema (42000, 45000, 47000, 48000 + pid...), e os módulos rodam juntos no
+# mesmo pacote de teste (no.src inclui os testes do relay e do controle; sobre_mesh inclui os do nó).
+# Faixas que se cruzavam e testes seguidos na mesma porta deixavam os testes instáveis, o que esconde
+# regressão. Aqui: 220 portas por processo, e cada teste de rede tem 10 portas só dele.
+#
+#   range(i) = 10000 + (pid % 100) * 220 + 10 * i, with i from 0 to 21 (see the table below)
+#
+# Every port stays below 32768 (28/11/2026): the old pid % 250 reached 65000, so about half of the processes got
+# ports inside the kernel's ephemeral range (Linux 32768-60999, Windows 49152-65535). With `lume verify --jobs=2`
+# the other test process's outgoing sockets could take a port a test was about to bind, and 1 or 2 tests failed
+# only under parallel load (node_rotation, lumedesk-quicksupport, agent_task, relay, viewer_io, panel_e2e).
+
+priv fn port_slots() = 100
+
+priv fn ephemeral_floor() = 32768
+
+fn range(i) = 10000 + os_getpid() % port_slots() * 220 + 10 * i
+
+# Tabela de faixas (uma por teste ou família de testes):
+#  18 quicksupport/host (ponta a ponta)
+#  0 controle/conexao        1 relay/conexao_relay     2 relay/principal       3 quic/lan
+#  4 no: eco e caminho       5 no: relay-only          6 no: mesh + coordenador 7 no: chave errada
+#  8 no: reinscrição         9 no: IPv6               10 sobre_mesh: eco       11 sobre_mesh: troca
+# 12 relay/servidor (vagas) 13 lan: IPv6          14 relay/servidor (porta ocupada)
+# 15 coordenador/servidor 16 rmm/tarefa_agente 17 gateway/servidor_web 19 panel/panel_e2e
+# 20 vpn/vpn_root_e2e      21 livre
+
+law range_fits(i: int) = if i >= 0 and i <= 21 then 10 * i <= 210 else 1 == 1
+
+fn test_distinct_ranges() = range(0) + 10 == range(1) and range(21) - range(0) == 210 and range(21) + 9 <= 65535 and 10000 + 249 * 220 + 219 <= 65535
+
+# The highest port any process can get stays below the ephemeral range of Linux and Windows.
+fn test_ports_below_ephemeral() = 10000 + (port_slots() - 1) * 220 + 219 < ephemeral_floor() and range(21) + 9 < ephemeral_floor()
+
+# A forked test helper (relay, coordinator, echo node...) runs f() and dies with its parent: call it only in a forked child (never in the test runner itself, whose own death signal would follow the driver's thread); on Linux the kernel sends
+# it SIGTERM when the test process ends (prctl PR_SET_PDEATHSIG = 1, signal 15), so a helper stuck in a blocking
+# call can never outlive its test and pile up (22/11/2026: 33 leaked helpers held ~15 GB). Elsewhere it only runs f.
+fn guarded(f) = let g = if os_platform() == "linux" then sys_call(157, 1, 15, 0, 0, 0) else 0 in f()
+
+# Called in a forked child only: in the test runner itself the death signal would follow the thread that started
+# it, which the test driver may end at any time (22/11/2026: that killed whole test runs).
+fn test_guarded_runs() =
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(guarded(fn() => 7))
+    else
+        let w = os_waitpid_status(pid) in
+        w / 256 == 7

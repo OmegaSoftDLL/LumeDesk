@@ -1,0 +1,9 @@
+[package]
+name = "lumedesk"
+version = "0.4.3"
+edition = "2026"
+
+[capabilities]
+allow = ["io"]
+
+[dependencies]

@@ -1,0 +1,142 @@
+# asciicast.src — terminal session recording in asciicast v2 and the typed-command index
+#
+#   cast_new(cols, rows, start_unix, title) -> c ; cast_header(c) -> the first line (JSON object)
+#   cast_event(c, now_ms, kind, data) -> {c, line}     kind "o" (output) or "i" (input); line ends with "\n"
+#   cast_commands(c) -> [{at_ms, text}]                the lines typed (input up to Enter), for search
+#
+# Output is written as text with every byte outside printable ASCII escaped by the JSON encoder (invalid UTF-8 can
+# never break the file); a recording stops growing after max_bytes() (one last "o" event says so) and the command
+# index keeps at most max_commands() lines of at most max_command() bytes each.
+
+use seq
+use ../codec/json
+
+priv fn max_bytes() = 268435456
+
+fn max_commands() = 10000
+
+fn max_command() = 4096
+
+law command_limited(n: int) = if n > 4096 then n > max_command() else 1 == 1
+
+fn cast_new(cols, rows, start, title) = {cols: cols, rows: rows, start: start, title: title, t0: 0 - 1, written: 0, full: false, line_buf: "", cmds: Nil}
+
+fn cast_header(c) = "{\"version\":2,\"width\":" + str(c.cols) + ",\"height\":" + str(c.rows) + ",\"timestamp\":" + str(c.start) + ",\"title\":" + jsn_quotes(c.title) + "}\n"
+
+priv fn secs(ms) = str(ms / 1000) + "." + (let f = ms % 1000 in if f < 10 then "00" + str(f) else if f < 100 then "0" + str(f) else str(f))
+
+priv fn printable(d) = seq_fold(seq_range(0, count(d)), "", fn(acc, i) => let o = ord(at(d, i)) in acc + (if o >= 32 and o < 127 then at(d, i) else if o == 10 or o == 13 or o == 9 or o == 27 then at(d, i) else "?"))
+
+priv fn index_input(c, now, data_bytes) =
+    seq_fold(seq_range(0, count(data_bytes)), c, fn(acc, i) => let ch = at(data_bytes, i) in if ch == "\r" or ch == "\n" then (if acc.line_buf == "" or count(acc.cmds) >= max_commands() then {acc with line_buf: ""} else {acc with line_buf: "", cmds: seq_concat(acc.cmds, [{at_ms: now, text: acc.line_buf}])}) else if ord(ch) == 127 or ord(ch) == 8 then {acc with line_buf: if count(acc.line_buf) > 0 then slice(acc.line_buf, 0, count(acc.line_buf) - 1) else ""} else if count(acc.line_buf) < max_command() and ord(ch) >= 32 then {acc with line_buf: acc.line_buf + ch} else acc)
+
+fn cast_event(c0, now, kind, data_bytes) =
+    let c = if c0.t0 < 0 then {c0 with t0: now} else c0 in
+    let c1 = if kind == "i" then index_input(c, now, data_bytes) else c in
+    if c1.full then
+        {c: c1, line: ""}
+    else
+        let line = "[" + secs(now - c1.t0) + ", " + jsn_quotes(kind) + ", " + jsn_quotes(printable(data_bytes)) + "]\n" in
+        if c1.written + count(line) > max_bytes() then
+            (let last = "[" + secs(now - c1.t0) + ", \"o\", \"\\r\\n[recording size limit reached]\\r\\n\"]\n" in {c: {c1 with full: true, written: c1.written + count(last)}, line: last})
+        else
+            {c: {c1 with written: c1.written + count(line)}, line: line}
+
+fn cast_commands(c) = c.cmds
+
+# ---- Reading a recording back (16 §3: "the .cast replays the session")
+#
+#   cast_parse(text) -> {ok, err, cols, rows, events: [{at_ms, kind, data}]}
+#   cast_plan(events, idle_max_ms) -> [{wait_ms, data}]   the output events with the pause before each one, every pause
+#                                                          cut to idle_max_ms (as asciinema's idle limit)
+#
+# The header must be an asciicast v2 object with width and height in 1..1000; each event line is [time, kind, data]
+# with time in seconds (at most 3 decimals are used); a line that is not an event is refused with its line number.
+
+fn cast_max_events() = 1000000
+
+priv fn num_text(v) = match v
+    JNum(c, x, t) => t
+    JNull         => ""
+    JBool(b)      => ""
+    JText(s)      => ""
+    JList(xs)     => ""
+    JObj(ps)      => ""
+
+priv fn digits_ok(t) = count(t) > 0 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1
+
+# "12.3456" -> 12345 ms; refuses signs, exponents and more than 9 integer digits.
+priv fn secs_ms(t) =
+    let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == "." then i else acc) in
+    let ip = if k < 0 then t else slice(t, 0, k) in
+    let fp0 = if k < 0 then "" else slice(t, k + 1, count(t)) in
+    let fp = slice(fp0 + "000", 0, 3) in
+    if not digits_ok(ip) or count(ip) > 9 or (k >= 0 and not digits_ok(fp0)) then 0 - 1 else toint(ip) * 1000 + toint(fp)
+
+priv fn cut_cr(l) = if count(l) > 0 and at(l, count(l) - 1) == "\r" then slice(l, 0, count(l) - 1) else l
+
+priv fn lines_of(text) =
+    let r = seq_fold(seq_range(0, count(text)), {start: 0, xs: Nil}, fn(acc, i) => if at(text, i) == "\n" then {start: i + 1, xs: Cons(cut_cr(slice(text, acc.start, i)), acc.xs)} else acc) in
+    seq_filter(seq_rev(Cons(cut_cr(slice(text, r.start, count(text))), r.xs)), fn(l) => l != "")
+
+priv fn bad(e) = {ok: false, err: e, cols: 0, rows: 0, events: Nil}
+
+priv fn one_event(line) =
+    let r = jsn_read(line) in
+    let xs = if r.ok then jsn_items(r.v) else Nil in
+    if count(xs) != 3 then
+        {ok: false, e: Nil}
+    else
+        let ms = secs_ms(num_text(seq_nth(xs, 0))) in
+        let k = jsn_into_text(seq_nth(xs, 1)) in
+        let d = jsn_into_text(seq_nth(xs, 2)) in
+        if ms < 0 or not k.ok or not d.ok then {ok: false, e: Nil} else {ok: true, e: {at_ms: ms, kind: k.v, data: d.v}}
+
+fn cast_parse(text) =
+    let ls = lines_of(text) in
+    if ls == Nil then
+        bad("empty recording")
+    else
+        let h = jsn_read(seq_nth(ls, 0)) in
+        let ver = jsn_into_u64((jsn_field(h.v, "version")).v) in
+        let w = jsn_into_u64((jsn_field(h.v, "width")).v) in
+        let hh = jsn_into_u64((jsn_field(h.v, "height")).v) in
+        if not h.ok or not ver.ok or ver.v != 2 then
+            bad("not an asciicast v2 recording")
+        else if not w.ok or not hh.ok or w.v < 1 or w.v > 1000 or hh.v < 1 or hh.v > 1000 then
+            bad("bad terminal size in the header")
+        else if count(ls) - 1 > cast_max_events() then
+            bad("more than " + str(cast_max_events()) + " events")
+        else
+            let r = seq_fold(seq_drop(ls, 1), {ok: true, err: "", n: 2, events: Nil}, fn(acc, l) => if not acc.ok then acc else (let e = one_event(l) in if e.ok then {acc with n: acc.n + 1, events: Cons(e.e, acc.events)} else {acc with ok: false, err: "line " + str(acc.n) + " is not an event"})) in
+            if not r.ok then bad(r.err) else {ok: true, err: "", cols: w.v, rows: hh.v, events: seq_rev(r.events)}
+
+fn cast_plan(events, idle_max) =
+    (seq_fold(seq_filter(events, fn(e) => e.kind == "o"), {last: 0, xs: Nil}, fn(acc, e) => let gap = if e.at_ms > acc.last then e.at_ms - acc.last else 0 in {last: e.at_ms, xs: Cons({wait_ms: if gap > idle_max then idle_max else gap, data: e.data}, acc.xs)})).xs |> seq_rev
+
+fn test_cast_lines() =
+    let c = cast_new(80, 24, 1700000000, "pc-01 cmd") in
+    let a = cast_event(c, 1000, "o", "C:\\> ") in
+    let b = cast_event(a.c, 1250, "i", "dir\r") in
+    let d = cast_event(b.c, 2005, "o", "x\x01y") in
+    cast_header(c) == "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1700000000,\"title\":\"pc-01 cmd\"}\n" and a.line == "[0.000, \"o\", \"C:\\\\> \"]\n" and b.line == "[0.250, \"i\", \"dir\\r\"]\n" and d.line == "[1.005, \"o\", \"x?y\"]\n"
+
+# What cast_event writes, cast_parse reads back; the plan keeps only output and cuts long pauses.
+fn test_cast_parse_roundtrip() =
+    let c = cast_new(100, 30, 1700000000, "t") in
+    let a = cast_event(c, 1000, "o", "C:\\> ") in
+    let b = cast_event(a.c, 1250, "i", "dir\r") in
+    let d = cast_event(b.c, 9000, "o", "ok\r\n") in
+    let p = cast_parse(cast_header(c) + a.line + b.line + d.line) in
+    let plan = cast_plan(p.events, 2000) in
+    p.ok and p.cols == 100 and p.rows == 30 and count(p.events) == 3 and (seq_nth(p.events, 1)).data == "dir\r" and (seq_nth(p.events, 2)).at_ms == 8000 and plan == [{wait_ms: 0, data: "C:\\> "}, {wait_ms: 2000, data: "ok\r\n"}]
+
+# Bad input is refused with the reason, never half-played.
+fn test_cast_parse_refusals() =
+    let h = "{\"version\":2,\"width\":80,\"height\":24}\n" in
+    not (cast_parse("")).ok and (cast_parse("{\"version\":1,\"width\":80,\"height\":24}\n")).err == "not an asciicast v2 recording" and (cast_parse("{\"version\":2,\"width\":0,\"height\":24}\n")).err == "bad terminal size in the header" and (cast_parse(h + "[1.5, \"o\", \"x\"]\n[oops]\n")).err == "line 3 is not an event" and (cast_parse(h + "[-1, \"o\", \"x\"]\n")).err == "line 2 is not an event" and (cast_parse(h + "[1e3, \"o\", \"x\"]\n")).err == "line 2 is not an event" and (cast_parse(h + "[2.25, \"o\", \"x\"]\r\n")).ok
+
+fn test_cast_commands() =
+    let c = cast_new(80, 24, 0, "") in
+    let r = cast_event((cast_event((cast_event(c, 0, "i", "ipconfg")).c, 10, "i", "\x7fig /all\r")).c, 20, "i", "\r") in
+    cast_commands(r.c) == [{at_ms: 10, text: "ipconfig /all"}]

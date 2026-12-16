@@ -1,0 +1,159 @@
+# relay_tls.src — TLS 1.3 client over TCP for the relay on port 443 (14 §3.2, Tailscale DERP over HTTPS), without I/O
+#
+#   rt_client(rnd, sid, priv) -> {st, output}        output = the ClientHello record to send
+#   rt_recv(st, bytes) -> {st, output, data_bytes, err}  output = what to send now (the client Finished)
+#   rt_send(st, data) -> {st, output}                 application data, sealed in records of up to 16 KiB
+#   rt_ready(st) -> bool
+#
+# The relay protocol inside authenticates the relay by its exchange key and the mesh traffic is end-to-end encrypted,
+# so TLS here is the outer layer that lets the relay through networks that only allow HTTPS. Even so the handshake is
+# checked in full: the server's CertificateVerify (P-256) with the key of the certificate it sent, and its Finished;
+# anything else, a post-handshake message or a bad record ends the connection (err). ChaCha20-Poly1305 or
+# AES-128-GCM, X25519, ALPN http/1.1 (what the relay's web_tls server speaks). At most max_buffer() bytes wait.
+
+use seq
+use ../codec/octets
+use ../crypto/crypto
+use ../quic/tls
+use ../quic/x509
+use ../gateway/web_tls
+
+fn max_buffer() = 131072
+
+law buffer_bounded(n: int) = if n >= 0 and n <= 131072 then n <= max_buffer() else 1 == 1
+
+priv fn ch(rnd, sid, pub, alpn) =
+    let exts = tls.ext(43, tls.v8(tls.u16(772))) + tls.ext(10, tls.v16(tls.u16(29))) + tls.ext(13, tls.v16(tls.u16(1027))) + tls.ext(51, tls.v16(tls.u16(29) + tls.v16(pub))) + tls.ext(16, tls.v16(tls.v8(alpn))) in
+    tls.msg(1, tls.u16(771) + rnd + tls.v8(sid) + tls.v16(tls.u16(web_tls.suite_chacha()) + tls.u16(web_tls.suite_aes())) + "\x01\x00" + tls.v16(exts))
+
+priv fn no_keys() = web_tls.web_tls_no_keys()
+
+fn rt_client(rnd, sid, priv) = rt_client_alpn(rnd, sid, priv, "http/1.1")
+
+# The coordinator behind the relay's 443 (request: coordinator on 443) asks for wire.alpn_control() instead.
+fn rt_client_alpn(rnd, sid, priv, alpn) =
+    let pub = (crypto.x25519_public(priv)).key in
+    let m = ch(rnd, sid, pub, alpn) in
+    {st: {phase: "sh", priv: priv, ch: m, buf: "", hs: "", t: "", suite: 0, s_hs: "", c_hs: "", master: "", rx: no_keys(), tx: no_keys()}, output: chr(web_tls.ct_handshake()) + "\x03\x01" + oct_u16be(count(m)) + m}
+
+# A connection without TLS (any port but 443): a state of the same shape that never runs.
+fn rt_none() = {phase: "off", priv: "", ch: "", buf: "", hs: "", t: "", suite: 0, s_hs: "", c_hs: "", master: "", rx: no_keys(), tx: no_keys()}
+
+fn rt_ready(st) = st.phase == "app"
+
+priv fn out(st, o, d, e) = {st: st, output: o, data_bytes: d, err: e}
+
+priv fn fail(st, e) = out({st with phase: "error", buf: ""}, "", "", e)
+
+priv fn server_hello(st, body, entire) =
+    let sid_n = oct_on(body, 34) in
+    let k = 35 + sid_n in
+    let suite = oct_read_be(body, k, 2) in
+    let spub = oct_drop(body, count(body) - 32) in
+    let d = crypto.x25519(st.priv, spub) in
+    if count(body) < 38 + sid_n + 32 or (suite != web_tls.suite_chacha() and suite != web_tls.suite_aes()) or not d.ok then
+        fail(st, "bad ServerHello")
+    else
+        let t1 = st.ch + entire in
+        let agt = tls.tls_schedule(d.key, t1) in
+        out({st with phase: "flight", t: t1, suite: suite, s_hs: agt.s_hs, c_hs: agt.c_hs, master: agt.master, rx: web_tls.web_tls_traffic_keys(suite, agt.s_hs)}, "", "", "")
+
+# The encrypted server flight: EncryptedExtensions, Certificate, CertificateVerify, Finished (in any record split).
+priv fn flight(st) =
+    let ee = tls.extract_msg(st.hs) in
+    let ce = tls.extract_msg(ee.resto) in
+    let cv = tls.extract_msg(ce.resto) in
+    let fi = tls.extract_msg(cv.resto) in
+    if ee.st == 2 or ce.st == 2 or cv.st == 2 or fi.st == 2 then
+        fail(st, "bad handshake message")
+    else if fi.st != 1 then
+        out(st, "", "", "")
+    else if ee.type_tag != 8 or ce.type_tag != 11 or cv.type_tag != 15 or fi.type_tag != 20 or fi.resto != "" then
+        fail(st, "unexpected handshake message")
+    else
+        let t3 = st.t + ee.entire + ce.entire in
+        let der_n = oct_read_be(ce.msg_body, 4, 3) in
+        let der = oct_slice_part(ce.msg_body, 7, 7 + der_n) in
+        let key = x509.key_p256_of_certificate(der) in
+        let cv_ok = key.ok and count(ce.msg_body) >= 7 + der_n and oct_read_be(cv.msg_body, 0, 2) == 1027 and crypto.p256_verify(key.key, tls.contents_cv(tls.label_cv_server(), t3), oct_drop(cv.msg_body, 4)) in
+        let t4 = t3 + cv.entire in
+        if not cv_ok then
+            fail(st, "server CertificateVerify does not verify")
+        else if not oct_equal_ct(fi.msg_body, tls.verify_data(st.s_hs, t4)) then
+            fail(st, "server Finished does not verify")
+        else
+            let t5 = t4 + fi.entire in
+            let ap = tls.application(st.master, t5) in
+            let cfin = web_tls.web_tls_seal(web_tls.web_tls_traffic_keys(st.suite, st.c_hs), web_tls.ct_handshake(), tls.finished(st.c_hs, t5)) in
+            out({st with phase: "app", hs: "", rx: web_tls.web_tls_traffic_keys(st.suite, ap.s_ap), tx: web_tls.web_tls_traffic_keys(st.suite, ap.c_ap)}, cfin.registration, "", "")
+
+priv fn one(acc, g) =
+    let st = acc.st in
+    if acc.err != "" then acc
+    else if g.ct == web_tls.ct_ccs() then (if st.phase == "flight" and g.msg_body == "\x01" then acc else {acc with err: "unexpected ChangeCipherSpec"})
+    else if g.ct == web_tls.ct_alert() and st.phase == "sh" then {acc with err: "alert from the server"}
+    else if st.phase == "sh" then
+        (if g.ct != web_tls.ct_handshake() then {acc with err: "expected ServerHello"} else let m = tls.extract_msg(g.msg_body) in if m.st != 1 or m.type_tag != 2 or m.resto != "" then {acc with err: "bad ServerHello"} else let r = server_hello(st, m.msg_body, m.entire) in {acc with st: r.st, err: r.err})
+    else if g.ct != web_tls.ct_data() then {acc with err: "unexpected record"}
+    else
+        let a = web_tls.web_tls_open(st.rx, g.head, g.msg_body) in
+        if not a.ok then {acc with err: "bad record MAC"}
+        else if st.phase == "flight" then
+            (if a.type_tag != web_tls.ct_handshake() then {acc with err: "expected the server flight"} else let f = flight({st with rx: a.c, hs: st.hs + a.data_bytes}) in {acc with st: f.st, output: acc.output + f.output, err: f.err})
+        else if a.type_tag == web_tls.ct_data() then {acc with st: {st with rx: a.c}, data_bytes: acc.data_bytes + a.data_bytes}
+        else if a.type_tag == web_tls.ct_alert() then {acc with st: {st with rx: a.c, phase: "closed"}, err: if a.data_bytes == "\x01\x00" then "closed" else "alert from the server"}
+        else {acc with err: "unexpected message after the handshake"}
+
+priv fn records(acc) =
+    let g = web_tls.read_registration(acc.st.buf) in
+    if acc.err != "" or g.type_tag == "faltam" then acc
+    else if g.type_tag == "erro" then {acc with err: if rt_looks_http(acc.st.buf) then rt_captive_err() else "bad record"}
+    else
+        let st = acc.st in
+        records(one({acc with st: {st with buf: g.resto}}, g))
+
+# Item 71 (captive portal): a hotel or airport Wi-Fi answers the TLS ClientHello with its own HTTP page. That reply
+# is named so the node can tell the person to open the browser and accept the network's terms.
+fn rt_captive_err() = "captive portal"
+
+fn rt_looks_http(b) = count(b) >= 5 and slice(b, 0, 5) == "HTTP/"
+
+fn test_rt_looks_http() = rt_looks_http("HTTP/1.1 302 Found\r\n") and not rt_looks_http("\x16\x03\x03") and not rt_looks_http("HTT")
+
+fn rt_recv(st, bytes) =
+    if st.phase == "error" or st.phase == "closed" then out(st, "", "", "closed")
+    else if count(st.buf) + count(bytes) > max_buffer() then fail(st, "too much buffered data")
+    else
+        let r = records({st: {st with buf: st.buf + bytes}, output: "", data_bytes: "", err: ""}) in
+        if r.err != "" then (let f = fail(r.st, r.err) in {f with output: r.output}) else r
+
+fn rt_send(st, data_bytes) =
+    if st.phase != "app" or data_bytes == "" then {st: st, output: ""}
+    else
+        let s = web_tls.seal_everything(st.tx, web_tls.ct_data(), data_bytes) in
+        {st: {st with tx: s.c}, output: s.output}
+
+# ---- Tests: a full handshake against the relay's own TLS server (gateway/web_tls.src), data both ways
+
+priv fn srv() = web_tls.web_tls_new([web_tls.cert_test()], web_tls.priv_p256(), oct_repeat(6, 32), oct_repeat(8, 32))
+
+fn test_rt_handshake_and_data() =
+    let c = rt_client(oct_repeat(3, 32), oct_repeat(4, 32), oct_repeat(5, 32)) in
+    let s1 = web_tls.web_tls_recv(srv(), c.output) in
+    let half = count(s1.output) / 2 in
+    let c1 = rt_recv(c.st, slice(s1.output, 0, half)) in
+    let c2 = rt_recv(c1.st, slice(s1.output, half, count(s1.output))) in
+    let s2 = web_tls.web_tls_recv(s1.st, c2.output) in
+    let up = rt_send(c2.st, "relay frames") in
+    let s3 = web_tls.web_tls_recv(s2.st, up.output) in
+    let down = web_tls.web_tls_send(s3.st, "server frames") in
+    let c3 = rt_recv(up.st, down.output) in
+    not rt_ready(c1.st) and rt_ready(c2.st) and c2.err == "" and s2.st.phase == "app" and s3.data_bytes == "relay frames" and c3.data_bytes == "server frames"
+
+fn test_rt_tampered_flight_fails() =
+    let c = rt_client(oct_repeat(3, 32), oct_repeat(4, 32), oct_repeat(5, 32)) in
+    let s1 = web_tls.web_tls_recv(srv(), c.output) in
+    let n = count(s1.output) in
+    let bad = slice(s1.output, 0, n - 3) + chr(bit_xor(ord(at(s1.output, n - 3)), 1)) + slice(s1.output, n - 2, n) in
+    let r = rt_recv(c.st, bad) in
+    r.err != "" and not rt_ready(r.st) and (rt_recv(r.st, "x")).err == "closed" and (rt_recv(c.st, oct_repeat(22, 200000))).err == "too much buffered data"

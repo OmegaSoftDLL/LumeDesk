@@ -1,0 +1,402 @@
+# conexao_relay.src — a conexão TCP do nó com um relay
+#
+# Liga a sessão sans-IO (cliente_relay.src) a um socket TCP não bloqueante:
+#   conectar(grant, agora) -> {ok, err, cr}    connect com prazo de 10 s e TCP_NODELAY (bloqueante:
+#        só para testes e ferramentas; o nó usa codec/abertura + cr_de, que não bloqueiam)
+#   ler(cr, id, agora)     -> {cr, eventos}    lê tudo o que houver (net_recv_some)
+#   relay_connection_tick(cr, agora)        -> {cr, eventos}
+#   enviar(cr, chave, pacote) -> {ok, err, cr} SendPacket na fila de saída
+#   escoar(cr)             -> {cr, quer_out}   net_send_some do que estiver na fila
+#   fechar(cr)
+# O laço de E/S do nó (socket mágico) decide quando chamar cada uma, com o
+# próprio epoll; cr.fd é o socket. A fila de saída tem teto de 8 MiB: acima
+# disso o pacote é recusado ("fila_cheia"), como o try_send do Rust.
+
+use seq
+use netctl
+use dns
+use ../codec/octets
+use ../codec/address
+use ../crypto/crypto
+use ../mesh/stun
+use relay_frame
+use ticketing
+use relay_client
+use relay_tls
+use server
+use ../gateway/web_tls
+use ../codec/test_ports
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn max_queue() = 8388608
+
+priv fn block_read() = 65536
+
+# ---- Contratos
+
+priv fn fits(queue, n)
+  requires queue >= 0 and n >= 0
+  ensures result == 1 or result == 0
+= if queue + n <= 8388608 then 1 else 0
+
+law queue_non_passes_of_ceiling(f: int, n: int) = if f >= 0 and n >= 0 and f + n <= 8388608 then f + n <= 8388608 else 1 == 1
+
+# ---- Conexão
+
+# Sessão do relay sobre um fd que já conectou sem bloquear (codec/abertura, usado pelo nó).
+# A relay on port 443 is reached through TLS 1.3 (relay_tls.src): the ClientHello goes first, relay frames wait in
+# pend until the handshake ends and then travel sealed; wire holds the bytes ready for the socket.
+fn relay_connection_uses_tls(host_port) = let s = address.split_host_port(host_port) in s.ok and s.port == 443
+
+priv fn with_tls(cr, grant) = if relay_connection_uses_tls(grant.host_port) then relay_connection_start_tls(cr) else cr
+
+# Turns TLS on for a fresh connection (before any byte was sent).
+fn relay_connection_start_tls(cr) =
+        let r = crypto.random(96) in
+        if not r.ok then (let c = cr.c in {cr with c: {c with closed: true, cause: "sem_aleatoriedade"}})
+        else (let t = relay_tls.rt_client(slice(r.data_bytes, 0, 32), slice(r.data_bytes, 32, 64), slice(r.data_bytes, 64, 96)) in {cr with tls_on: true, tls: t.st, wire: t.output})
+
+fn cr_of(fd, grant, now) = with_tls({fd: fd, c: relay_client.begin(grant, now), pend: "", tls_on: false, tls: relay_tls.rt_none(), wire: ""}, grant)
+
+fn cr_empty() = {fd: 0 - 1, c: relay_client.begin({host_port: "", exchange_key: "", ticket: ""}, 0), pend: "", tls_on: false, tls: relay_tls.rt_none(), wire: ""}
+
+fn relay_connection_connect(grant, now) =
+    let s = address.split_host_port(grant.host_port) in
+    if not s.ok then
+        {ok: false, err: "endereco_invalido", cr: cr_empty()}
+    else
+        let fd = if (address.read_ip(s.host)).ok then net_tcp_connect_addr_timeout(s.host, s.port, relay_client.relay_client_deadline_conn_ms()) else dns_tcp_connect_timeout(s.host, s.port, relay_client.relay_client_deadline_conn_ms()) in
+        if fd < 0 then
+            {ok: false, err: "conexao_recusada", cr: cr_empty()}
+        else
+            let nb = net_set_nonblocking(fd, 1) in
+            let nd = net_tcp_nodelay(fd, 1) in
+            {ok: true, err: "", cr: cr_of(fd, grant, now)}
+
+priv fn join(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, join(t, b))
+
+# Até max_leitura bytes por chamada: um relay (ou MITM) que inunda não prende o laço do nó; o epoll avisa
+# de novo no próximo passo (auditoria 16/11/2026).
+fn max_reading() = 262144
+
+fn read_acc(cr, id, now, evs) = read_until(cr, id, now, evs, 0)
+
+priv fn read_until(cr, id, now, evs, read_count) =
+    if cr.c.closed or read_count >= max_reading() then
+        {cr: cr, event_list: evs}
+    else
+        let rr = net_recv_some(cr.fd, block_read()) in
+        if rr.n > 0 then
+            (let t = if cr.tls_on then relay_tls.rt_recv(cr.tls, rr.data) else {st: cr.tls, output: "", data_bytes: rr.data, err: ""} in if t.err != "" then (let c = cr.c in {cr: {cr with c: {c with closed: true, cause: "tls: " + t.err}, tls: t.st}, event_list: join(evs, [relay_client.ev_fall("tls: " + t.err)])}) else let x = if t.data_bytes == "" then {c: cr.c, output: "", event_list: Nil} else relay_client.relay_client_recv(cr.c, id, t.data_bytes, now) in read_until({cr with c: x.c, pend: cr.pend + x.output, tls: t.st, wire: cr.wire + t.output}, id, now, join(evs, x.event_list), read_count + rr.n))
+        else if rr.n == 0 - 2 then
+            {cr: cr, event_list: evs}
+        else
+            let c = cr.c in
+            {cr: {cr with c: {c with closed: true, cause: "eof"}}, event_list: join(evs, [relay_client.ev_fall("eof")])}
+
+fn relay_connection_parse(cr, id, now) = read_acc(cr, id, now, Nil)
+
+fn relay_connection_tick(cr, now) =
+    let x = relay_client.relay_client_tick(cr.c, now) in
+    {cr: {cr with c: x.c, pend: cr.pend + x.output}, event_list: x.event_list}
+
+fn relay_connection_send(cr, key, packet) =
+    let e = relay_client.relay_client_send(cr.c, key, packet) in
+    if not e.ok then
+        {ok: false, err: e.err, cr: cr}
+    else if fits(count(cr.pend), count(e.output)) == 0 then
+        {ok: false, err: "fila_cheia", cr: cr}
+    else
+        {ok: true, err: "", cr: {cr with pend: cr.pend + e.output}}
+
+# Queues NotePreferred(on) once logged in (phase 2); dropped when the queue is full (it is advisory).
+fn relay_connection_note(cr, on) =
+    let b = relay_client.relay_client_note_preferred(on) in
+    if cr.c.closed or cr.c.phase != 2 or fits(count(cr.pend), count(b)) == 0 then cr else {cr with pend: cr.pend + b}
+
+# Without TLS pend goes to the socket as is; with TLS it is sealed once the handshake ended (until then it waits).
+fn drain_out(cr0) =
+    let s = if cr0.tls_on and relay_tls.rt_ready(cr0.tls) and cr0.pend != "" then relay_tls.rt_send(cr0.tls, cr0.pend) else {st: cr0.tls, output: ""} in
+    let cr = if cr0.tls_on then {cr0 with tls: s.st, wire: cr0.wire + s.output, pend: if s.output != "" then "" else cr0.pend} else {cr0 with wire: cr0.pend, pend: ""} in
+    if cr.wire == "" or cr.c.closed then
+        {cr: if cr0.tls_on then cr else {cr with pend: cr.wire, wire: ""}, wants_out: false}
+    else
+        let k = net_send_some(cr.fd, cr.wire) in
+        if k < 0 then
+            (let c = cr.c in {cr: {cr with c: {c with closed: true, cause: "escrita_falhou"}, pend: "", wire: ""}, wants_out: false})
+        else
+            let resto = oct_drop(cr.wire, k) in
+            {cr: if cr0.tls_on then {cr with wire: resto} else {cr with pend: resto, wire: ""}, wants_out: resto != ""}
+
+fn relay_connection_shut(cr) = if cr.fd >= 0 then net_close(cr.fd) else 0
+
+# ---- Testes: relay real (servidor.src) num processo filho, na interface local
+
+priv fn port_test(k) = test_ports.range(1) + k
+
+fn relay_connection_key_material() = oct_repeat(7, 32)
+
+fn kp(b) = let s = oct_repeat(b, 32) in {sec: s, pub: (crypto.x25519_public(s)).key}
+
+priv fn rel() = kp(9)
+
+fn relay_connection_id_of(k) = {exchange: k.sec, pub_exchange: k.pub}
+
+priv fn grant(k, n, p) = {host_port: "127.0.0.1:" + str(p), exchange_key: rel().pub, ticket: ticketing.bytes(ticketing.do_emit(relay_connection_key_material(), oct_repeat(n, 16), k.pub, rel().pub, os_unix_time() + 300))}
+
+priv fn serve(p, ms) =
+    let a = server.relay_srv_open(rel(), relay_connection_key_material(), "127.0.0.1", p, p, 10) in
+    if not a.ok then
+        9
+    else
+        let s = server.relay_srv_serve_until(a.srv, now_ms() + ms) in
+        let z = server.relay_srv_shut(s) in
+        0
+
+priv fn with_relay(p, ms, f) =
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => serve(p, ms)))
+    else
+        let s = os_sleep_ms(200) in
+        let r = f(p) in
+        let w = os_waitpid(pid) in
+        r
+
+# Bombeia uma conexão por ms milissegundos. {cr, eventos}
+fn pump_acc(cr, id, ep, end, evs) =
+    if now_ms() >= end or cr.c.closed then
+        {cr: cr, event_list: evs}
+    else
+        let e = drain_out(cr) in
+        let w = epoll_wait_ev(ep, 20) in
+        let l = if w.tag >= 0 then relay_connection_parse(e.cr, id, now_ms()) else {cr: e.cr, event_list: Nil} in
+        let t = relay_connection_tick(l.cr, now_ms()) in
+        pump_acc(t.cr, id, ep, end, join(evs, join(l.event_list, t.event_list)))
+
+fn pump(cr, id, ms) =
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, cr.fd, 1, epoll_in()) in
+    let r = pump_acc(cr, id, ep, now_ms() + ms, Nil) in
+    let z = net_close(ep) in
+    r
+
+fn has(es, type_tag) = seq_any(es, fn(e) => e.type_tag == type_tag) == 1
+
+fn log_in(k, n, p) =
+    let c = relay_connection_connect(grant(k, n, p), now_ms()) in
+    let b = pump(c.cr, relay_connection_id_of(k), 300) in
+    {ok: c.ok and has(b.event_list, "conectado"), cr: b.cr}
+
+fn end_point(p) =
+    let a = log_in(kp(1), 1, p) in
+    let b = log_in(kp(2), 2, p) in
+    let e = relay_connection_send(a.cr, kp(2).pub, "oi pelo relay") in
+    let a2 = pump(e.cr, relay_connection_id_of(kp(1)), 100) in
+    let b2 = pump(b.cr, relay_connection_id_of(kp(2)), 300) in
+    let g = relay_connection_send(a2.cr, kp(3).pub, "ninguem") in
+    let a3 = pump(g.cr, relay_connection_id_of(kp(1)), 300) in
+    let z = relay_connection_shut(a3.cr) + relay_connection_shut(b2.cr) in
+    a.ok and b.ok and e.ok and seq_any(b2.event_list, fn(x) => x.type_tag == "pacote" and x.key == kp(1).pub and x.packet == "oi pelo relay") == 1 and seq_any(a3.event_list, fn(x) => x.type_tag == "peer_gone" and x.key == kp(3).pub and x.cause == 1) == 1
+
+fn test_rel_end_point_a_end_point() = with_relay(port_test(1), 2500, end_point)
+
+priv fn large() = buf_to_str(buf_new(60000), 0, 60000)
+
+fn flood(cr, dest, n) = if n == 0 then cr else flood((relay_connection_send(cr, dest, large())).cr, dest, n - 1)
+
+# Um cliente que não lê (S) não segura o relay: B ainda recebe na hora. As
+# chaves são calculadas uma vez só (cada kp() faz uma multiplicação X25519).
+fn slow(p) =
+    let ks = kp(4) in
+    let ka = kp(1) in
+    let kb = kp(2) in
+    let s = log_in(ks, 4, p) in
+    let a = log_in(ka, 1, p) in
+    let b = log_in(kb, 2, p) in
+    let a1 = pump(flood(a.cr, ks.pub, 300), relay_connection_id_of(ka), 1500) in
+    let t0 = now_ms() in
+    let e = relay_connection_send(a1.cr, kb.pub, "depois") in
+    let a2 = pump(e.cr, relay_connection_id_of(ka), 100) in
+    let b2 = pump(b.cr, relay_connection_id_of(kb), 500) in
+    let dt = now_ms() - t0 in
+    let z = relay_connection_shut(a2.cr) + relay_connection_shut(b2.cr) + relay_connection_shut(s.cr) in
+    s.ok and a.ok and b.ok and a1.cr.pend == "" and seq_any(b2.event_list, fn(x) => x.type_tag == "pacote" and x.packet == "depois") == 1 and dt < 1500
+
+fn test_rel_client_slow_non_freezes() = with_relay(port_test(2), 4500, slow)
+
+fn stun_udp(p) =
+    let u = net_udp_bind_addr("127.0.0.1", p + 1) in
+    let tx = oct_repeat(3, 12) in
+    let s = net_udp_send_to(u, "127.0.0.1", p, stun.request(tx)) in
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, u, 1, epoll_in()) in
+    let w = epoll_wait_ev(ep, 1000) in
+    let d = if w.tag >= 0 then net_udp_recv_from(u, 1500) else "" in
+    let r = stun.read_reply(d) in
+    let z = net_close(u) + net_close(ep) in
+    r.ok and r.tx == tx and address.socket_text(r.sock) == "127.0.0.1:" + str(p + 1)
+
+fn test_rel_stun_udp() = with_relay(port_test(3), 1500, stun_udp)
+
+fn replay(p) =
+    let a = log_in(kp(1), 1, p) in
+    let c = relay_connection_connect(grant(kp(1), 1, p), now_ms()) in
+    let b = pump(c.cr, relay_connection_id_of(kp(1)), 400) in
+    let z = relay_connection_shut(a.cr) + relay_connection_shut(b.cr) in
+    a.ok and c.ok and not has(b.event_list, "conectado") and has(b.event_list, "desconectado")
+
+fn test_rel_ticket_reused() = with_relay(port_test(4), 1500, replay)
+
+fn test_rel_port_closed() = (relay_connection_connect(grant(kp(1), 1, port_test(9)), now_ms())).err == "conexao_recusada" and (relay_connection_connect({host_port: "sem-porta", exchange_key: "", ticket: ""}, 0)).err == "endereco_invalido"
+
+fn serve_cfg(cfg, ms) =
+    let a = server.open_cfg(cfg) in
+    if not a.ok then
+        9
+    else
+        let s = server.relay_srv_serve_until(a.srv, now_ms() + ms) in
+        let z = server.relay_srv_shut(s) in
+        0
+
+fn with_cfg(cfg, ms, f) =
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => serve_cfg(cfg, ms)))
+    else
+        let s = os_sleep_ms(200) in
+        let r = f(cfg.port) in
+        let w = os_waitpid(pid) in
+        r
+
+priv fn cfg_test(p) = server.relay_srv_config(rel(), relay_connection_key_material(), "127.0.0.1", p)
+
+# 05 §9.3 item 9: o ticket usado continua recusado depois que o relay reinicia.
+fn replay_fname() = "/tmp/lumedesk-replay-" + str(os_getpid())
+
+fn employ(p) = let a = log_in(kp(1), 1, p) in let z = relay_connection_shut(a.cr) in a.ok
+
+fn reuse(p) =
+    let c = relay_connection_connect(grant(kp(1), 1, p), now_ms()) in
+    let b = pump(c.cr, relay_connection_id_of(kp(1)), 400) in
+    let n = log_in(kp(1), 2, p) in
+    let z = relay_connection_shut(b.cr) + relay_connection_shut(n.cr) in
+    has(b.event_list, "desconectado") and not has(b.event_list, "conectado") and n.ok
+
+fn test_rel_replay_survives_to_restart() =
+    let p = port_test(5) in
+    let c = cfg_test(p) in
+    let cfg = {c with port_stun: 0 - 1, replay_fname: replay_fname()} in
+    let r1 = with_cfg(cfg, 1200, employ) in
+    let r2 = with_cfg(cfg, 1500, reuse) in
+    let z = fs_remove(replay_fname()) in
+    r1 and r2
+
+# Limite de taxa: 20 KB/s com rajada de 30 KB; dez pacotes de 10 KB de uma vez, só três passam.
+fn ten(cr, dest, n) =
+    if n == 0 then
+        cr
+    else
+        ten((relay_connection_send(cr, dest, oct_repeat(1, 10000))).cr, dest, n - 1)
+
+priv fn rate(p) =
+    let ka = kp(1) in
+    let kb = kp(2) in
+    let a = log_in(ka, 1, p) in
+    let b = log_in(kb, 2, p) in
+    let a1 = pump(ten(a.cr, kb.pub, 10), relay_connection_id_of(ka), 100) in
+    let b1 = pump(b.cr, relay_connection_id_of(kb), 300) in
+    let n = seq_len(seq_filter(b1.event_list, fn(e) => e.type_tag == "pacote")) in
+    let z = relay_connection_shut(a1.cr) + relay_connection_shut(b1.cr) in
+    a.ok and b.ok and n == 3
+
+fn test_rel_limit_of_rate() =
+    let p = port_test(6) in
+    let c = cfg_test(p) in
+    with_cfg({c with port_stun: 0 - 1, rate: 20000, burst: 30000}, 2000, rate)
+
+# Conexões sem login acima do teto são fechadas na hora.
+priv fn was_closed(fd) =
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 1, epoll_in()) in
+    let w1 = epoll_wait_ev(ep, 300) in
+    let r1 = net_recv_some(fd, 1000) in
+    let w2 = epoll_wait_ev(ep, 300) in
+    let r2 = if w2.tag >= 0 then net_recv_some(fd, 1000) else {n: 0 - 2, data: ""} in
+    let z = net_close(ep) in
+    r1.n == 0 or r2.n == 0
+
+# Vagas de login cheias: a conexão muda mais antiga (f1) sai e a nova (f3) entra (defesa contra slowloris).
+fn no_login(p) =
+    let f1 = net_tcp_connect_addr_timeout("127.0.0.1", p, 1000) in
+    let s1 = os_sleep_ms(100) in
+    let f2 = net_tcp_connect_addr_timeout("127.0.0.1", p, 1000) in
+    let s2 = os_sleep_ms(100) in
+    let f3 = net_tcp_connect_addr_timeout("127.0.0.1", p, 1000) in
+    let r = was_closed(f1) and not was_closed(f3) in
+    let z = net_close(f1) + net_close(f2) + net_close(f3) in
+    r
+
+fn test_rel_ceiling_of_logins() =
+    let p = port_test(7) in
+    let c = cfg_test(p) in
+    with_cfg({c with port_stun: 0 - 1, max_logins: 2}, 1800, no_login)
+
+# Relay over TLS 1.3 (14 §3.2): one client reaches the relay through its TLS listener, the other in the clear; a
+# packet crosses from the TLS side to the plain side and the TLS client logs in like any other.
+priv fn serve_tls(p, ms) =
+    let a = server.relay_srv_open(rel(), relay_connection_key_material(), "127.0.0.1", p, p, 10) in
+    let t = if a.ok then server.relay_srv_with_tls(a.srv, "127.0.0.1", p + 50, [web_tls.cert_test()], web_tls.priv_p256()) else {ok: false, err: "", srv: a.srv} in
+    if not t.ok then
+        9
+    else
+        let s = server.relay_srv_serve_until(t.srv, now_ms() + ms) in
+        let z = server.relay_srv_shut(s) in
+        0
+
+# Pumps in 100 ms steps until an event of type_tag arrives or ms pass (a loaded machine — two verify processes and a
+# native build — made fixed 600 ms waits for the TLS handshake fail with nothing wrong in the code).
+priv fn pump_until(cr, id, ms, type_tag, acc) =
+    if ms <= 0 or has(acc, type_tag) then
+        {cr: cr, event_list: acc}
+    else
+        let r = pump(cr, id, 100) in
+        pump_until(r.cr, id, ms - 100, type_tag, seq_concat(acc, r.event_list))
+
+# The forked server is listening when a TCP connect to its TLS port succeeds (at most n tries, 100 ms apart).
+priv fn wait_listening(p, n) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 100) in
+    if fd >= 0 then
+        net_close(fd)
+    else if n <= 0 then
+        0
+    else
+        let s = os_sleep_ms(100) in
+        wait_listening(p, n - 1)
+
+priv fn tls_path(p) =
+    let w = wait_listening(p + 50, 50) in
+    let c = relay_connection_connect(grant(kp(1), 1, p + 50), now_ms()) in
+    let a = pump_until(relay_connection_start_tls(c.cr), relay_connection_id_of(kp(1)), 5000, "conectado", Nil) in
+    let b = log_in(kp(2), 2, p) in
+    let e = relay_connection_send(a.cr, kp(2).pub, "over tls") in
+    let a2 = pump(e.cr, relay_connection_id_of(kp(1)), 150) in
+    let b2 = pump_until(b.cr, relay_connection_id_of(kp(2)), 3000, "pacote", Nil) in
+    let z = relay_connection_shut(a2.cr) + relay_connection_shut(b2.cr) in
+    c.ok and has(a.event_list, "conectado") and relay_tls.rt_ready(a.cr.tls) and e.ok and seq_any(b2.event_list, fn(x) => x.type_tag == "pacote" and x.key == kp(1).pub and x.packet == "over tls") == 1
+
+fn test_rel_over_tls() =
+    let p = port_test(8) in
+    let pid = os_fork() in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => serve_tls(p, 15000)))
+    else
+        let r = tls_path(p) in
+        let k = os_kill(pid, 15) in
+        let w = os_waitpid(pid) in
+        r
+
+fn test_rel_tls_only_on_443() = relay_connection_uses_tls("relay.example.com:443") and not relay_connection_uses_tls("relay.example.com:8443") and not relay_connection_uses_tls("bad")

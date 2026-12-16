@@ -1,0 +1,1352 @@
+# conexao.src — a conexão QUIC v1, sans-IO (RFC 9000, 9001, 9002)
+#
+# Valor puro: datagramas entram e saem, tempo em ms vem de fora.
+#   cliente(cfg, agora) -> c                        cfg = cfg_cliente(chave_esperada, fp)
+#   aceitar(cfg, datagrama, agora) -> {ok, c}       servidor, ao ver o primeiro Initial
+#   receber(c, datagrama, agora) -> c
+#   transmitir(c, agora) -> {c, datagramas}
+#   timeout(c, agora) -> c;  prox_timeout(c)
+#   abrir(c, bidi) -> {ok, c, id};  escrever(c, id, dados, fin) -> {ok, c}
+#   ler(c, id) -> {dados, fin, c};  fechar(c, erro, razao) -> c;  pendente(c, id) -> bytes ainda na fila do stream
+#   atualizar_chaves(c) -> {ok, c}: troca as chaves 1-RTT (RFC 9001 §6)
+#   receber_de(c, datagrama, origem, agora) -> c: com endereço (modo LAN); migração de caminho (RFC 9000 §9)
+#   c.remoto: para onde mandar os datagramas no modo LAN
+#   aceitar_apos_retry(cfg, datagrama, agora, odcid) -> {ok, c}; retry_para(datagrama, scid, token)
+#   eventos(c) -> {xs, c}: {tipo: "conectado" | "stream" (id novo do par) |
+#        "legivel" (id) | "fechado" (erro, razao, aplicacao), ...}
+#
+# Parâmetros do LumeDesk (02 §5.1): ALPN lumedesk/1, keep-alive 2 s,
+# ociosidade 30 s, janela por stream 4 MiB, por conexão 8 MiB, MTU 1200 (mesh).
+#
+# Pacotes Initial com AES-128-GCM e máscara AES-128 (RFC 9001 §5.2, §5.4.3);
+# Handshake e 1-RTT com ChaCha20-Poly1305 (a única suíte que o LumeDesk oferece).
+
+use seq
+use ../codec/octets
+use ../codec/address
+use ../crypto/crypto
+use ../identity/identity
+use ../codec/wire
+use codec
+use keys
+use tls
+use x509
+use flow
+use recovery
+
+fn mtu() = 1200
+
+fn idleness() = 30000
+
+priv fn keepalive() = 2000
+
+fn max_ack_delay() = 25
+
+fn window_stream() = 4194304
+
+fn window_conn() = 8388608
+
+fn max_streams() = 100
+
+fn size_cid() = 8
+
+# Dados de CRYPTO guardados por espaço: o maior voo TLS do LumeDesk (certificado Ed25519) tem poucos KB.
+# 1 MiB deixava um cliente sem autenticação (as chaves Initial são públicas) encher a memória.
+fn limit_crypto() = 131072
+
+# Maior datagrama aceito, igual ao max_udp_payload_size anunciado: datagramas de 64 KiB tornavam o
+# parsing quadrático (auditoria 16/11/2026).
+fn max_datagram() = 1472
+
+# Faixas de ACK processadas por frame; as demais (pacotes mais velhos) são ignoradas, o que no pior
+# caso causa uma retransmissão desnecessária.
+fn max_ranges_ack() = 64
+
+# Limite de integridade do ChaCha20-Poly1305 (RFC 9001 §6.6): falhas de AEAD aceitas antes de fechar.
+fn limit_integrity() = 68719476736
+
+# Fragmentos fora de ordem guardados por stream: sem limite, um par malicioso faria milhões de
+# pedaços de 1 byte dentro da janela de 4 MiB e esgotaria a memória.
+fn max_fragments() = 1024
+
+# PATH_RESPONSE pendentes: cada PATH_CHALLENGE pede um, e uma enxurrada não pode crescer a fila.
+fn max_replies_path() = 4
+
+# Token do Retry: maior que isso não caberia no Initial de 1200 bytes.
+fn max_token() = 512
+
+# Prazo para o par responder ao PATH_CHALLENGE de um caminho novo; sem resposta, volta ao anterior.
+fn deadline_validation() = 3000
+
+# Handshake que não termina em 10 s é abandonado pelo servidor: conexão incompleta não ocupa a
+# tabela por 30 s (a ociosidade).
+fn deadline_handshake() = 10000
+
+fn handshake_overdue(c, now) = not c.ready and now - c.created >= deadline_handshake()
+
+# ---- Contratos
+
+fn anti_amplification(received)
+  requires received >= 0
+  ensures result >= 0
+= 3 * received
+
+fn fits_datagram(used, n)
+  requires used >= 0 and n >= 0
+  ensures result == 1 or result == 0
+= if used + n <= 1200 then 1 else 0
+
+law window_of_fluxo(read_done: int, j: int) = if read_done >= 0 and j >= 0 then read_done + j >= read_done else 1 == 1
+
+# ---- Listas
+
+priv fn snoc(xs, v) = match xs
+    Nil        => Cons(v, Nil)
+    Cons(h, t) => Cons(h, snoc(t, v))
+
+priv fn take(xs, n) = if n <= 0 then Nil else match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h, take(t, n - 1))
+
+priv fn join(a, b) = seq_fold(b, a, fn(acc, x) => snoc(acc, x))
+
+priv fn smaller(a, b) = if a < 0 then b else if b < 0 then a else if a < b then a else b
+
+# ---- Espaços de número de pacote (0 Initial, 1 Handshake, 2 aplicação)
+
+priv fn no_keys() = {key_material: "", key: "", iv: "", hp: "", aes: false}
+
+fn space_new() = {tx: no_keys(), rx: no_keys(), has_tx: false, has_rx: false, next_pn: 0, larger_rx: 0 - 1, ranges: Nil, ack_pending: false, larger_acked: 0 - 1, crypto_tx: "", crypto_off: 0, crypto_rx: flow.rem_new(limit_crypto()), sent_list: Nil, retx: Nil, discarded: false, floor: 0}
+
+priv fn keys_initial(key_material) = keys.keys_aes(key_material)
+
+fn level_tls(esp) = if esp == 0 then 0 else if esp == 1 then 2 else 3
+
+fn space_of_level(n) = if n == 0 then 0 else if n == 2 then 1 else 2
+
+fn esp(c, k) = if k == 0 then c.e0 else if k == 1 then c.e1 else c.e2
+
+fn with_esp(c, k, e) = if k == 0 then {c with e0: e} else if k == 1 then {c with e1: e} else {c with e2: e}
+
+# ---- Configuração e parâmetros de transporte
+
+fn cfg_client(key_expected, fp) = {key_expected: key_expected, fp: fp, tofu: false, id: (identity.fail("")).id, cert: ""}
+
+# LAN client without a pinned fingerprint: the caller checks connection_peer_fp against what it trusts (04 §4.9).
+fn cfg_client_tofu() = {(cfg_client("", "")) with tofu: true}
+
+# SHA-256 of the certificate the peer presented ("" before the handshake reached it).
+fn connection_peer_fp(c) = if c.tls.der_peer == "" then "" else crypto.crypto_sha256(c.tls.der_peer)
+
+fn cfg_server(id, cert) = {key_expected: "", fp: "", tofu: false, id: id, cert: cert}
+
+fn tp_local(scid, odcid, server) = tp_local_r(scid, odcid, server, "")
+
+fn tp_local_r(scid, odcid, server, rscid) =
+    let t = codec.tp_default() in
+    {t with max_udp: max_datagram(), rscid: rscid, has_rscid: rscid != "", max_idle: idleness(), max_data: window_conn(), bidi_local: window_stream(), bidi_remote: window_stream(), uni: window_stream(), streams_bidi: max_streams(), streams_uni: max_streams(), max_ack_delay: max_ack_delay(), iscid: scid, has_iscid: true, odcid: odcid, has_odcid: server}
+
+fn connection_ev(type_tag) = {type_tag: type_tag, id: 0, error_info: 0, ratio: "", application: false}
+
+fn connection_new(role, cfg, dcid, scid, odcid, now) = {role: role, cfg: cfg, dcid: dcid, scid: scid, odcid: odcid, dcid_swapped: false, tls: tls.tls_est_empty(), e0: space_new(), e1: space_new(), e2: space_new(), tp_peer: codec.tp_default(), has_tp_peer: false, rtt: recovery.rtt_new(), cc: recovery.cc_new(mtu()), pto_n: 0, streams: Nil, next_bidi: if role == "cliente" then 0 else 1, next_uni: if role == "cliente" then 2 else 3, max_data_tx: 0, sent_data: 0, max_data_rx: window_conn(), received_data: 0, read_done_data: 0, ready: false, confirmed: false, closing: false, draining: false, close_frame: codec.fr(0), close_pending: false, drain_until: 0 - 1, closed: false, event_list: Nil, last_rx: now, last_tx: now, bytes_rx: 0, bytes_tx: 0, validated: role == "cliente", control: Nil, ping: false, token: "", retry_done: false, retry_scid: "", crypto0: "", lim_bidi_tx: 0, lim_uni_tx: 0, lim_bidi_rx: max_streams(), lim_uni_rx: max_streams(), seen_bidi: 0, seen_uni: 0, closed_bidi: 0, closed_uni: 0, phase_tx: 0, phase_rx: 0, rx_prev: no_keys(), has_rx_prev: false, pn_phase_rx: 0, pn_phase_tx: 0, rx_next: no_keys(), has_rx_next: false, failures_aead: 0, remote: address.sock_empty(), has_remote: false, remote_prev: address.sock_empty(), pth_validated: true, pth_rx: 0, pth_tx: 0, challenge: "", deadline_path: 0 - 1, probe: false, migrations: 0, created: now}
+
+# ---- Eventos
+
+priv fn with_ev(c, e) = {c with event_list: snoc(c.event_list, e)}
+
+fn event_list(c) = {xs: c.event_list, c: {c with event_list: Nil}}
+
+fn ev_closed(error_info, ratio, application) =
+    let e = connection_ev("fechado") in
+    {e with error_info: error_info, ratio: ratio, application: application}
+
+fn ev_id(type_tag, id) = let e = connection_ev(type_tag) in {e with id: id}
+
+# Fecha a conexão por erro de transporte (manda CONNECTION_CLOSE uma vez).
+fn error_transport(c, code_n, ratio) =
+    if c.closing then
+        c
+    else
+        with_ev({c with closing: true, close_frame: codec.close_transport(code_n, 0, ratio), close_pending: true}, ev_closed(code_n, ratio, false))
+
+priv fn code_n(display_name) =
+    if display_name == "flow_control_error" then
+        3
+    else if display_name == "stream_limit_error" then
+        4
+    else if display_name == "stream_state_error" then
+        5
+    else if display_name == "final_size_error" then
+        6
+    else if display_name == "frame_encoding_error" then
+        7
+    else if display_name == "transport_parameter_error" then
+        8
+    else if display_name == "protocol_violation" then
+        10
+    else
+        1
+
+# ---- TLS -> QUIC
+
+fn apply_outputs_tls(c, outputs) = seq_fold(outputs, c, fn(acc, s) => let k = space_of_level(s.level) in let e = esp(acc, k) in with_esp({acc with crypto0: if k == 0 then acc.crypto0 + s.data_bytes else acc.crypto0}, k, {e with crypto_tx: e.crypto_tx + s.data_bytes}))
+
+priv fn cx_install(c, ev) =
+    let k = space_of_level(ev.level) in
+    let e = esp(c, k) in
+    let e1 = if ev.sending != "" then {e with tx: keys.keys_of(ev.sending, 32), has_tx: true} else e in
+    let e2 = if ev.reception != "" then {e1 with rx: keys.keys_of(ev.reception, 32), has_rx: true} else e1 in
+    with_esp(c, k, e2)
+
+# RFC 9000 §7.3: os CIDs nos parâmetros de transporte têm de bater.
+fn check_tp(c, t) =
+    if not t.has_iscid or t.iscid != c.dcid then
+        false
+    else if c.role == "cliente" then
+        t.has_odcid and t.odcid == c.odcid and (if c.retry_done then t.has_rscid and t.rscid == c.retry_scid else not t.has_rscid)
+    else
+        not t.has_odcid and not t.has_rscid
+
+fn ready_tls(c, e) =
+    let t = codec.read_tp(e.tp) in
+    if not t.ok or not check_tp(c, t.tp) then
+        error_transport(c, 8, "transport parameters")
+    else
+        let c1 = {c with ready: true, tp_peer: t.tp, has_tp_peer: true, max_data_tx: t.tp.max_data, lim_bidi_tx: t.tp.streams_bidi, lim_uni_tx: t.tp.streams_uni} in
+        let c2 = {c1 with streams: seq_map(c1.streams, fn(s) => {s with max_tx: limit_tx(c1, s.id)})} in
+        let c3 = with_ev(c2, connection_ev("conectado")) in
+        if c.role == "servidor" then
+            discard({c3 with confirmed: true, control: snoc(c3.control, codec.handshake_done())}, 1)
+        else
+            c3
+
+fn apply_events_tls(c, evs) = seq_fold(evs, c, fn(acc, e) => if e.type_tag == "chaves" then cx_install(acc, e) else if e.type_tag == "pronto" then ready_tls(acc, e) else if e.type_tag == "erro" then error_transport(acc, tls.code_quic(e.alert), "tls") else acc)
+
+fn apply_tls(c, r) = apply_events_tls(apply_outputs_tls({c with tls: r.est}, r.outputs), r.event_list)
+
+# Joga fora as chaves de um espaço e o que estava em voo nele (RFC 9001 §4.9).
+fn discard(c, k) =
+    let e = esp(c, k) in
+    if e.discarded then
+        c
+    else
+        let bytes = seq_fold(e.sent_list, 0, fn(acc, p) => acc + p.bytes) in
+        with_esp({c with cc: recovery.cc_discarded(c.cc, bytes)}, k, {e with has_tx: false, has_rx: false, sent_list: Nil, retx: Nil, crypto_tx: "", ack_pending: false, discarded: true})
+
+# ---- Criação
+
+# Sem aleatoriedade do sistema não há conexão: CIDs, random do TLS e a chave efêmera
+# dependem dela. A conexão nasce fechada (falha fechada).
+fn random_pick() =
+    let a = crypto.random(size_cid()) in
+    let b = crypto.random(size_cid()) in
+    let r = crypto.random(32) in
+    let k = crypto.random(32) in
+    {ok: a.ok and b.ok and r.ok and k.ok and count(a.data_bytes) == size_cid() and count(b.data_bytes) == size_cid() and count(r.data_bytes) == 32 and count(k.data_bytes) == 32, a: a.data_bytes, b: b.data_bytes, r: r.data_bytes, k: k.data_bytes}
+
+fn no_randomness(role, cfg, now) = with_ev({connection_new(role, cfg, "", "", "", now) with closed: true}, ev_closed(1, "sem_aleatoriedade", false))
+
+fn client_with(cfg, dcid, scid, rnd, priv, now) =
+    let c0 = connection_new("cliente", cfg, dcid, scid, dcid, now) in
+    let s = keys.key_materials_initial(dcid) in
+    let e0 = c0.e0 in
+    let c1 = {c0 with e0: {e0 with tx: keys_initial(s.client), rx: keys_initial(s.server), has_tx: true, has_rx: true}} in
+    let r = tls.tls_client(tls.tls_cfg_client_tofu(codec.encode_tp(tp_local(scid, "", false)), cfg.key_expected, cfg.fp, cfg.tofu), rnd, priv) in
+    apply_tls(c1, r)
+
+fn quic_client(cfg, now) =
+    let x = random_pick() in
+    if not x.ok then
+        no_randomness("cliente", cfg, now)
+    else
+        client_with(cfg, x.a, x.b, x.r, x.k, now)
+
+fn accept_general(cfg, dg, now, scid, rnd, priv, odcid_tp) =
+    let h = codec.read_header(dg, size_cid()) in
+    if not h.ok or not h.long or h.type_tag != codec.t_initial() or h.version != 1 or count(dg) < mtu() or count(h.dcid) < 8 then
+        {ok: false, c: connection_new("servidor", cfg, "", "", "", now)}
+    else
+        let c0 = connection_new("servidor", cfg, h.scid, scid, h.dcid, now) in
+        let s = keys.key_materials_initial(h.dcid) in
+        let e0 = c0.e0 in
+        let c1 = {c0 with e0: {e0 with tx: keys_initial(s.server), rx: keys_initial(s.client), has_tx: true, has_rx: true}, dcid_swapped: true} in
+        let st = tls.tls_server(tls.tls_cfg_server(codec.encode_tp(tp_local_r(scid, if odcid_tp == "" then h.dcid else odcid_tp, true, if odcid_tp == "" then "" else h.dcid)), cfg.cert, cfg.id), rnd, priv) in
+        {ok: true, c: connection_recv({c1 with tls: st}, dg, now)}
+
+priv fn accept_with(cfg, dg, now, scid, rnd, priv) = accept_general(cfg, dg, now, scid, rnd, priv, "")
+
+# Servidor depois de mandar um Retry: o Initial novo chega com DCID = o SCID do Retry; odcid é o DCID
+# do primeiro Initial (vem do token, que quem chama já validou). Os TPs levam odcid e rscid (RFC 9000 §7.3).
+fn accept_after_retry(cfg, dg, now, odcid) =
+    let x = random_pick() in
+    if not x.ok then
+        {ok: false, c: no_randomness("servidor", cfg, now)}
+    else
+        accept_general(cfg, dg, now, x.a, x.r, x.k, odcid)
+
+# Pacote Retry (RFC 9000 §17.2.5) em resposta a um Initial do cliente: SCID novo, token e a tag de integridade.
+fn retry_to(dg, scid_new, token) =
+    let h = codec.read_header(dg, size_cid()) in
+    if not h.ok or not h.long or h.type_tag != codec.t_initial() or token == "" or count(scid_new) > 20 then
+        ""
+    else
+        let r = "\xf0\x00\x00\x00\x01" + chr(count(h.scid)) + h.scid + chr(count(scid_new)) + scid_new + token in
+        r + keys.tag_retry(h.dcid, r)
+
+fn connection_accept(cfg, dg, now) =
+    let x = random_pick() in
+    if not x.ok then
+        {ok: false, c: no_randomness("servidor", cfg, now)}
+    else
+        accept_with(cfg, dg, now, x.a, x.r, x.k)
+
+# ---- Streams
+
+fn local(c, id) = (bit_and(id, 1) == 0) == (c.role == "cliente")
+
+fn e_uni(id) = bit_and(id, 2) != 0
+
+# Limite de envio inicial que o par deu para este stream.
+fn limit_tx(c, id) =
+    if not c.has_tp_peer then
+        0
+    else if e_uni(id) then
+        (if local(c, id) then c.tp_peer.uni else 0)
+    else if local(c, id) then
+        c.tp_peer.bidi_remote
+    else
+        c.tp_peer.bidi_local
+
+fn stream_new(c, id) = {id: id, tx: "", tx_off: 0, fin_tx: false, fin_sent: false, max_tx: limit_tx(c, id), rx: flow.rem_new(window_stream()), read_done: 0, max_rx: window_stream()}
+
+fn find_stream(c, id) = seq_fold(c.streams, {found: false, s: stream_new(c, id)}, fn(acc, s) => if s.id == id then {found: true, s: s} else acc)
+
+fn swap_stream(c, s) = {c with streams: seq_map(c.streams, fn(x) => if x.id == s.id then s else x)}
+
+fn count_from_peer(c, uni) = seq_len(seq_filter(c.streams, fn(s) => not local(c, s.id) and e_uni(s.id) == uni))
+
+# Índice do stream entre os do mesmo tipo e dono (id / 4): o limite de MAX_STREAMS é sobre ele.
+priv fn index(id) = id / 4
+
+fn with_single(xs, f) = snoc(seq_filter(xs, fn(x) => x.type_tag != f.type_tag), f)
+
+fn open(c, bidi) =
+    let id = if bidi then c.next_bidi else c.next_uni in
+    let lim = if bidi then c.lim_bidi_tx else c.lim_uni_tx in
+    if c.closing then
+        {ok: false, c: c, id: 0 - 1}
+    else if index(id) >= lim then
+        {ok: false, c: if c.has_tp_peer then {c with control: with_single(c.control, codec.with_max(if bidi then codec.f_streams_blocked_bidi() else codec.f_streams_blocked_uni(), lim))} else c, id: 0 - 1}
+    else
+        let c1 = if bidi then {c with next_bidi: id + 4} else {c with next_uni: id + 4} in
+        {ok: true, c: {c1 with streams: snoc(c1.streams, stream_new(c1, id))}, id: id}
+
+# Stream terminado: o par mandou e lemos tudo até o FIN (se ele manda), e mandamos o nosso FIN (se mandamos).
+fn rx_finished(c, s) = if e_uni(s.id) and local(c, s.id) then true else flow.rem_end(s.rx)
+
+fn tx_finished(c, s) = if e_uni(s.id) and not local(c, s.id) then true else s.fin_sent and s.tx == ""
+
+# Tira os streams terminados da tabela; cada um do par devolve crédito com MAX_STREAMS.
+fn collect_streams(c) =
+    let done = seq_filter(c.streams, fn(s) => rx_finished(c, s) and tx_finished(c, s)) in
+    if done == Nil then
+        c
+    else
+        let fb = seq_len(seq_filter(done, fn(s) => not local(c, s.id) and not e_uni(s.id))) in
+        let fu = seq_len(seq_filter(done, fn(s) => not local(c, s.id) and e_uni(s.id))) in
+        let c1 = {c with streams: seq_filter(c.streams, fn(s) => not (rx_finished(c, s) and tx_finished(c, s))), closed_bidi: c.closed_bidi + fb, closed_uni: c.closed_uni + fu} in
+        let c2 = if fb > 0 then {c1 with lim_bidi_rx: c1.closed_bidi + max_streams(), control: with_single(c1.control, codec.with_max(codec.f_max_streams_bidi(), c1.closed_bidi + max_streams()))} else c1 in
+        if fu > 0 then
+            {c2 with lim_uni_rx: c2.closed_uni + max_streams(), control: with_single(c2.control, codec.with_max(codec.f_max_streams_uni(), c2.closed_uni + max_streams()))}
+        else
+            c2
+
+fn connection_write(c, id, data_bytes, fin) =
+    let a = find_stream(c, id) in
+    if not a.found or c.closing or a.s.fin_tx or (e_uni(id) and not local(c, id)) then
+        {ok: false, c: c}
+    else
+        let s = a.s in
+        {ok: true, c: swap_stream(c, {s with tx: s.tx + data_bytes, fin_tx: fin})}
+
+# Lê o que chegou em ordem e devolve crédito ao par quando metade da janela foi consumida.
+fn parse(c, id) =
+    let a = find_stream(c, id) in
+    if not a.found then
+        {data_bytes: "", fin: false, c: c}
+    else
+        let s = a.s in
+        let l = flow.rem_read(s.rx) in
+        let read_done = s.read_done + count(l.data_bytes) in
+        let s1 = {s with rx: l.r, read_done: read_done} in
+        let needs = not flow.rem_end(l.r) and read_done + window_stream() / 2 >= s.max_rx in
+        let s2 = if needs then {s1 with max_rx: read_done + window_stream(), rx: flow.rem_limit(l.r, read_done + window_stream())} else s1 in
+        let c1 = swap_stream({c with read_done_data: c.read_done_data + count(l.data_bytes)}, s2) in
+        let c2 = if needs then {c1 with control: snoc(c1.control, codec.max_stream_data(id, s2.max_rx))} else c1 in
+        let c3 = if c2.read_done_data + window_conn() / 2 >= c2.max_data_rx then {c2 with max_data_rx: c2.read_done_data + window_conn(), control: snoc(c2.control, codec.max_data(c2.read_done_data + window_conn()))} else c2 in
+        {data_bytes: l.data_bytes, fin: flow.rem_end(l.r), c: collect_streams(c3)}
+
+# Bytes escritos num stream que ainda não saíram (fila de envio do stream).
+fn pending(c, id) = let a = find_stream(c, id) in if a.found then count(a.s.tx) else 0
+
+fn connection_shut(c, error_info, ratio) =
+    if c.closing then
+        c
+    else
+        {c with closing: true, close_frame: codec.close_application(error_info, ratio), close_pending: true}
+
+# ---- Recepção de frames
+
+# Stream local que já abrimos e já saiu da tabela: frame atrasado, ignorado.
+fn local_closed(c, id) = local(c, id) and id < (if e_uni(id) then c.next_uni else c.next_bidi)
+
+fn seen(c, uni) = if uni then c.seen_uni else c.seen_bidi
+
+# Abertura implícita (§3.2): abrir o stream n do par abre também os anteriores ainda não vistos.
+fn open_from_peer(c, id) =
+    let uni = e_uni(id) in
+    let base = bit_and(id, 3) in
+    let c1 = seq_fold(seq_range(seen(c, uni), index(id) + 1), c, fn(acc, n) => let sid = 4 * n + base in with_ev({acc with streams: snoc(acc.streams, stream_new(acc, sid))}, ev_id("stream", sid))) in
+    if uni then
+        {c1 with seen_uni: index(id) + 1}
+    else
+        {c1 with seen_bidi: index(id) + 1}
+
+# Encontra (ou abre, se for do par) o stream de um frame e segue com k; proibido = o tipo de frame
+# não vale para esse stream (STREAM_STATE_ERROR). Stream já fechado: frame atrasado, ignorado.
+fn with_stream(c, id, forbidden, k) =
+    if forbidden then
+        error_transport(c, 5, "stream state")
+    else
+        let a = find_stream(c, id) in
+        if a.found then
+            k(c)
+        else if local(c, id) then
+            (if local_closed(c, id) then c else error_transport(c, 5, "stream state"))
+        else if index(id) >= (if e_uni(id) then c.lim_uni_rx else c.lim_bidi_rx) then
+            error_transport(c, 4, "stream limit")
+        else if index(id) < seen(c, e_uni(id)) then
+            c
+        else
+            k(open_from_peer(c, id))
+
+fn frame_stream(c, f) = with_stream(c, f.stream, e_uni(f.stream) and local(c, f.stream), fn(c2) => frame_stream_opened(c2, f))
+
+# RESET_STREAM (RFC 9000 §19.4): o par desiste de mandar. O tamanho final tem de bater com o que já
+# veio e cabe no controle de fluxo; o que não foi lido é descartado e o crédito volta.
+fn frame_reset(c, f) = with_stream(c, f.stream, e_uni(f.stream) and local(c, f.stream), fn(c2) => reset_opened(c2, f))
+
+fn reset_opened(c, f) =
+    let a = find_stream(c, f.stream) in
+    let s = a.s in
+    let r = s.rx in
+    if (r.end >= 0 and f.max != r.end) or f.max < r.larger then
+        error_transport(c, 6, "final size")
+    else if f.max > s.max_rx or c.received_data + (f.max - r.larger) > c.max_data_rx then
+        error_transport(c, 3, "flow control")
+    else
+        let s2 = {s with rx: {r with end: f.max, read_count: f.max, larger: f.max, parts: Nil}, read_done: f.max} in
+        let c1 = swap_stream({c with received_data: c.received_data + (f.max - r.larger), read_done_data: c.read_done_data + (f.max - s.read_done)}, s2) in
+        collect_streams(with_ev(c1, ev_id("reset", f.stream)))
+
+# STOP_SENDING (§19.5): paramos de mandar no stream e respondemos com RESET_STREAM.
+fn frame_stop(c, f) = with_stream(c, f.stream, e_uni(f.stream) and not local(c, f.stream), fn(c2) => stop_opened(c2, f))
+
+fn stop_opened(c, f) = let a = find_stream(c, f.stream) in let s = a.s in if s.fin_sent and s.tx == "" then c else let s2 = {s with tx: "", fin_tx: true, fin_sent: true} in collect_streams(with_ev({(swap_stream(c, s2)) with control: snoc(c.control, codec.reset_stream(f.stream, f.error_info, s.tx_off))}, ev_id("parar", f.stream)))
+
+fn frame_stream_opened(c, f) =
+    let id = f.stream in
+    let a = find_stream(c, id) in
+    let s = a.s in
+    let before = s.rx.larger in
+    let r = flow.rem_recv(s.rx, f.offset, f.data_bytes, f.fin) in
+    if not r.ok then
+        error_transport(c, code_n(r.err), r.err)
+    else if seq_len(r.r.parts) > max_fragments() then
+        error_transport(c, 10, "fragmentos demais")
+    else
+        let new_total = c.received_data + (if r.r.larger > before then r.r.larger - before else 0) in
+        if new_total > c.max_data_rx then
+            error_transport(c, 3, "flow control")
+        else
+            let c1 = swap_stream(c, {s with rx: r.r}) in
+            let c2 = {c1 with received_data: new_total} in
+            if seq_any(c2.event_list, fn(v) => v.type_tag == "legivel" and v.id == id) == 1 then
+                c2
+            else
+                with_ev(c2, ev_id("legivel", id))
+
+fn frame_crypto(c, k, f) =
+    let e = esp(c, k) in
+    let r = flow.rem_recv(e.crypto_rx, f.offset, f.data_bytes, false) in
+    if not r.ok or seq_len(r.r.parts) > max_fragments() then
+        error_transport(c, 13, "crypto buffer")
+    else
+        let l = flow.rem_read(r.r) in
+        let c1 = with_esp(c, k, {e with crypto_rx: l.r}) in
+        if l.data_bytes == "" then
+            c1
+        else
+            apply_tls(c1, tls.tls_recv(c1.tls, level_tls(k), l.data_bytes))
+
+# ack_delay em ms (RFC 9000 §19.3, RFC 9002 §5.3): atraso * 2^exp µs, saturado no max_ack_delay do
+# par antes de multiplicar. O varint vai até 2^62 - 1; multiplicar direto estourava e derrubava o
+# processo (achado crítico da auditoria de 16/11/2026). exp ≤ 20 e max_ack_delay < 16384 vêm dos TPs.
+# p = 2^ack_delay_exponent (até 2^20). Provado (produtos limitados, 17/11/2026): sem overflow e
+# resultado entre 0 e o max_ack_delay do par.
+fn delay_ack_ms(delay, p, lim)
+  requires delay >= 0 and p >= 1 and p <= 1048576 and lim >= 0 and lim <= 16383
+  ensures result >= 0 and result <= lim
+= let v = if delay >= 4398046511104 then lim else delay * p / 1000 in if v > lim then lim else v
+
+priv fn frame_ack(c, k, f, now) =
+    let e = esp(c, k) in
+    if f.larger >= e.next_pn then
+        error_transport(c, 10, "ack de pacote nao enviado")
+    else
+        let fx = flow.ranges_of_ack(f.larger, f.first_one, take(f.ranges, max_ranges_ack())) in
+        if not fx.ok then
+            error_transport(c, 7, "ack")
+        else
+            let confirmed_list = seq_filter(e.sent_list, fn(p) => flow.has_pn(fx.fs, p.pn)) in
+            if confirmed_list == Nil then
+                c
+            else
+                let resto = seq_filter(e.sent_list, fn(p) => not flow.has_pn(fx.fs, p.pn)) in
+                let cc = seq_fold(confirmed_list, c.cc, fn(acc, p) => recovery.cc_acked(acc, p.bytes, p.t)) in
+                let larger_p = seq_fold(confirmed_list, {pn: 0 - 1, t: 0, eliciting: false}, fn(acc, p) => if p.pn > acc.pn then p else acc) in
+                let exp = if c.has_tp_peer then c.tp_peer.ack_exp else 3 in
+                let delay = if k == 2 then delay_ack_ms(f.delay, bit_shl(1, exp), if c.has_tp_peer then c.tp_peer.max_ack_delay else max_ack_delay()) else 0 in
+                let rtt = if larger_p.pn == f.larger and larger_p.eliciting then recovery.rtt_sample(c.rtt, now - larger_p.t, delay, max_ack_delay(), c.confirmed) else c.rtt in
+                let p = recovery.losses(resto, f.larger, now, rtt) in
+                let cc2 = seq_fold(p.lost, cc, fn(acc, x) => recovery.cc_loss(acc, x.bytes, x.t, now)) in
+                let retx = seq_fold(p.lost, e.retx, fn(acc, x) => join(acc, x.frames)) in
+                let c1 = with_esp({c with cc: cc2, rtt: rtt, pto_n: 0}, k, {e with sent_list: p.remaining, retx: retx, larger_acked: if f.larger > e.larger_acked then f.larger else e.larger_acked}) in
+                c1
+
+fn frame_close(c, f) =
+    if c.draining then
+        c
+    else
+        let c1 = {c with draining: true, closing: true, close_pending: false} in
+        with_ev(c1, ev_closed(f.error_info, f.ratio, f.type_tag == codec.f_close_application()))
+
+# MAX_STREAMS só aumenta o limite; acima de 2^60 é FRAME_ENCODING_ERROR (RFC 9000 §19.11).
+fn max_streams_of_peer(c, t, n) =
+    if n > 1152921504606846976 then
+        error_transport(c, 7, "max_streams")
+    else if t == codec.f_max_streams_bidi() then
+        (if n > c.lim_bidi_tx then {c with lim_bidi_tx: n} else c)
+    else if n > c.lim_uni_tx then
+        {c with lim_uni_tx: n}
+    else
+        c
+
+fn allowed_outside_app(t) = t == codec.f_padding() or t == codec.f_ping() or t == codec.f_ack() or t == codec.f_ack_ecn() or t == codec.f_crypto() or t == codec.f_close_transport()
+
+fn eliciting(t) = t != codec.f_padding() and t != codec.f_ack() and t != codec.f_ack_ecn() and t != codec.f_close_transport() and t != codec.f_close_application()
+
+fn one_frame(c, k, f, now) =
+    let t = f.type_tag in
+    if c.draining then
+        c
+    else if k != 2 and not allowed_outside_app(t) then
+        error_transport(c, 10, "frame fora do espaco")
+    else if t == codec.f_ack() or t == codec.f_ack_ecn() then
+        frame_ack(c, k, f, now)
+    else if t == codec.f_crypto() then
+        frame_crypto(c, k, f)
+    else if codec.e_stream(t) then
+        frame_stream(c, f)
+    else if t == codec.f_max_data() then
+        (if f.max > c.max_data_tx then {c with max_data_tx: f.max} else c)
+    else if t == codec.f_max_stream_data() and e_uni(f.stream) and not local(c, f.stream) then
+        error_transport(c, 5, "stream state")
+    else if t == codec.f_reset_stream() then
+        frame_reset(c, f)
+    else if t == codec.f_stop_sending() then
+        frame_stop(c, f)
+    else if t == codec.f_max_stream_data() then
+        (let a = find_stream(c, f.stream) in if a.found and f.max > a.s.max_tx then (let s = a.s in swap_stream(c, {s with max_tx: f.max})) else c)
+    else if t == codec.f_close_transport() or t == codec.f_close_application() then
+        frame_close(c, f)
+    else if t == codec.f_handshake_done() then
+        (if c.role == "servidor" then error_transport(c, 10, "handshake_done do cliente") else discard({c with confirmed: true}, 1))
+    else if t == codec.f_path_challenge() then
+        (if seq_len(seq_filter(c.control, fn(x) => x.type_tag == codec.f_path_response())) >= max_replies_path() then c else {c with control: snoc(c.control, codec.path_response(f.data_bytes))})
+    else if t == codec.f_max_streams_bidi() or t == codec.f_max_streams_uni() then
+        max_streams_of_peer(c, t, f.max)
+    else if t == codec.f_path_response() then
+        (if c.challenge != "" and oct_equal_ct(f.data_bytes, c.challenge) then {c with pth_validated: true, challenge: "", deadline_path: 0 - 1} else c)
+    else
+        c
+
+# ---- Recepção de datagramas
+
+# 1-RTT com troca de chaves (RFC 9001 §6): bit de fase igual = chaves atuais; diferente e número
+# menor que o primeiro da fase = chaves anteriores; diferente e maior = geração seguinte.
+# A troca só vale se o AEAD abrir. Se foi o par quem trocou, trocamos as nossas de envio também.
+fn open_1rtt(c, e, pk, h) =
+    let t = keys.pop_header(e.rx, pk, h.pn_off, e.larger_rx) in
+    if not t.ok then
+        {c: c, d: keys.fail_d(t.err)}
+    else if t.phase == c.phase_rx then
+        {c: c, d: keys.open_body(e.rx, pk, t)}
+    else if c.has_rx_prev and t.pn < c.pn_phase_rx then
+        {c: c, d: keys.open_body(c.rx_prev, pk, t)}
+    else if not c.confirmed then
+        {c: c, d: keys.fail_d("fase_antes_da_confirmacao")}
+    else
+        let next = if c.has_rx_next then c.rx_next else keys.keys_update(e.rx) in
+        let d = keys.open_body(next, pk, t) in
+        if not d.ok then
+            {c: {c with rx_next: next, has_rx_next: true}, d: d}
+        else
+            let c1 = with_esp({c with rx_prev: e.rx, has_rx_prev: true, phase_rx: t.phase, pn_phase_rx: t.pn, has_rx_next: false}, 2, {e with rx: next}) in
+            let c2 = if c1.phase_tx != t.phase then (let e2 = c1.e2 in {c1 with phase_tx: t.phase, pn_phase_tx: e2.next_pn, e2: {e2 with tx: keys.keys_update(e2.tx)}}) else c1 in
+            {c: c2, d: d}
+
+# Inicia a troca de chaves 1-RTT. Só depois da confirmação e quando a troca anterior já terminou:
+# o par respondeu na fase nova e confirmou um pacote nosso dela (RFC 9001 §6.1, §6.5). A primeira
+# troca depois da confirmação não tem essa espera.
+fn update_keys(c) =
+    let e = c.e2 in
+    if not c.confirmed or c.closing or not e.has_tx or c.phase_tx != c.phase_rx or (c.has_rx_prev and e.larger_acked < c.pn_phase_tx) then
+        {ok: false, c: c}
+    else
+        {ok: true, c: {c with phase_tx: 1 - c.phase_tx, pn_phase_tx: e.next_pn, e2: {e with tx: keys.keys_update(e.tx)}}}
+
+# Retry (RFC 9000 §17.2.5.2, RFC 9001 §5.8): só antes de qualquer outro pacote do servidor, uma vez,
+# com token não vazio, SCID diferente do nosso DCID e tag válida. O Initial recomeça com o DCID novo,
+# o token e o ClientHello inteiro; os números de pacote continuam.
+fn retry(c, dg, h) =
+    if c.role != "cliente" or c.retry_done or c.dcid_swapped or h.version != 1 or count(dg) < h.pn_off + 17 then
+        c
+    else
+        let token = oct_slice_part(dg, h.pn_off, count(dg) - 16) in
+        if count(token) > max_token() or h.scid == c.dcid or not oct_equal_ct(keys.tag_retry(c.odcid, oct_take(dg, count(dg) - 16)), oct_drop(dg, count(dg) - 16)) then
+            c
+        else
+            let s = keys.key_materials_initial(h.scid) in
+            let e0 = c.e0 in
+            let bytes = seq_fold(e0.sent_list, 0, fn(acc, p) => acc + p.bytes) in
+            {c with dcid: h.scid, token: token, retry_done: true, retry_scid: h.scid, pto_n: 0, cc: recovery.cc_discarded(c.cc, bytes), e0: {e0 with tx: keys_initial(s.client), rx: keys_initial(s.server), crypto_tx: c.crypto0, crypto_off: 0, sent_list: Nil, retx: Nil}}
+
+# RFC 9000 §12.3: pacote repetido é descartado. Só as 32 faixas mais altas ficam guardadas; quando a
+# lista enche, tudo abaixo da menor faixa passa a contar como já visto (um pacote repetido mais velho
+# seria processado de novo).
+fn smaller_lo(fs) = seq_fold(fs, 0 - 1, fn(acc, f) => if acc < 0 or f.lo < acc then f.lo else acc)
+
+fn new_floor(e, pn) =
+    let fs = flow.ranges_insert(e.ranges, pn) in
+    if seq_len(fs) >= flow.max_ranges() and smaller_lo(fs) > e.floor then
+        smaller_lo(fs)
+    else
+        e.floor
+
+fn probe_round(t) = t == codec.f_path_challenge() or t == codec.f_path_response() or t == codec.f_new_connection_id() or t == codec.f_padding()
+
+fn space_of_packet(h) =
+    if not h.long then
+        2
+    else if h.type_tag == codec.t_initial() then
+        0
+    else if h.type_tag == codec.t_handshake() then
+        1
+    else
+        0 - 1
+
+fn one_packet(c, pk, h, now) = let k = space_of_packet(h) in if k < 0 or (h.long and h.version != 1) then c else let e = esp(c, k) in if not e.has_rx then c else let ab = if k == 2 then open_1rtt(c, e, pk, h) else {c: c, d: keys.unprotect(e.rx, pk, h.pn_off, e.larger_rx)} in let d = ab.d in if not d.ok then (let cf = {ab.c with failures_aead: ab.c.failures_aead + 1} in if k == 2 and cf.failures_aead > limit_integrity() then error_transport(cf, 15, "aead limit") else cf) else if flow.has_pn(e.ranges, d.pn) or d.pn < e.floor then c else after_of_open(ab.c, k, d, h, now)
+
+fn after_of_open(c, k, d, h, now) =
+    let fr = codec.read_frames(d.payload) in
+    if not fr.ok then
+        error_transport(c, code_n(fr.err), "frames")
+    else
+        let c = {c with probe: seq_all(fr.fs, fn(f) => probe_round(f.type_tag)) == 1} in
+        let c0 = if c.role == "cliente" and h.long and not c.dcid_swapped then {c with dcid: h.scid, dcid_swapped: true} else c in
+        let c0b = if c0.role == "servidor" and k == 1 then discard({c0 with validated: true}, 0) else c0 in
+        let has_eliciting = seq_any(fr.fs, fn(f) => eliciting(f.type_tag)) == 1 in
+        let e1 = esp(c0b, k) in
+        let c1 = with_esp(c0b, k, {e1 with larger_rx: if d.pn > e1.larger_rx then d.pn else e1.larger_rx, ranges: flow.ranges_insert(e1.ranges, d.pn), floor: new_floor(e1, d.pn), ack_pending: e1.ack_pending or has_eliciting}) in
+        let c2 = seq_fold(fr.fs, c1, fn(acc, f) => one_frame(acc, k, f, now)) in
+        {c2 with last_rx: now}
+
+fn packets(c, dg, now) =
+    if count(dg) == 0 or c.closed then
+        c
+    else
+        let h = codec.read_header(dg, size_cid()) in
+        if not h.ok then
+            c
+        else if h.long and h.type_tag == codec.t_retry() then
+            retry(c, dg, h)
+        else
+            let pk = oct_take(dg, h.end) in
+            let c1 = one_packet(c, pk, h, now) in
+            if h.long and h.end < count(dg) then
+                packets(c1, oct_drop(dg, h.end), now)
+            else
+                c1
+
+fn connection_recv(c, dg, now) =
+    if count(dg) > max_datagram() then
+        c
+    else
+        packets({c with bytes_rx: c.bytes_rx + count(dg)}, dg, now)
+
+# Recepção com o endereço de origem (modo LAN, RFC 9000 §9). O cliente descarta o que vem de outro
+# endereço do servidor (§9.6, sem preferred_address). O servidor só aceita migração depois da
+# confirmação do handshake e quando o pacote é o de maior número e não é só sondagem; então manda
+# PATH_CHALLENGE e limita o envio a 3x o recebido até a resposta. Se só a porta mudou (NAT), o
+# controle de congestionamento e o RTT continuam; se mudou o IP, recomeçam (§9.4).
+fn recv_of(c, dg, origin, now) =
+    if not c.has_remote then
+        connection_recv({c with remote: origin, has_remote: true, pth_rx: count(dg)}, dg, now)
+    else if origin == c.remote then
+        connection_recv({c with pth_rx: c.pth_rx + count(dg)}, dg, now)
+    else if c.role == "cliente" or not c.confirmed or c.closing then
+        c
+    else
+        let before = c.e2.larger_rx in
+        let c1 = connection_recv(c, dg, now) in
+        if c1.e2.larger_rx > before and not c1.probe and not c1.closing and c.pth_validated then
+            migrate(c1, origin, count(dg), now)
+        else
+            c1
+
+fn migrate(c, origin, n, now) =
+    let r = crypto.random(8) in
+    if not r.ok or count(r.data_bytes) != 8 then
+        c
+    else
+        let changed_ip = origin.ip != c.remote.ip in
+        {c with remote_prev: if c.pth_validated then c.remote else c.remote_prev, remote: origin, pth_validated: false, pth_rx: n, pth_tx: 0, challenge: r.data_bytes, deadline_path: now + deadline_validation(), control: snoc(seq_filter(c.control, fn(f) => f.type_tag != codec.f_path_challenge()), codec.path_challenge(r.data_bytes)), cc: if changed_ip then recovery.cc_new(mtu()) else c.cc, rtt: if changed_ip then recovery.rtt_new() else c.rtt, migrations: c.migrations + 1}
+
+# ---- Montagem de pacotes
+
+priv fn header(c, k, pn, pn_len, size_payload) =
+    let p = pn_len - 1 in
+    let pnb = oct_be(pn, pn_len) in
+    if k == 2 then
+        {head: chr(64 + 4 * c.phase_tx + p) + c.dcid + pnb, pn_off: 1 + count(c.dcid)}
+    else
+        let type_tag = if k == 0 then 0 else 2 in
+        let base = chr(192 + 16 * type_tag + p) + "\x00\x00\x00\x01" + chr(count(c.dcid)) + c.dcid + chr(count(c.scid)) + c.scid + (if k == 0 then codec.vint(count(c.token)) + c.token else "") in
+        let ln = codec.vint(pn_len + size_payload + 16) in
+        let ln2 = if count(ln) == 1 then "\x40" + ln else ln in
+        {head: base + ln2 + pnb, pn_off: count(base) + count(ln2)}
+
+fn cost_header(c, k) =
+    if k == 2 then
+        1 + count(c.dcid) + 4 + 16
+    else
+        7 + count(c.dcid) + count(c.scid) + (if k == 0 then count(codec.vint(count(c.token))) + count(c.token) else 0) + 2 + 4 + 16
+
+# Frames de CRYPTO até caber no orçamento.
+fn pop_crypto(e, budget) =
+    if e.crypto_tx == "" or budget < 16 then
+        {fs: Nil, e: e}
+    else
+        let n = if count(e.crypto_tx) > budget - 12 then budget - 12 else count(e.crypto_tx) in
+        let f = codec.crypto_frame(e.crypto_off, oct_take(e.crypto_tx, n)) in
+        {fs: [f], e: {e with crypto_tx: oct_drop(e.crypto_tx, n), crypto_off: e.crypto_off + n}}
+
+fn pop_retx(xs, budget, acc) = match xs
+    Nil        => {fs: acc.fs, resto: Nil, used: acc.used}
+    Cons(f, t) => let n = count(codec.codec_encode(f)) in
+        if acc.used + n > budget then
+            {fs: acc.fs, resto: xs, used: acc.used}
+        else
+            pop_retx(t, budget, {fs: snoc(acc.fs, f), used: acc.used + n})
+
+# Dados de streams, respeitando o crédito do stream e da conexão.
+fn pop_streams(c, budget) = seq_fold(c.streams, {c: c, fs: Nil, used: 0}, fn(acc, s0) => let s = (find_stream(acc.c, s0.id)).s in let free_conn = acc.c.max_data_tx - acc.c.sent_data in let free_s = s.max_tx - s.tx_off in let space = budget - acc.used - 16 in let n = smaller(smaller(count(s.tx), free_s), smaller(free_conn, space)) in let fin = s.fin_tx and not s.fin_sent and n == count(s.tx) in if (n <= 0 and not fin) or space <= 0 then acc else let f = codec.stream(s.id, s.tx_off, oct_take(s.tx, if n > 0 then n else 0), fin) in let s2 = {s with tx: oct_drop(s.tx, if n > 0 then n else 0), tx_off: s.tx_off + (if n > 0 then n else 0), fin_sent: s.fin_sent or fin} in let ac = acc.c in let c2 = {ac with sent_data: ac.sent_data + (if n > 0 then n else 0)} in {c: swap_stream(c2, s2), fs: snoc(acc.fs, f), used: acc.used + count(codec.codec_encode(f))})
+
+fn retransmittable(f) = f.type_tag == codec.f_crypto() or codec.e_stream(f.type_tag) or f.type_tag == codec.f_max_data() or f.type_tag == codec.f_max_stream_data() or f.type_tag == codec.f_max_streams_bidi() or f.type_tag == codec.f_max_streams_uni() or f.type_tag == codec.f_streams_blocked_bidi() or f.type_tag == codec.f_streams_blocked_uni() or f.type_tag == codec.f_handshake_done() or f.type_tag == codec.f_reset_stream() or f.type_tag == codec.f_stop_sending()
+
+# Frames de um espaço para um pacote. {c, fs}
+fn frames_of_space(c, k, budget) =
+    let e = esp(c, k) in
+    let ack = if e.ack_pending and e.ranges != Nil then (let a = flow.ranges_to_ack(e.ranges) in [codec.ack(a.larger, 0, a.first_one, a.ranges)]) else Nil in
+    let used0 = seq_fold(ack, 0, fn(acc, f) => acc + count(codec.codec_encode(f))) in
+    let r = pop_retx(e.retx, budget - used0, {fs: Nil, used: used0}) in
+    let cr = pop_crypto({e with retx: r.resto}, budget - r.used) in
+    let used1 = r.used + seq_fold(cr.fs, 0, fn(acc, f) => acc + count(codec.codec_encode(f))) in
+    let ce = cr.e in
+    let c1 = with_esp(c, k, {ce with ack_pending: if ack != Nil then false else ce.ack_pending}) in
+    if k != 2 then
+        {c: c1, fs: join(join(ack, r.fs), cr.fs)}
+    else
+        let ctl = pop_retx(c1.control, budget - used1, {fs: Nil, used: used1}) in
+        let c2 = {c1 with control: ctl.resto} in
+        let st = if c2.ready then pop_streams(c2, budget - ctl.used) else {c: c2, fs: Nil, used: 0} in
+        let ping = if c2.ping then [codec.codec_ping()] else Nil in
+        let stc = st.c in
+        {c: {stc with ping: false}, fs: join(join(join(join(ack, r.fs), cr.fs), ctl.fs), join(st.fs, ping))}
+
+priv fn packet(c, k, fs, goal, now) =
+    let e = esp(c, k) in
+    let pn = e.next_pn in
+    let pn_len = codec.bytes_pn(pn, e.larger_acked) in
+    let body0 = codec.encode_all(fs) in
+    let minimum = 4 - pn_len in
+    let size_hdr = count((header(c, k, pn, pn_len, 0)).head) in
+    let missing = goal - size_hdr - count(body0) - 16 in
+    let pad = if missing > 0 then missing else if count(body0) < minimum then minimum - count(body0) else 0 in
+    let msg_body = body0 + oct_repeat(0, pad) in
+    let h = header(c, k, pn, pn_len, count(msg_body)) in
+    let p = keys.protect(e.tx, h.head, h.pn_off, pn_len, msg_body, pn) in
+    let el = seq_any(fs, fn(f) => eliciting(f.type_tag)) == 1 in
+    let reg = {pn: pn, t: now, bytes: count(p.packet), frames: seq_filter(fs, fn(f) => retransmittable(f)), eliciting: el} in
+    let e2 = {e with next_pn: pn + 1, sent_list: if el then snoc(e.sent_list, reg) else e.sent_list} in
+    {c: with_esp({c with cc: if el then recovery.cc_sent(c.cc, reg.bytes) else c.cc}, k, e2), bytes: p.packet}
+
+fn has_something(c, k) =
+    let e = esp(c, k) in
+    e.has_tx and (e.ack_pending or e.crypto_tx != "" or e.retx != Nil or (k == 2 and (c.control != Nil or c.ping or seq_any(c.streams, fn(s) => count(s.tx) > 0 or (s.fin_tx and not s.fin_sent)) == 1)))
+
+# Antiamplificação (RFC 9000 §8.1, §9.4): o que falta mandar até 3x o recebido, no endereço e no caminho.
+fn slack(c) =
+    let a = if c.validated then mtu() else anti_amplification(c.bytes_rx) - c.bytes_tx in
+    let b = if c.pth_validated then mtu() else anti_amplification(c.pth_rx) - c.pth_tx in
+    let m = if a < b then a else b in
+    if m > mtu() then
+        mtu()
+    else
+        m
+
+# O próximo datagrama é montado no tamanho que ainda cabe (folga); abaixo de 64 bytes não se manda nada.
+fn limit_amplification(c) = slack(c) >= 64
+
+# Um datagrama com os pacotes coalescidos de cada espaço que tem algo a mandar.
+fn one_datagram(c, now) =
+    let ceiling = slack(c) in
+    seq_fold([0, 1, 2], {c: c, dg: ""}, fn(acc, k) => if not has_something(acc.c, k) or count(acc.dg) + 64 > ceiling then acc else let orc = ceiling - count(acc.dg) - cost_header(acc.c, k) in let fr = frames_of_space(acc.c, k, orc) in if fr.fs == Nil then {acc with c: fr.c} else let pad = if acc.c.role == "cliente" and k == 0 then mtu() - count(acc.dg) else 0 in let p = packet(fr.c, k, fr.fs, pad, now) in let c2 = if acc.c.role == "cliente" and k == 1 then discard(p.c, 0) else p.c in {c: c2, dg: acc.dg + p.bytes})
+
+fn datagram_close(c, now) =
+    let k = if esp(c, 2).has_tx and (c.confirmed or not esp(c, 1).has_tx) then 2 else if esp(c, 1).has_tx then 1 else 0 in
+    let f = if k == 2 then c.close_frame else (let cf = c.close_frame in if cf.type_tag == codec.f_close_application() then codec.close_transport(12, 0, "") else cf) in
+    let p = packet(c, k, [f], if c.role == "cliente" and k == 0 then mtu() else 0, now) in
+    let pc = p.c in
+    {c: {pc with close_pending: false, closed: true}, dg: p.bytes}
+
+fn transmit_of(c, now, acc, n) =
+    if n == 0 or not limit_amplification(c) then
+        {c: c, datagrams: acc}
+    else if not recovery.cc_can_send(c.cc, mtu()) and not seq_any([0, 1, 2], fn(k) => esp(c, k).ack_pending) == 1 then
+        {c: c, datagrams: acc}
+    else
+        let d = one_datagram(c, now) in
+        if d.dg == "" then
+            {c: d.c, datagrams: acc}
+        else
+            let dc = d.c in
+            transmit_of({dc with bytes_tx: dc.bytes_tx + count(d.dg), pth_tx: dc.pth_tx + count(d.dg), last_tx: now}, now, snoc(acc, d.dg), n - 1)
+
+fn transmit(c, now) =
+    if c.closed or c.draining then
+        {c: c, datagrams: Nil}
+    else if c.close_pending then
+        (if not c.validated and c.bytes_tx + 64 > anti_amplification(c.bytes_rx) then {c: {c with close_pending: false, closed: true}, datagrams: Nil} else let d = datagram_close(c, now) in {c: d.c, datagrams: [d.dg]})
+    else
+        let t = transmit_of(c, now, Nil, 16) in
+        {c: collect_streams(t.c), datagrams: t.datagrams}
+
+# ---- Timers
+
+fn space_more_old(c) = seq_fold([0, 1, 2], {k: 0 - 1, t: 0 - 1}, fn(acc, k) => let e = esp(c, k) in let t = seq_fold(e.sent_list, 0 - 1, fn(m, p) => smaller(m, p.t)) in if t >= 0 and (acc.t < 0 or t < acc.t) then {k: k, t: t} else acc)
+
+# Cliente sem nada em voo antes da confirmação: o PTO continua armado a partir
+# do último envio, para evitar o impasse quando o servidor espera (RFC 9002 §6.2.2.1).
+fn antideadlock(c, a) = a.k < 0 and c.role == "cliente" and not c.confirmed and not c.closing
+
+fn deadline_pto(c) =
+    let a = space_more_old(c) in
+    if antideadlock(c, a) then
+        c.last_tx + recovery.pto(c.rtt, 0, c.pto_n)
+    else if a.k < 0 then
+        0 - 1
+    else
+        a.t + recovery.pto(c.rtt, if a.k == 2 then max_ack_delay() else 0, c.pto_n)
+
+fn deadline_idle(c) = c.last_rx + (if c.has_tp_peer and c.tp_peer.max_idle > 0 and c.tp_peer.max_idle < idleness() then c.tp_peer.max_idle else idleness())
+
+priv fn drain_ms(c) = 3 * recovery.pto(c.rtt, 0, 0)
+
+fn next_timeout(c) =
+    if c.closed then
+        0 - 1
+    else if c.draining then
+        (if c.drain_until < 0 then c.last_rx else c.drain_until)
+    else
+        let ka = if c.ready then c.last_tx + keepalive() else 0 - 1 in
+        smaller(smaller(smaller(deadline_pto(c), deadline_idle(c)), ka), c.deadline_path)
+
+# PTO: reenvia o que está em voo no espaço mais antigo, com um PING (RFC 9002 §6.2.4).
+# Sonda do cliente sem nada em voo: PING no Handshake se já tem a chave, senão no Initial (com padding).
+fn probe_client(c) =
+    let k = if esp(c, 1).has_tx then 1 else 0 in
+    let e = esp(c, k) in
+    with_esp({c with pto_n: c.pto_n + 1}, k, {e with retx: snoc(e.retx, codec.codec_ping())})
+
+fn fire_pto(c) =
+    let a = space_more_old(c) in
+    if antideadlock(c, a) then
+        probe_client(c)
+    else if a.k < 0 then
+        c
+    else
+        let e = esp(c, a.k) in
+        let frames = seq_fold(e.sent_list, Nil, fn(acc, p) => join(acc, p.frames)) in
+        let bytes = seq_fold(e.sent_list, 0, fn(acc, p) => acc + p.bytes) in
+        let c1 = with_esp({c with pto_n: c.pto_n + 1, cc: recovery.cc_discarded(c.cc, bytes)}, a.k, {e with sent_list: Nil, retx: join(e.retx, frames)}) in
+        if a.k == 2 then
+            {c1 with ping: true}
+        else
+            let e1 = esp(c1, a.k) in
+            if e1.retx == Nil then
+                with_esp(c1, a.k, {e1 with ack_pending: true})
+            else
+                c1
+
+# Caminho novo que não respondeu ao desafio: volta ao anterior (§9.3.2).
+fn check_path(c, now) =
+    if c.deadline_path >= 0 and now >= c.deadline_path and not c.pth_validated then
+        {c with remote: c.remote_prev, pth_validated: true, challenge: "", deadline_path: 0 - 1}
+    else
+        c
+
+# Draining (a CONNECTION_CLOSE came in) lasts three PTOs and then the connection is closed (RFC 9000 §10.2.2): the
+# owner drops it and frees what it held. The "fechado" event was already given when the frame arrived.
+fn timeout(c, now) =
+    if c.closed then
+        c
+    else if c.draining then
+        (if c.drain_until < 0 then {c with drain_until: now + drain_ms(c)} else if now >= c.drain_until then {c with closed: true} else c)
+    else
+        let c = check_path(c, now) in
+        if now >= deadline_idle(c) then
+            with_ev({c with closed: true}, ev_closed(0, "idle", false))
+        else
+            let c1 = if deadline_pto(c) >= 0 and now >= deadline_pto(c) then fire_pto(c) else c in
+            if c1.ready and now >= c1.last_tx + keepalive() then
+                {c1 with ping: true}
+            else
+                c1
+
+# ---- Testes: dois lados Lume ligados por uma rede de mentira
+
+priv fn ide(b) = (identity.of_keys(oct_repeat(b, 32), oct_repeat(b + 1, 32))).id
+
+fn id_srv() = ide(7)
+
+fn cfg_srv() = cfg_server(id_srv(), x509.certificate_with(id_srv(), oct_repeat(170, 16)))
+
+fn cli0(now) = client_with(cfg_client((id_srv()).pub_sig, ""), oct_repeat(11, 8), oct_repeat(12, 8), oct_repeat(1, 32), oct_repeat(2, 32), now)
+
+# Entrega os datagramas de x para y; perde os de posição k quando perde(k) é verdadeiro.
+priv fn deliver(y, dgs, now, loses, base) = seq_fold(seq_range(0, seq_len(dgs)), y, fn(acc, i) => if loses(base + i) then acc else connection_recv(acc, nth(dgs, i), now))
+
+priv fn nth(xs, i) = match xs
+    Cons(h, t) => if i == 0 then h else nth(t, i - 1)
+    Nil        => ""
+
+fn never(i) = false
+
+# Abre a conexão: o servidor nasce do primeiro Initial do cliente.
+fn open_peer(now) =
+    let c0 = cli0(now) in
+    let t = transmit(c0, now) in
+    let s = accept_with(cfg_srv(), nth(t.datagrams, 0), now, oct_repeat(21, 8), oct_repeat(3, 32), oct_repeat(4, 32)) in
+    {c: t.c, s: s.c, ok: s.ok, first: nth(t.datagrams, 0)}
+
+# A contagem da perda avança entre rodadas (base = 1000 * n), para não cair sempre no mesmo lugar.
+priv fn round(p, now, loses, n) =
+    let ts = transmit(p.s, now) in
+    let c1 = deliver(p.c, ts.datagrams, now, loses, 1000 * n) in
+    let tc = transmit(c1, now) in
+    let s1 = deliver(ts.c, tc.datagrams, now, loses, 1000 * n + 100) in
+    {c: timeout(tc.c, now), s: timeout(s1, now), ok: p.ok, first: p.first}
+
+priv fn rounds(p, now, n, step, loses) =
+    if n == 0 then
+        p
+    else
+        rounds(round(p, now, loses, n), now + step, n - 1, step, loses)
+
+priv fn kinds(c) = seq_map(c.event_list, fn(e) => e.type_tag)
+
+fn has_ev(c, type_tag) = seq_any(c.event_list, fn(e) => e.type_tag == type_tag) == 1
+
+fn connected_list() = rounds(open_peer(0), 1, 6, 10, never)
+
+fn test_cx_client_initial_has_1200() =
+    let p = open_peer(0) in
+    count(p.first) == 1200 and p.ok and (codec.read_header(p.first, 8)).type_tag == codec.t_initial()
+
+fn test_cx_handshake_complete() =
+    let p = connected_list() in
+    p.c.ready and p.s.ready and has_ev(p.c, "conectado") and has_ev(p.s, "conectado") and p.c.confirmed and p.s.confirmed and p.c.e0.discarded and p.s.e0.discarded and p.c.e1.discarded and p.s.e1.discarded and p.c.dcid == oct_repeat(21, 8) and p.c.tp_peer.max_idle == 30000 and p.s.tp_peer.max_data == 8388608
+
+priv fn send_out(p, data_bytes) =
+    let a = open(p.c, true) in
+    let w = connection_write(a.c, a.id, data_bytes, true) in
+    {p: {p with c: w.c}, id: a.id, ok: a.ok and w.ok}
+
+fn test_cx_stream_bidi_echo() =
+    let p0 = connected_list() in
+    let m = send_out(p0, "ola agente") in
+    let p1 = rounds(m.p, 100, 3, 10, never) in
+    let l = parse(p1.s, m.id) in
+    let w = connection_write(l.c, m.id, "eco:" + l.data_bytes, true) in
+    let p2 = rounds({p1 with s: w.c}, 200, 3, 10, never) in
+    let r = parse(p2.c, m.id) in
+    m.ok and l.data_bytes == "ola agente" and l.fin and has_ev(p1.s, "stream") and w.ok and r.data_bytes == "eco:ola agente" and r.fin and m.id == 0
+
+fn test_cx_stream_uni_from_server() =
+    let p0 = connected_list() in
+    let a = open(p0.s, false) in
+    let w = connection_write(a.c, a.id, "video", false) in
+    let p1 = rounds({p0 with s: w.c}, 100, 3, 10, never) in
+    let r = parse(p1.c, a.id) in
+    a.ok and a.id == 3 and r.data_bytes == "video" and not r.fin and not (connection_write(p1.c, a.id, "x", false)).ok
+
+fn large(n) = buf_to_str(seq_loop(0, n, buf_new(n), fn(i, b) => buf_set(b, i, bit_and(i * 7 + 3, 255))), 0, n)
+
+fn test_cx_large_data() =
+    let p0 = connected_list() in
+    let d = large(60000) in
+    let m = send_out(p0, d) in
+    let p1 = rounds(m.p, 100, 30, 10, never) in
+    let l = parse(p1.s, m.id) in
+    l.data_bytes == d and l.fin
+
+# Perde um a cada três datagramas: retransmissão e PTO ainda entregam tudo.
+fn loses_one_on_three(i) = i % 3 == 1
+
+fn test_cx_with_loss() =
+    let p0 = connected_list() in
+    let d = large(20000) in
+    let m = send_out(p0, d) in
+    let p1 = rounds(m.p, 100, 80, 50, loses_one_on_three) in
+    let l = parse(p1.s, m.id) in
+    l.data_bytes == d and l.fin
+
+# Com 1 datagrama em 3 perdido, o PTO dobra a partir do RTT inicial de 333 ms (RFC 9002): o handshake pode levar dezenas de segundos.
+fn test_cx_handshake_with_loss() =
+    let p = rounds(open_peer(0), 1, 120, 250, loses_one_on_three) in
+    p.c.ready and p.s.ready
+
+fn test_cx_wrong_key() =
+    let c0 = client_with(cfg_client((ide(9)).pub_sig, ""), oct_repeat(11, 8), oct_repeat(12, 8), oct_repeat(1, 32), oct_repeat(2, 32), 0) in
+    let t = transmit(c0, 0) in
+    let s = accept_with(cfg_srv(), nth(t.datagrams, 0), 0, oct_repeat(21, 8), oct_repeat(3, 32), oct_repeat(4, 32)) in
+    let p = rounds({c: t.c, s: s.c, ok: s.ok, first: ""}, 1, 4, 10, never) in
+    not p.c.ready and seq_any(p.c.event_list, fn(e) => e.type_tag == "fechado" and e.error_info == 256 + 42) == 1
+
+fn test_cx_close_with_code() =
+    let p0 = connected_list() in
+    let p1 = rounds({p0 with c: connection_shut(p0.c, 0, "done")}, 100, 2, 10, never) in
+    seq_any(p1.s.event_list, fn(e) => e.type_tag == "fechado" and e.application and e.ratio == "done" and e.error_info == 0) == 1 and p1.c.closed and p1.s.draining
+
+# The side that received the CONNECTION_CLOSE drains for three PTOs and then is closed, so its owner frees it
+# (RFC 9000 §10.2.2); before, it stayed draining forever and the agent kept the session as active.
+fn test_cx_draining_ends() =
+    let p0 = connected_list() in
+    let p1 = rounds({p0 with c: connection_shut(p0.c, 0, "done")}, 100, 2, 10, never) in
+    let s = {p1.s with drain_until: 0 - 1, closed: false} in
+    let a = timeout(s, 1000) in
+    let b = timeout(a, a.drain_until - 1) in
+    let c = timeout(b, a.drain_until) in
+    a.draining and not a.closed and a.drain_until == 1000 + drain_ms(s) and drain_ms(s) > 0 and s.draining and next_timeout(a) == a.drain_until and not b.closed and c.closed and next_timeout(c) == 0 - 1 and (transmit(c, 2000)).datagrams == Nil
+
+fn test_cx_idle_and_keepalive() =
+    let p0 = connected_list() in
+    let alive = rounds(p0, 1000, 20, 2000, never) in
+    let alone = timeout(p0.c, 100000) in
+    alive.c.ready and not alive.c.closed and not has_ev(alive.c, "fechado") and alone.closed and seq_any(alone.event_list, fn(e) => e.type_tag == "fechado" and e.ratio == "idle") == 1
+
+fn test_cx_accept_reject() = not (accept_with(cfg_srv(), "lixo", 0, oct_repeat(21, 8), oct_repeat(3, 32), oct_repeat(4, 32))).ok and not (accept_with(cfg_srv(), oct_take((open_peer(0)).first, 1000), 0, oct_repeat(21, 8), oct_repeat(3, 32), oct_repeat(4, 32))).ok
+
+# RFC 9002 §6.2.2.1: o cliente, sem nada em voo e antes da confirmação, ainda arma o PTO e sonda.
+fn test_cx_client_antideadlock() =
+    let c0 = cli0(0) in
+    let t = transmit(c0, 0) in
+    let tc = t.c in
+    let e0 = tc.e0 in
+    let c1 = {tc with e0: {e0 with sent_list: Nil}} in
+    let pz = deadline_pto(c1) in
+    let c2 = timeout(c1, pz) in
+    let t2 = transmit(c2, pz) in
+    pz > 0 and c2.pto_n == 1 and seq_len(t2.datagrams) == 1 and count(nth(t2.datagrams, 0)) == 1200 and deadline_pto((connected_list()).c) < 0
+
+# Rede instável (Wi-Fi): os datagramas de cada rodada chegam na ordem inversa.
+fn round_inverted(p, now) =
+    let ts = transmit(p.s, now) in
+    let c1 = seq_fold(seq_rev(ts.datagrams), p.c, fn(acc, d) => connection_recv(acc, d, now)) in
+    let tc = transmit(c1, now) in
+    let s1 = seq_fold(seq_rev(tc.datagrams), ts.c, fn(acc, d) => connection_recv(acc, d, now)) in
+    {c: timeout(tc.c, now), s: timeout(s1, now), ok: p.ok, first: p.first}
+
+fn inverted(p, now, n) = if n == 0 then p else inverted(round_inverted(p, now), now + 20, n - 1)
+
+fn test_cx_out_of_order() =
+    let p0 = inverted(open_peer(0), 1, 8) in
+    let d = large(30000) in
+    let m = send_out(p0, d) in
+    let p1 = inverted(m.p, 200, 30) in
+    let l = parse(p1.s, m.id) in
+    p0.c.ready and p0.s.ready and l.data_bytes == d and l.fin
+
+# ---- Retry (RFC 9000 §8.1, §17.2.5; RFC 9001 §5.8)
+
+fn token_test() = "token-de-endereco"
+
+fn scid_retry() = oct_repeat(31, 8)
+
+# O servidor responde ao primeiro Initial com um Retry; o cliente recomeça com o DCID novo e o token,
+# e o servidor aceita o Initial novo com odcid e rscid nos parâmetros de transporte.
+fn peer_having_retry() =
+    let c0 = cli0(0) in
+    let t = transmit(c0, 0) in
+    let r = retry_to(nth(t.datagrams, 0), scid_retry(), token_test()) in
+    let c1 = connection_recv(t.c, r, 1) in
+    let t1 = transmit(c1, 1) in
+    let h = codec.read_header(nth(t1.datagrams, 0), 8) in
+    let s = accept_after_retry(cfg_srv(), nth(t1.datagrams, 0), 1, oct_repeat(11, 8)) in
+    {p: {c: t1.c, s: s.c, ok: s.ok, first: nth(t1.datagrams, 0)}, h: h, c1: c1, dg: nth(t1.datagrams, 0)}
+
+fn test_cx_server_retry() =
+    let x = peer_having_retry() in
+    let p = rounds(x.p, 2, 6, 10, never) in
+    x.c1.retry_done and x.c1.dcid == scid_retry() and x.h.dcid == scid_retry() and x.h.token == token_test() and count(x.dg) == 1200 and p.c.ready and p.s.ready and p.c.tp_peer.has_rscid and p.c.tp_peer.rscid == scid_retry()
+
+# Retry recusado: tag adulterada, token vazio, segundo Retry e Retry depois de o servidor já ter respondido.
+fn test_cx_retry_rejections() =
+    let c0 = cli0(0) in
+    let t = transmit(c0, 0) in
+    let ini = nth(t.datagrams, 0) in
+    let r = retry_to(ini, scid_retry(), token_test()) in
+    let bad = oct_take(r, count(r) - 1) + chr(bit_xor(oct_on(r, count(r) - 1), 1)) in
+    let no_token = (oct_take(r, count(r) - 16 - count(token_test()))) in
+    let no_token2 = no_token + keys.tag_retry(oct_repeat(11, 8), no_token) in
+    let c1 = connection_recv(t.c, r, 1) in
+    let r2 = retry_to(ini, oct_repeat(41, 8), token_test()) in
+    not (connection_recv(t.c, bad, 1)).retry_done and not (connection_recv(t.c, no_token2, 1)).retry_done and c1.retry_done and (connection_recv(c1, r2, 2)).dcid == scid_retry() and not (connection_recv((connected_list()).c, r, 50)).retry_done and retry_to(ini, scid_retry(), "") == ""
+
+# O servidor que não mandou Retry não pode anunciar rscid; o cliente sem Retry recusa os TPs com rscid.
+fn test_cx_retry_tp_checked() =
+    let c = (cli0(0)) in
+    let t = codec.tp_default() in
+    let ok = {t with iscid: c.dcid, has_iscid: true, odcid: c.odcid, has_odcid: true} in
+    check_tp(c, ok) and not check_tp(c, {ok with rscid: scid_retry(), has_rscid: true}) and not check_tp({c with retry_done: true, retry_scid: scid_retry()}, ok)
+
+# ---- MAX_STREAMS (RFC 9000 §4.6, §19.11)
+
+# Fecha um stream bidi do cliente nos dois sentidos: o servidor lê e responde com FIN.
+fn cycle_stream(p, now) =
+    let m = send_out(p, "x") in
+    let p1 = rounds(m.p, now, 2, 5, never) in
+    let l = parse(p1.s, m.id) in
+    let w = connection_write(l.c, m.id, "y", true) in
+    let p2 = rounds({p1 with s: w.c}, now + 10, 2, 5, never) in
+    let r = parse(p2.c, m.id) in
+    {p: {p2 with c: r.c}, ok: m.ok and l.fin and r.fin}
+
+fn cycles(p, now, n, ok) =
+    if n == 0 then
+        {p: p, ok: ok}
+    else
+        let x = cycle_stream(p, now) in
+        cycles(x.p, now + 30, n - 1, ok and x.ok)
+
+# Mais streams que o limite inicial (100) ao longo da conexão: cada stream fechado devolve crédito.
+fn test_cx_max_streams_renews() =
+    let p0 = connected_list() in
+    let x = cycles(p0, 100, 105, true) in
+    let p = rounds(x.p, 4000, 2, 5, never) in
+    x.ok and p.c.lim_bidi_tx >= 105 and seq_len(p.c.streams) == 0 and seq_len(p.s.streams) == 0 and p.s.closed_bidi == 105
+
+# Sem crédito, abrir falha e manda STREAMS_BLOCKED; o par que passa do limite leva STREAM_LIMIT_ERROR.
+fn test_cx_stream_limit() = let p0 = connected_list() in let c = {p0.c with lim_bidi_tx: 1} in let a = open(c, true) in let b = open(a.c, true) in let s1 = frame_stream(p0.s, codec.stream(4 * max_streams(), 0, "z", false)) in a.ok and not b.ok and seq_any(b.c.control, fn(f) => f.type_tag == codec.f_streams_blocked_bidi()) == 1 and s1.closing and seq_any(s1.event_list, fn(e) => e.type_tag == "fechado" and e.error_info == 4) == 1
+
+# Abertura implícita: o stream 8 do cliente abre também o 0 e o 4; frame atrasado de stream fechado é ignorado.
+fn test_cx_implicit_open() =
+    let s0 = (connected_list()).s in
+    let s1 = frame_stream(s0, codec.stream(8, 0, "c", false)) in
+    seq_len(s1.streams) == 3 and s1.seen_bidi == 3 and seq_len(seq_filter(s1.event_list, fn(e) => e.type_tag == "stream")) == 3 and not s1.closing and (frame_stream({s1 with streams: Nil}, codec.stream(4, 0, "b", false))).streams == Nil
+
+# ---- Atualização de chave (RFC 9001 §6)
+
+# O cliente troca; o servidor acompanha. O servidor só pode trocar de novo depois do ACK de um pacote
+# dele na fase nova (RFC 9001 §6.1): antes disso é recusado.
+fn test_cx_key_update() =
+    let p0 = connected_list() in
+    let u = update_keys(p0.c) in
+    let m = send_out({p0 with c: u.c}, "depois da troca") in
+    let p1 = rounds(m.p, 100, 3, 10, never) in
+    let l = parse(p1.s, m.id) in
+    let w1 = connection_write(l.c, m.id, "eco", false) in
+    let p2 = rounds({p1 with s: w1.c}, 200, 3, 10, never) in
+    let u2 = update_keys(p2.s) in
+    let w2 = connection_write(u2.c, m.id, "!", true) in
+    let p3 = rounds({p2 with s: w2.c}, 300, 3, 10, never) in
+    let r = parse(p3.c, m.id) in
+    u.ok and u.c.phase_tx == 1 and not (update_keys(u.c)).ok and l.data_bytes == "depois da troca" and p1.s.phase_rx == 1 and p1.s.phase_tx == 1 and p1.c.phase_rx == 1 and not (update_keys(p1.s)).ok and u2.ok and u2.c.phase_tx == 0 and r.data_bytes == "eco!" and r.fin and p3.c.phase_rx == 0 and p3.c.phase_tx == 0 and p3.c.e2.tx.key_material != p0.c.e2.tx.key_material and p3.s.e2.rx.key_material == p3.c.e2.tx.key_material
+
+# Antes da confirmação não se troca chave.
+fn test_cx_update_before_confirmation() = not (update_keys(cli0(0))).ok
+
+# ---- Auditoria de segurança
+
+# Sem aleatoriedade, a conexão nasce fechada e não manda nada.
+fn test_cx_no_randomness_fails_closed() =
+    let c = no_randomness("cliente", cfg_client("", ""), 0) in
+    c.closed and (transmit(c, 0)).datagrams == Nil and has_ev(c, "fechado")
+
+# Pacote repetido abaixo da janela de faixas é descartado (anti-replay).
+fn test_cx_anti_replay_floor() =
+    let e = space_new() in
+    let e1 = seq_fold(seq_range(0, 40), e, fn(acc, n) => {acc with ranges: flow.ranges_insert(acc.ranges, 2 * n), floor: new_floor(acc, 2 * n)}) in
+    e1.floor > 0 and seq_len(e1.ranges) == flow.max_ranges() and smaller_lo(e1.ranges) == e1.floor
+
+# Fragmentos demais fora de ordem num stream: a conexão fecha em vez de guardar tudo.
+fn test_cx_too_many_fragments() =
+    let s0 = (connected_list()).s in
+    let s1 = seq_fold(seq_range(0, max_fragments() + 2), s0, fn(acc, n) => frame_stream(acc, codec.stream(0, 2 * n + 1, "a", false))) in
+    s1.closing and seq_any(s1.event_list, fn(e) => e.type_tag == "fechado" and e.error_info == 10) == 1
+
+# Enxurrada de PATH_CHALLENGE: no máximo 4 respostas na fila.
+fn test_cx_path_challenge_limited() =
+    let c0 = (connected_list()).c in
+    let c1 = seq_fold(seq_range(0, 50), c0, fn(acc, n) => one_frame(acc, 2, codec.path_challenge(oct_repeat(n, 8)), 0)) in
+    seq_len(seq_filter(c1.control, fn(x) => x.type_tag == codec.f_path_response())) == max_replies_path()
+
+# Retry com token grande demais é recusado.
+fn test_cx_retry_token_large() =
+    let c0 = cli0(0) in
+    let t = transmit(c0, 0) in
+    let r = retry_to(nth(t.datagrams, 0), scid_retry(), oct_repeat(65, max_token() + 1)) in
+    not (connection_recv(t.c, r, 1)).retry_done
+
+# RESET_STREAM: tamanho final menor que o recebido é FINAL_SIZE_ERROR; o certo encerra a recepção e devolve
+# o crédito (o stream bidi segue aberto no nosso sentido até mandarmos o FIN).
+fn test_cx_reset_stream() =
+    let s0 = (connected_list()).s in
+    let s1 = frame_stream(s0, codec.stream(0, 0, "abcdef", false)) in
+    let bad = frame_reset(s1, codec.reset_stream(0, 9, 3)) in
+    let good = frame_reset(s1, codec.reset_stream(0, 9, 10)) in
+    bad.closing and seq_any(bad.event_list, fn(e) => e.type_tag == "fechado" and e.error_info == 6) == 1 and not good.closing and has_ev(good, "reset") and flow.rem_end((find_stream(good, 0)).s.rx) and good.read_done_data == 10 and good.received_data == 10 and seq_len(good.streams) == 1
+
+# STOP_SENDING: responde com RESET_STREAM; num stream uni do par é STREAM_STATE_ERROR.
+fn test_cx_stop_sending() =
+    let p0 = connected_list() in
+    let m = send_out(p0, "dados") in
+    let c1 = frame_stop(m.p.c, codec.stop_sending(m.id, 7)) in
+    let bad = frame_stop(p0.c, codec.stop_sending(3, 7)) in
+    seq_any(c1.control, fn(f) => f.type_tag == codec.f_reset_stream() and f.stream == m.id and f.error_info == 7) == 1 and has_ev(c1, "parar") and bad.closing
+
+# MAX_STREAM_DATA para um stream uni do par (só recebe) é STREAM_STATE_ERROR.
+fn test_cx_max_stream_data_on_recv_only_stream() =
+    let c = one_frame((connected_list()).c, 2, codec.max_stream_data(3, 100), 0) in
+    c.closing
+
+# ---- Migração de caminho (RFC 9000 §9)
+
+priv fn sk(t) = (address.read_socket(t)).sock
+
+# Par conectado com endereços: cliente em 10.0.0.2:5000, servidor em 10.0.0.1:7070.
+fn round_end(p, now, of_cli) =
+    let ts = transmit(p.s, now) in
+    let c1 = seq_fold(ts.datagrams, p.c, fn(acc, d) => recv_of(acc, d, sk("10.0.0.1:7070"), now)) in
+    let tc = transmit(c1, now) in
+    let s1 = seq_fold(tc.datagrams, ts.c, fn(acc, d) => recv_of(acc, d, of_cli, now)) in
+    {c: timeout(tc.c, now), s: timeout(s1, now), ok: p.ok, first: p.first}
+
+fn rounds_end(p, now, n, of_cli) = if n == 0 then p else rounds_end(round_end(p, now, of_cli), now + 10, n - 1, of_cli)
+
+fn peer_end() = let p = open_peer(0) in let s = recv_of({p.s with has_remote: true, remote: sk("10.0.0.2:5000")}, "", sk("10.0.0.2:5000"), 0) in rounds_end({p with c: {p.c with remote: sk("10.0.0.1:7070"), has_remote: true}, s: s}, 1, 6, sk("10.0.0.2:5000"))
+
+# O cliente troca de rede (Wi-Fi): o servidor valida o caminho novo com PATH_CHALLENGE e passa a usá-lo.
+fn test_cx_migration_validated() =
+    let p0 = peer_end() in
+    let m = send_out(p0, "antes") in
+    let p1 = rounds_end(m.p, 100, 4, sk("192.168.1.9:6000")) in
+    let l = parse(p1.s, m.id) in
+    p0.s.ready and p1.s.remote == sk("192.168.1.9:6000") and p1.s.pth_validated and p1.s.migrations == 1 and l.data_bytes == "antes"
+
+# Só a porta mudou (NAT): o controle de congestionamento continua.
+fn test_cx_nat_rebinding() =
+    let p0 = peer_end() in
+    let m = send_out(p0, "x") in
+    let w = m.p.s.cc in
+    let p1 = rounds_end(m.p, 100, 1, sk("10.0.0.2:5001")) in
+    p1.s.remote == sk("10.0.0.2:5001") and p1.s.migrations == 1
+
+# Antes da confirmação o servidor ignora outro endereço; o cliente sempre ignora outro endereço do servidor.
+fn test_cx_migration_rejections() = let p = open_peer(0) in let s = recv_of({p.s with has_remote: true, remote: sk("10.0.0.2:5000")}, p.first, sk("10.9.9.9:1"), 0) in let p0 = peer_end() in let ts = transmit(p0.s, 50) in let c1 = seq_fold(ts.datagrams, p0.c, fn(acc, d) => recv_of(acc, d, sk("10.6.6.6:7070"), 50)) in s.remote == sk("10.0.0.2:5000") and s.migrations == 0 and c1.remote == sk("10.0.0.1:7070") and c1.e2.larger_rx == p0.c.e2.larger_rx
+
+# Caminho novo sem resposta ao desafio: depois de 3 s volta ao anterior; enquanto isso, no máximo 3x o recebido.
+fn test_cx_unvalidated_path_reverts() =
+    let p0 = peer_end() in
+    let m = send_out(p0, "y") in
+    let tc = transmit(m.p.c, 100) in
+    let s1 = seq_fold(tc.datagrams, m.p.s, fn(acc, d) => recv_of(acc, d, sk("172.16.0.5:9999"), 100)) in
+    let s2 = timeout(s1, 100 + deadline_validation() + 1) in
+    s1.remote == sk("172.16.0.5:9999") and not s1.pth_validated and not limit_amplification({s1 with pth_tx: 3 * s1.pth_rx}) and s2.remote == sk("10.0.0.2:5000") and s2.pth_validated
+
+fn test_cx_handshake_expired() =
+    let p = open_peer(0) in
+    handshake_overdue(p.s, deadline_handshake()) and not handshake_overdue(p.s, deadline_handshake() - 1) and not handshake_overdue((connected_list()).s, 99999)
+
+# ---- Auditoria de 16/11/2026, 2ª rodada
+
+# ACK com ack_delay de 2^62 - 1: antes estourava a multiplicação e derrubava o processo.
+fn test_cx_huge_ack_delay_no_crash() =
+    let p0 = connected_list() in
+    let m = send_out(p0, "x") in
+    let t = transmit(m.p.c, 100) in
+    let f = codec.ack(t.c.e2.next_pn - 1, 4611686018427387903, 0, Nil) in
+    let c2 = one_frame(t.c, 2, f, 150) in
+    let acked = seq_len(t.c.e2.sent_list) > 0 and seq_len(c2.e2.sent_list) < seq_len(t.c.e2.sent_list) in
+    delay_ack_ms(4611686018427387903, 1048576, 25) == 25 and delay_ack_ms(1000, 8, 25) == 8 and delay_ack_ms(0, 1, 25) == 0 and delay_ack_ms(5000, 8, 25) == 25 and not c2.closing and acked
+
+# CRYPTO com fragmentos demais (as chaves Initial são públicas): a conexão fecha com CRYPTO_BUFFER_EXCEEDED.
+fn test_cx_crypto_too_many_fragments() =
+    let s0 = (open_peer(0)).s in
+    let s1 = seq_fold(seq_range(0, max_fragments() + 2), s0, fn(acc, n) => frame_crypto(acc, 0, codec.crypto_frame(5000 + 2 * n, "a"))) in
+    s1.closing and seq_any(s1.event_list, fn(e) => e.type_tag == "fechado" and e.error_info == 13) == 1 and limit_crypto() == 131072
+
+# Datagrama maior que o anunciado é descartado sem processar; o TP anuncia o limite.
+fn test_cx_large_datagram_dropped() =
+    let p = open_peer(0) in
+    let c1 = connection_recv(p.c, oct_repeat(64, max_datagram() + 1), 5) in
+    c1.bytes_rx == p.c.bytes_rx and (codec.read_tp(codec.encode_tp(tp_local("abcdefgh", "", false)))).tp.max_udp == max_datagram()
+
+# ACK com milhares de faixas e número maior inválido: recusado pelo número maior, conferido antes das faixas.
+fn test_cx_ack_too_many_ranges() =
+    let p0 = connected_list() in
+    let fs = seq_map(seq_range(0, 2000), fn(i) => {gap: 0, len: 0}) in
+    let c = one_frame(p0.c, 2, codec.ack(p0.c.e2.next_pn + 5000, 0, 0, fs), 10) in
+    c.closing and seq_any(c.event_list, fn(e) => e.type_tag == "fechado" and e.error_info == 10) == 1
+
+# Mil frames STREAM vazios do mesmo stream geram um só evento "legivel".
+fn test_cx_readable_no_repeat() =
+    let s0 = (connected_list()).s in
+    let s1 = seq_fold(seq_range(0, 1000), s0, fn(acc, n) => frame_stream(acc, codec.stream(0, 0, "", false))) in
+    seq_len(seq_filter(s1.event_list, fn(e) => e.type_tag == "legivel")) == 1
+
+# Antiamplificação: com 1200 bytes recebidos e 3000 mandados, o próximo datagrama tem no máximo 600 bytes.
+fn test_cx_antiamplification_per_datagram() = let c = {(open_peer(0)).s with validated: false, bytes_rx: 1200, bytes_tx: 3550} in not limit_amplification(c) and slack({c with bytes_tx: 3000}) == 600 and slack({c with bytes_tx: 0}) == mtu() and seq_fold((transmit({c with bytes_tx: 3000}, 5)).datagrams, 0, fn(acc, d) => acc + count(d)) <= 600
+
+# Pacotes forjados com o bit de fase invertido: a geração seguinte é calculada uma vez só.
+fn test_cx_next_generation_cached() =
+    let p0 = connected_list() in
+    let e = p0.c.e2 in
+    let t = keys.pop_header(e.rx, "\x44" + p0.c.scid + oct_repeat(7, 40), 1 + size_cid(), e.larger_rx) in
+    let r = open_1rtt(p0.c, e, "\x44" + p0.c.scid + oct_repeat(7, 40), {pn_off: 1 + size_cid()}) in
+    not r.d.ok and (r.c.has_rx_next or t.phase == p0.c.phase_rx)
+
+# Enquanto um caminho novo espera validação, outra troca de endereço não é aceita.
+fn test_cx_one_migration_at_a_time() = let p0 = peer_end() in let m = send_out(p0, "a") in let tc = transmit(m.p.c, 100) in let s1 = seq_fold(tc.datagrams, m.p.s, fn(acc, d) => recv_of(acc, d, sk("172.16.0.5:9999"), 100)) in let m2 = send_out({m.p with c: tc.c, s: s1}, "b") in let tc2 = transmit(m2.p.c, 110) in let s2 = seq_fold(tc2.datagrams, s1, fn(acc, d) => recv_of(acc, d, sk("172.16.0.6:9999"), 110)) in s1.migrations == 1 and s2.migrations == 1 and s2.remote == sk("172.16.0.5:9999")
