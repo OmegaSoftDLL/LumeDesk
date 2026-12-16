@@ -1,13 +1,13 @@
 # version.src — the version of LumeDesk, in one place
 #
-#   ver_text() -> "0.4.3"                          shown in the window, in Windows' list of programs and in the inventory
-#   ver_setup_name() -> "lumedesk-setup-0.4.3.exe" the name of the file handed to people, like Tailscale's
+#   ver_text() -> "0.4.4"                          shown in the window, in Windows' list of programs and in the inventory
+#   ver_setup_name() -> "lumedesk-setup-0.4.4.exe" the name of the file handed to people, like Tailscale's
 #
 # Raise it at every delivery, together with lume.toml.
 
 use seq
 
-fn ver_text() = "0.4.3"
+fn ver_text() = "0.4.4"
 
 fn ver_setup_name() = "lumedesk-setup-" + ver_text() + ".exe"
 
