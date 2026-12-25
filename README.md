@@ -20,7 +20,7 @@ The same `lumedesk` executable is installed on every computer. With no command i
 Everything is written in the [Lume](#why-lume) programming language: cryptography, TLS 1.3, QUIC, Noise, protobuf, JSON, H.264, the VPN and the GUI, with no third-party libraries.
 
 > [!NOTE]
-> LumeDesk is young (version 0.4.x). The same app runs on Windows and on Linux x86_64 (X11 desktops): remote access, the VPN, the tray icon and the coordinator and relay. Expect rough edges, and please report them.
+> The current version is **0.4.11** ([download and release notes](../../releases/latest)). LumeDesk is young: expect rough edges, and please report them. The same app runs on Windows and on Linux x86_64 with an X11 desktop; Wayland and macOS are not supported yet.
 
 ## Features
 
@@ -50,15 +50,19 @@ The only code that is not Lume is what the operating system already provides (sy
 
 ## Download
 
-Prebuilt packages are on the [Releases](../../releases) page:
+Get the [latest release](../../releases/latest) (0.4.11). Windows and Linux are the same app, built from the same commit:
 
-- `lumedesk-setup-<version>.exe`: Windows installer, signed.
-- `lumedesk-<version>-linux-x86_64.tar.gz`: the Linux app (one static binary). Run `sudo ./lumedesk install` to install the service, the menu entry and the tray icon.
-- `SHA256SUMS`: check the files with `sha256sum -c SHA256SUMS`.
+| System | File | Install |
+| --- | --- | --- |
+| Windows 10/11, x86_64 | `lumedesk-setup-0.4.11.exe` (signed) | double-click it: Program Files, a Windows service, starts with Windows |
+| Linux x86_64, X11 desktop | `lumedesk-0.4.11-linux-x86_64.tar.gz` (one static binary) | `sudo ./lumedesk install`: the service, the VPN, the menu entry and the tray icon |
+| Linux server | the same `.tar.gz` | `lumedesk coordinator` and `lumedesk relay` (see [Self-hosting](#self-hosting)) |
+
+Check the files with `sha256sum -c SHA256SUMS`. Computers already in your network update themselves when your coordinator offers the new version; the update is signed with your own release key.
 
 ## Building
 
-You need the Lume toolchain (Lume 1.2.0, edition 2026, delivery 2026.51.30 or later). Run `lume` from PowerShell or cmd on Windows, or from a Linux shell.
+You need the Lume toolchain (Lume 1.2.0, edition 2026, delivery 2026.51.30 or later). Run `lume` from PowerShell or cmd on Windows, or from a Linux shell. The 0.4.11 packages were built with Lume 2026.51.33, profile `release`.
 
 Check, test, prove and format every module:
 
@@ -71,7 +75,7 @@ lume verify --jobs=2 src/bin/lumedesk.src
 Build the Windows app:
 
 ```powershell
-lume build --subsystem windows --manifest assets/lumedesk.manifest --icon assets/lumedesk.ico src/bin/lumedesk.src -o lumedesk.exe
+lume build --profile release --subsystem windows --manifest assets/lumedesk.manifest --icon assets/lumedesk.ico --version-info "file=0.4.11.0,product=LumeDesk" src/bin/lumedesk.src -o lumedesk.exe
 ```
 
 Build the app for Linux x86_64 (one static binary, no dependencies), or only the server and the relay:
@@ -86,11 +90,11 @@ The whole app is large: give the compiler enough memory (for example `LUME_HEAP_
 
 ## Self-hosting
 
-One computer of the network runs the coordinator, and at least one runs a relay. On Windows, `lumedesk network setup` does it for you (domain, panel, certificate and the first administrator). On a Linux server:
+One computer of the network runs the coordinator, and at least one runs a relay. On Windows, `lumedesk network setup` does it for you (domain, panel, certificate and the first administrator). On a Linux server, the same binary of the Linux package runs both:
 
 ```sh
-./lumedesk-server --help
-./lumedesk-relay --help
+./lumedesk coordinator --help
+./lumedesk relay --help
 ```
 
 | Port | Protocol | What for |

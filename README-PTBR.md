@@ -20,7 +20,7 @@ O mesmo `lumedesk` é instalado em todo computador. Sem comando, ele vira um nó
 Tudo é escrito na linguagem [Lume](#por-que-lume): criptografia, TLS 1.3, QUIC, Noise, protobuf, JSON, H.264, a VPN e a interface, sem bibliotecas de terceiros.
 
 > [!NOTE]
-> O LumeDesk é novo (versão 0.4.x). O mesmo aplicativo roda no Windows e no Linux x86_64 (desktops X11): acesso remoto, a VPN, o ícone perto do relógio, o coordenador e o relay. Espere arestas, e relate o que achar.
+> A versão atual é a **0.4.11** ([download e notas da versão](../../releases/latest)). O LumeDesk é novo: espere arestas, e relate o que achar. O mesmo aplicativo roda no Windows e no Linux x86_64 com desktop X11; Wayland e macOS ainda não são suportados.
 
 ## Recursos
 
@@ -50,15 +50,19 @@ O único código que não é Lume é o que o sistema operacional já oferece (DL
 
 ## Download
 
-Os pacotes prontos estão na página de [Releases](../../releases):
+Baixe a [versão mais recente](../../releases/latest) (0.4.11). Windows e Linux são o mesmo aplicativo, compilado do mesmo commit:
 
-- `lumedesk-setup-<versão>.exe`: instalador do Windows, assinado.
-- `lumedesk-<versão>-linux-x86_64.tar.gz`: o aplicativo para Linux (um binário estático). Rode `sudo ./lumedesk install` para instalar o serviço, a entrada no menu e o ícone perto do relógio.
-- `SHA256SUMS`: confira os arquivos com `sha256sum -c SHA256SUMS`.
+| Sistema | Arquivo | Instalação |
+| --- | --- | --- |
+| Windows 10/11, x86_64 | `lumedesk-setup-0.4.11.exe` (assinado) | dois cliques: Arquivos de Programas, um serviço do Windows, inicia com o Windows |
+| Linux x86_64, desktop X11 | `lumedesk-0.4.11-linux-x86_64.tar.gz` (um binário estático) | `sudo ./lumedesk install`: o serviço, a VPN, a entrada no menu e o ícone perto do relógio |
+| Servidor Linux | o mesmo `.tar.gz` | `lumedesk coordinator` e `lumedesk relay` (veja [Servidor próprio](#servidor-próprio)) |
+
+Confira os arquivos com `sha256sum -c SHA256SUMS`. Os computadores que já estão na sua rede se atualizam sozinhos quando o seu coordenador oferece a versão nova; a atualização é assinada com a sua própria chave.
 
 ## Compilando
 
-Você precisa do toolchain da Lume (Lume 1.2.0, edição 2026, entrega 2026.51.30 ou mais nova). Rode o `lume` pelo PowerShell ou cmd no Windows, ou por um shell Linux.
+Você precisa do toolchain da Lume (Lume 1.2.0, edição 2026, entrega 2026.51.30 ou mais nova). Rode o `lume` pelo PowerShell ou cmd no Windows, ou por um shell Linux. Os pacotes da 0.4.11 foram compilados com a Lume 2026.51.33, perfil `release`.
 
 Checar, testar, provar e conferir a formatação de todos os módulos:
 
@@ -71,7 +75,7 @@ lume verify --jobs=2 src/bin/lumedesk.src
 Compilar o aplicativo para Windows:
 
 ```powershell
-lume build --subsystem windows --manifest assets/lumedesk.manifest --icon assets/lumedesk.ico src/bin/lumedesk.src -o lumedesk.exe
+lume build --profile release --subsystem windows --manifest assets/lumedesk.manifest --icon assets/lumedesk.ico --version-info "file=0.4.11.0,product=LumeDesk" src/bin/lumedesk.src -o lumedesk.exe
 ```
 
 Compilar o aplicativo para Linux x86_64 (um binário estático, sem dependências), ou só o servidor e o relay:
@@ -86,11 +90,11 @@ O aplicativo inteiro é grande: dê memória ao compilador (por exemplo `LUME_HE
 
 ## Servidor próprio
 
-Um computador da rede roda o coordenador, e pelo menos um roda um relay. No Windows, `lumedesk network setup` faz isso por você (domínio, painel, certificado e o primeiro administrador). Num servidor Linux:
+Um computador da rede roda o coordenador, e pelo menos um roda um relay. No Windows, `lumedesk network setup` faz isso por você (domínio, painel, certificado e o primeiro administrador). Num servidor Linux, o mesmo binário do pacote do Linux roda os dois:
 
 ```sh
-./lumedesk-server --help
-./lumedesk-relay --help
+./lumedesk coordinator --help
+./lumedesk relay --help
 ```
 
 | Porta | Protocolo | Para quê |

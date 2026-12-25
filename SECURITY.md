@@ -22,7 +22,7 @@ There is no bug bounty program at this time.
 
 ## Supported versions
 
-LumeDesk has no stable release yet. Fixes go to the default branch and to the next release.
+LumeDesk has no stable 1.0 release yet. Only the [latest release](../../releases/latest) (today 0.4.11) and the default branch get security fixes; computers update themselves from your coordinator, so keep them on the latest version.
 
 ## Scope
 
