@@ -11,7 +11,7 @@
 # Todos os índices e tamanhos lidos da rede são conferidos antes do uso; nada aqui aloca por valor da rede.
 
 use bits
-use seq
+use std/seq
 use std/h264
 
 fn pow2(n) = if n <= 0 then 1 else if n < 63 then bit_shl(1, n) else 2 * pow2(n - 1)
@@ -288,13 +288,9 @@ fn positions(levels, runs, pos, acc) = match levels
     Nil         => acc
     Cons(lv, r) => positions(r, tail(runs), pos - head(runs) - 1, Cons({i: pos, v: lv}, acc))
 
-fn puts(l, i, max) =
-    if i >= max then
-        Nil
-    else
-        match l
-            Nil        => Cons(0, puts(Nil, i + 1, max))
-            Cons(e, r) => if e.i == i then Cons(e.v, puts(r, i + 1, max)) else Cons(0, puts(l, i + 1, max))
+fn puts(l, i, max) = if i >= max then Nil else match l
+    Nil        => Cons(0, puts(Nil, i + 1, max))
+    Cons(e, r) => if e.i == i then Cons(e.v, puts(r, i + 1, max)) else Cons(0, puts(l, i + 1, max))
 
 fn zeros_list(n) = if n <= 0 then [] else Cons(0, zeros_list(n - 1))
 
@@ -555,7 +551,11 @@ fn rec_luma_of(pl, pw, x0, y0, pred, dc, acs, qp, blk) =
 # One block: without AC coefficients (Nil) the inverse transform of a lone DC is the same value in the 16 samples.
 fn rec_4x4(pl, step, x, y, pred, pstep, px, py, ac15, dc, qp) =
     if ac15 == Nil then
-        (let r = bit_shr(dc + 32, 6) in if r == 0 then copy_4x4(pl, step, x, y, pred, pstep, px, py, 0) else flat_4x4(pl, step, x, y, pred, pstep, px, py, r, 0))
+        let r = bit_shr(dc + 32, 6) in
+        if r == 0 then
+            copy_4x4(pl, step, x, y, pred, pstep, px, py, 0)
+        else
+            flat_4x4(pl, step, x, y, pred, pstep, px, py, r, 0)
     else
         writes_4x4(pl, step, x, y, pred, pstep, px, py, residual_4x4(ac15, dc, qp))
 
@@ -579,12 +579,7 @@ fn test_res_rec_4x4() =
     seq_fold([0, 40, 0 - 700, 5000], true, fn(acc, dc) => let a = rec_4x4(buf_new(64), 8, 2, 1, pred, 8, 4, 2, Nil, dc, 26) in let b = rec_4x4(buf_new(64), 8, 2, 1, pred, 8, 4, 2, zeros_list(15), dc, 26) in acc and buf_to_str(a, 0, 64) == buf_to_str(b, 0, 64))
 
 # n bytes of b from o become v, by doubling copies.
-fn fill_run(b, o, n, v) =
-    if n <= 16 then
-        fills(b, o, n, v)
-    else
-        let q = fills(b, o, 16, v) in
-        fill_double(b, o, 16, n)
+fn fill_run(b, o, n, v) = if n <= 16 then fills(b, o, n, v) else let q = fills(b, o, 16, v) in fill_double(b, o, 16, n)
 
 # The first have bytes from o repeat up to n bytes.
 fn fill_double(b, o, have, n) =

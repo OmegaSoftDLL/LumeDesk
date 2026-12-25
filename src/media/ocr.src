@@ -8,8 +8,8 @@
 #                                                           frame pixels; the match ignores case and repeated blanks
 #   ocr_match(lines, text) -> the same answer over already read lines [{words: [{text, x, y, w, h}]}] (tested here)
 
-use seq
-use winsys
+use std/seq
+use std/winsys
 use ../codec/octets
 use avc444
 
@@ -68,10 +68,10 @@ priv fn iid_memory_buffer() = ws_guid(4223982890, 9307, 4580, [175, 152, 104, 14
 priv fn iid_byte_access() = ws_guid(1527591477, 19898, 19780, [134, 94, 143, 29, 14, 79, 208, 77])
 
 priv fn factory(cls, iid) =
-    let ri = ws_call("combase.dll", "RoInitialize", ws_l1(1)) in
+    let ri = (unsafe ws_call("combase.dll", "RoInitialize", ws_l1(1))) in
     let h = ws_hstr(cls) in
     let pf = buf_new(8) in
-    let hr = ws_call("combase.dll", "RoGetActivationFactory", ws_l3(h, buf_addr(iid), buf_addr(pf))) in
+    let hr = (unsafe ws_call("combase.dll", "RoGetActivationFactory", ws_l3(h, buf_addr(iid), buf_addr(pf)))) in
     let d = ws_hstr_free(h) in
     if hr != 0 or buf_len(iid) == 0 then
         0
@@ -80,7 +80,7 @@ priv fn factory(cls, iid) =
 
 priv fn out_ptr(obj, idx) =
     let p = buf_new(8) in
-    let hr = ws_vcall(obj, idx, ws_l1(buf_addr(p))) in
+    let hr = (unsafe ws_vcall(obj, idx, ws_l1(buf_addr(p)))) in
     if hr != 0 then
         0
     else
@@ -88,7 +88,7 @@ priv fn out_ptr(obj, idx) =
 
 priv fn out_u32(obj, idx) =
     let p = buf_new(8) in
-    let hr = ws_vcall(obj, idx, ws_l1(buf_addr(p))) in
+    let hr = (unsafe ws_vcall(obj, idx, ws_l1(buf_addr(p)))) in
     if hr != 0 then
         0 - 1
     else
@@ -100,9 +100,9 @@ priv fn hstring_text(h) =
         ""
     else
         let pl = buf_new(8) in
-        let addr = ws_callq("combase.dll", "WindowsGetStringRawBuffer", ws_l2(h, buf_addr(pl))) in
+        let addr = (unsafe ws_callq("combase.dll", "WindowsGetStringRawBuffer", ws_l2(h, buf_addr(pl)))) in
         let n = ws_u32(pl, 0) in
-        let t = if addr == 0 or n <= 0 or n > 4096 then "" else ws_wtext(ws_copyx(addr, 2 * n), 0, 2 * n) in
+        let t = if addr == 0 or n <= 0 or n > 4096 then "" else ws_wtext((unsafe ws_copyx(addr, 2 * n)), 0, 2 * n) in
         let d = ws_hstr_free(h) in
         t
 
@@ -132,14 +132,14 @@ priv fn bitmap_of(frame, dim) =
         {bmp: 0, scale: k}
     else
         let pb = buf_new(8) in
-        let hr = ws_vcall(f, 6, ws_l4(87, w, h, buf_addr(pb))) in
-        let r = ws_release(f) in
+        let hr = (unsafe ws_vcall(f, 6, ws_l4(87, w, h, buf_addr(pb)))) in
+        let r = (unsafe ws_release(f)) in
         let bmp = if hr != 0 then 0 else ws_u64(pb, 0) in
         let ok = if bmp == 0 then false else fill(bmp, img, w, h) in
         if ok then
             {bmp: bmp, scale: k}
         else
-            let z = ws_release(bmp) in
+            let z = (unsafe ws_release(bmp)) in
             {bmp: 0, scale: k}
 
 priv fn scale_of(w, h, dim, k) =
@@ -159,7 +159,7 @@ priv fn bgra_of(frame, k, w, h) =
         img
 
 # ISoftwareBitmap.LockBuffer(Write = 2).
-priv fn locked(bmp) = let p = buf_new(8) in if ws_vcall(bmp, 15, ws_l2(2, buf_addr(p))) != 0 then 0 else ws_u64(p, 0)
+priv fn locked(bmp) = let p = buf_new(8) in if (unsafe ws_vcall(bmp, 15, ws_l2(2, buf_addr(p)))) != 0 then 0 else ws_u64(p, 0)
 
 # Writes the pixels into the bitmap through IBitmapBuffer -> IMemoryBufferReference -> IMemoryBufferByteAccess.
 priv fn fill(bmp, img, w, h) =
@@ -167,32 +167,32 @@ priv fn fill(bmp, img, w, h) =
     if bb == 0 then false
     else
         let pd = buf_new(16) in
-        let hp = ws_vcall(bb, 7, ws_l2(0, buf_addr(pd))) in
+        let hp = (unsafe ws_vcall(bb, 7, ws_l2(0, buf_addr(pd)))) in
         let stride = ws_u32(pd, 12) in
         let start = ws_u32(pd, 0) in
-        let mb = ws_qi(bb, iid_memory_buffer()) in
+        let mb = (unsafe ws_qi(bb, iid_memory_buffer())) in
         let rf = if mb == 0 then 0 else out_ptr(mb, 6) in
-        let ba = if rf == 0 then 0 else ws_qi(rf, iid_byte_access()) in
+        let ba = if rf == 0 then 0 else (unsafe ws_qi(rf, iid_byte_access())) in
         let pa = buf_new(8) in
         let pc = buf_new(8) in
-        let hg = if ba == 0 then 1 else ws_vcall(ba, 3, ws_l2(buf_addr(pa), buf_addr(pc))) in
+        let hg = if ba == 0 then 1 else (unsafe ws_vcall(ba, 3, ws_l2(buf_addr(pa), buf_addr(pc)))) in
         let base = ws_u64(pa, 0) in
         let cap = ws_u32(pc, 0) in
         let ok = hp == 0 and hg == 0 and base != 0 and stride >= 4 * w and start + stride * h <= cap in
-        let c = if ok then seq_fold(seq_range(0, h), 0, fn(acc, r) => let q = ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(base + start + r * stride, buf_addr(img) + 4 * w * r, 4 * w)) in acc) else 0 in
+        let c = if ok then seq_fold(seq_range(0, h), 0, fn(acc, r) => let q = (unsafe ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(base + start + r * stride, buf_addr(img) + 4 * w * r, 4 * w))) in acc) else 0 in
         let keep = buf_len(img) in
-        let z = ws_release(ba) + ws_release(rf) + ws_release(mb) + ws_release(bb) in
+        let z = (unsafe ws_release(ba)) + (unsafe ws_release(rf)) + (unsafe ws_release(mb)) + (unsafe ws_release(bb)) in
         ok
 
 # Waits for IAsyncOperation<OcrResult>: the result pointer, 0 on error or timeout.
 priv fn await_ptr(op, deadline) =
-    let info = if op == 0 then 0 else ws_qi(op, ws_iid_async_info()) in
+    let info = if op == 0 then 0 else (unsafe ws_qi(op, ws_iid_async_info())) in
     if info == 0 then
-        let z0 = ws_release(op) in
+        let z0 = (unsafe ws_release(op)) in
         0
     else
         let r = poll(op, info, deadline) in
-        let z = ws_release(info) + ws_release(op) in
+        let z = (unsafe ws_release(info)) + (unsafe ws_release(op)) in
         r
 
 priv fn poll(op, info, deadline) =
@@ -202,7 +202,7 @@ priv fn poll(op, info, deadline) =
     else if st != 0 then
         0
     else if os_monotonic_ns() >= deadline then
-        let c = ws_vcall(info, 9, Nil) in
+        let c = (unsafe ws_vcall(info, 9, Nil)) in
         0
     else
         let p = win_pump_messages() in
@@ -212,25 +212,25 @@ priv fn poll(op, info, deadline) =
 # IVectorView: GetAt 6, get_Size 7.
 priv fn items(view) =
     let n = out_u32(view, 7) in
-    if view == 0 or n <= 0 then Nil else seq_filter(seq_map(seq_range(0, if n > 2000 then 2000 else n), fn(i) => let p = buf_new(8) in if ws_vcall(view, 6, ws_l2(i, buf_addr(p))) != 0 then 0 else ws_u64(p, 0)), fn(x) => x != 0)
+    if view == 0 or n <= 0 then Nil else seq_filter(seq_map(seq_range(0, if n > 2000 then 2000 else n), fn(i) => let p = buf_new(8) in if (unsafe ws_vcall(view, 6, ws_l2(i, buf_addr(p)))) != 0 then 0 else ws_u64(p, 0)), fn(x) => x != 0)
 
 priv fn word_of(wd, k) =
     let rb = buf_new(16) in
-    let hr = ws_vcall(wd, 6, ws_l1(buf_addr(rb))) in
+    let hr = (unsafe ws_vcall(wd, 6, ws_l1(buf_addr(rb)))) in
     let t = hstring_text(out_ptr(wd, 7)) in
-    let z = ws_release(wd) in
+    let z = (unsafe ws_release(wd)) in
     {text: t, x: k * ocr_f32(ws_u32(rb, 0)), y: k * ocr_f32(ws_u32(rb, 4)), w: k * ocr_f32(ws_u32(rb, 8)), h: k * ocr_f32(ws_u32(rb, 12))}
 
 priv fn line_of(ln, k) =
     let wv = out_ptr(ln, 6) in
     let ws = seq_map(items(wv), fn(wd) => word_of(wd, k)) in
-    let z = ws_release(wv) + ws_release(ln) in
+    let z = (unsafe ws_release(wv)) + (unsafe ws_release(ln)) in
     {words: ws}
 
 # IOcrEngine.RecognizeAsync, waited for.
 priv fn recognize(eng, bmp) =
     let po = buf_new(8) in
-    let hr = ws_vcall(eng, 6, ws_l2(bmp, buf_addr(po))) in
+    let hr = (unsafe ws_vcall(eng, 6, ws_l2(bmp, buf_addr(po)))) in
     if hr != 0 then
         0
     else
@@ -244,14 +244,14 @@ fn ocr_read(frame) =
         let st = factory("Windows.Media.Ocr.OcrEngine", iid_engine_statics()) in
         let dim = if st == 0 then 0 else out_u32(st, 6) in
         let eng = if st == 0 then 0 else out_ptr(st, 10) in
-        let z0 = ws_release(st) in
+        let z0 = (unsafe ws_release(st)) in
         if eng == 0 then {ok: false, err: "Windows OCR is not available (no OCR language installed)", lines: Nil}
         else
             let b = bitmap_of(frame, if dim > 0 then dim else 2600) in
             let res = if b.bmp == 0 then 0 else recognize(eng, b.bmp) in
             let lv = if res == 0 then 0 else out_ptr(res, 6) in
             let ls = seq_map(items(lv), fn(ln) => line_of(ln, b.scale)) in
-            let z = ws_release(lv) + ws_release(res) + ws_release(b.bmp) + ws_release(eng) in
+            let z = (unsafe ws_release(lv)) + (unsafe ws_release(res)) + (unsafe ws_release(b.bmp)) + (unsafe ws_release(eng)) in
             if res == 0 then {ok: false, err: "Windows OCR did not read the picture", lines: Nil} else {ok: true, err: "", lines: ls}
 
 fn ocr_find(frame, text) =

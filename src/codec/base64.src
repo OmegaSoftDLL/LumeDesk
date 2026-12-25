@@ -4,7 +4,7 @@
 #   b64_decodificar(texto) -> {ok, dados}   estrito: tamanho múltiplo de 4, '=' só no fim, bits de sobra em zero
 # Prefixo: b64_.
 
-use seq
+use std/seq
 use octets
 
 fn b64_alphabet() = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

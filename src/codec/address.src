@@ -16,7 +16,7 @@
 # Sem prefixo: endereco.ler_ip, endereco.ip_texto, endereco.ler_socket...
 
 use octets
-use seq
+use std/seq
 
 # ---- Contratos ----
 

@@ -10,7 +10,7 @@
 # Falha de escrita desliga o gravador e a sessão segue sem gravação, com recording_finished "failed".
 # Diferença do Rust: a falha também é auditada quando acontece num evento de entrada.
 
-use seq
+use std/seq
 use recording
 
 fn size_buffer() = 1048576

@@ -11,7 +11,7 @@
 #
 # Matching a selector against the node stays in policy.src (matches_sel), called by the coordinator.
 
-use seq
+use std/seq
 use ../codec/json
 use routes
 

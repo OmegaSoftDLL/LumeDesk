@@ -1,0 +1,312 @@
+# netdiag.src — network questions on the command line (15, implementation notes: item T2)
+#
+#   lumedesk ping <computer> [-c N]     the path to it (direct or relay) and its latency, as the service measures them
+#   lumedesk netcheck                   what this network lets LumeDesk do: UDP, public address, coordinator, relays
+#   lumedesk whois <computer>           which computer a name, mesh address or ID is, and whose
+#   lumedesk nc <computer> <port>       a TCP connection through the network, between it and this console
+#
+#   ndg_dir() / ndg_file(name)          the folder of status.txt, written by the service every 3 s
+#   ndg_rows(text) -> [[field]]         its lines, split at "|"
+#   ndg_find(rows, who) -> {ok, name, ip, ...}
+#
+# The first three only read status.txt, so no port is opened and the service takes no order from them. nc needs the VPN
+# on (its traffic passes the policy of the other computer like any program's).
+
+use std/seq
+use std/netctl
+use std/process
+use std/sysinfo
+use ../codec/address
+use ../codec/dialer
+use ../codec/strings
+use ../service/conout
+use ../service/linux_seat
+
+fn ndg_dir() =
+    if os_platform() != "windows" then
+        "/run/lumedesk"
+    else
+        (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDeskStatus"
+
+fn ndg_file(name) = ndg_dir() + (if os_platform() == "windows" then "\\" else "/") + name
+
+# Where the window leaves a request for the service. On Linux the status folder is written by root only, so requests go
+# to a folder of the person logged in (node_app.src makes it and reads it with ndg_take).
+fn ndg_ask_file(name) = if os_platform() == "linux" then ndg_dir() + "/ask/" + name else ndg_file(name)
+
+# The service: the folder of the person logged in now, 0700 and theirs. Its parent is root's, so it cannot be changed
+# for a link.
+fn ndg_ask_open() =
+    if os_platform() != "linux" or not lst_root() then
+        0
+    else
+        let d = ndg_dir() + "/ask" in
+        let m = if fs_path_exists(d) == 1 then 1 else fs_mkdir(d) in
+        let p = buf_from_str(d + "\0") in
+        let c = (unsafe sys_call(90, buf_addr(p), 448, 0, 0, 0)) in
+        if m == 1 and c == 0 and buf_len(p) > 0 then lst_give(d) else 0
+
+# What was left there, read as root from a folder somebody else writes: never through a link (O_NOFOLLOW), only a plain
+# file with one name that is not root's, and only its first bytes.
+fn ndg_peek(name, most) =
+    let path = ndg_ask_file(name) in
+    if os_platform() != "linux" then
+        (if fs_path_exists(path) == 1 then {has: true, text: if fs_size(path) <= most then fs_read_file(path) else ""} else {has: false, text: ""})
+    else
+        let p = buf_from_str(path + "\0") in
+        let fd = (unsafe sys_call(2, buf_addr(p), 657408, 0, 0, 0)) in
+        if fd < 0 or buf_len(p) == 0 then
+            {has: false, text: ""}
+        else
+            let st = buf_new(144) in
+            let s = (unsafe sys_call(5, fd, buf_addr(st), 0, 0, 0)) in
+            let fine = s == 0 and ndg_plain(buf_get(st, 24) + 256 * buf_get(st, 25), buf_get_u64le(st, 16), buf_get(st, 28) + 256 * buf_get(st, 29) + 65536 * buf_get(st, 30)) in
+            let b = buf_new(most) in
+            let n = if fine then (unsafe sys_call(0, fd, buf_addr(b), most, 0, 0)) else 0 in
+            let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+            {has: fine, text: if n > 0 and buf_len(b) == most then buf_to_str(b, 0, n) else ""}
+
+fn ndg_plain(mode, links, uid) = bit_and(mode, 61440) == 32768 and links == 1 and uid != 0
+
+fn ndg_take(name, most) =
+    let r = ndg_peek(name, most) in
+    let z = if fs_path_exists(ndg_ask_file(name)) == 1 or r.has then fs_remove(ndg_ask_file(name)) else 0 in
+    r
+
+# From the service to the window: made in the service's own folder and moved there, so a link with that name is
+# replaced and never followed.
+fn ndg_give(name, text) =
+    if os_platform() != "linux" then
+        fs_write_sync(ndg_ask_file(name), text)
+    else
+        let o = ndg_ask_open() in
+        let w = fs_write_sync(ndg_file(name + ".new"), text) in
+        let g = if w == 1 then lst_give(ndg_file(name + ".new")) else 0 in
+        if g == 1 then
+            fs_rename(ndg_file(name + ".new"), ndg_ask_file(name))
+        else
+            0
+
+fn test_ndg_plain() = ndg_plain(33188, 1, 1000) and not ndg_plain(33188, 2, 1000) and not ndg_plain(33188, 1, 0) and not ndg_plain(41471, 1, 1000) and not ndg_plain(16877, 1, 1000)
+
+fn test_ndg_nothing_there() = not (ndg_peek("no-such-file.req", 64)).has
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {from: 0, xs: Nil}, fn(acc, i) => if at(t, i) == sep then {from: i + 1, xs: Cons(slice(t, acc.from, i), acc.xs)} else acc) in
+    seq_fold(Cons(slice(t, r.from, count(t)), r.xs), Nil, fn(acc, x) => Cons(x, acc))
+
+fn ndg_rows(t) = seq_map(seq_filter(cut(t, chr(10)), fn(l) => l != ""), fn(l) => cut(l, "|"))
+
+priv fn f(row, i) = if i < count(row) then seq_nth(row, i) else ""
+
+priv fn of_kind(rows, k) = seq_filter(rows, fn(r) => f(r, 0) == k)
+
+priv fn status() =
+    let p = ndg_file("status.txt") in
+    if fs_path_exists(p) == 1 and fs_size(p) <= 1048576 then
+        ndg_rows(fs_read_file(p))
+    else
+        Nil
+
+priv fn digits(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => if at(t, i) == " " then acc else acc + at(t, i))
+
+# A name with or without the ".lume", in any case.
+priv fn same_name(full, typed) =
+    let a = strings.lowercase(full) in
+    let b = strings.lowercase(typed) in
+    a == b or (count(a) > count(b) and slice(a, 0, count(b) + 1) == b + ".")
+
+# The computers of the network by name, this one left out (for completion.src).
+fn ndg_names() = seq_map(of_kind(status(), "peer"), fn(r) => f(r, 1))
+
+fn ndg_find(rows, who) =
+    let me = seq_map(of_kind(rows, "me"), fn(r) => {ok: true, me: true, name: f(r, 1), ip: f(r, 2), id: f(r, 3), online: true, direct: true, rtt: 0}) in
+    let others = seq_map(of_kind(rows, "peer"), fn(r) => {ok: true, me: false, name: f(r, 1), ip: f(r, 2), id: f(r, 4), online: f(r, 5) != "0", direct: f(r, 3) == "1", rtt: if f(r, 6) == "" then 0 - 1 else toint(f(r, 6))}) in
+    let none = {ok: false, me: false, name: "", ip: "", id: "", online: false, direct: false, rtt: 0 - 1} in
+    if who == "" then none else seq_fold(seq_concat(me, others), none, fn(acc, p) => if not acc.ok and (p.ip == who or same_name(p.name, who) or (p.id != "" and p.id == digits(who))) then p else acc)
+
+priv fn path_of(rows, name) = seq_fold(of_kind(rows, "path"), "", fn(acc, r) => if f(r, 1) == name then f(r, 2) else acc)
+
+# ---- ping
+
+fn ndg_ping_line(rows, p) =
+    let to = p.name + " (" + p.ip + ")" in
+    if p.me then to + ": this computer"
+    else if not p.online then to + ": offline"
+    else if not p.direct then to + ": online, through a relay"
+    else to + ": " + (if p.rtt >= 0 then str(p.rtt) + " ms, " else "") + "direct" + (let e = path_of(rows, p.name) in if e == "" then "" else " to " + e)
+
+fn ndg_ping_args(xs) =
+    let bad = {ok: false, who: "", n: 0} in
+    if count(xs) == 1 and at(seq_nth(xs, 0), 0) != "-" then
+        {ok: true, who: seq_nth(xs, 0), n: 4}
+    else if count(xs) == 3 and at(seq_nth(xs, 0), 0) != "-" and seq_nth(xs, 1) == "-c" and number(seq_nth(xs, 2)) >= 1 and number(seq_nth(xs, 2)) <= 1000 then
+        {ok: true, who: seq_nth(xs, 0), n: number(seq_nth(xs, 2))}
+    else
+        bad
+
+# Digits only, at most 5 of them; -1 otherwise.
+priv fn number(t) =
+    if count(t) < 1 or count(t) > 5 then
+        0 - 1
+    else
+        seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => let o = ord(at(t, i)) in if acc < 0 or o < 48 or o > 57 then 0 - 1 else acc * 10 + o - 48)
+
+priv fn no_status() = "There is no network status: the LumeDesk service is not running, or this computer is not in a network." + chr(10)
+
+priv fn not_found(who) = "No computer of this network is called " + who + "." + chr(10)
+
+# One line every 3 s, the pace at which the service writes the status.
+priv fn ping_go(who, left, seen) =
+    let rows = status() in
+    let p = ndg_find(rows, who) in
+    let o = con_out(if rows == Nil then no_status() else if not p.ok then not_found(who) else ndg_ping_line(rows, p) + chr(10)) in
+    let good = seen or (p.ok and p.online) in
+    if not p.ok or p.me or left <= 1 then
+        (if good then 0 else 1)
+    else
+        let z = os_sleep_ms(3000) in
+        ping_go(who, left - 1, good)
+
+fn ndg_ping_main(xs) =
+    let a = ndg_ping_args(xs) in
+    if a.ok then
+        ping_go(a.who, a.n, false)
+    else
+        let o = con_out("usage: lumedesk ping <computer> [-c N]" + chr(10)) in
+        2
+
+# ---- whois
+
+fn ndg_whois_text(rows, who) =
+    let p = ndg_find(rows, who) in
+    let w = seq_fold(of_kind(rows, "who"), {user: "", tags: ""}, fn(acc, r) => if f(r, 1) == p.name then {user: f(r, 2), tags: f(r, 3)} else acc) in
+    if rows == Nil then no_status()
+    else if not p.ok then not_found(who)
+    else
+        "name:    " + p.name + chr(10) + "address: " + p.ip + chr(10) + (if p.id == "" then "" else "ID:      " + p.id + chr(10)) + (if w.user == "" then "" else "user:    " + w.user + chr(10)) + (if w.tags == "" then "" else "tags:    " + w.tags + chr(10)) + "state:   " + (if p.me then "this computer" else if p.online then "online" else "offline") + chr(10)
+
+fn ndg_whois_main(xs) =
+    if count(xs) != 1 then
+        let o = con_out("usage: lumedesk whois <computer name, address or ID>" + chr(10)) in
+        2
+    else
+        let rows = status() in
+        let o = con_out(ndg_whois_text(rows, seq_nth(xs, 0))) in
+        if (ndg_find(rows, seq_nth(xs, 0))).ok then
+            0
+        else
+            1
+
+# ---- netcheck: "net|<coordinator 1/0>|<local addresses>|<public addresses, with ,>" and one
+# "relay|<host:port>|<connected 1/0>|<ms>|<in use 1/0>" for each relay
+
+fn ndg_net_text(rows) =
+    let nets = of_kind(rows, "net") in
+    if nets == Nil and rows != Nil then
+        "The LumeDesk service is an older version and does not tell this." + chr(10)
+    else if nets == Nil then
+        no_status()
+    else
+        let n = seq_nth(nets, 0) in
+        let pub = seq_filter(cut(f(n, 3), ","), fn(x) => x != "") in
+        let ports = seq_fold(pub, Nil, fn(acc, x) => if seq_any(acc, fn(y) => y == x) == 1 then acc else seq_concat(acc, [x])) in
+        let relays = of_kind(rows, "relay") in
+        let peers = seq_filter(of_kind(rows, "peer"), fn(r) => f(r, 5) == "1") in
+        let direct = count(seq_filter(peers, fn(r) => f(r, 3) == "1")) in
+        "coordinator:    " + (if f(n, 1) == "1" then "connected" else "not connected") + chr(10)
+        + "local network:  " + (if f(n, 2) == "0" then "none" else f(n, 2) + " address(es)") + chr(10)
+        + "UDP out:        " + (if pub == Nil then "no answer (blocked, or no relay offers STUN): other networks are reached through a relay" else "works") + chr(10)
+        + "public address: " + (if pub == Nil then "unknown" else seq_fold(ports, "", fn(acc, x) => if acc == "" then x else acc + ", " + x)) + chr(10)
+        + (if count(ports) > 1 then "                several addresses: the router may change it for each destination, which makes direct paths harder" + chr(10) else "")
+        + "computers:      " + str(direct) + " direct, " + str(count(peers) - direct) + " through a relay" + chr(10)
+        + (if relays == Nil then "relays:         none" + chr(10) else seq_fold(relays, "", fn(acc, r) => acc + "relay:          " + f(r, 1) + ", " + (if f(r, 2) != "1" then "not connected" else "connected" + (if f(r, 3) == "" or f(r, 3) == "-1" then "" else ", " + f(r, 3) + " ms") + (if f(r, 4) == "1" then ", in use" else "")) + chr(10)))
+
+fn ndg_net_main(xs) =
+    if xs != Nil then
+        let o = con_out("usage: lumedesk netcheck" + chr(10)) in
+        2
+    else
+        let rows = status() in
+        let o = con_out(ndg_net_text(rows)) in
+        if of_kind(rows, "net") == Nil then
+            1
+        else
+            0
+
+# ---- nc
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn ready(fd, what) =
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 7, what) in
+    let w = epoll_wait_ev(ep, 5) in
+    let z = net_close(ep) in
+    w.tag == 7
+
+priv fn connect_go(ab) =
+    if ab.phase == "conectado" or ab.phase == "falhou" then
+        ab
+    else
+        let a1 = if ab.phase == "conectando" and ready(ab.fd, epoll_out()) then dialer.finish(ab) else ab in
+        connect_go(dialer.dialer_tick(a1, now_ms()))
+
+priv fn err_out(t) = os_fd_write(2, t + chr(10))
+
+# What was read and not sent yet is at most one read, so a slow side holds the other back. `eof` = the console ended;
+# the other computer is told and may still answer.
+priv fn pipe(s) =
+    let i = if s.eof or s.up != "" then {n: 0 - 2, data: ""} else os_fd_read_some(0, 32768) in
+    let s1 = if i.n > 0 then {s with up: i.data} else if i.n == 0 - 2 then s else {s with eof: true} in
+    let k = if s1.up == "" then 0 else net_send_some(s1.fd, s1.up) in
+    let s2 = if k > 0 then {s1 with up: slice(s1.up, k, count(s1.up))} else s1 in
+    let s3 = if s2.eof and s2.up == "" and not s2.told then (let z = net_shutdown_write(s2.fd) in {s2 with told: true}) else s2 in
+    let d = net_recv_some(s3.fd, 65536) in
+    let o = if d.n > 0 then con_out(d.data) else 0 in
+    if d.n == 0 then 0
+    else if d.n == 0 - 1 or (k < 0 and k != 0 - 2) then 1
+    else
+        let z = if i.n <= 0 and d.n <= 0 and k <= 0 then os_sleep_ms(5) else 0 in
+        pipe(s3)
+
+fn ndg_nc_main(xs) =
+    let port = if count(xs) == 2 then number(seq_nth(xs, 1)) else 0 - 1 in
+    if port < 1 or port > 65535 then
+        (let o = con_out("usage: lumedesk nc <computer> <port>" + chr(10)) in 2)
+    else
+        let rows = status() in
+        let p = ndg_find(rows, seq_nth(xs, 0)) in
+        if not p.ok then
+            (let e = err_out(if rows == Nil then "there is no network status (is the LumeDesk service running?)" else "no computer of this network is called " + seq_nth(xs, 0)) in 1)
+        else
+            let c = connect_go(dialer.dialer_open(p.ip + ":" + str(port), 10000, now_ms())) in
+            if c.phase != "conectado" then
+                (let e = err_out("no connection to " + p.name + " port " + str(port) + " (is the VPN on here and there, and the port allowed?)") in 1)
+            else
+                let r = pipe({fd: c.fd, up: "", eof: false, told: false}) in
+                let z = net_close(c.fd) in
+                r
+
+law ndg_port_bounded(p: int) = if p >= 1 and p <= 65535 then p < 65536 else 1 == 1
+
+# ---- Tests
+
+priv fn sample() = ndg_rows("me|pc.lume|198.19.0.1|123456789\npeer|acer.lume|198.19.0.2|1|000000007|1|12\npeer|dell.lume|198.19.0.3|0||1|-1\npeer|old.lume|198.19.0.4|0||0|-1\npath|acer.lume|203.0.113.9:7070\nwho|acer.lume|ana@example.com|tag:it\nnet|1|2|198.51.100.4:7070,198.51.100.4:9001\nrelay|relay.example:8443|1|31|1\nrelay|b.example:8443|0|-1|0\n")
+
+fn test_ndg_find() =
+    let s = sample() in
+    (ndg_find(s, "ACER")).ip == "198.19.0.2" and (ndg_find(s, "acer.lume")).rtt == 12 and (ndg_find(s, "000 000 007")).name == "acer.lume" and (ndg_find(s, "198.19.0.3")).name == "dell.lume" and (ndg_find(s, "pc")).me and not (ndg_find(s, "ace")).ok and not (ndg_find(s, "")).ok and not (ndg_find(Nil, "acer")).ok
+
+fn test_ndg_ping() =
+    let s = sample() in
+    let line = fn(w) => ndg_ping_line(s, ndg_find(s, w)) in
+    line("acer") == "acer.lume (198.19.0.2): 12 ms, direct to 203.0.113.9:7070" and line("dell") == "dell.lume (198.19.0.3): online, through a relay" and line("old") == "old.lume (198.19.0.4): offline" and (ndg_ping_args(["a"])).n == 4 and (ndg_ping_args(["a", "-c", "9"])).n == 9 and not (ndg_ping_args(["a", "-c", "0"])).ok and not (ndg_ping_args(["a", "-c", "9x"])).ok and not (ndg_ping_args(["-c"])).ok and not (ndg_ping_args(Nil)).ok
+
+fn test_ndg_whois() =
+    let s = sample() in
+    ndg_whois_text(s, "acer") == "name:    acer.lume\naddress: 198.19.0.2\nID:      000000007\nuser:    ana@example.com\ntags:    tag:it\nstate:   online\n" and ndg_whois_text(s, "x") == "No computer of this network is called x.\n" and ndg_whois_text(Nil, "x") == no_status()
+
+fn test_ndg_net() =
+    let t = ndg_net_text(sample()) in
+    t == "coordinator:    connected\nlocal network:  2 address(es)\nUDP out:        works\npublic address: 198.51.100.4:7070, 198.51.100.4:9001\n                several addresses: the router may change it for each destination, which makes direct paths harder\ncomputers:      1 direct, 1 through a relay\nrelay:          relay.example:8443, connected, 31 ms, in use\nrelay:          b.example:8443, not connected\n" and ndg_net_text(Nil) == no_status() and number("70000") == 70000 and number("7x") == 0 - 1 and ndg_nc_main(["a", "0"]) == 2 and ndg_nc_main(["a", "65536"]) == 2

@@ -7,7 +7,7 @@
 # the continuous fuzzing the original OmegaDesk plan ran every week,
 # here as plain Lume tests so every `lume verify` runs it.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/protobuf
 use ../codec/session
@@ -27,9 +27,22 @@ use ../panel/panel_http
 use ../session/rfb
 use ../policy/recording
 use ../codec/invite
+use ../identity/netlock
+use ../vpn/doh
+use ../session/ssh_wire
+use ../session/share_fs
+use ../session/webdav
+use ../gateway/net_ca
+use ../vpn/doh_config
+use ../crypto/crypto
 use ../session/known_agents
 use ../session/book
+use ../coordinator/cloud_id
+use ../coordinator/lend
+use ../panel/oidc
 use ../rmm/agent_topic
+use ../media/h264
+use ../media/h264_reader
 
 fn fuzz_rounds() = 400
 
@@ -102,7 +115,52 @@ fn test_fuzz_recording() = fuzz_run(27, [(recording.writer()).bytes + "\x00\x03\
 
 fn test_fuzz_fingerprint_text() = fuzz_run(28, ["87:63:ad:9d:3e:bb:a2:42:02:6b:16:51:f7:04:92:53:02:cc:f5:59:ed:bf:d7:fa:aa:00:42:32:af:eb:4d:08"], fn(x) => let f = read_fingerprint(x) in f.ok or not f.ok) == fuzz_rounds()
 
-fn test_fuzz_invite() = fuzz_run(29, [invite_encode("coord.example.com:8080", oct_repeat(7, 64), "ldk_abc_def")], fn(x) => let d = invite_decode(x) in d.ok or not d.ok) == fuzz_rounds()
+fn test_fuzz_netlock() =
+    let d = nlk_sign(oct_repeat(1, 32), {tenant: "acme", version: 1, on: true, keys: [(crypto.ed25519_public(oct_repeat(1, 32))).key], machines: [oct_repeat(5, 32)], reason: "x"}) in
+    let disk = nlk_save((nlk_take(nlk_none(), d.data, "")).held) in
+    d.ok and disk != "" and fuzz_run(61, [d.data, disk], fn(x) => let r = nlk_read(x) in let h = nlk_load(x) in (r.ok or not r.ok) and (h.has or not h.has)) == fuzz_rounds()
+
+fn test_fuzz_doh() =
+    let q = doh_probe(doh_parse("dns.google|/dns-query|8.8.8.8|")) in
+    let a = "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n" in
+    fuzz_run(63, [q], fn(x) => not doh_query_ok(x) or count(doh_servfail(x)) >= 17 and count(doh_udp_answer(x, oct_repeat(0, 2000))) <= 1232) == fuzz_rounds() and fuzz_run(67, [a, "dns.google|/dns-query|8.8.8.8|strict"], fn(x) => let r = doh_response(x) in let c = doh_parse(x) in r.st >= 0 and (c.ok or not c.ok)) == fuzz_rounds()
+
+# The certificate a coordinator answers with (16 §33): a changed one is never kept.
+fn test_fuzz_net_cert() =
+    let k = crypto.crypto_sha256("fuzz net cert") in
+    let ca = nca_ca(oct_repeat(5, 32), "acme") in
+    let pub = crypto.p256_public(k) in
+    let leaf = nca_leaf(ca, "nas.lume", pub, oct_repeat(9, 16), 1797600000) in
+    fuzz_run(72, [leaf, ca.der, nca_pem("CERTIFICATE", leaf)], fn(x) => let a = nca_first_der(x) in let u = nca_expires(x) in x == leaf or nca_check(x, ca.der, pub, "nas.lume") != "") == fuzz_rounds()
+
+# SSH (16, T6): whatever comes before the keys, the server neither stops nor lets anybody in.
+# 16 §34 (T5): what a WebDAV client sends, and what a child process answers.
+fn test_fuzz_shares() =
+    let req = "PUT /docs/a%20b.txt HTTP/1.1\r\nHost: nas.lume:7443\r\nContent-Length: 5\r\nIf: (<opaquelocktoken:00>)\r\nRange: bytes=0-9\r\n\r\nhello" in
+    let a = fuzz_run(73, [req], fn(x) => let h = dav_head(x) in h.st == 0 or h.st == 2 and h.status >= 400 or h.st == 1 and h.q.size >= 0 and (dav_range(dav_value(h.q, "range"), 100)).to <= 100) in
+    let b = fuzz_run(74, ["5\r\nhello\r\n3;x=y\r\nabc\r\n0\r\n\r\n"], fn(x) => let r = dav_chunks(0 - 1, x) in count(r.data) + count(r.rest) <= count(x)) in
+    let c = fuzz_run(75, [shf_pack(["ok", "1", "", "name"])], fn(x) => let m = shf_unpack(x) in m.st != 1 or m.xs != Nil) in
+    a == fuzz_rounds() and b == fuzz_rounds() and c == fuzz_rounds()
+
+fn test_fuzz_ssh() =
+    let s = ssh_new(oct_repeat(9, 32), fn(n) => oct_repeat(7, n)) in
+    let hello = "SSH-2.0-x\r\n" + slice((ssh_out(s)).out, count(ssh_version()) + 2, count((ssh_out(s)).out)) in
+    fuzz_run(71, [hello], fn(x) => let r = ssh_feed(s, x) in not r.authed and r.evs == Nil and count(r.inb) <= 524288) == fuzz_rounds()
+
+# 16 §36 and §35: the token anybody can send before joining, the rules file, and the ports and code of a loan. The only
+# way in is the token as it was signed.
+fn test_fuzz_identity() =
+    let k = oct_repeat(3, 32) in
+    let rules = "{\"identities\":[{\"issuer\":\"https://id.example\",\"audience\":\"a\",\"subject\":\"s*\",\"tenant\":\"t\",\"tags\":[\"tag:ci\"],\"jwks_file\":\"f\"}]}" in
+    let st = cid_new((cid_rules(rules, fn(p) => jwt_test_jwks(k))).rules) in
+    let good = "jwt:" + jwt_test_token(k, "{\"iss\":\"https://id.example\",\"aud\":\"a\",\"exp\":2000,\"iat\":1000,\"sub\":\"s1\"}") in
+    let a = fuzz_run(76, [good], fn(x) => let r = cid_check(st, x, "d1", 1500) in not r.ok or r.sub == "s1" and r.rule.tenant == "t") in
+    let b = fuzz_run(77, [rules], fn(x) => let r = cid_rules(x, fn(p) => "") in r.ok or r.err != "") in
+    let c = fuzz_run(78, ["443,22,8000-8010"], fn(x) => let r = lnd_ports(x) in not r.ok or count(r.ports) <= lnd_max_ports() and seq_all(r.ports, fn(q) => q.first >= 0 and q.last <= 65535 and q.first <= q.last) == 1) in
+    let d = fuzz_run(79, ["0123-4567-89AB-CDEF"], fn(x) => not (lnd_take(lnd_new(), x, 1)).ok) in
+    (cid_check(st, good, "d1", 1500)).ok and a == fuzz_rounds() and b == fuzz_rounds() and c == fuzz_rounds() and d == fuzz_rounds()
+
+fn test_fuzz_invite() = fuzz_run(29, [invite_encode("coord.example.com:8080", oct_repeat(7, 64), "ldk_abc_def"), invite_encode_lock("c:1", oct_repeat(7, 64), "ldk_abc_def", oct_repeat(3, 32))], fn(x) => let d = invite_decode(x) in d.ok or not d.ok) == fuzz_rounds()
 
 fn test_fuzz_known_agents() = fuzz_run(30, ["192.168.0.25:7070 " + oct_to_hex(oct_repeat(1, 32)) + "\n10.0.0.5:7070 " + oct_to_hex(oct_repeat(2, 32)) + "\n"], fn(x) => let m = known_parse(x) in known_check(m, "a", "b") != "") == fuzz_rounds()
 
@@ -114,3 +172,14 @@ fn test_fuzz_mutations_vary() =
     let a = fuzz_mutate(1, "hello world") in
     let b = fuzz_mutate(a.s, a.x) in
     a.s != b.s and count(a.x) <= fuzz_max_len() and (fuzz_mutate(7, oct_repeat(1, 5000))).x != "x"
+
+# The video of the other computer: broken keyframes and P pictures, with and without a reference. The decoder hands the
+# bytes to native builtins of the compiler (buf_h264_*), so this also covers their bounds.
+fn test_fuzz_h264_reader() =
+    let pic = fn(k) => seq_fold(seq_range(0, 3072), "", fn(acc, i) => acc + chr((i * 7 + i / 64 * 13 + k * 31) % 256)) in
+    let grey = oct_repeat(128, 768) in
+    let a = h264.encode_planes(h264.with_qp((h264.new(64, 48, 30)).st, 24), pic(0), grey, grey) in
+    let b = h264.encode_planes(a.st, pic(1), grey, grey) in
+    let key = h264_reader.decode_access_unit(h264_reader.decoder_new(), a.data_bytes) in
+    let p = h264_reader.decode_access_unit(key.st, b.data_bytes) in
+    key.ok and p.ok and fuzz_run(41, [a.data_bytes, b.data_bytes], fn(x) => let r = h264_reader.decode_access_unit(key.st, x) in r.ok or not r.ok) == fuzz_rounds() and (h264_reader.decode_access_unit(key.st, b.data_bytes)).relay_frame == p.relay_frame

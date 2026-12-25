@@ -15,7 +15,7 @@
 #   desproteger(ch, pacote, pn_off, maior_pn) -> {ok, err, cabecalho, pn, payload}
 # ch = chaves_de(segredo, 32) para ChaCha20-Poly1305 ou chaves_aes(segredo) para AES-128-GCM.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../crypto/crypto
 use ../crypto/rfc

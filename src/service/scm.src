@@ -14,15 +14,16 @@
 #   - item 7: só CREATE_NO_WINDOW (o winsys não junta DETACHED_PROCESS).
 # Sem captura até a etapa 10: o WorkerStatus sai com backend UNSPECIFIED e 0 quadros.
 
-use seq
-use netctl
-use winsys
+use std/seq
+use std/netctl
+use std/winsys
 use ../codec/octets
 use ../codec/service
 use commands
 use supervisor
 use worker
 use agent_child
+use ../vpn/doh
 
 priv fn now_ms() = os_monotonic_ns() / 1000000
 
@@ -90,10 +91,12 @@ fn close_wk(wk) =
     let b = if wk.h != 0 then win_handle_close(wk.h) else 0 in
     wk_empty()
 
-# Shutdown + até 2 s de espera; depois TerminateProcess(1).
+# Shutdown + até 2 s de espera; depois TerminateProcess(1). The agent is a child of the worker and does not end with it:
+# the whole tree goes (the open handle keeps the process number from being used by another program meanwhile).
 fn shutdown_wk(wk) =
     let z = if wk.phase == "vivo" and wk.pipe >= 0 then send_out(wk.pipe, svc_shutdown(), svc_e_shutdown({})) else 0 in
     let w = wait_out(wk.h, now_ms() + supervisor.wait_stopped_ms()) in
+    let k = if wk.h != 0 and wk.pid > 0 then os_kill_tree(wk.pid) else 0 in
     let t = if wk.h != 0 and win_proc_alive(wk.h) == 1 then win_proc_terminate(wk.h, 1) else 0 in
     close_wk(wk)
 
@@ -167,9 +170,11 @@ priv fn tick(exe, st, wk, ep) =
     execute(exe, o.action, o.st, r1.wk, ep)
 
 # kids: the roles this service runs itself in session 0 (coordinator, relay; agent_child.child_role_new), kept alive.
-priv fn scm_loop(exe, d, ep, st, wk, next, kids) =
+priv fn scm_loop(exe, d, ep, st0, wk, next, kids) =
     let w = epoll_wait_ev(ep, 100) in
     let ev = svc_next_event(d.fd) in
+    # After a standby the worker was as frozen as this service: its silence starts to count now.
+    let st = if supervisor.frozen(next, now_ms()) then supervisor.received(st0, now_ms()) else st0 in
     if ev.kind == "stop" or ev.kind == "shutdown" or ev.kind == "preshutdown" then
         {st: st, wk: wk, kids: kids}
     else
@@ -209,6 +214,7 @@ fn run_service(exe) =
             let end = scm_loop(exe, d, ep, supervisor.supervisor_new(), wk_empty(), 0, kids) in
             let s2 = svc_set_status("stop_pending", 0, wait_stop_ms()) in
             let z = shutdown_wk(end.wk) + seq_fold(end.kids, 0, fn(acc, k) => acc + agent_child.child_stop(k)) in
+            let zd = doh.doh_clean() in
             let s3 = svc_set_status("stopped", 0, 0) in
             let f = svc_finish() in
             let c = net_close(ep) in
@@ -284,7 +290,7 @@ fn run_worker(args, exe) =
             (let x = pipe_close(c.h) in {ok: false, err: ok.err})
         else
             let o = agent_child.child_options_load() in
-            let end = loop_wk(follow_desktop({(wst_new(c.h)) with buf: w.d, child_on: o.ok, child: agent_child.child_new(exe, o.opts, now_ms())})) in
+            let end = loop_wk(follow_desktop({(wst_new(c.h)) with buf: w.d, child_on: o.ok, child: agent_child.child_agent(exe, o.opts, now_ms())})) in
             let k = agent_child.child_stop(end.child) in
             let j = if end.window != 0 then win_window_destroy(end.window) else 0 in
             let x = pipe_close(c.h) in
@@ -342,7 +348,7 @@ fn test_scm_pick_session() =
 # SafeBoot\Network (so they start in safe mode with networking), writes safeboot-once.txt, sets the boot flag and
 # restarts. When the service starts in safe mode with that marker, it clears the boot flag at once and removes the
 # marker: the technician works in safe mode, and the next restart is a normal one, even if nobody remembers to undo it.
-fn scm_safeboot_marker() = agent_child.child_dir() + "\\safeboot-once.txt"
+fn scm_safeboot_marker() = agent_child.child_dir() + (if os_platform() == "windows" then "\\" else "/") + "safeboot-once.txt"
 
 # win_in_safe_mode (Lume, 10/12/2026): 0 normal, 1 safe mode, 2 safe mode with networking.
 fn scm_in_safe_mode() = win_in_safe_mode() != 0
@@ -355,6 +361,7 @@ fn scm_safeboot_once() =
         let z = fs_remove(scm_safeboot_marker()) in
         r
 
-fn test_scm_safeboot_marker() = strings_ends(scm_safeboot_marker(), "\\LumeDesk\\safeboot-once.txt")
+# Safe mode is a thing of Windows; on Linux the path is only the data folder of the service.
+fn test_scm_safeboot_marker() = strings_ends(scm_safeboot_marker(), if os_platform() == "windows" then "\\LumeDesk\\safeboot-once.txt" else "/safeboot-once.txt")
 
 priv fn strings_ends(s, x) = count(s) >= count(x) and slice(s, count(s) - count(x), count(s)) == x

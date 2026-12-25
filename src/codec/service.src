@@ -169,7 +169,7 @@ fn svc_all(d) =
         {frames: Nil, d: r.d, err: r.err}
 
 # Bytes a reservar para um frame IPC aceito: nunca acima de 4 MiB + 10.
-fn svc_reserved_attr(len, prefix)
+fn svc_reserved_attr(len: int, prefix: int)
   requires len >= 0 and len <= 4194304 and prefix >= 1 and prefix <= 10
   ensures result >= 1 and result <= 4194314
 = fra_reserved_attr(len, prefix)

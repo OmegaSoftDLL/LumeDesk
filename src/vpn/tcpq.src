@@ -31,8 +31,8 @@
 # is only created by its segment 0, and a closed one is remembered for tq_gone_ms() so a late copy of segment 0
 # never opens the same connection twice.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/wire
 

@@ -9,7 +9,7 @@
 # answered, and stickiness never keeps an avoided home once a normal one answers (05 §9: the Rust selector kept it
 # before the fix). The node sends NotePreferred(true) to the chosen relay and NotePreferred(false) to the old one.
 
-use seq
+use std/seq
 
 fn home_stickiness_ms() = 15
 

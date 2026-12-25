@@ -1,0 +1,295 @@
+# webdav.src — the WebDAV protocol of the shared folders, without I/O (RFC 4918 class 1 and 2; 16 §34, item T5)
+#
+#   dav_head(buf) -> {st, status, q, rest}       st 0 = more bytes, 1 = a request {method, path, headers, size, chunked},
+#                                                2 = refused with status; path decoded, with no "/" at its ends
+#   dav_path(target) -> {ok, path}               of a request line or a Destination header
+#   dav_reply(status, type, body, extras) -> bytes ; dav_head_of(status, type, size, extras) -> bytes
+#   dav_multi(base, entries), dav_page(base, entries)      entries = [{kind, size, time, name}]
+#   dav_range(header, size) -> {st, from, to}    st 0 = whole file, 1 = that part, 2 = not satisfiable
+#   dav_chunks(left, buf) -> {left, data, rest, end, bad}  a body in pieces (Transfer-Encoding: chunked)
+#   dav_locked(locks, path, deep, q) -> bool ; dav_lock_text(lock), dav_token_in(q, token)
+#
+# Head up to 8 KiB and 64 lines, target up to 4096 bytes; a head with both lengths, two lengths or a length that is not
+# a number is refused (no request smuggling). Names leave percent-encoded and escaped for XML and HTML.
+
+use std/seq
+use std/text
+use ../codec/octets
+use ../codec/strings
+use ../gateway/http1
+
+priv fn max_head() = 8192
+
+fn dav_lock_s() = 600
+
+law dav_lock_short(n: int) = if n > 600 then n > dav_lock_s() else 1 == 1
+
+priv fn no_q() = {method: "", path: "", headers: Nil, size: 0 - 1, chunked: false}
+
+priv fn refuse(s) = {st: 2, status: s, q: no_q(), rest: ""}
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, from: 0}, fn(acc, i) => if i >= acc.from and slice(t, i, i + count(sep)) == sep then {xs: Cons(slice(t, acc.from, i), acc.xs), from: i + count(sep)} else acc) in
+    seq_rev(Cons(slice(t, r.from, count(t)), r.xs))
+
+priv fn hex(o) =
+    if o >= 48 and o <= 57 then
+        o - 48
+    else if o >= 97 and o <= 102 then
+        o - 87
+    else if o >= 65 and o <= 70 then
+        o - 55
+    else
+        0 - 1
+
+priv fn hex_at(t, i) = if i < count(t) then hex(oct_on(t, i)) else 0 - 1
+
+priv fn decode(t, i, acc) =
+    if i >= count(t) then
+        {ok: true, v: oct_unite(seq_rev(acc))}
+    else if at(t, i) != "%" then
+        decode(t, i + 1, Cons(at(t, i), acc))
+    else
+        let a = hex_at(t, i + 1) in
+        let b = hex_at(t, i + 2) in
+        if a < 0 or b < 0 or a * 16 + b == 0 then
+            {ok: false, v: ""}
+        else
+            decode(t, i + 3, Cons(chr(a * 16 + b), acc))
+
+priv fn trim_ends(t) =
+    if count(t) > 0 and at(t, 0) == "/" then
+        trim_ends(slice(t, 1, count(t)))
+    else if count(t) > 0 and at(t, count(t) - 1) == "/" then
+        trim_ends(slice(t, 0, count(t) - 1))
+    else
+        t
+
+fn dav_path(target) =
+    let h = if slice(target, 0, 8) == "https://" then str_find(target, "/", 8) else 0 in
+    let p0 = if h < 0 then "/" else slice(target, h, count(target)) in
+    let k = str_find(p0, "?", 0) in
+    let p = if k < 0 then p0 else slice(p0, 0, k) in
+    let d = if count(target) > 4096 or at(p, 0) != "/" or str_find(p, "#", 0) >= 0 then {ok: false, v: ""} else decode(p, 0, Nil) in
+    {ok: d.ok, path: trim_ends(d.v)}
+
+priv fn num(t) =
+    if count(t) < 1 or count(t) > 15 then
+        0 - 1
+    else
+        seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => let o = oct_on(t, i) in if acc < 0 or o < 48 or o > 57 then 0 - 1 else acc * 10 + o - 48)
+
+priv fn line_of(l) =
+    let k = str_find(l, ":", 0) in
+    let n = if k < 1 then "" else slice(l, 0, k) in
+    let v = if k < 1 then "" else strings.trim(slice(l, k + 1, count(l))) in
+    {ok: n != "" and http1.token_ok(n) and http1.value_ok(v), display_name: strings.lowercase(n), value: v}
+
+fn dav_value(q, name) = (http1.header({headers: q.headers}, name)).v
+
+fn dav_head(buf) =
+    let e = str_find(slice(buf, 0, max_head() + 4), "\r\n\r\n", 0) in
+    if e < 0 then
+        (if count(buf) > max_head() then refuse(431) else {st: 0, status: 0, q: no_q(), rest: buf})
+    else
+        let ls = cut(slice(buf, 0, e), "\r\n") in
+        let l1 = cut(seq_nth(ls, 0), " ") in
+        let hs = seq_map(seq_drop(ls, 1), line_of) in
+        let many = fn(n) => count(seq_filter(hs, fn(h) => h.display_name == n)) in
+        if count(l1) != 3 or not http1.token_ok(seq_nth(l1, 0)) then refuse(400)
+        else if seq_nth(l1, 2) != "HTTP/1.1" then refuse(505)
+        else if count(hs) > 64 then refuse(431)
+        else if seq_any(hs, fn(h) => not h.ok) == 1 or many("host") != 1 or many("content-length") > 1 or many("transfer-encoding") > 1 then refuse(400)
+        else
+            let q0 = {no_q() with headers: seq_map(hs, fn(h) => {display_name: h.display_name, value: h.value})} in
+            let p = dav_path(seq_nth(l1, 1)) in
+            let te = strings.lowercase(dav_value(q0, "transfer-encoding")) in
+            let cl = dav_value(q0, "content-length") in
+            let size = if many("content-length") == 0 then 0 else num(cl) in
+            let star = seq_nth(l1, 1) == "*" and seq_nth(l1, 0) == "OPTIONS" in
+            if not star and (not p.ok or at(seq_nth(l1, 1), 0) != "/") then refuse(400)
+            else if many("transfer-encoding") == 1 and (te != "chunked" or many("content-length") == 1) or size < 0 then refuse(400)
+            else {st: 1, status: 0, q: {q0 with method: seq_nth(l1, 0), path: p.path, size: size, chunked: te == "chunked"}, rest: slice(buf, e + 4, count(buf))}
+
+# left: bytes of the current piece still to come, 0 - 1 = a size line comes next, 0 - 2 = the line end after a piece,
+# 0 - 3 = the blank line that ends the body (no trailers).
+fn dav_chunks(left, buf) = chunks_go(left, buf, Nil)
+
+priv fn chunks_go(left, b, acc) =
+    let stay = {left: left, data: oct_unite(seq_rev(acc)), rest: b, end: false, bad: false} in
+    if b == "" then stay
+    else if left > 0 then
+        let n = if left < count(b) then left else count(b) in
+        chunks_go(if n == left then 0 - 2 else left - n, slice(b, n, count(b)), Cons(slice(b, 0, n), acc))
+    else
+        let k = str_find(slice(b, 0, 66), "\r\n", 0) in
+        let l = slice(b, 0, if k < 0 then 0 else k) in
+        if k < 0 then (if count(b) > 64 then {stay with bad: true} else stay)
+        else if left == 0 - 2 then (if k == 0 then chunks_go(0 - 1, slice(b, 2, count(b)), acc) else {stay with bad: true})
+        else if left == 0 - 3 then (if k == 0 then {stay with rest: slice(b, 2, count(b)), end: true} else {stay with bad: true})
+        else
+            let s = str_find(l, ";", 0) in
+            let d = if s < 0 then l else slice(l, 0, s) in
+            let n = if count(d) < 1 or count(d) > 8 then 0 - 1 else seq_fold(seq_range(0, count(d)), 0, fn(a, i) => let h = hex(oct_on(d, i)) in if a < 0 or h < 0 then 0 - 1 else a * 16 + h) in
+            if n < 0 then {stay with bad: true} else chunks_go(if n == 0 then 0 - 3 else n, slice(b, k + 2, count(b)), acc)
+
+# ---- Writing
+
+priv fn status_text(s) =
+    if s == 200 then
+        "OK"
+    else if s == 201 then
+        "Created"
+    else if s == 204 then
+        "No Content"
+    else if s == 206 then
+        "Partial Content"
+    else if s == 207 then
+        "Multi-Status"
+    else if s == 400 then
+        "Bad Request"
+    else if s == 403 then
+        "Forbidden"
+    else if s == 404 then
+        "Not Found"
+    else if s == 405 then
+        "Method Not Allowed"
+    else if s == 409 then
+        "Conflict"
+    else if s == 412 then
+        "Precondition Failed"
+    else if s == 413 then
+        "Content Too Large"
+    else if s == 416 then
+        "Range Not Satisfiable"
+    else if s == 423 then
+        "Locked"
+    else if s == 503 then
+        "Service Unavailable"
+    else
+        "Error"
+
+# Nothing served runs as a page of this address: no script, no other origin, no guessing of the type.
+fn dav_head_of(s, kind, size, extras) = "HTTP/1.1 " + str(s) + " " + status_text(s) + "\r\n" + (if s == 204 then "" else "Content-Length: " + str(size) + "\r\n") + (if kind == "" then "" else "Content-Type: " + kind + "\r\n") + "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox; default-src 'none'\r\nCache-Control: private, no-cache\r\n" + oct_unite(extras) + "\r\n"
+
+fn dav_reply(s, kind, body, extras) = dav_head_of(s, kind, count(body), extras) + body
+
+# Control characters are legal in a Linux file name and illegal in XML; they leave as "?".
+fn dav_escape(t) = oct_unite(seq_map(seq_range(0, count(t)), fn(i) => let c = at(t, i) in if c == "&" then "&amp;" else if c == "<" then "&lt;" else if c == ">" then "&gt;" else if c == "\"" then "&quot;" else if oct_on(t, i) < 32 then "?" else c))
+
+priv fn digit(n) = slice("0123456789ABCDEF", n, n + 1)
+
+fn dav_encode(t) = oct_unite(seq_map(seq_range(0, count(t)), fn(i) => let o = oct_on(t, i) in if o >= 48 and o <= 57 or o >= 65 and o <= 90 or o >= 97 and o <= 122 or o == 45 or o == 46 or o == 95 or o == 126 or o == 47 then at(t, i) else "%" + digit(o / 16) + digit(o % 16)))
+
+priv fn two(n) = if n < 10 then "0" + str(n) else str(n)
+
+priv fn name3(all, i) = slice(all, i * 3, i * 3 + 3)
+
+priv fn civil(d0) =
+    let z = d0 + 719468 in
+    let era = z / 146097 in
+    let doe = z - era * 146097 in
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 in
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) in
+    let mp = (5 * doy + 2) / 153 in
+    let m = if mp < 10 then mp + 3 else mp - 9 in
+    {y: yoe + era * 400 + (if m <= 2 then 1 else 0), m: m, d: doy - (153 * mp + 2) / 5 + 1}
+
+priv fn clock(s) = two(s / 3600) + ":" + two(s / 60 % 60) + ":" + two(s % 60)
+
+# RFC 9110: Sun, 06 Nov 1994 08:49:37 GMT
+fn dav_date(t0) =
+    let t = if t0 < 0 then 0 else t0 in
+    let c = civil(t / 86400) in
+    name3("ThuFriSatSunMonTueWed", t / 86400 % 7) + ", " + two(c.d) + " " + name3("JanFebMarAprMayJunJulAugSepOctNovDec", c.m - 1) + " " + str(c.y) + " " + clock(t % 86400) + " GMT"
+
+priv fn iso(t0) =
+    let t = if t0 < 0 then 0 else t0 in
+    let c = civil(t / 86400) in
+    str(c.y) + "-" + two(c.m) + "-" + two(c.d) + "T" + clock(t % 86400) + "Z"
+
+fn dav_etag(e) = "\"" + str(e.size) + "-" + str(e.time) + "\""
+
+priv fn href(base, e) = dav_encode("/" + base + (if e.name == "" then "" else (if base == "" then "" else "/") + e.name) + (if e.kind == 2 and (base != "" or e.name != "") then "/" else ""))
+
+priv fn last_part(t) = seq_fold(cut(t, "/"), "", fn(acc, x) => x)
+
+priv fn one(base, e) =
+    let props = "<D:displayname>" + dav_escape(if e.name == "" then last_part(base) else e.name) + "</D:displayname><D:getlastmodified>" + dav_date(e.time) + "</D:getlastmodified><D:creationdate>" + iso(e.time) + "</D:creationdate>" + (if e.kind == 2 then "<D:resourcetype><D:collection/></D:resourcetype>" else "<D:resourcetype/><D:getcontentlength>" + str(e.size) + "</D:getcontentlength><D:getcontenttype>application/octet-stream</D:getcontenttype><D:getetag>" + dav_escape(dav_etag(e)) + "</D:getetag>") + "<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>" in
+    "<D:response><D:href>" + dav_escape(href(base, e)) + "</D:href><D:propstat><D:prop>" + props + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+
+priv fn xml() = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+
+fn dav_multi(base, es) = xml() + "<D:multistatus xmlns:D=\"DAV:\">" + oct_unite(seq_map(es, fn(e) => one(base, e))) + "</D:multistatus>"
+
+# PROPPATCH: Windows sets its own times and attributes after each copy; they are accepted and not kept.
+fn dav_patched(path) = xml() + "<D:multistatus xmlns:D=\"DAV:\" xmlns:Z=\"urn:schemas-microsoft-com:\"><D:response><D:href>" + dav_escape(dav_encode("/" + path)) + "</D:href><D:propstat><D:prop><Z:Win32CreationTime/><Z:Win32LastAccessTime/><Z:Win32LastModifiedTime/><Z:Win32FileAttributes/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+
+fn dav_page(base, es) =
+    let row = fn(e) => "<li><a href=\"" + dav_escape(href(base, e)) + "\">" + dav_escape(e.name) + (if e.kind == 2 then "/</a>" else "</a> " + str(e.size)) + "</li>\n" in
+    "<!doctype html><meta charset=\"utf-8\"><title>" + dav_escape("/" + base) + "</title><h1>" + dav_escape("/" + base) + "</h1><ul>\n" + oct_unite(seq_map(seq_filter(es, fn(e) => e.name != ""), row)) + "</ul>"
+
+fn dav_range(v, size) =
+    let whole = {st: 0, from: 0, to: size} in
+    if slice(v, 0, 6) != "bytes=" or str_find(v, ",", 0) >= 0 then
+        whole
+    else
+        let k = str_find(v, "-", 6) in
+        let a = slice(v, 6, if k < 0 then count(v) else k) in
+        let b = if k < 0 then "" else slice(v, k + 1, count(v)) in
+        let x = num(a) in
+        let y = num(b) in
+        if k < 0 or a != "" and x < 0 or b != "" and y < 0 or a == "" and b == "" then
+            whole
+        else if a == "" then
+            (if y == 0 or size == 0 then {st: 2, from: 0, to: 0} else {st: 1, from: if y > size then 0 else size - y, to: size})
+        else if x >= size then
+            {st: 2, from: 0, to: 0}
+        else if b != "" and y < x then
+            whole
+        else
+            {st: 1, from: x, to: if b == "" or y >= size then size else y + 1}
+
+# ---- Locks: {path, token, until}. Always exclusive, of the path and of everything under it.
+
+fn dav_token_in(q, token) = str_find(dav_value(q, "if") + " " + dav_value(q, "lock-token"), "<" + token + ">", 0) >= 0
+
+priv fn under(a, b) = a == b or slice(b, 0, count(a) + 1) == a + "/"
+
+fn dav_locked(locks, path, deep, q) = seq_any(locks, fn(l) => (under(l.path, path) or (deep and under(path, l.path))) and not dav_token_in(q, l.token)) == 1
+
+fn dav_lock_text(l) = xml() + "<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>infinity</D:depth><D:timeout>Second-" + str(dav_lock_s()) + "</D:timeout><D:locktoken><D:href>" + l.token + "</D:href></D:locktoken><D:lockroot><D:href>" + dav_escape(dav_encode("/" + l.path)) + "</D:href></D:lockroot></D:activelock></D:lockdiscovery></D:prop>"
+
+# ---- Tests
+
+priv fn head(t) = dav_head(t + "\r\n\r\n")
+
+fn test_dav_head() =
+    let r = head("PUT /docs/a%20b%C3%A7.txt?x=1 HTTP/1.1\r\nHost: n\r\nContent-Length: 5") in
+    let st = fn(t) => (head(t)).status in
+    r.st == 1 and r.q.path == "docs/a b\xc3\xa7.txt" and r.q.size == 5 and (head("GET / HTTP/1.1\r\nhost: n")).q.path == "" and (head("OPTIONS * HTTP/1.1\r\nhost: n")).st == 1 and (head("PUT /x HTTP/1.1\r\nHost: n\r\nTransfer-Encoding: chunked")).q.chunked and st("GET / HTTP/1.1") == 400 and st("GET /%00 HTTP/1.1\r\nHost: n") == 400 and st("GET /%zz HTTP/1.1\r\nHost: n") == 400 and st("GET /a% HTTP/1.1\r\nHost: n") == 400 and st("GET * HTTP/1.1\r\nHost: n") == 400
+
+fn test_dav_smuggling() =
+    let st = fn(t) => (head(t)).status in
+    st("PUT / HTTP/1.1\r\nHost: n\r\nContent-Length: 5\r\nContent-Length: 6") == 400 and st("PUT / HTTP/1.1\r\nHost: n\r\nContent-Length: 5\r\nTransfer-Encoding: chunked") == 400 and st("PUT / HTTP/1.1\r\nHost: n\r\nContent-Length: -5") == 400 and st("PUT / HTTP/1.1\r\nHost: n\r\nTransfer-Encoding: gzip") == 400 and st("GET / HTTP/1.1\r\nHost: n\r\nbad line") == 400 and st("GET / HTTP/1.0\r\nHost: n") == 505 and (dav_head(oct_repeat(65, 9000))).status == 431 and (dav_head("GET / HT")).st == 0
+
+fn test_dav_path() = (dav_path("https://nas.lume:7443/a/b%2Fc/")).path == "a/b/c" and (dav_path("https://nas.lume")).path == "" and not (dav_path("x")).ok and (dav_path("/..%2f..")).path == "../.."
+
+fn test_dav_chunks() =
+    let a = dav_chunks(0 - 1, "5\r\nhel") in
+    let b = dav_chunks(a.left, a.rest + "lo\r\n3;x=y\r\nabc\r\n0\r\n\r\nGET") in
+    a.data + b.data == "helloabc" and b.end and b.rest == "GET" and (dav_chunks(0 - 1, "zz\r\n")).bad and (dav_chunks(0 - 1, "fffffffff\r\n")).bad and (dav_chunks(0 - 2, "x\r\n")).bad and not (dav_chunks(0 - 1, "0\r\n")).end
+
+fn test_dav_range() =
+    let r = fn(v) => let x = dav_range(v, 100) in [x.st, x.from, x.to] in
+    r("") == [0, 0, 100] and r("bytes=0-9") == [1, 0, 10] and r("bytes=90-") == [1, 90, 100] and r("bytes=-5") == [1, 95, 100] and r("bytes=99-500") == [1, 99, 100] and r("bytes=100-") == [2, 0, 0] and r("bytes=5-2") == [0, 0, 100] and r("bytes=0-1,4-5") == [0, 0, 100] and r("bytes=x-") == [0, 0, 100]
+
+fn test_dav_texts() =
+    let es = [{kind: 2, size: 0, time: 784111777, name: ""}, {kind: 1, size: 3, time: 0, name: "a <b>&.txt"}] in
+    let m = dav_multi("docs", es) in
+    dav_date(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT" and dav_date(951782400) == "Tue, 29 Feb 2000 00:00:00 GMT" and str_find(m, "<D:href>/docs/</D:href>", 0) > 0 and str_find(m, "<D:href>/docs/a%20%3Cb%3E%26.txt</D:href>", 0) > 0 and str_find(m, "a &lt;b&gt;&amp;.txt", 0) > 0 and str_find(dav_page("docs", es), "<b>", 0) < 0
+
+fn test_dav_locks() =
+    let l = [{path: "docs/a", token: "t1", until: 0}] in
+    let q = fn(v) => {no_q() with headers: [{display_name: "if", value: v}]} in
+    dav_locked(l, "docs/a", false, q("")) and dav_locked(l, "docs/a/b", false, q("")) and not dav_locked(l, "docs/ab", false, q("")) and not dav_locked(l, "docs", false, q("")) and dav_locked(l, "docs", true, q("")) and not dav_locked(l, "docs/a", false, q("(<t1>)")) and dav_locked(l, "docs/a", false, q("(<t12>)"))

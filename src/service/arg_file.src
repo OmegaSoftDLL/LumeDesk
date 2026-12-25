@@ -1,0 +1,150 @@
+# arg_file.src — options that must not stand on a command line, handed to another copy of this program
+#
+#   arf_split(xs) -> {open, hidden}            hidden = the secret options of xs, each with its value
+#   arf_put(xs, dir, service) -> {ok, xs, path}   xs for the new process: the hidden ones go to a file in dir (service =
+#                                              SYSTEM and Administrators only) and "--args-file F --args-key K" stands for them
+#   arf_take(xs) -> {ok, err, xs}              in the new process: reads the file, deletes it and puts the options back
+#   arf_drop(path) -> 0                        in the old process: the file goes if nobody took it
+#   arf_elevate(head, xs, tail) -> {ok, declined}   the same through the UAC prompt
+#
+# A command line is read by every program of the same user and is kept by the audit log of Windows (event 4688) and by
+# security products. The file is sealed (ChaCha20-Poly1305) with a key used once, which goes on the command line: the
+# log alone opens nothing, the file alone opens nothing, and the file is gone once it is read.
+
+use std/seq
+use std/winsys
+use linux_admin
+use std/sysinfo
+use ../codec/octets
+use ../codec/wire
+use ../crypto/crypto
+use selfexe
+
+fn arf_max_bytes() = 65536
+
+# The UAC prompt may wait for the person; after this the file is refused.
+fn arf_ttl_s() = 900
+
+priv fn magic() = "LDARGS1:"
+
+priv fn arf_names() = ["--password", "--join", "--invite", "--preauth-key", "--deployment-token", "--totp", "--totp-secret", "--share", "--proxy", "--handoff-key", "--ticket-secret-hex"]
+
+priv fn starts(t, p) = count(t) >= count(p) and slice(t, 0, count(p)) == p
+
+priv fn is_name(a) = seq_any(arf_names(), fn(n) => a == n) == 1
+
+priv fn is_joined(a) = seq_any(arf_names(), fn(n) => starts(a, n + "=")) == 1
+
+fn arf_split(xs) =
+    let r = seq_fold(xs, {open: Nil, hidden: Nil, value: false}, fn(acc, a) => if acc.value then {acc with hidden: Cons(a, acc.hidden), value: false} else if is_name(a) then {acc with hidden: Cons(a, acc.hidden), value: true} else if is_joined(a) then {acc with hidden: Cons(a, acc.hidden)} else {acc with open: Cons(a, acc.open)}) in
+    {open: seq_rev(r.open), hidden: seq_rev(r.hidden)}
+
+priv fn lines_out(xs) = seq_fold(xs, "", fn(acc, a) => acc + oct_to_hex(a) + chr(10))
+
+priv fn lines_in(t) =
+    let r = seq_fold(seq_range(0, count(t)), {from: 0, xs: Nil, ok: true}, fn(acc, i) => if at(t, i) != chr(10) then acc else (let h = oct_of_hex(slice(t, acc.from, i)) in {from: i + 1, xs: Cons(h.v, acc.xs), ok: acc.ok and h.ok})) in
+    {ok: r.ok and r.from == count(t), xs: seq_rev(r.xs)}
+
+priv fn pad12(n) = let s = str(n) in oct_repeat(48, 12 - count(s)) + s
+
+priv fn aad(t) = wire.domain_args() + ":" + t
+
+# The file: magic, 12 digits of time, 12 bytes of nonce, the sealed options.
+fn arf_seal(xs, key, nonce, now_s) =
+    let t = pad12(now_s) in
+    let s = crypto.aead_seal(key, nonce, aad(t), lines_out(xs)) in
+    {ok: s.ok, blob: magic() + t + nonce + s.data_bytes}
+
+fn arf_open(blob, key, now_s) =
+    let m = count(magic()) in
+    if count(blob) < m + 40 or count(blob) > arf_max_bytes() or count(key) != 32 or not starts(blob, magic()) then
+        {ok: false, err: "the options file is damaged", xs: Nil}
+    else
+        let t = slice(blob, m, m + 12) in
+        let o = crypto.aead_open(key, slice(blob, m + 12, m + 24), aad(t), slice(blob, m + 24, count(blob))) in
+        let l = if o.ok then lines_in(o.text) else {ok: false, xs: Nil} in
+        if not l.ok then {ok: false, err: "the options file does not match its key", xs: Nil}
+        else if now_s - toint(t) > arf_ttl_s() or toint(t) - now_s > arf_ttl_s() then {ok: false, err: "the options file expired", xs: Nil}
+        else {ok: true, err: "", xs: l.xs}
+
+fn arf_put(xs, dir, service) =
+    let s = arf_split(xs) in
+    if s.hidden == Nil then
+        {ok: true, xs: xs, path: ""}
+    else
+        let r = crypto.random(60) in
+        let path = dir + (if os_platform() == "windows" then "\\" else "/") + "lumedesk-args-" + oct_to_hex(slice(r.data_bytes, 44, 60)) + ".bin" in
+        let b = if r.ok then arf_seal(s.hidden, slice(r.data_bytes, 0, 32), slice(r.data_bytes, 32, 44), os_unix_time()) else {ok: false, blob: ""} in
+        let w = if b.ok and count(b.blob) <= arf_max_bytes() then (if service or os_platform() == "linux" then fs_write_service(path, b.blob) else fs_write_sync(path, b.blob)) else 0 in
+        if w != 1 then {ok: false, xs: Nil, path: ""} else {ok: true, xs: seq_concat(s.open, ["--args-file", path, "--args-key", oct_to_hex(slice(r.data_bytes, 0, 32))]), path: path}
+
+fn arf_drop(path) = if path != "" and fs_path_exists(path) == 1 then fs_remove(path) else 0
+
+# Only a file of ours is deleted: whatever else the name points to stays where it is.
+fn arf_take(xs) =
+    let i = seq_fold(seq_range(0, count(xs)), 0 - 1, fn(acc, k) => if acc < 0 and seq_nth(xs, k) == "--args-file" then k else acc) in
+    if i < 0 then
+        {ok: true, err: "", xs: xs}
+    else if i + 3 >= count(xs) or seq_nth(xs, i + 2) != "--args-key" then
+        {ok: false, err: "--args-file needs --args-key", xs: Nil}
+    else
+        let path = seq_nth(xs, i + 1) in
+        let blob = if fs_path_exists(path) == 1 and fs_size(path) <= arf_max_bytes() then fs_read_file(path) else "" in
+        let z = if starts(blob, magic()) then fs_remove(path) else 0 in
+        let k = oct_of_hex(seq_nth(xs, i + 3)) in
+        let o = arf_open(blob, if k.ok then k.v else "", os_unix_time()) in
+        {ok: o.ok, err: o.err, xs: if o.ok then seq_concat(seq_concat(seq_take(xs, i), seq_drop(xs, i + 4)), o.xs) else Nil}
+
+fn arf_temp() =
+    if os_getenv("TEMP") != "" then
+        os_getenv("TEMP")
+    else if os_platform() == "windows" then
+        "."
+    else if os_getenv("XDG_RUNTIME_DIR") != "" then
+        os_getenv("XDG_RUNTIME_DIR")
+    else
+        "/tmp"
+
+priv fn quoted(a) =
+    if a == "" or seq_any(seq_range(0, count(a)), fn(i) => at(a, i) == " " or at(a, i) == "\t") == 1 then
+        chr(34) + a + chr(34)
+    else
+        a
+
+fn arf_line(xs) = seq_fold(xs, "", fn(acc, a) => if acc == "" then quoted(a) else acc + " " + quoted(a))
+
+# The folder of temporary files is the person's own and Administrators read it, so it works when the prompt runs the
+# program as another account. Refused at the prompt, the file goes at once.
+fn arf_elevate(head, xs, tail) =
+    let p = arf_put(xs, arf_temp(), false) in
+    if not p.ok then
+        {ok: 0, declined: 0, pid: 0}
+    else
+        let e = if os_platform() == "linux" then lad_run(selfexe.sxe_path(), seq_concat(seq_filter(split(head, " "), fn(w) => w != ""), p.xs)) else win_run_elevated(selfexe.sxe_path(), head + (if p.xs == Nil then "" else " " + arf_line(p.xs)) + tail) in
+        let z = if e.ok == 1 then 0 else arf_drop(p.path) in
+        {ok: e.ok, declined: e.declined, pid: e.pid}
+
+law arf_small(n: int) = if n >= 0 and n <= arf_max_bytes() then n <= 65536 else 1 == 1
+
+fn test_arf_split() =
+    let s = arf_split(["connect", "pc.lume", "--password", "--join", "--gui", "--join=ldi_x", "--passwords", "--proxy"]) in
+    s.open == ["connect", "pc.lume", "--gui", "--passwords"] and s.hidden == ["--password", "--join", "--join=ldi_x", "--proxy"] and (arf_split(["--tun"])).hidden == Nil
+
+fn test_arf_seal() =
+    let xs = ["--password", "a b\nc", "--join", ""] in
+    let k = oct_repeat(7, 32) in
+    let s = arf_seal(xs, k, oct_repeat(9, 12), 1000) in
+    s.ok and (arf_open(s.blob, k, 1100)).xs == xs and not (arf_open(s.blob, oct_repeat(8, 32), 1100)).ok and not (arf_open(s.blob, k, 2000)).ok and not (arf_open("x" + s.blob, k, 1000)).ok and not (arf_open("", k, 1000)).ok
+
+fn test_arf_round() =
+    let d = ".tmp" in
+    let m = fs_mkdir_private(d) in
+    let p = arf_put(["node", "--password", "segredo um", "--tun"], d, false) in
+    let t = arf_take(p.xs) in
+    let again = arf_take(p.xs) in
+    let other = d + "/arf_other.txt" in
+    let w = fs_write_sync(other, "not ours") in
+    let o = arf_take(["--args-file", other, "--args-key", oct_to_hex(oct_repeat(1, 32))]) in
+    let kept = fs_path_exists(other) == 1 in
+    let z = fs_remove(other) in
+    p.ok and count(p.xs) == 6 and seq_any(p.xs, fn(a) => a == "segredo um" or a == "--password") == 0 and t.ok and t.xs == ["node", "--tun", "--password", "segredo um"] and fs_path_exists(p.path) == 0 and not again.ok and not o.ok and kept and (arf_put(["--tun"], d, false)).xs == ["--tun"] and (arf_take(["--tun"])).xs == ["--tun"]

@@ -8,7 +8,7 @@
 #   pto(r, max_ack_delay, n) = (srtt + max(4*rttvar, 1) + max_ack_delay) * 2^n          (§6.2.1)
 #   cc_novo(mds), cc_enviado, cc_confirmado, cc_perda, cc_pode_enviar                   (§7, B)
 
-use seq
+use std/seq
 
 fn rtt_initial() = 333
 
@@ -28,12 +28,12 @@ fn window_minimum(mds) = 2 * mds
 
 # ---- Contratos
 
-fn pto_base(srtt, rttvar, max_ack)
+fn pto_base(srtt: int, rttvar: int, max_ack: int)
   requires srtt >= 0 and rttvar >= 0 and max_ack >= 0
   ensures result >= srtt + 1
 = srtt + (if 4 * rttvar > 1 then 4 * rttvar else 1) + max_ack
 
-fn half_window(cwnd, minimum)
+fn half_window(cwnd: int, minimum: int)
   requires cwnd >= 0 and minimum >= 1
   ensures result >= minimum
 = if cwnd / 2 > minimum then cwnd / 2 else minimum
@@ -42,7 +42,7 @@ law window_never_below_of_minimum(c: int, m: int) = if c >= 0 and m >= 1 then (i
 
 # ---- RTT (§5)
 
-fn rtt_new() = {has: false, latest: 0, minimum: 0, srtt: rtt_initial(), rttvar: rtt_initial() / 2}
+fn quic_rtt_new() = {has: false, latest: 0, minimum: 0, srtt: rtt_initial(), rttvar: rtt_initial() / 2}
 
 fn absd(x) = if x < 0 then 0 - x else x
 
@@ -120,27 +120,27 @@ fn cc_discarded(c, bytes) = {c with on_in_flight: if c.on_in_flight > bytes then
 # ---- Testes (fórmulas do RFC 9002)
 
 fn test_rec_rtt_first_sample() =
-    let r = rtt_sample(rtt_new(), 100, 0, 25, true) in
-    r.srtt == 100 and r.rttvar == 50 and r.minimum == 100 and (rtt_new()).srtt == 333 and (rtt_new()).rttvar == 166
+    let r = rtt_sample(quic_rtt_new(), 100, 0, 25, true) in
+    r.srtt == 100 and r.rttvar == 50 and r.minimum == 100 and (quic_rtt_new()).srtt == 333 and (quic_rtt_new()).rttvar == 166
 
 fn test_rec_rtt_smoothed() =
-    let r1 = rtt_sample(rtt_new(), 100, 0, 25, true) in
+    let r1 = rtt_sample(quic_rtt_new(), 100, 0, 25, true) in
     let r2 = rtt_sample(r1, 140, 20, 25, true) in
     r2.srtt == (7 * 100 + 120) / 8 and r2.rttvar == (3 * 50 + 20) / 4 and r2.minimum == 100
 
 # ack_delay só é descontado se não deixar a amostra abaixo do mínimo, e é limitado por max_ack_delay depois de confirmado.
 fn test_rec_ack_delay() =
-    let r1 = rtt_sample(rtt_new(), 100, 0, 25, true) in
+    let r1 = rtt_sample(quic_rtt_new(), 100, 0, 25, true) in
     (rtt_sample(r1, 105, 20, 25, true)).srtt == (700 + 105) / 8 and (rtt_sample(r1, 200, 50, 25, true)).srtt == (700 + 175) / 8 and (rtt_sample(r1, 200, 50, 25, false)).srtt == (700 + 150) / 8
 
 fn test_rec_limits_e_pto() =
-    let r = rtt_sample(rtt_new(), 80, 0, 25, true) in
-    limit_time(r) == 90 and pto(r, 25, 0) == 80 + 160 + 25 and pto(r, 0, 2) == 4 * (80 + 160) and limit_time(rtt_sample(rtt_new(), 0, 0, 0, true)) == 1
+    let r = rtt_sample(quic_rtt_new(), 80, 0, 25, true) in
+    limit_time(r) == 90 and pto(r, 25, 0) == 80 + 160 + 25 and pto(r, 0, 2) == 4 * (80 + 160) and limit_time(rtt_sample(quic_rtt_new(), 0, 0, 0, true)) == 1
 
 priv fn packet(pn, t) = {pn: pn, t: t, bytes: 1200}
 
 fn test_rec_losses() =
-    let r = rtt_sample(rtt_new(), 80, 0, 25, true) in
+    let r = rtt_sample(quic_rtt_new(), 80, 0, 25, true) in
     let p = losses([packet(1, 0), packet(2, 100), packet(3, 150), packet(6, 160), packet(9, 170)], 6, 200, r) in
     seq_map(p.lost, fn(x) => x.pn) == [1, 2, 3] and seq_map(p.remaining, fn(x) => x.pn) == [6, 9] and (losses([packet(5, 150)], 6, 200, r)).next == 240 and seq_len((losses([packet(5, 100)], 6, 200, r)).lost) == 1
 

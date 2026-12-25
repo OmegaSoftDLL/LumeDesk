@@ -10,7 +10,7 @@
 # to the peer with the lowest mesh IP (deterministic on every node). Exit-node routes (0.0.0.0/0, ::/0) count only
 # for the exit node this node chose (exit_key; "" = none).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 
@@ -77,6 +77,38 @@ fn is_exit(c) = c.bits == 0
 # The two CIDRs share addresses: one contains the other's network address.
 fn overlaps(a, b) = a.v == b.v and (cidr_contains(a, {v: b.v, b: b.b}) or cidr_contains(b, {v: a.v, b: a.b}))
 
+# ---- What an exit node forwards: public addresses only. Whoever uses its internet does not get into its local network,
+# its own services or the mesh; a private network is reached only through a route of its own.
+
+priv fn net4(a, b, bits) = {v: 4, b: chr(a) + chr(b) + chr(0) + chr(0), bits: bits}
+
+priv fn closed_v4() = [net4(0, 0, 8), net4(10, 0, 8), net4(100, 64, 10), net4(127, 0, 8), net4(169, 254, 16), net4(172, 16, 12), net4(192, 168, 16), net4(198, 18, 15), net4(224, 0, 3)]
+
+priv fn public_v6() = {v: 6, b: chr(32) + oct_repeat(0, 15), bits: 3}
+
+fn routes_is_public(ip) =
+    if ip.v == 4 then
+        count(ip.b) == 4 and seq_any(closed_v4(), fn(c) => cidr_contains(c, ip)) == 0
+    else
+        cidr_contains(public_v6(), ip)
+
+# The addresses two CIDRs share: the smaller one when one is inside the other.
+fn routes_common(a, b) = if not overlaps(a, b) then Nil else if a.bits >= b.bits then [a] else [b]
+
+# The second half of a CIDR starts with the next bit set.
+priv fn upper_half(c) =
+    let k = c.bits / 8 in
+    {c with b: slice(c.b, 0, k) + chr(bit_or(oct_on(c.b, k), bit_shl(1, 7 - c.bits % 8))) + slice(c.b, k + 1, count(c.b)), bits: c.bits + 1}
+
+priv fn cut(c, holes) =
+    let hs = seq_filter(holes, fn(h) => overlaps(h, c)) in
+    if hs == Nil then [c]
+    else if seq_any(hs, fn(h) => h.bits <= c.bits) == 1 then Nil
+    else seq_concat(cut({c with bits: c.bits + 1}, hs), cut(upper_half(c), hs))
+
+# The public part of a CIDR, as CIDRs (an old node knows no other way to leave the private ranges out).
+fn routes_public_part(c) = if c.v == 4 then cut(c, closed_v4()) else routes_common(c, public_v6())
+
 priv fn check_one(t) =
     let p = cidr_parse(t) in
     if not p.ok then
@@ -119,7 +151,7 @@ fn route_pick(peers, dst, exit_key) =
 
 # ---- Tests
 
-priv fn c(t) = (cidr_parse(t)).c
+priv fn cidr_of(t) = (cidr_parse(t)).c
 
 priv fn ip(t) = (address.read_ip(t)).ip
 
@@ -130,7 +162,7 @@ fn test_vrt_parse() =
     a.ok and a.c.bits == 16 and cidr_text(a.c) == "10.1.0.0/16" and b.ok and b.c.v == 6 and b.c.bits == 48 and h.ok and h.c.bits == 32 and not (cidr_parse("10.0.0.0/33")).ok and not (cidr_parse("10.0.0.0/")).ok and not (cidr_parse("10.0.0/8")).ok and not (cidr_parse("x/8")).ok and not (cidr_parse("::/129")).ok
 
 fn test_vrt_contains() =
-    cidr_contains(c("10.1.0.0/16"), ip("10.1.200.3")) and not cidr_contains(c("10.1.0.0/16"), ip("10.2.0.1")) and cidr_contains(c("0.0.0.0/0"), ip("8.8.8.8")) and not cidr_contains(c("0.0.0.0/0"), ip("::1")) and cidr_contains(c("fd00::/8"), ip("fd12::5")) and cidr_contains(c("192.168.1.0/25"), ip("192.168.1.127")) and not cidr_contains(c("192.168.1.0/25"), ip("192.168.1.128"))
+    cidr_contains(cidr_of("10.1.0.0/16"), ip("10.1.200.3")) and not cidr_contains(cidr_of("10.1.0.0/16"), ip("10.2.0.1")) and cidr_contains(cidr_of("0.0.0.0/0"), ip("8.8.8.8")) and not cidr_contains(cidr_of("0.0.0.0/0"), ip("::1")) and cidr_contains(cidr_of("fd00::/8"), ip("fd12::5")) and cidr_contains(cidr_of("192.168.1.0/25"), ip("192.168.1.127")) and not cidr_contains(cidr_of("192.168.1.0/25"), ip("192.168.1.128"))
 
 # 15 §8 item 8: host bits, mesh overlap, more than 64, duplicates collapse; the exit node is allowed.
 fn test_vrt_advertised() =
@@ -143,16 +175,25 @@ fn test_vrt_advertised() =
 
 # 15 §8 item 3: own mesh IP first, longest prefix, tie to the lowest mesh IP, exit routes only for the chosen exit.
 fn test_vrt_pick() =
-    let a = {key: "a", mesh_ip: ip("100.64.0.9"), routes: [c("10.0.0.0/8"), c("0.0.0.0/0")], exit: true, up: true} in
-    let b = {key: "b", mesh_ip: ip("100.64.0.3"), routes: [c("10.1.0.0/16")], exit: false, up: true} in
-    let d = {key: "d", mesh_ip: ip("100.64.0.2"), routes: [c("10.0.0.0/8")], exit: false, up: true} in
+    let a = {key: "a", mesh_ip: ip("100.64.0.9"), routes: [cidr_of("10.0.0.0/8"), cidr_of("0.0.0.0/0")], exit: true, up: true} in
+    let b = {key: "b", mesh_ip: ip("100.64.0.3"), routes: [cidr_of("10.1.0.0/16")], exit: false, up: true} in
+    let d = {key: "d", mesh_ip: ip("100.64.0.2"), routes: [cidr_of("10.0.0.0/8")], exit: false, up: true} in
     let ps = [a, b, d] in
     (route_pick(ps, ip("100.64.0.9"), "")).key == "a" and (route_pick(ps, ip("10.1.2.3"), "")).key == "b" and (route_pick(ps, ip("10.9.0.1"), "")).key == "d" and not (route_pick(ps, ip("8.8.8.8"), "")).found and (route_pick(ps, ip("8.8.8.8"), "a")).key == "a" and not (route_pick(ps, ip("8.8.8.8"), "b")).found
 
 # Request 61: two routers publish 192.168.1.0/24; the lower IP wins while both are up, the other takes over when it is
 # marked offline (even against a longer prefix of an offline node).
 fn test_vrt_ha() =
-    let p1 = {key: "r1", mesh_ip: ip("100.64.0.2"), routes: [c("192.168.1.0/24")], exit: false, up: true} in
-    let p2 = {key: "r2", mesh_ip: ip("100.64.0.3"), routes: [c("192.168.1.0/24")], exit: false, up: true} in
-    let p3 = {key: "r3", mesh_ip: ip("100.64.0.4"), routes: [c("192.168.1.0/25")], exit: false, up: false} in
+    let p1 = {key: "r1", mesh_ip: ip("100.64.0.2"), routes: [cidr_of("192.168.1.0/24")], exit: false, up: true} in
+    let p2 = {key: "r2", mesh_ip: ip("100.64.0.3"), routes: [cidr_of("192.168.1.0/24")], exit: false, up: true} in
+    let p3 = {key: "r3", mesh_ip: ip("100.64.0.4"), routes: [cidr_of("192.168.1.0/25")], exit: false, up: false} in
     (route_pick([p1, p2], ip("192.168.1.5"), "")).key == "r1" and (route_pick([{p1 with up: false}, p2], ip("192.168.1.5"), "")).key == "r2" and (route_pick([p2, p3], ip("192.168.1.5"), "")).key == "r2"
+
+fn test_vrt_public() =
+    let pub = fn(t) => routes_is_public((address.read_ip(t)).ip) in
+    let all = routes_public_part((cidr_parse("0.0.0.0/0")).c) in
+    let inside = fn(t) => seq_any(all, fn(c) => cidr_contains(c, (address.read_ip(t)).ip)) == 1 in
+    let yes = ["1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0", "192.167.255.255", "198.17.255.255", "198.20.0.0", "223.255.255.255"] in
+    let no = ["0.0.0.1", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.0.89", "198.19.0.1", "224.0.0.1", "255.255.255.255"] in
+    seq_any(yes, fn(t) => not pub(t) or not inside(t)) == 0 and seq_any(no, fn(t) => pub(t) or inside(t)) == 0 and count(all) < 64 and pub("2001:4860::1") and not pub("fd87::1") and not pub("fe80::1") and not pub("::1")
+        and routes_public_part((cidr_parse("10.1.0.0/16")).c) == Nil and seq_map(routes_public_part((cidr_parse("8.8.8.0/24")).c), fn(c) => cidr_text(c)) == ["8.8.8.0/24"] and count(routes_public_part((cidr_parse("::/0")).c)) == 1

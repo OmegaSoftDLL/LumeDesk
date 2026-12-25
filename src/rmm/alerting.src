@@ -10,8 +10,8 @@
 # Alerta: {alert_id "<dispositivo>:<check>", dispositivo, check_id, severidade, estado "open" | "resolved",
 #   falhas, aberto_ms, resolvido_ms (-1 = nenhum)}.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/strings
 
 fn check(id, display_name, type_tag, sev, failures) = {id: id, display_name: if display_name == "" then id else display_name, type_tag: type_tag, sev: sev, failures: if failures < 1 then 1 else failures}

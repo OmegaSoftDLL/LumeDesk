@@ -7,7 +7,7 @@
 # gateway/keyboard.src; shift() is the left Shift. A character outside printable ASCII is refused with its position:
 # typing it through a layout guess could produce a different character on the remote computer.
 
-use seq
+use std/seq
 use ../gateway/keyboard
 
 fn shift() = 42

@@ -10,7 +10,7 @@
 # externa); entrada acima de 8 MiB e aninhamento acima de 64 níveis são recusados antes de seguir.
 # Erros: "xml_grande_demais", "xml_profundo_demais", "xml_malformado", "entidade_invalida".
 
-use seq
+use std/seq
 use std/text
 use ../codec/strings
 

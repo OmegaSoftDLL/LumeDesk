@@ -16,9 +16,9 @@
 # code, codes live 15 min; 5 wrong passwords lock the account for 15 min; a login token lives 30 days and is renewed
 # when used; a new password revokes every token of the account; at most acc_resolve_per_hour() ID lookups per account.
 
-use seq
-use map
-use text
+use std/seq
+use std/map
+use std/text
 use ../codec/octets
 use ../codec/strings
 use ../crypto/crypto
@@ -49,7 +49,7 @@ fn acc_new(secret) = {secret: secret, users: map_new(), pend: map_new(), logins:
 
 priv fn user_none() = {email: "", tenant: "", rec: "", fails: 0, locked_until: 0, created: 0, totp: "", totp_new: "", totp_last: 0 - 1}
 
-priv fn resp(ok, err) = {ok: ok, err: err, salt: "", b_pub: "", iterations: 0, m2: "", token: "", expires: 0, tenant: "", preauth: "", address: ""}
+priv fn resp(ok, err) = {ok: ok, err: err, salt: "", b_pub: "", iterations: 0, m2: "", token: "", expires: 0, tenant: "", preauth: "", address: "", text: ""}
 
 # An empty answer (for refusals made by the server around acc_handle).
 fn acc_resp_none() = resp(false, "")
@@ -58,7 +58,10 @@ priv fn none_key() = {want: false, tenant: "", remote_only: false}
 
 priv fn none_resolve() = {want: false, target: "", email: ""}
 
-priv fn out(a, r) = {a: a, resp: r, key: none_key(), resolve: none_resolve()}
+# 16 §35: what the server has to do with the loans: op "lend" (target = machine, ports), "borrow" (code), "lends", "unlend" (target)
+priv fn none_lend() = {want: false, op: "", tenant: "", target: "", ports: "", code: ""}
+
+priv fn out(a, r) = {a: a, resp: r, key: none_key(), resolve: none_resolve(), lend: none_lend()}
 
 # ---- E-mail addresses: lowercase, 3 to 254 bytes, one "@" with text on both sides, no blank or control byte.
 fn acc_email(t) =
@@ -71,7 +74,12 @@ fn test_acc_email() = acc_email(" Ana@Example.COM ") == "ana@example.com" and ac
 
 priv fn hex_of(n) = let r = crypto.random(n) in if r.ok then oct_to_hex(r.data_bytes) else ""
 
-priv fn code_new() = let r = crypto.random(4) in if not r.ok then "" else (let v = (ord(at(r.data_bytes, 0)) * 16777216 + ord(at(r.data_bytes, 1)) * 65536 + ord(at(r.data_bytes, 2)) * 256 + ord(at(r.data_bytes, 3))) % 1000000 in slice(str(1000000 + v), 1, 7))
+priv fn code_new() =
+    let r = crypto.random(4) in
+    if not r.ok then
+        ""
+    else
+        (let v = (ord(at(r.data_bytes, 0)) * 16777216 + ord(at(r.data_bytes, 1)) * 65536 + ord(at(r.data_bytes, 2)) * 256 + ord(at(r.data_bytes, 3))) % 1000000 in slice(str(1000000 + v), 1, 7))
 
 priv fn code_hash(a, email, code) = crypto.crypto_hmac_sha256(a.secret, "lumedesk-account-code:" + email + ":" + code)
 
@@ -120,9 +128,12 @@ priv fn verify_op(a, req, now) =
 
 priv fn recover_op(a, req, now) =
     let email = acc_email(req.email) in
-    if email == "" then out(a, resp(false, "give a valid e-mail address"))
-    else if map_has(a.users, email) == 0 then out(a, resp(true, ""))
-    else out(with_code(a, email, "recover", "", now), resp(true, ""))
+    if email == "" then
+        out(a, resp(false, "give a valid e-mail address"))
+    else if map_has(a.users, email) == 0 then
+        out(a, resp(true, ""))
+    else
+        out(with_code(a, email, "recover", "", now), resp(true, ""))
 
 priv fn reset_op(a, req, now) =
     let email = acc_email(req.email) in
@@ -219,7 +230,7 @@ priv fn logout_op(a, req) = out({a with tokens: map_remove(a.tokens, oct_to_hex(
 priv fn key_for_op(a, req, now) =
     let t = token_user(a, req.token, now) in
     if t.email == "" then out(t.a, resp(false, "log in again"))
-    else {a: t.a, resp: {(resp(true, "")) with tenant: (map_get_or(t.a.users, t.email, user_none())).tenant}, key: {want: true, tenant: (map_get_or(t.a.users, t.email, user_none())).tenant, remote_only: req.remote_only}, resolve: none_resolve()}
+    else {a: t.a, resp: {(resp(true, "")) with tenant: (map_get_or(t.a.users, t.email, user_none())).tenant}, key: {want: true, tenant: (map_get_or(t.a.users, t.email, user_none())).tenant, remote_only: req.remote_only}, resolve: none_resolve(), lend: none_lend()}
 
 priv fn resolve_op(a, req, now) =
     let t = token_user(a, req.token, now) in
@@ -227,7 +238,17 @@ priv fn resolve_op(a, req, now) =
     let w1 = if now >= w.from + 3600 then {from: now, n: 0} else w in
     if t.email == "" then out(t.a, resp(false, "log in again"))
     else if w1.n >= acc_resolve_per_hour() then out(t.a, resp(false, "too many lookups; try again in an hour"))
-    else {a: {t.a with lookups: map_put(t.a.lookups, t.email, {w1 with n: w1.n + 1})}, resp: resp(true, ""), key: none_key(), resolve: {want: true, target: req.target, email: t.email}}
+    else {a: {t.a with lookups: map_put(t.a.lookups, t.email, {w1 with n: w1.n + 1})}, resp: resp(true, ""), key: none_key(), resolve: {want: true, target: req.target, email: t.email}, lend: none_lend()}
+
+# 16 §35: the loans of the account's own network. A code is tried at most as often as an ID is looked up.
+priv fn lend_op(a, req, now) =
+    let t = token_user(a, req.token, now) in
+    let w = map_get_or(t.a.lookups, t.email, {from: now, n: 0}) in
+    let w1 = if now >= w.from + 3600 then {from: now, n: 0} else w in
+    let a1 = if req.op == "borrow" then {t.a with lookups: map_put(t.a.lookups, t.email, {w1 with n: w1.n + 1})} else t.a in
+    if t.email == "" then out(t.a, resp(false, "log in again"))
+    else if req.op == "borrow" and w1.n >= acc_resolve_per_hour() then out(t.a, resp(false, "too many tries; try again in an hour"))
+    else {(out(a1, resp(true, ""))) with lend: {want: true, op: req.op, tenant: acc_tenant_of(a1, t.email), target: req.target, ports: req.record, code: req.code}}
 
 # ---- Item 82: login by QR. A computer without the password asks for a pairing code (qr_start) and shows it as a QR
 # and as text; an app already logged in to the account approves it (qr_approve with its token and the code); the
@@ -239,9 +260,22 @@ fn acc_qr_max() = 10000
 
 law acc_qr_limits() = acc_qr_ttl_s() <= 600 and acc_qr_max() > 0
 
-priv fn qr_digits(b, i, acc) = if i >= count(b) or count(acc) >= 10 then acc else qr_digits(b, i + 1, if ord(at(b, i)) < 250 then acc + str(ord(at(b, i)) % 10) else acc)
+priv fn qr_digits(b, i, acc) =
+    if i >= count(b) or count(acc) >= 10 then
+        acc
+    else
+        qr_digits(b, i + 1, if ord(at(b, i)) < 250 then acc + str(ord(at(b, i)) % 10) else acc)
 
-priv fn qr_code() = let r = crypto.random(24) in if not r.ok then "" else let c = qr_digits(r.data_bytes, 0, "") in if count(c) == 10 then c else ""
+priv fn qr_code() =
+    let r = crypto.random(24) in
+    if not r.ok then
+        ""
+    else
+        let c = qr_digits(r.data_bytes, 0, "") in
+        if count(c) == 10 then
+            c
+        else
+            ""
 
 priv fn qr_start_op(a, device, now) =
     let c = qr_code() in
@@ -294,22 +328,40 @@ fn test_acc_totp() =
     on.resp.ok and count(on.resp.address) > 20 and u.totp == "" and not bad.resp.ok and ok.resp.ok and u2.totp != "" and not replay.ok and next.ok and kept.totp == u2.totp and kept.totp_last == u2.totp_last
 
 fn acc_handle(a, req, device, now) =
-    if req.op == "register" then register_op(a, req, now)
-    else if req.op == "verify" then verify_op(a, req, now)
-    else if req.op == "recover" then recover_op(a, req, now)
-    else if req.op == "reset" then reset_op(a, req, now)
-    else if req.op == "login_start" then login_start_op(a, req, device, now)
-    else if req.op == "qr_start" then qr_start_op(a, device, now)
-    else if req.op == "totp_on" then totp_on_op(a, req, now)
-    else if req.op == "totp_confirm" then totp_confirm_op(a, req, now)
-    else if req.op == "totp_off" then totp_off_op(a, req, now)
-    else if req.op == "qr_approve" then qr_approve_op(a, req, now)
-    else if req.op == "qr_poll" then qr_poll_op(a, req, device, now)
-    else if req.op == "login_proof" then login_proof_op(a, req, device, now)
-    else if req.op == "logout" then logout_op(a, req)
-    else if req.op == "key" then key_for_op(a, req, now)
-    else if req.op == "resolve" then resolve_op(a, req, now)
-    else out(a, resp(false, "unknown account operation"))
+    if req.op == "register" then
+        register_op(a, req, now)
+    else if req.op == "verify" then
+        verify_op(a, req, now)
+    else if req.op == "recover" then
+        recover_op(a, req, now)
+    else if req.op == "reset" then
+        reset_op(a, req, now)
+    else if req.op == "login_start" then
+        login_start_op(a, req, device, now)
+    else if req.op == "qr_start" then
+        qr_start_op(a, device, now)
+    else if req.op == "totp_on" then
+        totp_on_op(a, req, now)
+    else if req.op == "totp_confirm" then
+        totp_confirm_op(a, req, now)
+    else if req.op == "totp_off" then
+        totp_off_op(a, req, now)
+    else if req.op == "qr_approve" then
+        qr_approve_op(a, req, now)
+    else if req.op == "qr_poll" then
+        qr_poll_op(a, req, device, now)
+    else if req.op == "login_proof" then
+        login_proof_op(a, req, device, now)
+    else if req.op == "logout" then
+        logout_op(a, req)
+    else if req.op == "key" then
+        key_for_op(a, req, now)
+    else if req.op == "resolve" then
+        resolve_op(a, req, now)
+    else if req.op == "lend" or req.op == "borrow" or req.op == "lends" or req.op == "unlend" then
+        lend_op(a, req, now)
+    else
+        out(a, resp(false, "unknown account operation"))
 
 # Codes, logins and lookup windows that ran out go away (called about once a minute).
 fn acc_sweep(a, now) = {a with qr: map_fold(a.qr, a.qr, fn(m, k, q) => if now > q.expires then map_remove(m, k) else m), pend: map_fold(a.pend, a.pend, fn(m, k, p) => if now > p.expires then map_remove(m, k) else m), logins: map_fold(a.logins, a.logins, fn(m, k, l) => if now > l.at + 60 then map_remove(m, k) else m), tokens: map_fold(a.tokens, a.tokens, fn(m, k, t) => if now > t.expires then map_remove(m, k) else m), lookups: map_fold(a.lookups, a.lookups, fn(m, k, w) => if now >= w.from + 3600 then map_remove(m, k) else m)}
@@ -320,15 +372,27 @@ fn acc_text(a) =
     # one piece per line, joined once (a running concatenation would copy the whole file for every account)
     oct_unite(map_fold(a.tokens, map_fold(a.users, Nil, fn(acc, k, u) => Cons("u|" + u.email + "|" + u.tenant + "|" + u.rec + "|" + str(u.created) + "|" + str(u.fails) + "|" + str(u.locked_until) + "|" + u.totp + "|" + str(u.totp_last) + chr(10), acc)), fn(acc, k, t) => Cons("t|" + k + "|" + t.email + "|" + str(t.expires) + chr(10), acc)))
 
-priv fn cut(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+priv fn cut(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
 
-priv fn num(t) = if count(t) > 0 and count(t) <= 15 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1 then toint(t) else 0
+priv fn num(t) =
+    if count(t) > 0 and count(t) <= 15 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1 then
+        toint(t)
+    else
+        0
 
 priv fn lines(t) = seq_rev(lines_from(t, 0, Nil))
 
 priv fn lines_from(t, pos, acc) =
-    if pos >= count(t) then acc
-    else (let e = str_find(t, chr(10), pos) in if e < 0 then Cons(slice(t, pos, count(t)), acc) else lines_from(t, e + 1, Cons(slice(t, pos, e), acc)))
+    if pos >= count(t) then
+        acc
+    else
+        let e = str_find(t, chr(10), pos) in
+        if e < 0 then
+            Cons(slice(t, pos, count(t)), acc)
+        else
+            lines_from(t, e + 1, Cons(slice(t, pos, e), acc))
 
 fn acc_parse(text, secret) =
     seq_fold(seq_take(lines(text), acc_max_users() + acc_max_tokens()), acc_new(secret), fn(a, l) =>

@@ -1,0 +1,117 @@
+# node_cert.src — keeps the TLS certificate of this computer's name in a folder (--cert-dir, 16 §33, item T8)
+#
+#   ndc_new(dir) -> r
+#   ndc_turn(r, node, xs, now_s) -> {r, node, log}     asks the coordinator when there is none, or 30 days before it ends
+#
+# In the folder: <name>.crt (the certificate and the network's authority), <name>.key (made here, never sent) and ca.crt
+# (what the other computers have to trust). Files only their owner reads; a pair is replaced only by a checked one.
+# On Windows the owner is the service (SYSTEM), so the administrators also get the folder, and everybody reads ca.crt.
+
+use std/seq
+use std/fs
+use std/process
+use std/winsys
+use ../codec/strings
+use ../codec/octets
+use ../crypto/crypto
+use ../control/client
+use ../gateway/certificate
+use ../gateway/net_ca
+use ../mesh/node
+
+fn ndc_wait_s() = 60
+
+fn ndc_retry_s() = 3600
+
+law ndc_not_in_a_hurry(n: int) = if n >= ndc_retry_s() then n >= ndc_wait_s() else 1 == 1
+
+fn ndc_new(dir) = {dir: dir, name: "", until: 0, sent_key: "", sent_at: 0, next_try: 0}
+
+priv fn path(r, name) = r.dir + (if os_platform() == "windows" then "\\" else "/") + name
+
+priv fn read_small(p) = if fs_path_exists(p) == 1 and fs_size(p) <= 65536 then fs_read_file(p) else ""
+
+# When the certificate kept for this name ends; 0 when there is none, or its key is gone.
+priv fn kept_until(r, name) =
+    if read_small(path(r, name + ".key")) == "" then
+        0
+    else
+        nca_expires(nca_first_der(read_small(path(r, name + ".crt"))))
+
+priv fn put(r, name, text) = fs_write_private(path(r, name + ".new"), text) == 1 and fs_rename(path(r, name + ".new"), path(r, name)) == 1
+
+# Arguments of icacls for each item of the folder: S-1-5-32-544 are the administrators, S-1-5-32-545 the local users.
+fn ndc_grants(r) =
+    let admins = "*S-1-5-32-544:" in
+    [[r.dir, "/grant", admins + "(OI)(CI)F", "/Q"], [path(r, r.name + ".key"), "/grant", admins + "F", "/Q"], [path(r, r.name + ".crt"), "/grant", admins + "F", "/Q"], [path(r, "ca.crt"), "/grant", admins + "F", "*S-1-5-32-545:R", "/Q"]]
+
+priv fn open_to_admins(r) =
+    let root = if os_platform() == "windows" then reg_get_string("HKLM", "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "SystemRoot") else "" in
+    if root == "" then
+        os_platform() != "windows"
+    else
+        seq_fold(ndc_grants(r), true, fn(good, a) =>
+            let x = os_run_capture_limit(root + "\\System32\\icacls.exe", a, 65536, 15000) in
+            good and x.timed_out == 0 and x.exit_code == 0)
+
+priv fn later(r, s) = {r with sent_key: "", next_try: s}
+
+fn ndc_keep(r, leaf, ca, now_s) =
+    let why = nca_check(leaf, ca, crypto.p256_public(r.sent_key), r.name) in
+    let there = fs_path_exists(r.dir) == 1 or fs_mkdir_private(r.dir) == 1 in
+    if why != "" then
+        {r: later(r, now_s + ndc_retry_s()), log: ["certificate from the coordinator refused: " + why]}
+    else if not there or not put(r, r.name + ".key", nca_key_pem(r.sent_key)) or not put(r, r.name + ".crt", nca_pem("CERTIFICATE", leaf) + nca_pem("CERTIFICATE", ca)) or not put(r, "ca.crt", nca_pem("CERTIFICATE", ca)) then
+        {r: later(r, now_s + ndc_retry_s()), log: ["the certificate could not be written in " + r.dir]}
+    else
+        let warn = if open_to_admins(r) then Nil else ["the administrators of this computer could not be given access to " + r.dir] in
+        {r: {later(r, 0) with until: nca_expires(leaf)}, log: Cons("certificate of " + r.name + " written in " + r.dir + " (" + str((nca_expires(leaf) - now_s) / 86400) + " days)", warn)}
+
+priv fn ask(r, n, now_s) =
+    let k = crypto.random(32) in
+    if not k.ok or not certificate.scalar_ok(k.data_bytes) then
+        {r: later(r, now_s + ndc_wait_s()), node: n, log: Nil}
+    else
+        let pub = crypto.p256_public(k.data_bytes) in
+        let sig = nca_request_sign(k.data_bytes, n.ms.me.pub.sgn) in
+        let e = node.node_control(n, fn(est) => client.send_cert_request(est, pub, sig)) in
+        {r: if e.ok then {r with sent_key: k.data_bytes, sent_at: now_s} else later(r, now_s + ndc_wait_s()), node: e.node, log: Nil}
+
+fn ndc_turn(r0, n, xs, now_s) =
+    if r0.dir == "" then
+        {r: r0, node: n, log: Nil}
+    else
+        let name = strings.lowercase(n.ms.me.fqdn) in
+        let r = if name == r0.name then r0 else {(ndc_new(r0.dir)) with name: name, until: if nca_name_ok(name) then kept_until(r0, name) else 0} in
+        let got = seq_filter(xs, fn(e) => e.type_tag == "cert") in
+        if r.sent_key != "" and got != Nil then
+            let g = seq_nth(got, 0) in
+            let k = if g.key == "" then {r: later(r, now_s + ndc_retry_s()), log: ["the coordinator did not sign the certificate: " + g.cause]} else ndc_keep(r, g.key, g.cause, now_s) in
+            {r: k.r, node: n, log: k.log}
+        else if r.sent_key != "" then
+            {r: if now_s - r.sent_at > ndc_wait_s() then later(r, now_s + ndc_wait_s()) else r, node: n, log: Nil}
+        else if nca_name_ok(name) and n.ms.me.vpn.certificates and now_s >= r.next_try and r.until - now_s < nca_renew_days() * 86400 and node.node_control_ready(n) then
+            ask(r, n, now_s)
+        else
+            {r: r, node: n, log: Nil}
+
+# ---- Tests
+
+fn test_ndc_key_not_for_users() =
+    let r = {(ndc_new("C:\\c")) with name: "nas.lume"} in
+    let users = seq_filter(ndc_grants(r), fn(a) => count(seq_filter(a, fn(s) => s == "*S-1-5-32-545:R")) > 0) in
+    count(ndc_grants(r)) == 4 and count(users) == 1 and seq_nth(seq_nth(users, 0), 0) == path(r, "ca.crt")
+
+fn test_ndc_keep() =
+    let d = ".tmp-ndc-" + str(os_getpid()) in
+    let k = crypto.crypto_sha256("node cert test") in
+    let ca = nca_ca(oct_repeat(5, 32), "acme") in
+    let now = 1797600000 in
+    let leaf = nca_leaf(ca, "nas.lume", crypto.p256_public(k), oct_repeat(9, 16), now) in
+    let r = {(ndc_new(d)) with name: "nas.lume", sent_key: k, sent_at: now} in
+    let bad = ndc_keep({r with name: "other.lume"}, leaf, ca.der, now) in
+    let empty = kept_until(r, "nas.lume") == 0 in
+    let good = ndc_keep(r, leaf, ca.der, now) in
+    let kept = kept_until(good.r, "nas.lume") == now + 90 * 86400 and nca_first_der(read_small(path(r, "ca.crt"))) == ca.der in
+    let z = seq_fold(["nas.lume.key", "nas.lume.crt", "ca.crt"], 0, fn(acc, f) => fs_remove(path(r, f))) + fs_rmdir(d) in
+    bad.r.until == 0 and bad.r.sent_key == "" and bad.r.next_try > now and empty and kept and good.r.until == now + 90 * 86400 and good.r.sent_key == "" and count(good.log) == 1

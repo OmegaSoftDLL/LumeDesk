@@ -12,14 +12,17 @@
 # other session for up to 30 s, so it runs in a child process of the same program and the agent only looks at the
 # child's exit code each turn: 0 = yes, 1 = no or no answer, anything else (a crash, a kill) = no. The agent also gives
 # up and ends the child cas_grace_ms() after the time limit, so a stuck child can never keep a session waiting. The
-# question is passed as one argument (no shell); off Windows there is nobody to ask and the session is refused, as
-# before. The handshake's gate deadline is raised for these sessions (agent_host) so it does not expire first.
+# question is passed as one argument (no shell); on Linux the child draws the question
+# on the screen of the person logged in; with nobody logged in the session is refused. The handshake's gate deadline is raised for these sessions (agent_host) so it does not expire first.
 
-use seq
-use process
-use winsys
+use std/seq
+use std/process
+use std/winsys
 use loop
 use ../service/selfexe
+use ../service/linux_seat
+use ../app/dialogs
+use ../app/lang
 
 fn cas_timeout_s() = 30
 
@@ -46,6 +49,11 @@ fn cas_join_question(label, remote) =
     let head = (if label != "" then label + " (" + remote + ")" else remote) + " wants to join the remote session already open on this computer. Allow it?" in
     loop.chat_clean(head + " Without an answer in " + str(cas_timeout_s()) + " seconds, it is refused.", cas_max_text())
 
+# 16 §26: a voice call opens the microphone of this computer, so the question says it.
+fn cas_voice_question(label, remote) =
+    let head = (if label != "" then label + " (" + remote + ")" else remote) + " wants to talk to you by voice. If you accept, your microphone opens. Allow it?" in
+    loop.chat_clean(head + " Without an answer in " + str(cas_timeout_s()) + " seconds, it is refused.", cas_max_text())
+
 fn test_cas_join_question() = cas_join_question("bob", "198.19.0.7:7070") == "bob (198.19.0.7:7070) wants to join the remote session already open on this computer. Allow it? Without an answer in 30 seconds, it is refused."
 
 fn cas_exe() =
@@ -58,7 +66,7 @@ fn cas_exe() =
 fn cas_none() = {pid: 0 - 1, out: 0 - 1, err: 0 - 1, until: 0}
 
 fn cas_start(exe, text, now) =
-    if os_platform() != "windows" then
+    if os_platform() == "linux" and not (lst_person()).ok then
         {ok: false, err: "nobody can be asked on this computer", a: cas_none()}
     else
         let s = os_spawn_pipes(exe, [cas_arg(), str(cas_timeout_s()), text], true) in
@@ -89,14 +97,33 @@ fn cas_poll(a, now) =
 fn cas_cancel(a) = if a.pid < 0 then 0 else os_kill_tree(a.pid) + closed(a)
 
 # The child: args = [timeout seconds, text]; asks in the active console session (-1) and exits 0 only for a yes.
+fn cas_local(t) = if lang.lng_now() == "pt" then cas_pt(t) else t
+
+# The sentences of the questions in Portuguese; who asks stays as it came.
+fn cas_pt(t) = seq_fold([
+    {en: " wants to start a remote session on this computer. Allow it?", pt: " quer iniciar uma sessão remota neste computador. Permitir?"},
+    {en: " wants to join the remote session already open on this computer. Allow it?", pt: " quer entrar na sessão remota já aberta neste computador. Permitir?"},
+    {en: " wants to talk to you by voice. If you accept, your microphone opens. Allow it?", pt: " quer falar com você por voz. Se aceitar, o seu microfone abre. Permitir?"},
+    {en: " is starting a remote session on this computer.", pt: " está iniciando uma sessão remota neste computador."},
+    {en: " Without an answer in ", pt: " Sem resposta em "},
+    {en: " seconds, it is refused.", pt: " segundos, será recusado."},
+    {en: " seconds, it is allowed.", pt: " segundos, será permitido."}], t, fn(acc, e) => replace(acc, e.en, e.pt))
+
+fn test_cas_pt() =
+    let whole = fn(q) => seq_all(["Allow", "wants", "seconds", " is ", "Without"], fn(w) => count(split(cas_pt(q), w)) == 1) == 1 and count(split(cas_pt(q), "ana (1.2.3.4)")) == 2 in
+    whole(cas_question("ana", "1.2.3.4", true)) and whole(cas_question("ana", "1.2.3.4", false)) and whole(cas_join_question("ana", "1.2.3.4")) and whole(cas_voice_question("ana", "1.2.3.4"))
+
 fn cas_child_main(args) =
     if count(args) != 2 then
         1
     else
         let t = toint(seq_nth(args, 0)) in
         let secs = if t < 1 or t > cas_timeout_s() then cas_timeout_s() else t in
-        let r = win_session_ask(0 - 1, "LumeDesk", loop.chat_clean(seq_nth(args, 1), cas_max_text()), secs) in
-        if r.answered == 1 and r.yes == 1 then 0 else if r.answered == 1 then 1 else 2
+        if os_platform() == "linux" then dlg_ask("LumeDesk", cas_local(loop.chat_clean(seq_nth(args, 1), cas_max_text())), secs) else windows_ask(seq_nth(args, 1), secs)
+
+priv fn windows_ask(text, secs) =
+    let r = win_session_ask(0 - 1, "LumeDesk", cas_local(loop.chat_clean(text, cas_max_text())), secs) in
+    if r.answered == 1 and r.yes == 1 then 0 else if r.answered == 1 then 1 else 2
 
 fn test_cas_text() = cas_text("ana@example.com", "100.64.0.2:7070") == "ana@example.com (100.64.0.2:7070) wants to start a remote session on this computer. Allow it?" and cas_text("a" + chr(10) + "b", "x") == "a?b (x) wants to start a remote session on this computer. Allow it?" and count(cas_text(oct_fill(400), "x")) == 256
 
@@ -108,7 +135,7 @@ fn test_cas_answers() = cas_yes_of(0) and not cas_yes_of(256) and not cas_yes_of
 # Bad child arguments never ask anything; off Windows nobody is asked and the start says why. The test never starts a
 # child on Windows: cas_exe() there is the test program itself, which would run every test again (and open windows).
 fn test_cas_child_and_start() =
-    cas_child_main(Nil) == 1 and cas_child_main(["30"]) == 1 and (os_platform() == "windows" or (let s = cas_start(cas_exe(), "x", 0) in not s.ok and s.err == "nobody can be asked on this computer"))
+    cas_child_main(Nil) == 1 and cas_child_main(["30"]) == 1 and (os_platform() == "windows" or (lst_person()).ok or (let s = cas_start(cas_exe(), "x", 0) in not s.ok and s.err == "nobody can be asked on this computer"))
 
 # Request 23: the question states the time limit and the action taken without an answer; only exit 2 is "no answer".
 fn test_cas_question() =

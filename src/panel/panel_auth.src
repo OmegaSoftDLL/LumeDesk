@@ -16,8 +16,8 @@
 # used is remembered per user, so a code seen on the wire cannot be replayed); a session lives 8 hours from login and
 # 30 minutes without use; tokens are 32 random bytes in hex, compared in constant time; the CSRF token is per session.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/strings
 use ../crypto/crypto

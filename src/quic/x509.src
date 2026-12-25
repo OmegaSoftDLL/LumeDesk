@@ -14,7 +14,7 @@
 # certificado_p256(privada) e chave_p256_do_certificado(der): o certificado ECDSA
 # P-256 do modo LAN, como o rcgen do agente Rust (01 §4.6).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/wire
 use ../crypto/crypto

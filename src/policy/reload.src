@@ -8,8 +8,8 @@
 # Diferença do Rust: a mudança é detectada pelo SHA-256 do conteúdo, não só pelo mtime
 # (o Rust não via uma edição que preservasse o mtime). O arquivo acima de 1 MiB é recusado antes de ler.
 
-use fs
-use sysinfo
+use std/fs
+use std/sysinfo
 use policy
 use ../crypto/crypto
 

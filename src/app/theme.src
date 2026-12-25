@@ -1,0 +1,87 @@
+# theme.src — the light or dark theme of the window (16 §22)
+#
+#   thm_start(saved) -> "light" | "dark"    saved = theme.txt ("light" | "dark" | anything else = what Windows uses); kept
+#                                            in LUMEDESK_THEME, which the drawing reads
+#   thm_saved(text) -> "auto" | "light" | "dark" ; thm_now() ; thm_dark() ; thm_set(t)
+#   thm_title(win)                           the title bar Windows draws, in the same theme
+
+use std/seq
+use std/utf8
+use ../service/dbus
+use std/winsys
+use std/sysinfo
+
+fn thm_file() = "theme.txt"
+
+priv fn env_name() = "LUMEDESK_THEME"
+
+fn thm_saved(text) =
+    let t = slice(text, 0, 5) in
+    if t == "light" then
+        "light"
+    else if slice(text, 0, 4) == "dark" then
+        "dark"
+    else
+        "auto"
+
+fn thm_choose(saved, windows_dark) =
+    let s = thm_saved(saved) in
+    if s != "auto" then
+        s
+    else if windows_dark then
+        "dark"
+    else
+        "light"
+
+# "Choose your app mode" of the Windows settings; without the value Windows is light.
+priv fn windows_dark() =
+    let k = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize" in
+    if os_platform() == "linux" then
+        linux_dark()
+    else
+        os_platform() == "windows" and reg_value_exists("HKCU", k, "AppsUseLightTheme") == 1 and reg_get_dword("HKCU", k, "AppsUseLightTheme") == 0
+
+# The theme chosen on a Linux desktop: XFCE's own file, the one of GTK, then what every desktop answers over D-Bus.
+priv fn linux_dark() =
+    let home = os_getenv("HOME") in
+    let of = fn(p) => if home != "" and fs_path_exists(home + p) == 1 and fs_size(home + p) <= 262144 then fs_read_file(home + p) else "" in
+    let a = thm_xfce(of("/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml")) in
+    let b = if a != "" then a else thm_gtk(of("/.config/gtk-3.0/settings.ini")) in
+    if a != "" and lower_has(os_getenv("XDG_CURRENT_DESKTOP"), "xfce") then lower_has(a, "dark") else if thm_portal() then true else lower_has(b, "dark")
+
+priv fn lower_has(t0, w) =
+    let t = utf8_lower(t0) in
+    seq_any(seq_range(0, count(t) - count(w) + 1), fn(i) => slice(t, i, i + count(w)) == w) == 1
+
+# <property name="ThemeName" type="string" value="Pop-dark"/>
+fn thm_xfce(text) = seq_fold(split(text, chr(10)), "", fn(acc, l) => if acc != "" or not lower_has(l, "name=\"themename\"") then acc else let ps = split(l, "value=\"") in if count(ps) < 2 then "" else seq_nth(split(seq_nth(ps, 1), "\""), 0))
+
+fn thm_gtk(text) = seq_fold(split(text, chr(10)), "", fn(acc, l) => if slice(l, 0, 15) == "gtk-theme-name=" and acc != "dark" then slice(l, 15, count(l)) else if l == "gtk-application-prefer-dark-theme=1" or l == "gtk-application-prefer-dark-theme=true" then "dark" else acc)
+
+# The answer is a number inside two wrappers: 1 = prefers dark.
+priv fn thm_portal() =
+    let fd = dbus_open("") in
+    let r = if fd < 0 then {ok: false, body: ""} else let a = dbus_ask(fd, dbus_call(2, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "Read", "ss", dbus_str(dbus_str("", "org.freedesktop.appearance"), "color-scheme"))) in {ok: a.ok, body: a.body} in
+    let z = dbus_close(fd) in
+    r.ok and count(r.body) >= 8 and slice(r.body, count(r.body) - 4, count(r.body)) == "\x01\0\0\0"
+
+fn test_thm_linux() =
+    thm_xfce("<a>\n  <property name=\"ThemeName\" type=\"string\" value=\"Pop-dark\"/>\n") == "Pop-dark" and thm_xfce("") == "" and thm_gtk("[Settings]\ngtk-theme-name=Adwaita\n") == "Adwaita" and thm_gtk("gtk-application-prefer-dark-theme=1\ngtk-theme-name=X") == "dark" and lower_has("Pop-DARK", "dark") and not lower_has("", "dark")
+
+fn thm_set(t) = let z = os_setenv(env_name(), t) in t
+
+fn thm_start(saved) = thm_set(thm_choose(saved, windows_dark()))
+
+fn thm_now() = if os_getenv(env_name()) == "dark" then "dark" else "light"
+
+fn thm_dark() = os_getenv(env_name()) == "dark"
+
+# DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 2004 on); an older Windows refuses it and keeps the light bar.
+fn thm_title(win) =
+    if os_platform() != "windows" or win == 0 then
+        0
+    else
+        let b = buf_set(buf_new(4), 0, if thm_dark() then 1 else 0) in
+        (unsafe ws_callq("dwmapi.dll", "DwmSetWindowAttribute", ws_l4(win, 20, buf_addr(b), 4)))
+
+fn test_thm_choose() = thm_choose("", true) == "dark" and thm_choose("", false) == "light" and thm_choose("light", true) == "light" and thm_choose("dark\r\n", false) == "dark" and thm_choose("junk", false) == "light" and thm_saved("auto") == "auto"

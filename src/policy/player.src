@@ -11,11 +11,12 @@
 # the target (a delta is never decoded without its keyframe, 07 §4.14). Records that are not frames are skipped; a
 # recording without any keyframe opens with an error instead of showing garbage.
 
-use seq
+use std/seq
 use ../codec/protobuf
 use ../codec/session
 use ../media/h264
 use ../media/h264_reader
+use ../media/mf_decoder
 use recording
 
 fn max_per_step() = 8
@@ -27,7 +28,7 @@ law speed_bounded(k: int) = if k >= 1 and k <= 4 then k * 1000 <= 4000 else 1 ==
 law step_bounded(n: int) = if n >= 0 and n < 8 then n + 1 <= max_per_step() else 1 == 1
 
 priv fn frames_of(regs) =
-    seq_rev(seq_fold(regs, Nil, fn(acc, r) => if r.type_tag != recording.t_frame() then acc else Cons({ts: r.ts, key: bit_and(r.flags, recording.f_keyframe()) != 0, data: (ses_d_video_frame(pb_open(r.payload))).data}, acc)))
+    seq_rev(seq_fold(regs, Nil, fn(acc, r) => if r.type_tag != recording.t_frame() then acc else (let v = ses_d_video_frame(pb_open(r.payload)) in Cons({ts: r.ts, key: bit_and(r.flags, recording.f_keyframe()) != 0, data: v.data, codec: v.codec}, acc))))
 
 priv fn relative(xs, t0) = seq_map(xs, fn(f) => {f with ts: if f.ts >= t0 then f.ts - t0 else 0})
 
@@ -44,7 +45,7 @@ priv fn last_ts(xs, acc) = match xs
     Nil        => acc
     Cons(f, t) => last_ts(t, f.ts)
 
-priv fn empty_p() = {frames: Nil, rest: Nil, dec: h264_reader.new_limited(16, 16), max_w: 16, max_h: 16, len: 0, speed: 1, paused: false, base_rec: 0, base_now: 0, skip_until: 0, started: false}
+priv fn empty_p() = {frames: Nil, rest: Nil, dec: h264_reader.new_limited(16, 16), hd: mf_decoder.mfd_none(), hd_tried: false, h4: mf_decoder.mfd_none(), h4_tried: false, max_w: 16, max_h: 16, len: 0, speed: 1, paused: false, base_rec: 0, base_now: 0, skip_until: 0, started: false}
 
 fn player_open(bytes, max_w, max_h) =
     let r = recording.recording_parse(bytes) in
@@ -79,9 +80,33 @@ priv fn decode_due(p, t, n, pics) =
             Cons(f, r) => if f.ts > t then
                     {p: p, pictures: pics, consumed: n}
                 else
-                    let d = h264_reader.decode_access_unit(p.dec, f.data) in
-                    let show = d.ok and d.relay_frame.w > 0 and f.ts >= p.skip_until in
-                    decode_due({p with rest: r, dec: d.st}, t, n + 1, if show then seq_concat(pics, [d.relay_frame]) else pics)
+                    let d = if f.codec == ses_codec_h265() then decode_hevc(p, f) else decode_h264(p, f) in
+                    let show = d.ok and d.frame.w > 0 and f.ts >= p.skip_until in
+                    decode_due({d.p with rest: r}, t, n + 1, if show then seq_concat(pics, [d.frame]) else pics)
+
+# A session recorded in H.265 (item 17, codecs) plays where Windows decodes it (mf_decoder.src): the decoder opens at
+# the first H.265 frame, once; without one those frames are not shown.
+priv fn side_cap(v) = if v > mf_decoder.mfd_max_side() then mf_decoder.mfd_max_side() else v
+
+priv fn decode_hevc(p, f) =
+    let hd = if p.hd.ok or p.hd_tried then p.hd else mf_decoder.mfd_open(side_cap(p.max_w), side_cap(p.max_h)) in
+    if not hd.ok then
+        {ok: false, p: {p with hd: hd, hd_tried: true}, frame: h264_reader.no_relay_frame()}
+    else
+        let r = mf_decoder.mfd_decode(hd, f.data) in
+        {ok: r.ok, p: {p with hd: r.d, hd_tried: true}, frame: r.frame}
+
+# H.264 by Windows when it has the decoder (as in session/viewer.src), else by h264_reader, which also takes over after
+# the first failure.
+priv fn decode_h264(p0, f) =
+    let p = if p0.h4.ok or p0.h4_tried then p0 else {p0 with h4: mf_decoder.mfd_open_codec("h264", side_cap(p0.max_w), side_cap(p0.max_h)), h4_tried: true} in
+    let r = if p.h4.ok then mf_decoder.mfd_decode(p.h4, f.data) else {ok: false, err: "", d: p.h4, frame: h264_reader.no_relay_frame()} in
+    if r.ok then
+        {ok: true, p: {p with h4: r.d}, frame: r.frame}
+    else
+        let z = if p.h4.ok then mf_decoder.mfd_close({r.d with ok: true}) else 0 in
+        let x = h264_reader.decode_access_unit(p.dec, f.data) in
+        {ok: x.ok, p: {p with dec: x.st, h4: mf_decoder.mfd_none()}, frame: x.relay_frame}
 
 fn player_step(p0, now) =
     let p = if p0.started then p0 else {p0 with started: true, base_now: now} in
@@ -102,7 +127,7 @@ fn player_speed(p, k, now) =
 
 fn player_seek(p, target, now) =
     let t = if target < 0 then 0 else if target > p.len then p.len else target in
-    {p with rest: from_key(p.frames, t, first_key(p.frames)), dec: h264_reader.new_limited(p.max_w, p.max_h), skip_until: t, base_rec: t, base_now: now, started: true}
+    {p with rest: from_key(p.frames, t, first_key(p.frames)), dec: h264_reader.new_limited(p.max_w, p.max_h), hd: (let z = mf_decoder.mfd_close(p.hd) in mf_decoder.mfd_none()), hd_tried: false, h4: (let z = mf_decoder.mfd_close(p.h4) in mf_decoder.mfd_none()), h4_tried: false, skip_until: t, base_rec: t, base_now: now, started: true}
 
 # ---- Tests
 
@@ -147,3 +172,10 @@ fn test_player_pictures() =
     let t = player_step(s.p, 40) in
     let k = player_step(player_seek(t.p, 40, 100), 100) in
     o.ok and count(s.pictures) == 1 and (seq_nth(s.pictures, 0)).w == 16 and count(t.pictures) == 1 and t.done and k.consumed == 2 and count(k.pictures) == 1
+
+# An H.265 frame tries the Windows decoder once (none outside Windows) and is not shown when there is none; a seek
+# closes it and lets the next H.265 frame try again.
+fn test_player_hevc_tried_once() =
+    let d = decode_hevc(empty_p(), {ts: 0, key: true, data: "\0\0\x01\x40\x01", codec: 2}) in
+    let k = player_seek({(d.p) with len: 10}, 5, 0) in
+    d.p.hd_tried and d.frame.w == 0 and not k.hd_tried and not k.hd.ok

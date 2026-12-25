@@ -12,7 +12,7 @@
 #
 # Prefixo dos nomes: ses_.
 
-use seq
+use std/seq
 use protobuf
 
 fn ses_version_protocol() = 1
@@ -114,6 +114,77 @@ fn test_ses_seckey() =
     let d = ses_d_seckey(pb_open(ses_e_seckey(s))) in
     d == s and ses_seckey_ok(d) and not ses_seckey_ok({d with kind: 9}) and not ses_seckey_ok({d with status: 256}) and (ses_d_seckey(pb_open(""))).kind == 0 and not ses_seckey_ok(ses_d_seckey(pb_open("")))
 
+# 16 §21 (what an open session may do): the viewer asks to block the mouse and keyboard of the remote computer (kind
+# block, value 1 or 0) or says which permissions it wants to keep (kind wish, perms); the agent answers, and says it
+# at the start and at every change, with the state: value bit 0 = the input there is blocked by this session, bit 1 =
+# this session may block it, perms = what is allowed now, granted = the ceiling fixed when the session opened.
+fn ses_session_control() = 78
+
+fn ses_sctl_block() = 1
+
+fn ses_sctl_wish() = 2
+
+fn ses_sctl_state() = 3
+
+fn ses_sctl_none() = {kind: 0, value: 0, perms: 0, granted: 0}
+
+fn ses_e_sctl(s) = pb_msg_of([pb_e_u32(1, s.kind), pb_e_u32(2, s.value), pb_e_u32(3, s.perms), pb_e_u32(4, s.granted)])
+
+fn ses_d_sctl(m) = {kind: pb_u32(m, 1), value: pb_u32(m, 2), perms: pb_u32(m, 3), granted: pb_u32(m, 4)}
+
+fn test_ses_sctl() =
+    let s = {kind: ses_sctl_state(), value: 3, perms: 119480064, granted: 119480064} in
+    ses_d_sctl(pb_open(ses_e_sctl(s))) == s and ses_d_sctl(pb_open("")) == ses_sctl_none()
+
+# 16 §24 (a TCP port of the other side through the session): the viewer asks (kind open: id = its number for this
+# connection, host, port), the agent answers (kind answer, error "" = connected) and either side says when the
+# connection broke (kind reset). The bytes travel in a stream of their own (session/port_forward.src).
+fn ses_port_forward() = 79
+
+fn ses_forward_open() = 1
+
+fn ses_forward_answer() = 2
+
+fn ses_forward_reset() = 3
+
+fn ses_forward_host_max() = 253
+
+fn ses_e_forward(f) = pb_msg_of([pb_e_u32(1, f.id), pb_e_u32(2, f.kind), pb_e_str(3, f.host), pb_e_u32(4, f.port), pb_e_str(5, f.error)])
+
+fn ses_d_forward(m) = {id: pb_u32(m, 1), kind: pb_u32(m, 2), host: pb_str(m, 3), port: pb_u32(m, 4), error: pb_str(m, 5)}
+
+fn ses_forward_ok(f) = f.id >= 1 and f.id <= 2147483647 and f.kind >= ses_forward_open() and f.kind <= ses_forward_reset() and count(f.host) <= ses_forward_host_max() and count(f.error) <= 400 and (f.kind != ses_forward_open() or f.host != "" and f.port >= 1 and f.port <= 65535)
+
+fn test_ses_forward() =
+    let f = {id: 7, kind: ses_forward_open(), host: "127.0.0.1", port: 3389, error: ""} in
+    let d = ses_d_forward(pb_open(ses_e_forward(f))) in
+    d == f and ses_forward_ok(d) and not ses_forward_ok({d with port: 0}) and not ses_forward_ok({d with port: 65536}) and not ses_forward_ok({d with host: ""}) and not ses_forward_ok({d with id: 0}) and not ses_forward_ok({d with kind: 4}) and not ses_forward_ok({d with host: oct_repeat(97, 254)}) and not ses_forward_ok(ses_d_forward(pb_open("")))
+
+# 16 §26: a voice call: asked by the viewer, accepted by the person at the agent, ended by either side, and its sound
+# (an AudioFrame body) both ways.
+fn ses_voice() = 80
+
+fn ses_voice_ask() = 1
+
+fn ses_voice_yes() = 2
+
+fn ses_voice_end() = 3
+
+fn ses_voice_sound() = 4
+
+fn ses_voice_sound_max() = 4096
+
+fn ses_e_voice(v) = pb_msg_of([pb_e_u32(1, v.kind), pb_e_str(2, v.error), pb_e_bytes(3, v.sound)])
+
+fn ses_d_voice(m) = {kind: pb_u32(m, 1), error: pb_str(m, 2), sound: pb_bytes(m, 3)}
+
+fn ses_voice_ok(v) = v.kind >= ses_voice_ask() and v.kind <= ses_voice_sound() and count(v.error) <= 400 and count(v.sound) <= ses_voice_sound_max() and (v.sound == "" or v.kind == ses_voice_sound())
+
+fn test_ses_voice() =
+    let v = {kind: ses_voice_sound(), error: "", sound: "\x01\0\xff"} in
+    let d = ses_d_voice(pb_open(ses_e_voice(v))) in
+    d == v and ses_voice_ok(d) and not ses_voice_ok({d with kind: 5}) and not ses_voice_ok({d with kind: 1}) and not ses_voice_ok({d with sound: oct_repeat(0, 4097)}) and not ses_voice_ok(ses_d_voice(pb_open("")))
+
 law ses_speed_fits() = ses_speed_max() * 2 < 16777216
 
 fn ses_switch_max() = 255
@@ -126,7 +197,7 @@ fn test_ses_switch() = ses_d_switch(pb_open(ses_e_switch("123456789"))) == "1234
 
 # 13/12/2026: 72-75 were missing here, so SwitchSides, AudioControl, Annotation and SpeedTest decoded as unknown
 # (n = 0) and were dropped on arrival (test_ses_extension_variants).
-fn ses_variants() = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 20, 21, 30, 31, 32, 33, 40, 41, 42, 50, 51, 60, 61, 62, 63, 70, 71, 72, 73, 74, 75, 76, 77]
+fn ses_variants() = [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 20, 21, 30, 31, 32, 33, 40, 41, 42, 50, 51, 60, 61, 62, 63, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
 
 fn ses_name_variant(n) =
     if n == 1 then
@@ -199,6 +270,12 @@ fn ses_name_variant(n) =
         "VideoBudget"
     else if n == 77 then
         "SecurityKey"
+    else if n == 78 then
+        "SessionControl"
+    else if n == 79 then
+        "PortForward"
+    else if n == 80 then
+        "Voice"
     else
         ""
 
@@ -291,7 +368,7 @@ fn ses_left(display_name) =
     else if display_name == "TerminalData" then
         [pb_f(1, "u32"), pb_f(2, "bytes")]
     else if display_name == "TerminalResize" then
-        [pb_f(1, "u32"), pb_f(2, "u32"), pb_f(3, "u32")]
+        [pb_f(1, "u32"), pb_f(2, "u32"), pb_f(3, "u32"), pb_f(4, "bool")]
     else
         Nil
 
@@ -329,6 +406,11 @@ fn ses_e_hello(h) = pb_msg_of([pb_e_u32(1, h.protocol_version), pb_e_bytes(2, h.
 # Hello with the guest ticket (field 200, only on the wire when there is one, so a normal Hello is unchanged).
 fn ses_e_hello_share(h, share) = ses_e_hello(h) + (if share == "" then "" else pb_e_str(200, share))
 
+# Hello that only delivers files, with no session and no password (field 201; 16 §28).
+fn ses_e_hello_drop(h) = ses_e_hello({h with access_password: ""}) + pb_e_bool(201, true)
+
+fn test_ses_hello_drop() = (ses_d_hello(pb_open(ses_e_hello_drop(ses_hello_ex())))).drop and (ses_d_hello(pb_open(ses_e_hello_drop(ses_hello_ex())))).access_password == "" and not (ses_d_hello(pb_open(ses_e_hello(ses_hello_ex())))).drop
+
 fn ses_e_share_create(s) = pb_msg_of([pb_e_bool(1, s.writable), pb_e_u32(2, s.ttl_secs)])
 
 fn ses_d_share_create(m) = {writable: pb_bool(m, 1), ttl_secs: pb_u32(m, 2)}
@@ -337,7 +419,7 @@ fn ses_e_share_info(s) = pb_msg_of([pb_e_str(1, s.share_id), pb_e_str(2, s.code)
 
 fn ses_d_share_info(m) = {share_id: pb_str(m, 1), code: pb_str(m, 2), expires_unix: pb_u64(m, 3), writable: pb_bool(m, 4)}
 
-fn ses_d_hello(m) = {protocol_version: pb_u32(m, 1), device_public_key: pb_bytes(m, 2), device_name: pb_str(m, 3), has_capabilities: pb_has(m, 4), capabilities: ses_d_capabilities(pb_msg(m, 4)), access_password: pb_str(m, 5), has_posture: pb_has(m, 6), posture: ses_d_posture(pb_msg(m, 6)), share: pb_str(m, 200)}
+fn ses_d_hello(m) = {protocol_version: pb_u32(m, 1), device_public_key: pb_bytes(m, 2), device_name: pb_str(m, 3), has_capabilities: pb_has(m, 4), capabilities: ses_d_capabilities(pb_msg(m, 4)), access_password: pb_str(m, 5), has_posture: pb_has(m, 6), posture: ses_d_posture(pb_msg(m, 6)), share: pb_str(m, 200), drop: pb_bool(m, 201)}
 
 fn ses_e_hello_ack(h) = pb_msg_of([pb_e_u32(1, h.protocol_version), pb_e_bytes(2, h.device_public_key), pb_e_str(3, h.device_name), (if h.has_capabilities then pb_e_msg(4, ses_e_capabilities(h.capabilities)) else ""), pb_e_enum(5, h.selected_codec)])
 
@@ -464,6 +546,13 @@ fn ses_window_base() = 2000
 
 fn ses_is_window(i) = i >= ses_window_base()
 
+# 16 §27: the cameras of the agent, listed the same way ("Camera: <name>").
+fn ses_camera_base() = 1100
+
+fn ses_is_camera(i) = i >= ses_camera_base() and i < ses_camera_base() + 100
+
+law ses_kinds_of_picture_apart(i: int) = if i >= 1100 and i < 1200 then i < 2000 and i > 1000 else 1 == 1
+
 fn ses_select_only(i) = {display_index: i, width: 0, height: 0, restore: false}
 
 fn ses_d_select_display(m) = {display_index: pb_u32(m, 1), width: pb_u32(m, 2), height: pb_u32(m, 3), restore: pb_bool(m, 4), profile: let p = pb_u32(m, 200) in if p > ses_profile_auto() then 0 else p}
@@ -558,7 +647,11 @@ fn ses_d_terminal_data(m) = {session_id: pb_u32(m, 1), data: pb_bytes(m, 2)}
 
 fn ses_e_terminal_resize(t) = pb_msg_of([pb_e_u32(1, t.session_id), pb_e_u32(2, t.cols), pb_e_u32(3, t.rows)])
 
-fn ses_d_terminal_resize(m) = {session_id: pb_u32(m, 1), cols: pb_u32(m, 2), rows: pb_u32(m, 3)}
+# The same, asking for the rights of an administrator (16 §3.3); an agent that does not know the field opens the
+# ordinary terminal.
+fn ses_e_terminal_admin(t) = ses_e_terminal_resize(t) + pb_e_bool(4, true)
+
+fn ses_d_terminal_resize(m) = {session_id: pb_u32(m, 1), cols: pb_u32(m, 2), rows: pb_u32(m, 3), admin: pb_bool(m, 4)}
 
 # ---- Negociação de codec (02 §6.1, critério B7)
 # Primeiro codec do host (na ordem de preferência dele) que o cliente decodifica;
@@ -586,7 +679,7 @@ fn ses_key32() = oct_range(0, 32)
 
 fn ses_challenge() = "00112233445566778899aabbccddeeff"
 
-fn ses_hello_ex() = {protocol_version: 1, device_public_key: ses_key32(), device_name: "lumedesk-client", has_capabilities: true, capabilities: {decoders: [1], encoders: Nil}, access_password: "Senha-çé1", has_posture: true, posture: {os_family: "windows", os_major: 10, os_minor: 0, os_patch: 26200}, share: ""}
+fn ses_hello_ex() = {protocol_version: 1, device_public_key: ses_key32(), device_name: "lumedesk-client", has_capabilities: true, capabilities: {decoders: [1], encoders: Nil}, access_password: "Senha-çé1", has_posture: true, posture: {os_family: "windows", os_major: 10, os_minor: 0, os_patch: 26200}, share: "", drop: false}
 
 # 0a 58 | 08 01 versão | 12 20 chave | 1a 0f nome | 22 03 [0a 01 01] decoders=[H264] | 2a 0b senha (UTF-8) |
 # 32 0f [0a 07 "windows", 10 0a, 20 d8 cc 01] (os_minor 0 omitido)
@@ -737,7 +830,7 @@ fn test_ses_share_messages() =
 
 fn test_ses_extension_variants() =
     let n = fn(k) => (ses_d_envelope(ses_e_envelope(k, "\x08\x01"))).n in
-    n(72) == 72 and n(73) == 73 and n(74) == 74 and n(75) == 75 and n(76) == 76 and n(77) == 77 and n(78) == 0 and ses_name_variant(76) == "VideoBudget" and ses_name_variant(77) == "SecurityKey"
+    n(72) == 72 and n(73) == 73 and n(74) == 74 and n(75) == 75 and n(76) == 76 and n(77) == 77 and n(78) == 78 and n(79) == 79 and n(80) == 80 and n(81) == 0 and ses_name_variant(80) == "Voice" and ses_name_variant(79) == "PortForward" and ses_name_variant(78) == "SessionControl" and ses_name_variant(76) == "VideoBudget" and ses_name_variant(77) == "SecurityKey"
 
 fn test_ses_budget() =
     let d = ses_d_budget(pb_open(ses_e_budget({max_bitrate_bps: 500000, max_fps: 0}))) in

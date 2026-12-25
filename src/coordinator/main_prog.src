@@ -26,16 +26,17 @@
 # nessa hora. No Rust elas mudavam a cada partida e nenhum nó conseguia voltar.
 # Gateway web: etapa 15.
 
-use sysinfo
-use seq
-use winsys
-use process
+use std/sysinfo
+use std/seq
+use std/winsys
+use std/process
 use ../codec/octets
 use ../codec/strings
 use ../codec/address
 use ../codec/wire
 use ../crypto/crypto
 use ../identity/identity
+use ../identity/netlock
 use ../identity/storage
 use ../relay/ticketing
 use ../relay/main_prog
@@ -54,6 +55,7 @@ use ../rmm/service
 use ../rmm/vault_ext
 use geoip
 use accounts
+use cloud_id
 use mailer
 use ../rmm/links
 use ../policy/totp
@@ -70,6 +72,7 @@ use backup
 use std/http
 use std/tls
 use ../codec/json
+use ../codec/hujson
 use ../codec/base64
 use ../codec/invite
 use ../rmm/update
@@ -87,9 +90,9 @@ law binary_code(x: int) = if x == 1 then code_n(x) == 0 else 1 == 1
 
 # ---- Flags
 
-priv fn defaults() = {smtp_config: "", accounts_file: "", max_nodes_account: "0", geoip_csv: "", plugins_dir: "", vault_external: "", vault_token_file: "", panel_oidc_clients: "", api_clients_file: "", admin_read_token: "", admin_read_token_file: "", alert_hours: "", backup_dir: "", backup_from: "", s3_url: "", s3_region: "", s3_access: "", s3_secret_file: "", syslog: "", webhook_format: "generic", webhook_chat: "", listen: "", tenant: "", key_material: "", secret_file: "", relays: Nil, key_file: "", bootstrap: "", has_bootstrap: false, policy: "", audit: "", state: "", check_only: false, help: false, l: address.sock_empty(), admin_listen: "", admin_token: "", has_admin_token: false, admin_token_file: "", al: address.sock_empty(), rmm_file: "", panel_listen: "", panel_users: "", panel_hosts: Nil, panel_cert: "", panel_key: "", panel_sni: Nil, panel_allow: Nil, webhook_url: "", webhook_secret_file: "", oidc_issuer: "", oidc_client_id: "", oidc_secret_file: "", oidc_redirect: "", update_dir: ""}
+priv fn defaults() = {lock_file: "", identity_file: "", smtp_config: "", accounts_file: "", max_nodes_account: "0", geoip_csv: "", plugins_dir: "", vault_external: "", vault_token_file: "", panel_oidc_clients: "", api_clients_file: "", admin_read_token: "", admin_read_token_file: "", alert_hours: "", backup_dir: "", backup_from: "", s3_url: "", s3_region: "", s3_access: "", s3_secret_file: "", syslog: "", webhook_format: "generic", webhook_chat: "", listen: "", tenant: "", key_material: "", secret_file: "", relays: Nil, key_file: "", bootstrap: "", has_bootstrap: false, policy: "", audit: "", state: "", check_only: false, help: false, l: address.sock_empty(), admin_listen: "", admin_token: "", has_admin_token: false, admin_token_file: "", al: address.sock_empty(), rmm_file: "", panel_listen: "", panel_users: "", panel_hosts: Nil, panel_cert: "", panel_key: "", panel_sni: Nil, panel_allow: Nil, webhook_url: "", webhook_secret_file: "", oidc_issuer: "", oidc_client_id: "", oidc_secret_file: "", oidc_redirect: "", update_dir: ""}
 
-priv fn asks_value(n) = n == "--smtp-config" or n == "--accounts-file" or n == "--max-nodes-per-account" or n == "--geoip-csv" or n == "--plugins-dir" or n == "--vault-external" or n == "--vault-token-file" or n == "--panel-oidc-clients" or n == "--api-clients-file" or n == "--admin-read-token-file" or n == "--alert-hours" or n == "--backup-dir" or n == "--backup-from" or n == "--s3-url" or n == "--s3-region" or n == "--s3-access-key" or n == "--s3-secret-file" or n == "--syslog-tls" or n == "--webhook-format" or n == "--webhook-chat-id" or n == "--listen" or n == "--tenant" or n == "--ticket-secret-hex" or n == "--ticket-secret-file" or n == "--relay" or n == "--key-file" or n == "--bootstrap-user" or n == "--policy" or n == "--audit-log" or n == "--coordinator-state" or n == "--admin-listen" or n == "--admin-token" or n == "--admin-token-file" or n == "--state-file" or n == "--panel-listen" or n == "--panel-users" or n == "--panel-host" or n == "--panel-cert" or n == "--panel-sni" or n == "--panel-allow" or n == "--panel-key" or n == "--webhook-url" or n == "--webhook-secret-file" or n == "--oidc-issuer" or n == "--oidc-client-id" or n == "--oidc-client-secret-file" or n == "--oidc-redirect" or n == "--update-dir"
+priv fn asks_value(n) = n == "--lock-file" or n == "--identity-file" or n == "--smtp-config" or n == "--accounts-file" or n == "--max-nodes-per-account" or n == "--geoip-csv" or n == "--plugins-dir" or n == "--vault-external" or n == "--vault-token-file" or n == "--panel-oidc-clients" or n == "--api-clients-file" or n == "--admin-read-token-file" or n == "--alert-hours" or n == "--backup-dir" or n == "--backup-from" or n == "--s3-url" or n == "--s3-region" or n == "--s3-access-key" or n == "--s3-secret-file" or n == "--syslog-tls" or n == "--webhook-format" or n == "--webhook-chat-id" or n == "--listen" or n == "--tenant" or n == "--ticket-secret-hex" or n == "--ticket-secret-file" or n == "--relay" or n == "--key-file" or n == "--bootstrap-user" or n == "--policy" or n == "--audit-log" or n == "--coordinator-state" or n == "--admin-listen" or n == "--admin-token" or n == "--admin-token-file" or n == "--state-file" or n == "--panel-listen" or n == "--panel-users" or n == "--panel-host" or n == "--panel-cert" or n == "--panel-sni" or n == "--panel-allow" or n == "--panel-key" or n == "--webhook-url" or n == "--webhook-secret-file" or n == "--oidc-issuer" or n == "--oidc-client-id" or n == "--oidc-client-secret-file" or n == "--oidc-redirect" or n == "--update-dir"
 
 priv fn with_value(c, n, v) =
     if n == "--listen" then {c with listen: v}
@@ -113,8 +116,10 @@ priv fn with_value(c, n, v) =
     else if n == "--panel-oidc-clients" then {c with panel_oidc_clients: v}
     else if n == "--vault-external" then {c with vault_external: v}
     else if n == "--plugins-dir" then {c with plugins_dir: v}
+    else if n == "--lock-file" then {c with lock_file: v}
     else if n == "--geoip-csv" then {c with geoip_csv: v}
     else if n == "--smtp-config" then {c with smtp_config: v}
+    else if n == "--identity-file" then {c with identity_file: v}
     else if n == "--accounts-file" then {c with accounts_file: v}
     else if n == "--max-nodes-per-account" then {c with max_nodes_account: v}
     else if n == "--vault-token-file" then {c with vault_token_file: v}
@@ -215,7 +220,7 @@ priv fn configure(args, env) =
         else
             {ok: true, err: "", c: {c with listen: lt, l: l.sock, tenant: or_else(or_else(strings.trim(c.tenant), env("LUMEDESK_TENANT")), "default"), key_material: (main_prog.secret_source(c, env)).hex, secret_file: (main_prog.secret_source(c, env)).file, relays: rs, key_file: or_else(c.key_file, env("LUMEDESK_SERVER_KEY_FILE")), bootstrap: if c.has_bootstrap then c.bootstrap else env("LUMEDESK_BOOTSTRAP_USER"), policy: or_else(c.policy, env("LUMEDESK_POLICY")), audit: or_else(c.audit, env("LUMEDESK_AUDIT_LOG")), state: or_else(or_else(c.state, env("LUMEDESK_COORDINATOR_STATE")), state_path()), admin_listen: txa, al: al.sock, admin_token: if c.has_admin_token then c.admin_token else env("LUMEDESK_ADMIN_TOKEN"), admin_token_file: or_else(c.admin_token_file, env("LUMEDESK_ADMIN_TOKEN_FILE")), rmm_file: or_else(c.rmm_file, env("LUMEDESK_STATE_FILE"))}}
 
-priv fn help() = "LumeDesk coordinator (control plane)" + chr(10) + chr(10) + "Usage: lumedesk-server [OPTIONS] --ticket-secret-hex <TICKET_SECRET_HEX>" + chr(10) + chr(10) + "Options:" + chr(10) + "      --listen <LISTEN>                  [env: LUMEDESK_SERVER_LISTEN=] [default: 0.0.0.0:8080]" + chr(10) + "      --tenant <TENANT>                  [env: LUMEDESK_TENANT=] [default: default]" + chr(10) + "      --ticket-secret-hex <HEX>          [env: LUMEDESK_RELAY_TICKET_SECRET=]" + chr(10) + "      --ticket-secret-file <FILE>        [env: LUMEDESK_RELAY_TICKET_SECRET_FILE=]" + chr(10) + "      --relay <host:port=KEY[;stun=host:port]>  [env: LUMEDESK_RELAYS=]" + chr(10) + "      --key-file <KEY_FILE>              [env: LUMEDESK_SERVER_KEY_FILE=]" + chr(10) + "      --bootstrap-user <USER>            [env: LUMEDESK_BOOTSTRAP_USER=]" + chr(10) + "      --policy <FILE>                    [env: LUMEDESK_POLICY=]" + chr(10) + "      --audit-log <FILE>                 [env: LUMEDESK_AUDIT_LOG=]" + chr(10) + "      --coordinator-state <FILE>         [env: LUMEDESK_COORDINATOR_STATE=]" + chr(10) + "      --admin-listen <ADDR>              [env: LUMEDESK_ADMIN_LISTEN=] [default: 127.0.0.1:8081]" + chr(10) + "      --admin-token <TOKEN>              [env: LUMEDESK_ADMIN_TOKEN=]" + chr(10) + "      --admin-token-file <FILE>          [env: LUMEDESK_ADMIN_TOKEN_FILE=]" + chr(10) + "      --state-file <FILE>                [env: LUMEDESK_STATE_FILE=]" + chr(10) + "      --panel-listen <ADDR>              operator panel over HTTPS (needs the admin token)" + chr(10) + "      --panel-users <FILE>               operators, from `lumedesk-server panel add-user` (chmod 600)" + chr(10) + "      --panel-oidc-clients <FILE>        be an OIDC provider for other programs: lines client_id|sha256-hex-of-secret|https-redirect (chmod 600)" + chr(10) + "      --vault-external <FILE>            script vault values from OpenBao/HashiCorp Vault: lines NAME|https://host/v1/...#field (chmod 600)" + chr(10) + "      --vault-token-file <FILE>          the vault token for --vault-external (chmod 600)" + chr(10) + "      --plugins-dir <DIR>                panel plug-ins: <id>.plugin.json files with actions (scripts) and the operators allowed" + chr(10) + "      --geoip-csv <FILE>                 DB-IP Lite CSV (city or country): places nodes for country:XX policy selectors, the new-place alert and the panel map" + chr(10) + "      --smtp-config <FILE>               turns on accounts (e-mail + password): the SMTP server for the codes (host=, port=, tls=ssl|starttls, user=, password=, from=; owner-only file)" + chr(10) + "      --accounts-file <FILE>             where the accounts are kept (default: accounts.txt next to --state)" + chr(10) + "      --max-nodes-per-account <N>        machines one account may add (0 = no limit, the default)" + chr(10) + "      --panel-host <NAME>                allowed Host and certificate name (repeatable)" + chr(10) + "      --panel-cert <PEM> --panel-key <PEM>   operator certificate (default: self-signed)" + chr(10) + "      --panel-sni <names|cert|key>          another domain and its certificate, chosen by SNI (repeatable)" + chr(10) + "      --panel-allow <cidr,...>              only these networks reach the panel (repeatable; default: all)" + chr(10) + "      --webhook-url <https URL>          POST every audit event as signed JSON" + chr(10) + "      --alert-hours <FROM-TO[,UTC±H]>    audit session_off_hours for sessions started outside these hours" + chr(10) + "      --admin-read-token-file <PATH>     second admin token that may only list and show (created if missing)" + chr(10) + "      --api-clients-file <PATH>         API clients with scopes and expiry (made by `api-client add`)" + chr(10) + "      --webhook-secret-file <FILE>       HMAC key of X-LumeDesk-Signature (chmod 600)" + chr(10) + "      --webhook-format <FORMAT>          generic (signed JSON), slack, teams, discord or telegram" + chr(10) + "      --webhook-chat-id <ID>             the Telegram chat for --webhook-format telegram" + chr(10) + "      --syslog-tls <HOST:PORT>           every audit event also to a SIEM by syslog over TLS (RFC 5425, usually 6514)" + chr(10) + "      --backup-dir <dir> --backup-from <dir>  one copy a day of the state, keys and users (14 days kept)" + chr(10) + "      --s3-url <https://...>             send the audit log every hour to S3-compatible storage (with --s3-region," + chr(10) + "                                         --s3-access-key, --s3-secret-file <FILE chmod 600>)" + chr(10) + "      --oidc-issuer <https URL> --oidc-client-id <ID> [--oidc-client-secret-file <FILE>] [--oidc-redirect <URL>]" + chr(10) + "      --update-dir <DIR>                 agent releases are served only from files inside this directory" + chr(10) + "                                         panel single sign-on; allowed e-mails are oidc:<email> lines of --panel-users" + chr(10) + "Commands:" + chr(10) + "  admin ...                              admin API client" + chr(10) + "  panel add-user <NAME> [--totp]         a panel operator line (password from standard input)" + chr(10) + "      --check-only" + chr(10) + "  -h, --help"
+priv fn help() = "LumeDesk coordinator (control plane)" + chr(10) + chr(10) + "Usage: lumedesk-server [OPTIONS] --ticket-secret-hex <TICKET_SECRET_HEX>" + chr(10) + chr(10) + "Options:" + chr(10) + "      --listen <LISTEN>                  [env: LUMEDESK_SERVER_LISTEN=] [default: 0.0.0.0:8080]" + chr(10) + "      --tenant <TENANT>                  [env: LUMEDESK_TENANT=] [default: default]" + chr(10) + "      --ticket-secret-hex <HEX>          [env: LUMEDESK_RELAY_TICKET_SECRET=]" + chr(10) + "      --ticket-secret-file <FILE>        [env: LUMEDESK_RELAY_TICKET_SECRET_FILE=]" + chr(10) + "      --relay <host:port=KEY[;stun=host:port]>  [env: LUMEDESK_RELAYS=]" + chr(10) + "      --key-file <KEY_FILE>              [env: LUMEDESK_SERVER_KEY_FILE=]" + chr(10) + "      --bootstrap-user <USER>            [env: LUMEDESK_BOOTSTRAP_USER=]" + chr(10) + "      --policy <FILE>                    [env: LUMEDESK_POLICY=]" + chr(10) + "      --audit-log <FILE>                 [env: LUMEDESK_AUDIT_LOG=]" + chr(10) + "      --coordinator-state <FILE>         [env: LUMEDESK_COORDINATOR_STATE=]" + chr(10) + "      --admin-listen <ADDR>              [env: LUMEDESK_ADMIN_LISTEN=] [default: 127.0.0.1:8081]" + chr(10) + "      --admin-token <TOKEN>              [env: LUMEDESK_ADMIN_TOKEN=]" + chr(10) + "      --admin-token-file <FILE>          [env: LUMEDESK_ADMIN_TOKEN_FILE=]" + chr(10) + "      --state-file <FILE>                [env: LUMEDESK_STATE_FILE=]" + chr(10) + "      --panel-listen <ADDR>              operator panel over HTTPS (needs the admin token)" + chr(10) + "      --panel-users <FILE>               operators, from `lumedesk-server panel add-user` (chmod 600)" + chr(10) + "      --panel-oidc-clients <FILE>        be an OIDC provider for other programs: lines client_id|sha256-hex-of-secret|https-redirect (chmod 600)" + chr(10) + "      --vault-external <FILE>            script vault values from OpenBao/HashiCorp Vault: lines NAME|https://host/v1/...#field (chmod 600)" + chr(10) + "      --vault-token-file <FILE>          the vault token for --vault-external (chmod 600)" + chr(10) + "      --plugins-dir <DIR>                panel plug-ins: <id>.plugin.json files with actions (scripts) and the operators allowed" + chr(10) + "      --lock-file <FILE>                 network lock: the list signed by the owner (lumedesk lock), handed to the machines" + chr(10) + "      --geoip-csv <FILE>                 DB-IP Lite CSV (city or country): places nodes for country:XX policy selectors, the new-place alert and the panel map" + chr(10) + "      --identity-file <FILE>            who may join with the identity token of a cloud, Kubernetes or CI provider instead of a key (JSON: identities)" + chr(10) + "      --smtp-config <FILE>               turns on accounts (e-mail + password): the SMTP server for the codes (host=, port=, tls=ssl|starttls, user=, password=, from=; owner-only file)" + chr(10) + "      --accounts-file <FILE>             where the accounts are kept (default: accounts.txt next to --state)" + chr(10) + "      --max-nodes-per-account <N>        machines one account may add (0 = no limit, the default)" + chr(10) + "      --panel-host <NAME>                allowed Host and certificate name (repeatable)" + chr(10) + "      --panel-cert <PEM> --panel-key <PEM>   operator certificate (default: self-signed)" + chr(10) + "      --panel-sni <names|cert|key>          another domain and its certificate, chosen by SNI (repeatable)" + chr(10) + "      --panel-allow <cidr,...>              only these networks reach the panel (repeatable; default: all)" + chr(10) + "      --webhook-url <https URL>          POST every audit event as signed JSON" + chr(10) + "      --alert-hours <FROM-TO[,UTC±H]>    audit session_off_hours for sessions started outside these hours" + chr(10) + "      --admin-read-token-file <PATH>     second admin token that may only list and show (created if missing)" + chr(10) + "      --api-clients-file <PATH>         API clients with scopes and expiry (made by `api-client add`)" + chr(10) + "      --webhook-secret-file <FILE>       HMAC key of X-LumeDesk-Signature (chmod 600)" + chr(10) + "      --webhook-format <FORMAT>          generic (signed JSON), slack, teams, discord or telegram" + chr(10) + "      --webhook-chat-id <ID>             the Telegram chat for --webhook-format telegram" + chr(10) + "      --syslog-tls <HOST:PORT>           every audit event also to a SIEM by syslog over TLS (RFC 5425, usually 6514)" + chr(10) + "      --backup-dir <dir> --backup-from <dir>  one copy a day of the state, keys and users (14 days kept)" + chr(10) + "      --s3-url <https://...>             send the audit log every hour to S3-compatible storage (with --s3-region," + chr(10) + "                                         --s3-access-key, --s3-secret-file <FILE chmod 600>)" + chr(10) + "      --oidc-issuer <https URL> --oidc-client-id <ID> [--oidc-client-secret-file <FILE>] [--oidc-redirect <URL>]" + chr(10) + "      --update-dir <DIR>                 agent releases are served only from files inside this directory" + chr(10) + "                                         panel single sign-on; allowed e-mails are oidc:<email> lines of --panel-users" + chr(10) + "Commands:" + chr(10) + "  admin ...                              admin API client" + chr(10) + "  panel add-user <NAME> [--totp]         a panel operator line (password from standard input)" + chr(10) + "      --check-only" + chr(10) + "  -h, --help"
 
 priv fn line(level, msg) = main_prog.rfc3339(os_unix_time()) + " " + level + " lumedesk_server: " + msg
 
@@ -651,9 +656,15 @@ priv fn hooks_start(c) =
             let z = fs_mkdir_private(dir) in
             {ok: true, err: "", wh: {on: true, url: c.webhook_url, key: k.hex, q: webhooks.queue_new(), jobs: Nil, dir: dir, exe: selfexe.sxe_path(), format: c.webhook_format, chat: c.webhook_chat, syslog: c.syslog}}
 
-# ---- Accounts: the file, the sweep and the e-mail queue. The e-mail goes through the chameleon
-# (mailer.src: Python's smtplib in a child process, TLS only); at most 4 at a time, 200 waiting.
-fn main_accounts_path(c) = if c.accounts_file != "" then c.accounts_file else if c.state != "" then storage.join_path(main_state_dir_of(c.state), "accounts.txt") else ""
+# ---- Accounts: the file, the sweep and the e-mail queue. The e-mail goes through std/smtp
+# (mailer.src, in a child process, TLS only); at most 4 at a time, 200 waiting.
+fn main_accounts_path(c) =
+    if c.accounts_file != "" then
+        c.accounts_file
+    else if c.state != "" then
+        storage.join_path(main_state_dir_of(c.state), "accounts.txt")
+    else
+        ""
 
 fn main_mail_jobs() = 4
 
@@ -677,6 +688,25 @@ priv fn accounts_start(c) =
         let k = mailer.mlr_config_ok(fs_read_file(c.smtp_config)) in
         if not k.ok then {ok: false, err: c.smtp_config + ": " + k.err, a: accounts.acc_new(""), ml: mail_none(), max: 0}
         else (let z = fs_mkdir_private(dir) in {ok: true, err: "", a: accounts.acc_parse(text, ""), ml: {on: true, cfg: absolute(c.smtp_config), dir: dir, exe: selfexe.sxe_path(), jobs: Nil, wait: Nil, path: path, next_save: 0, next_sweep: 0}, max: toint(c.max_nodes_account)})
+
+# 16 §36: --identity-file, and the keys of the providers it names.
+priv fn ident_start(c) =
+    let b = storage.base_config() in
+    let dir = storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "fetch") in
+    let off = cloud_id.cid_new(Nil) in
+    let small = fn(p) => if fs_path_exists(p) == 1 and fs_size(p) <= 1048576 then fs_read_file(p) else "" in
+    let r = if c.identity_file == "" then {ok: true, err: "", rules: Nil} else cloud_id.cid_rules(huj_sanitize(small(c.identity_file)), small) in
+    let st = cloud_id.cid_new(r.rules) in
+    let z = if r.rules == Nil then 0 else fs_mkdir_private(dir) in
+    {ok: r.ok, err: c.identity_file + ": " + r.err, st: st, w: cloud_id.cid_work(st, dir)}
+
+priv fn ident_turn(w, srv, now, register) =
+    if w.xs == Nil then {w: w, srv: srv}
+    else
+        let r = crypto.random(8) in
+        let t = if r.ok then cloud_id.cid_turn(w, srv.ident, selfexe.sxe_path(), r.data_bytes, now) else {w: w, st: srv.ident, note: ""} in
+        let z = if t.note == "" then 0 else register(line("INFO", "identities: " + t.note)) in
+        {w: t.w, srv: server.coord_srv_ident(srv, t.st)}
 
 priv fn mail_turn(ml, srv0, now, register) =
     let t = server.coord_srv_take_mails(srv0) in
@@ -723,23 +753,41 @@ priv fn serve(c, id, coord, rmm, pol, register, deadline) =
         let vs = vault_start(c) in
         let geo = geoip.geo_load(c.geoip_csv) in
         let ac = accounts_start(c) in
+        let id = ident_start(c) in
         let zg = if c.geoip_csv != "" and geo.ok then register(line("INFO", "geoip: " + str(geo.db.n) + " IPv4 ranges")) else 0 in
         let ah = if c.alert_hours == "" then {ok: true, h: session_log.slog_hours_off()} else session_log.slog_hours_parse(c.alert_hours) in
         if not geo.ok then
             (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", "geoip: " + geo.err)) in 2)
         else if not ac.ok then
             (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", "accounts: " + ac.err)) in 2)
+        else if not id.ok then
+            (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", "identities: " + id.err)) in 2)
         else if not vs.ok then
             (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", "external vault: " + vs.err)) in 2)
         else if not pn.ok or not hs.ok or not s3s.ok or not ah.ok then
             (let y = server.coord_srv_shut(a.srv) in let z2 = register(line("ERROR", if not pn.ok then "panel: " + pn.err else if not hs.ok then "webhooks: " + hs.err else if not ah.ok then "invalid value for '--alert-hours' (e.g. 08-18 or 08-18,UTC-3)" else "s3: " + s3s.err)) in 1)
         else
             let z3 = if hs.wh.on then register(line("INFO", "webhooks to " + c.webhook_url)) else 0 in
-            let za3 = if ac.ml.on then register(line("INFO", "accounts on: " + str(accounts.acc_count(ac.a)) + " accounts, e-mail through the chameleon (Python smtplib)")) else 0 in
-            let s = main_prog_loop({(server.coord_srv_accounts(a.srv, ac.a, ac.ml.on, ac.max)) with c: if c.geoip_csv == "" then a.srv.c else coordinator.coordinator_with_geo(a.srv.c, geo.db), rmm: rmm.s, links: rmm.ls, slog: session_log.slog_with_hours(a.srv.slog, ah.h)}, {ml: ac.ml, pn: pn.pn, wh: hs.wh, s3: s3s.s3, bk: {dir: c.backup_dir, from: c.backup_from, last: "", next: 0}, vx: vs.vx}, pol, c.policy != "", register, deadline) in
+            let za3 = if ac.ml.on then register(line("INFO", "accounts on: " + str(accounts.acc_count(ac.a)) + " accounts, e-mail through std/smtp")) else 0 in
+            let s = main_prog_loop({(server.coord_srv_accounts(server.coord_srv_ident(a.srv, id.st), ac.a, ac.ml.on, ac.max)) with c: if c.geoip_csv == "" then a.srv.c else coordinator.coordinator_with_geo(a.srv.c, geo.db), rmm: rmm.s, links: rmm.ls, slog: session_log.slog_with_hours(a.srv.slog, ah.h)}, {idw: id.w, ml: ac.ml, pn: pn.pn, wh: hs.wh, s3: s3s.s3, lk: {path: c.lock_file, next: 0, data: ""}, bk: {dir: c.backup_dir, from: c.backup_from, last: "", next: 0}, vx: vs.vx}, pol, c.policy != "", register, deadline) in
             let y = server.coord_srv_shut(s.srv) in
             let yp = if s.ex.pn.on then panel_server.panel_close(s.ex.pn.p) else 0 in
             0
+
+# 16 §31: --lock-file, the signed list of machines the owner copies here; read again every 5 s, handed on when it changes.
+priv fn lock_turn(lk, srv, now, register) =
+    if lk.path == "" or now < lk.next then
+        {lk: lk, srv: srv}
+    else
+        let l1 = {lk with next: now + 5000} in
+        let t = if fs_path_exists(lk.path) == 1 and fs_size(lk.path) > 0 and fs_size(lk.path) <= nlk_max_bytes() * 2 + 4 then strings.trim(fs_read_file(lk.path)) else "" in
+        let h = oct_of_hex(t) in
+        if t == "" or t == lk.data then
+            {lk: l1, srv: srv}
+        else
+            let r = if h.ok then server.coord_srv_lock(srv, h.v) else {ok: false, err: "not a signed document", srv: srv} in
+            let z = register(line(if r.ok then "INFO" else "WARN", if r.ok then "network lock: the signed list was handed to the machines" else "network lock refused: " + r.err)) in
+            {lk: {l1 with data: t}, srv: r.srv}
 
 # Política: tick a cada 2 s (recarga.src); mudou -> netmap recalculado e deltas empurrados.
 priv fn main_prog_loop(srv0, ex, pol, has_pol, register, deadline) =
@@ -756,8 +804,10 @@ priv fn main_prog_loop(srv0, ex, pol, has_pol, register, deadline) =
         let s3 = seq_fold(t.audit, s2, fn(acc, e) => let z = register(line(if e.outcome == "ok" then "INFO" else "WARN", e.kind + ": " + e.detail)) in server.do_audit(acc, e.kind, e.outcome, "", e.detail)) in
         let b = backup_turn(ex.bk, s3, server.coord_srv_now_ms()) in
         let vt = vault_turn(ex.vx, b.srv, server.coord_srv_now_ms(), register) in
-        let mt = mail_turn(ex.ml, vt.srv, server.coord_srv_now_ms(), register) in
-        main_prog_loop(mt.srv, {ml: mt.ml, pn: {pn with p: ps.p}, wh: hk.wh, s3: s3_turn(ex.s3, server.coord_srv_now_ms()), bk: b.bk, vx: vt.vx}, t.r, has_pol, register, deadline)
+        let lk = lock_turn(ex.lk, vt.srv, server.coord_srv_now_ms(), register) in
+        let mt = mail_turn(ex.ml, lk.srv, server.coord_srv_now_ms(), register) in
+        let iw = ident_turn(ex.idw, mt.srv, server.coord_srv_now_ms(), register) in
+        main_prog_loop(iw.srv, {idw: iw.w, ml: mt.ml, lk: lk.lk, pn: {pn with p: ps.p}, wh: hk.wh, s3: s3_turn(ex.s3, server.coord_srv_now_ms()), bk: b.bk, vx: vt.vx}, t.r, has_pol, register, deadline)
 
 # "admin" como primeiro argumento: cliente da API admin (rmm/cli_admin.src); a saída já traz as quebras de linha.
 fn execute_admin(args) = let r = cli_admin.cli_admin_execute(args, os_unix_time()) in let z = emit(r.output) in r.code_n
@@ -841,10 +891,11 @@ priv fn opt(args, name) = seq_fold(seq_range(0, count(args)), "", fn(acc, i) => 
 fn execute_invite(args) =
     let k = oct_of_hex(opt(args, "--server-key")) in
     let t = opt(args, "--token") in
-    if opt(args, "--server") == "" or not k.ok or count(k.v) != 64 or (slice(t, 0, 4) != "ldk_" and slice(t, 0, 4) != "ldl_") then
-        (let e = emit("usage: lumedesk invite --server <public host:port> --server-key <128 hex> --token <ldk_... or ldl_...>" + chr(10)) in 2)
+    let lk = oct_of_hex(opt(args, "--lock-key")) in
+    if not lk.ok or (opt(args, "--lock-key") != "" and count(lk.v) != 32) or opt(args, "--server") == "" or not k.ok or count(k.v) != 64 or (slice(t, 0, 4) != "ldk_" and slice(t, 0, 4) != "ldl_") then
+        (let e = emit("usage: lumedesk invite --server <public host:port> --server-key <128 hex> --token <ldk_... or ldl_...> [--lock-key <64 hex>]" + chr(10)) in 2)
     else
-        (let o = emit(invite.invite_encode(opt(args, "--server"), k.v, t) + chr(10)) in 0)
+        (let o = emit(invite.invite_encode_lock(opt(args, "--server"), k.v, t, lk.v) + chr(10)) in 0)
 
 fn execute_release(args) =
     let sub = if args == Nil then "" else seq_nth(args, 0) in
@@ -863,6 +914,7 @@ fn execute_release(args) =
         if not seed.ok or count(seed.v) != 32 then (let e = emit("error: " + kf + " must be a private file (chmod 600) with the 64-hex release seed" + chr(10)) in 1)
         else if size <= 0 or size > update.max_publish() then (let e = emit("error: " + bin + " must exist and be at most " + str(update.max_publish()) + " bytes" + chr(10)) in 1)
         else if not update.version_valid(opt(args, "--version")) then (let e = emit("error: --version must be dotted digits" + chr(10)) in 1)
+        else if not update.upd_version_fits(fs_read_file(bin), opt(args, "--platform"), opt(args, "--version")) then (let e = emit("error: " + bin + " is version " + update.upd_file_version(fs_read_file(bin)) + ", not " + opt(args, "--version") + " (nothing signed)" + chr(10)) in 1)
         else
             let m = {product: "lumedesk-agent", platform: opt(args, "--platform"), version: opt(args, "--version"), size: size, sha256: update.update_digest(fs_read_file(bin))} in
             let sig = update.manifest_sign(m, seed.v) in

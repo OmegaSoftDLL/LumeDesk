@@ -1,0 +1,418 @@
+# doh.src — encrypted DNS for the whole computer (15, item T10): DNS over HTTPS (RFC 8484), on Windows
+#
+#   doh_request(cfg, query) / doh_response(bytes)           one HTTP/1.1 exchange, without I/O
+#   doh_main([text]) -> exit code                           the child: `lumedesk __doh <text>`
+#   doh_sup_new() -> d;  doh_sup_turn(d, want, now_ms) -> {d, log}     the node's side: keeps the child running
+#   doh_clean()                                             removes a rule left by a node that was killed
+#
+# The child answers DNS at 127.53.0.53:53 (UDP and TCP) and asks the chosen server over TLS 1.3, with the certificate
+# checked against the system's roots and the server's name. It is another process, so a slow server never holds the
+# VPN or a remote session. The server is reached by address: no plain DNS question is needed to find it.
+#
+# Windows is told to ask the child (NRPT rule for every name; the rules of *.lume and of split_dns are more exact and
+# win) only after one encrypted answer arrived. When the server stops answering for doh_give_up_ms(), the rule goes
+# away and the usual DNS is back until an encrypted answer comes again; with "strict" the rule stays and names do not
+# resolve meanwhile. The child ends, and takes the rule with it, when the node's sign of life stops.
+
+use std/seq
+use std/map
+use std/netctl
+use std/process
+use std/tls
+use std/sysinfo
+use ../codec/octets
+use ../codec/strings
+use doh_config
+use dns_policy
+use ../service/selfexe
+
+fn doh_ip() = "127.53.0.53"
+
+fn doh_rule() = "secure-dns"
+
+fn doh_max_query() = 4096
+
+fn doh_max_answer() = 65535
+
+fn doh_job_ms() = 4000
+
+fn doh_give_up_ms() = 15000
+
+fn doh_alive_ms() = 20000
+
+fn doh_silence_ms() = 15000
+
+priv fn max_jobs() = 256
+
+priv fn max_tcp() = 32
+
+priv fn max_up() = 4
+
+law doh_answer_fits_tcp(n: int) = if n >= 0 and n <= 65535 then n <= doh_max_answer() else 1 == 1
+
+# ---- Without I/O
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, from: 0}, fn(acc, i) => if at(t, i) == sep then {xs: Cons(slice(t, acc.from, i), acc.xs), from: i + 1} else acc) in
+    seq_rev(Cons(slice(t, r.from, count(t)), r.xs))
+
+priv fn u16(b, i) = oct_on(b, i) * 256 + oct_on(b, i + 1)
+
+priv fn be16(n) = chr(n / 256) + chr(n % 256)
+
+# Offset after the name of the first question (-1 = malformed); compression is not valid there.
+priv fn name_end(q, i, total) =
+    if i >= count(q) then
+        0 - 1
+    else
+        let n = oct_on(q, i) in
+        if n == 0 then
+            i + 1
+        else if n > 63 or total + n + 1 > 255 then
+            0 - 1
+        else
+            name_end(q, i + 1 + n, total + n + 1)
+
+priv fn question_end(q) = let e = name_end(q, 12, 0) in if e < 0 or e + 4 > count(q) then 0 - 1 else e + 4
+
+# A question this child may send on: one standard query with one question.
+fn doh_query_ok(q) = count(q) >= 17 and count(q) <= doh_max_query() and oct_on(q, 2) < 8 and u16(q, 4) == 1 and question_end(q) > 0
+
+# Header and question only, with a response code and maybe TC: 2 = SERVFAIL.
+priv fn bare(q, rcode, tc) = slice(q, 0, 2) + chr(128 + bit_and(oct_on(q, 2), 1) + (if tc then 2 else 0)) + chr(128 + rcode) + be16(1) + be16(0) + be16(0) + be16(0) + slice(q, 12, question_end(q))
+
+fn doh_servfail(q) = bare(q, 2, false)
+
+# The answer for a UDP question: whole up to 512 bytes, or 1232 when the question carries EDNS; else TC, and the asker
+# comes back over TCP.
+fn doh_udp_answer(q, a) =
+    if count(a) <= (if u16(q, 10) > 0 then 1232 else 512) then
+        a
+    else
+        bare(q, bit_and(oct_on(a, 3), 15), true)
+
+# The identifier goes as 0 (RFC 8484 §4.1) and the asker's comes back in the answer.
+fn doh_request(cfg, q) = "POST " + cfg.path + " HTTP/1.1\r\nHost: " + cfg.name + "\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: " + str(count(q)) + "\r\n\r\n" + "\0\0" + slice(q, 2, count(q))
+
+fn doh_matches(q, a) = count(a) >= 12 and count(a) <= doh_max_answer() and oct_on(a, 2) >= 128 and u16(a, 4) == 1 and strings.lowercase(slice(a, 12, question_end(q))) == strings.lowercase(slice(q, 12, question_end(q)))
+
+fn doh_give_back(q, a) = slice(q, 0, 2) + slice(a, 2, count(a))
+
+priv fn find(b, what, i) =
+    if i + count(what) > count(b) then
+        0 - 1
+    else if slice(b, i, i + count(what)) == what then
+        i
+    else
+        find(b, what, i + 1)
+
+priv fn digits(t) = count(t) >= 1 and count(t) <= 6 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1
+
+priv fn hex_size(t) =
+    let d = fn(o) => if o >= 48 and o <= 57 then o - 48 else if o >= 97 and o <= 102 then o - 87 else 0 - 1 in
+    let s = strings.lowercase(strings.trim(seq_nth(cut(t, ";"), 0))) in
+    if count(s) < 1 or count(s) > 5 then 0 - 1 else seq_fold(seq_range(0, count(s)), 0, fn(acc, i) => let v = d(ord(at(s, i))) in if acc < 0 or v < 0 then 0 - 1 else acc * 16 + v)
+
+priv fn wait() = {st: 0, body: "", rest: "", close: false}
+
+priv fn broken() = {st: 2, body: "", rest: "", close: true}
+
+# Chunked body from i: {st, body, end}.
+priv fn chunks(b, i, acc, k) =
+    let e = find(b, "\r\n", i) in
+    if k > 256 or count(acc) > doh_max_answer() or e < 0 and count(b) - i > 64 then
+        {st: 2, body: "", end: i}
+    else if e < 0 then
+        {st: 0, body: "", end: i}
+    else
+        let n = hex_size(slice(b, i, e)) in
+        if n < 0 or n > doh_max_answer() then
+            {st: 2, body: "", end: i}
+        else if count(b) < e + 2 + n + 2 then
+            {st: 0, body: "", end: i}
+        else if slice(b, e + 2 + n, e + 4 + n) != "\r\n" then
+            {st: 2, body: "", end: i}
+        else if n == 0 then
+            {st: 1, body: acc, end: e + 4}
+        else
+            chunks(b, e + 4 + n, acc + slice(b, e + 2, e + 2 + n), k + 1)
+
+# st: 0 = more bytes are needed, 1 = a whole answer (body; rest = what came after it), 2 = not an answer. A status
+# other than 200 is an answer with an empty body.
+fn doh_response(b) =
+    let h = find(slice(b, 0, 8192), "\r\n\r\n", 0) in
+    if h < 0 then
+        if count(b) >= 8192 or (count(b) >= 7 and slice(b, 0, 7) != "HTTP/1.") then broken() else wait()
+    else
+        let ls = cut(slice(b, 0, h), "\n") in
+        let first = seq_nth(ls, 0) in
+        let field_of = fn(name) => seq_fold(ls, "", fn(acc, l) => let p = find(l, ":", 0) in if p == count(name) and strings.lowercase(slice(l, 0, p)) == name then strings.lowercase(strings.trim(slice(l, p + 1, count(l)))) else acc) in
+        let n = field_of("content-length") in
+        let shut = field_of("connection") == "close" in
+        let good = slice(first, 8, 12) == " 200" and field_of("content-type") == "application/dns-message" in
+        if slice(first, 0, 7) != "HTTP/1." then broken()
+        else if field_of("transfer-encoding") == "chunked" then (let c = chunks(b, h + 4, "", 0) in {st: c.st, body: if c.st == 1 and good then c.body else "", rest: slice(b, c.end, count(b)), close: shut or c.st == 2})
+        else if not digits(n) or toint(n) > doh_max_answer() then broken()
+        else if count(b) < h + 4 + toint(n) then wait()
+        else {st: 1, body: if good then slice(b, h + 4, h + 4 + toint(n)) else "", rest: slice(b, h + 4 + toint(n), count(b)), close: shut}
+
+# A question of our own, to learn whether the server answers: the address of its own name.
+fn doh_probe(cfg) = "LD\x01\0" + be16(1) + be16(0) + be16(0) + be16(0) + seq_fold(cut(cfg.name, "."), "", fn(acc, l) => acc + chr(count(l)) + l) + "\0" + be16(1) + be16(1)
+
+# Whether the rule stays: on = now; ok_at and bad_at = the last good answer and the first failure after it (-1 none).
+fn doh_rule_stays(on, strict, bad_at, now) = on and (strict or bad_at < 0 or now - bad_at < doh_give_up_ms())
+
+# ---- The child
+#
+# job = {q, kind (0 probe, 1 UDP, 2 TCP), ip, port, fd, until, tries}
+# up = {id, fd, conn, buf, busy, job, at (last use)}; tcp: fd -> {buf, out, at}
+
+priv fn no_job() = {q: "", kind: 0, ip: "", port: 0, fd: 0 - 1, until: 0, tries: 0}
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn listen_all() =
+    let ep = epoll_create_fd() in
+    let u = net_udp_bind_addr(doh_ip(), 53) in
+    let t = net_tcp_listen_addr(doh_ip(), 53) in
+    let a = net_set_nonblocking(u, 1) + net_set_nonblocking(t, 1) in
+    let b = epoll_add(ep, u, u, epoll_in()) in
+    let c = epoll_add(ep, t, t, epoll_in()) in
+    {ok: ep >= 0 and u >= 0 and t >= 0, ep: ep, u: u, t: t}
+
+priv fn state(cfg, l, now) = {cfg: cfg, ep: l.ep, u: l.u, t: l.t, ups: Nil, jobs: Nil, tcp: map_new(), on: false, bad_at: 0 - 1, probe_at: now, alive: now, down_until: 0, next_ip: 0, again: false}
+
+priv fn add_job(s, j) =
+    if count(s.jobs) >= max_jobs() then
+        answer(s, j, doh_servfail(j.q))
+    else
+        {s with jobs: seq_concat(s.jobs, [j])}
+
+priv fn answer(s, j, a) =
+    if j.kind == 1 then
+        (let z = net_udp_send_to(s.u, j.ip, j.port, doh_udp_answer(j.q, a)) in s)
+    else if j.kind == 2 and map_has(s.tcp, j.fd) == 1 then
+        (let c = map_get(s.tcp, j.fd) in flush(s, j.fd, {c with out: c.out + be16(count(a)) + a}))
+    else
+        s
+
+priv fn flush(s, fd, c) =
+    let n = if c.out == "" then 0 else net_send_some(fd, c.out) in
+    if n < 0 then drop_tcp(s, fd) else {s with tcp: map_put(s.tcp, fd, {c with out: slice(c.out, n, count(c.out))})}
+
+priv fn drop_tcp(s, fd) = let z = epoll_del(s.ep, fd) + net_close(fd) in {s with tcp: map_remove(s.tcp, fd)}
+
+priv fn good(s) = {s with bad_at: 0 - 1}
+
+priv fn failed(s, j, now) = answer({s with bad_at: if s.bad_at < 0 then now else s.bad_at}, j, doh_servfail(j.q))
+
+priv fn read_udp(s, now, k) =
+    let d = net_udp_recv_from(s.u, doh_max_query() + 1) in
+    if count(d) == 0 or k >= 64 then
+        s
+    else
+        let ip = net_last_peer_ip() in
+        let port = net_last_peer_port() in
+        if d == "LDKEEP" then (let z = net_udp_send_to(s.u, ip, port, if s.on then "LDOK1" else "LDOK0") in read_udp({s with alive: now}, now, k + 1))
+        else if not doh_query_ok(d) then read_udp(s, now, k + 1)
+        else read_udp(add_job(s, {q: d, kind: 1, ip: ip, port: port, fd: 0 - 1, until: now + doh_job_ms(), tries: 0}), now, k + 1)
+
+priv fn accept(s, now, k) =
+    let fd = if k >= 16 then 0 - 1 else net_tcp_accept_now(s.t) in
+    if fd < 0 then s
+    else if map_size(s.tcp) >= max_tcp() then (let z = net_close(fd) in accept(s, now, k + 1))
+    else
+        let a = net_set_nonblocking(fd, 1) + epoll_add(s.ep, fd, fd, epoll_in()) in
+        accept({s with tcp: map_put(s.tcp, fd, {buf: "", out: "", at: now})}, now, k + 1)
+
+# Whole questions of a TCP client: 2 bytes of size, then the message.
+priv fn take_tcp(s, fd, now, k) =
+    let c = map_get(s.tcp, fd) in
+    let n = if count(c.buf) < 2 then 0 else u16(c.buf, 0) in
+    if count(c.buf) < 2 or (n <= doh_max_query() and count(c.buf) < n + 2) or k >= 16 then s
+    else if not doh_query_ok(slice(c.buf, 2, n + 2)) then drop_tcp(s, fd)
+    else take_tcp(add_job({s with tcp: map_put(s.tcp, fd, {c with buf: slice(c.buf, n + 2, count(c.buf))})}, {q: slice(c.buf, 2, n + 2), kind: 2, ip: "", port: 0, fd: fd, until: now + doh_job_ms(), tries: 0}), fd, now, k + 1)
+
+priv fn read_tcp(s, fd, now) =
+    let c0 = map_get(s.tcp, fd) in
+    let r = net_recv_some(fd, 8192) in
+    if r.n == 0 - 2 then (if now - c0.at > 30000 then drop_tcp(s, fd) else if c0.out != "" then flush(s, fd, c0) else s)
+    else if r.n <= 0 or count(c0.buf) + r.n > 70000 then drop_tcp(s, fd)
+    else take_tcp({s with tcp: map_put(s.tcp, fd, {c0 with buf: c0.buf + r.data, at: now})}, fd, now, 0)
+
+# A new connection to the server, trying its addresses in turn. This waits (at most 1.5 s + 2 s for each address, so
+# less than doh_silence_ms() for all four), which
+# only holds this process.
+priv fn connect(s, k) =
+    if k >= count(s.cfg.ips) then
+        {ok: false, s: s}
+    else
+        let i = (s.next_ip + k) % count(s.cfg.ips) in
+        let fd = net_tcp_connect_addr_timeout(seq_nth(s.cfg.ips, i), 443, 1500) in
+        let c = if fd < 0 then {ok: 0, err: "", conn: buf_new(1)} else tls_upgrade(fd, s.cfg.name, 2000) in
+        if c.ok != 1 then
+            connect(s, k + 1)
+        else
+            let a = net_tcp_nodelay(fd, 1) + epoll_add(s.ep, fd, fd, epoll_in()) in
+            {ok: true, s: {s with next_ip: i, ups: seq_concat(s.ups, [{id: fd, conn: c.conn, buf: "", busy: false, job: no_job(), at: now_ms()}])}}
+
+priv fn set_up(s, u) = {s with ups: seq_map(s.ups, fn(x) => if x.id == u.id then u else x)}
+
+priv fn drop_up(s, u) =
+    let z = epoll_del(s.ep, u.id) + tls_close(u.conn) in
+    {s with ups: seq_filter(s.ups, fn(x) => x.id != u.id)}
+
+# The question of a connection that ended: once more on another connection, then it fails.
+priv fn retry(s, j, now) =
+    if j.tries >= 1 or now >= j.until then
+        failed(s, j, now)
+    else
+        {s with jobs: Cons({j with tries: j.tries + 1}, s.jobs)}
+
+priv fn lost(s, u, now) = let s1 = drop_up(s, u) in if u.busy then retry(s1, u.job, now) else s1
+
+priv fn read_up(s, u, now, k) =
+    let r = tls_recv(u.conn, 16384, 0) in
+    if r.ok != 1 then
+        if r.closed == 1 then lost(s, u, now) else if u.busy and now >= u.job.until then (let s1 = drop_up(s, u) in failed(s1, u.job, now)) else if not u.busy and now - u.at > 25000 then drop_up(s, u) else set_up(s, u)
+    else if not u.busy or k >= 32 then
+        lost(s, u, now)
+    else
+        let b = u.buf + r.data in
+        let h = doh_response(b) in
+        if h.st == 0 then read_up(s, {u with buf: b}, now, k + 1)
+        else if h.st == 2 or not doh_matches(u.job.q, h.body) then (let s1 = drop_up(s, u) in failed(s1, u.job, now))
+        else
+            let s1 = answer(good(s), u.job, doh_give_back(u.job.q, h.body)) in
+            if h.close or h.rest != "" then drop_up(s1, u) else set_up(s1, {u with buf: "", busy: false, job: no_job(), at: now})
+
+# Waiting questions go to free connections; a new one is opened while there are fewer than max_up().
+priv fn dispatch(s, k) =
+    if s.jobs == Nil or k >= max_jobs() then
+        s
+    else
+        let now = now_ms() in
+        let j = seq_nth(s.jobs, 0) in
+        let rest = {s with jobs: seq_drop(s.jobs, 1)} in
+        let free = seq_filter(s.ups, fn(u) => not u.busy) in
+        if now >= j.until or now < s.down_until then
+            dispatch(failed(rest, j, now), k + 1)
+        else if free != Nil then
+            let u = seq_nth(free, 0) in
+            let w = tls_send(u.conn, doh_request(s.cfg, j.q)) in
+            dispatch(if w.ok == 1 then set_up(rest, {u with busy: true, job: j, buf: "", at: now}) else retry(drop_up(rest, u), j, now), k + 1)
+        else if count(s.ups) >= max_up() then
+            s
+        else
+            let c = connect(s, 0) in
+            dispatch(if c.ok then c.s else {c.s with down_until: now_ms() + 2000}, k + 1)
+
+# The rule of Windows follows the state; on = what it is now.
+priv fn rule(s, now) =
+    if s.on and not doh_rule_stays(s.on, s.cfg.strict, s.bad_at, now) then (let z = dnp_del(doh_rule()) in {s with on: false, probe_at: now + 10000})
+    else if not s.on and s.again and s.bad_at < 0 then {s with on: os_platform() == "linux" or dnp_set(doh_rule(), ".", doh_ip()) == ""}
+    else s
+
+# While the rule is off, one probe every 10 s; its good answer puts the rule on.
+priv fn probe(s, now) = if s.on or now < s.probe_at then s else add_job({s with probe_at: now + 10000, bad_at: 0, again: true}, {no_job() with q: doh_probe(s.cfg), until: now + 5000})
+
+priv fn loop(s0) =
+    let pending = map_fold(s0.tcp, false, fn(acc, fd, c) => acc or c.out != "") in
+    let e = epoll_wait_ev(s0.ep, if pending then 20 else if s0.jobs != Nil or seq_any(s0.ups, fn(u) => u.busy) == 1 then 250 else 1000) in
+    let now = now_ms() in
+    let s1 = accept(read_udp(s0, now, 0), now, 0) in
+    let s2 = map_fold(s1.tcp, s1, fn(acc, fd, c) => read_tcp(acc, fd, now)) in
+    let s3 = seq_fold(s2.ups, s2, fn(acc, u) => read_up(acc, u, now, 0)) in
+    let s4 = dispatch(probe(s3, now), 0) in
+    let s5 = rule(s4, now_ms()) in
+    if now - s5.alive > doh_alive_ms() then (let z = doh_clean() in 0) else loop(s5)
+
+fn doh_main(args) =
+    let cfg = if count(args) == 1 then doh_parse(seq_nth(args, 0)) else doh_parse("") in
+    let l = if cfg.ok then listen_all() else {ok: false, ep: 0 - 1, u: 0 - 1, t: 0 - 1} in
+    if not cfg.ok then 2 else if not l.ok then 3 else loop(state(cfg, l, now_ms()))
+
+# ---- The node's side
+
+fn doh_clean() = if os_platform() == "windows" then let z = dnp_del(doh_rule()) in 1 else 0
+
+fn doh_strict(want) = (doh_parse(want)).strict
+
+fn doh_on() = dnp_on(doh_rule())
+
+fn doh_sup_new() = {want: "", pid: 0 - 1, fd: 0 - 1, next: 0, beat: 0, on: false, heard: 0, back: 1000, told: false}
+
+priv fn stop(d) =
+    let z = if d.pid > 0 then (let a = os_kill_tree(d.pid) in let b = os_wait_child(d.pid) in 1) else 0 in
+    let c = if d.pid > 0 then doh_clean() else 0 in
+    {d with pid: 0 - 1, on: false}
+
+# The process ended or went silent. Its rule goes away at once, so the computer gets its usual DNS back; with "strict"
+# the rule stays, and names do not resolve until the next process answers.
+priv fn broke(d, now, what) =
+    let keep = (doh_parse(d.want)).strict in
+    let z = if d.pid > 0 then (let a = os_kill_tree(d.pid) in let b = os_wait_child(d.pid) in 1) else 0 in
+    let c = if keep then 0 else doh_clean() in
+    {d: {d with pid: 0 - 1, on: false, next: now + d.back}, log: ["encrypted DNS " + what + (if keep then "; names do not resolve until it is back (strict)" else "; the usual DNS is back") + ", trying again in " + str(d.back / 1000) + " s"]}
+
+priv fn launch(d, now) =
+    let s = os_spawn_pipes(selfexe.sxe_path(), ["__doh", d.want], true) in
+    let d1 = {d with next: now + d.back, back: if d.back >= 60000 then 60000 else d.back * 2} in
+    if s.ok != 1 then {d: d1, log: ["encrypted DNS: cannot start its process"]}
+    else (let z = os_fd_close(s.out_fd) + os_fd_close(s.err_fd) in {d: {d1 with pid: s.pid, beat: 0, heard: now, fd: if d.fd >= 0 then d.fd else (let u = net_udp_bind_addr("127.0.0.1", 0) in let n = net_set_nonblocking(u, 1) in u)}, log: Nil})
+
+priv fn beat(d, now) =
+    let r = net_udp_recv_from(d.fd, 16) in
+    let mine = count(r) == 5 and slice(r, 0, 4) == "LDOK" and net_last_peer_ip() == doh_ip() and net_last_peer_port() == 53 in
+    let on = if mine then at(r, 4) == "1" else d.on in
+    let z = if now >= d.beat then net_udp_send_to(d.fd, doh_ip(), 53, "LDKEEP") else 0 in
+    {d: {d with on: on, heard: if mine then now else d.heard, beat: if now >= d.beat then now + 3000 else d.beat, back: if on then 1000 else d.back}, log: if on == d.on then Nil else [if on then "DNS of this computer is encrypted (" + (doh_parse(d.want)).name + ")" else "encrypted DNS does not answer: the usual DNS is back until it does"]}
+
+# want = the text of doh_parse ("" = off).
+fn doh_sup_turn(d0, want, now) =
+    let d = if want != d0.want then {stop(d0) with want: want, next: 0, back: 1000, told: false} else d0 in
+    if want == "" then
+        {d: d, log: Nil}
+    else if os_platform() != "windows" and (os_platform() != "linux" or fs_path_exists("/usr/bin/resolvectl") != 1) then
+        {d: {d with told: true}, log: if d.told then Nil else ["the network asks for encrypted DNS, which needs systemd-resolved on this computer"]}
+    else if d.pid > 0 and os_child_exited(d.pid) == 1 then
+        broke(d, now, "stopped")
+    else if d.pid > 0 and now - d.heard > doh_silence_ms() then
+        broke(d, now, "did not answer")
+    else if d.pid > 0 then
+        beat(d, now)
+    else if now >= d.next then
+        launch(d, now)
+    else
+        {d: d, log: Nil}
+
+fn doh_sup_close(d) = let a = stop(d) in if d.fd >= 0 then net_close(d.fd) else 0
+
+# ---- Tests
+
+priv fn cfg0() = doh_parse("cloudflare-dns.com|/dns-query|1.1.1.1,1.0.0.1|")
+
+priv fn q0() = "\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x03www\x07example\x03com\0\0\x01\0\x01"
+
+priv fn a0() = "\0\0\x81\x80\0\x01\0\x01\0\0\0\0" + slice(q0(), 12, count(q0())) + "\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04\x01\x02\x03\x04"
+
+fn test_doh_query() =
+    let q = q0() in
+    doh_query_ok(q) and not doh_query_ok(slice(q, 0, count(q) - 1)) and not doh_query_ok(a0()) and not doh_query_ok("") and not doh_query_ok(slice(q, 0, 12) + "\xc0\x0c\0\x01\0\x01") and doh_query_ok(doh_probe(cfg0())) and
+    doh_servfail(q) == "\x12\x34\x81\x82\0\x01\0\0\0\0\0\0" + slice(q, 12, count(q)) and slice(doh_request(cfg0(), q), count(doh_request(cfg0(), q)) - count(q), count(doh_request(cfg0(), q)) - count(q) + 3) == "\0\0\x01"
+
+fn test_doh_answer() =
+    let a = doh_give_back(q0(), a0()) in
+    let big = a + oct_repeat(0, 600) in
+    let edns = slice(q0(), 0, 10) + "\0\x01" + slice(q0(), 12, count(q0())) in
+    doh_matches(q0(), a0()) and not doh_matches(doh_probe(cfg0()), a0()) and not doh_matches(q0(), "") and slice(a, 0, 2) == "\x12\x34" and doh_udp_answer(q0(), a) == a and count(doh_udp_answer(q0(), big)) == count(q0()) and oct_on(doh_udp_answer(q0(), big), 2) == 131 and doh_udp_answer(edns, big) == big
+
+fn test_doh_response() =
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n" in
+    let b = head + "Content-Length: 5\r\n\r\nhello" in
+    let r = doh_response(b + "X") in
+    let c = doh_response(head + "transfer-encoding: chunked\r\n\r\n3\r\nhel\r\n2;x=1\r\nlo\r\n0\r\n\r\n") in
+    r.st == 1 and r.body == "hello" and r.rest == "X" and c.st == 1 and c.body == "hello" and c.rest == "" and seq_all(seq_range(0, count(b)), fn(i) => (doh_response(slice(b, 0, i))).st == 0) == 1 and
+    (doh_response("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n")).body == "" and (doh_response(head + "Content-Length: 70000\r\n\r\n")).st == 2 and (doh_response(head + "\r\n")).st == 2 and (doh_response("SSH-2.0-x")).st == 2 and (doh_response(head + "Transfer-Encoding: chunked\r\n\r\nzz\r\n")).st == 2
+
+fn test_doh_rule_stays() = doh_rule_stays(true, false, 0 - 1, 99999) and doh_rule_stays(true, false, 1000, 15000) and not doh_rule_stays(true, false, 1000, 16000) and doh_rule_stays(true, true, 1000, 99999) and not doh_rule_stays(false, true, 0 - 1, 0)

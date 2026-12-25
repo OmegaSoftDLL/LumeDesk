@@ -13,10 +13,11 @@
 #   - 9.2-4: o destino é escolhido por renomeação atômica que falha se o nome existe (sem testar antes), e
 #     duas transferências não escrevem no mesmo .odpart ao mesmo tempo (trava por parcial).
 
-use sysinfo
-use seq
-use map
-use fs
+use ../service/linux_seat
+use std/sysinfo
+use std/seq
+use std/map
+use std/fs
 use ../crypto/crypto
 use files
 
@@ -61,7 +62,7 @@ fn put_go(partial, destination, n) =
         {ok: false, final: ""}
     else
         let goal = files.name_unique(destination, n) in
-        if fs_rename_noreplace(partial, goal) == 1 then {ok: true, final: goal} else put_go(partial, destination, n + 1)
+        if fs_rename_noreplace(partial, goal) == 1 then (let g = lst_give(goal) in {ok: true, final: goal}) else put_go(partial, destination, n + 1)
 
 fn put(partial, destination) = put_go(partial, destination, 0)
 

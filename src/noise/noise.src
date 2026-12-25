@@ -29,7 +29,7 @@
 #
 # Uso: use ../noise/noise e noise.iniciar(id, pub, fio.prologo_controle()).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/wire
 use ../crypto/crypto
@@ -71,7 +71,7 @@ fn length_msg2(tag)
 law msg2_has_176(tag: int) = if tag == 16 then 32 + (128 + tag) == 176 else 1 == 1
 
 # O corpo declarado é validado contra o teto antes de qualquer alocação.
-fn body_accepted(declared)
+fn body_accepted(declared: int)
   requires declared >= 0 and declared <= 1048592
   ensures result >= 0 and result <= 1048592
 = declared

@@ -12,8 +12,8 @@
 # cannot grow memory, and a dropped source starts again with an empty bucket only after its tokens would have
 # refilled anyway (the global bucket still holds).
 
-use seq
-use map
+use std/seq
+use std/map
 
 fn source_burst() = 3
 

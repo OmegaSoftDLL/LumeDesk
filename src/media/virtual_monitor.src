@@ -11,7 +11,7 @@
 use ../codec/wire
 use ../codec/octets
 use ../crypto/crypto
-use seq
+use std/seq
 
 fn vmon_max_connectors() = 4
 

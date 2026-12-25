@@ -1,0 +1,428 @@
+# share_server.src — shared folders on the private network, WebDAV over TLS 1.3 only (16 §34, item T5)
+#
+#   shr_open(ip, port, shares) -> {ok, err, v}   listens on the machine's mesh IPv4 only
+#   shr_turn(v, env) -> {v, log}                 one turn, never waits
+#       env = {rules, who: fn(ip) -> text, chain, p256, ops, now (ms), unix}
+#   shr_right(rules, ip, share) -> 0 nothing, 1 read, 2 read and write
+#   shr_ops(), shr_close(v, ops)
+#
+# Who enters comes from the coordinator (NodeInfo field 212, "ip,ip|share,share|rw or r"): the "shares" of the policy,
+# or, without them, the machines of the same person. The address is the proof, as in ssh_server.src. A share given
+# without ":rw" is read only whatever the policy says. The certificate is the one of --cert-dir (net_ca.src).
+#
+# Files are read and written by one child per share (share_fs.src), which runs as the owner of the folder or the person
+# logged in; a connection has one request at the child at a time, and its answers come in the order asked.
+
+use std/seq
+use std/map
+use std/text
+use std/netctl
+use ../codec/octets
+use ../crypto/crypto
+use ../gateway/web_tls
+use ../service/pipe_proc
+use ../service/selfexe
+use share_fs
+use terminal
+use webdav
+
+fn shr_port() = 7443
+
+priv fn max_conns() = 64
+
+priv fn max_per_ip() = 16
+
+priv fn max_pend() = 1048576
+
+priv fn piece() = 262144
+
+priv fn idle_ms() = 120000
+
+law shr_pieces_fit(n: int) = if n <= 262144 then n <= shf_max_read() else 1 == 1
+
+# ---- The rules
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, from: 0}, fn(acc, i) => if at(t, i) == sep then {xs: Cons(slice(t, acc.from, i), acc.xs), from: i + 1} else acc) in
+    seq_rev(Cons(slice(t, r.from, count(t)), r.xs))
+
+priv fn has(xs, x) = seq_any(xs, fn(y) => y == x) == 1
+
+fn shr_right(rules, ip, share) =
+    seq_fold(rules, 0, fn(acc, r) =>
+        let f = cut(r, "|") in
+        let fits = ip != "" and count(f) == 3 and has(cut(seq_nth(f, 0), ","), ip) and (has(cut(seq_nth(f, 1), ","), share) or has(cut(seq_nth(f, 1), ","), "*")) in
+        let n = if not fits then 0 else if seq_nth(f, 2) == "rw" then 2 else if seq_nth(f, 2) == "r" then 1 else 0 in
+        if n > acc then n else acc)
+
+# ---- The child of a share
+
+priv fn win() = os_platform() == "windows"
+
+priv fn start_child(s) =
+    let me = selfexe.sxe_path() in
+    let o = shf_owner(s.dir) in
+    let root = not win() and (unsafe sys_call(107, 0, 0, 0, 0, 0)) == 0 in
+    if me == "" then {ok: false, err: "this program was not found", p: 0}
+    else if not win() and not o.ok then {ok: false, err: "the folder " + s.dir + " is not there", p: 0}
+    else if root and o.uid == 0 then {ok: false, err: "the folder " + s.dir + " belongs to root; give it to the person who shares it", p: 0}
+    else if win() then ppr_start("\"" + me + "\" __share", {uid: 0, gid: 0, change: not trm_direct_ok(os_getenv("USERPROFILE"), os_getenv("USERNAME")), sid: ppr_session("")})
+    else ppr_start("exec '" + me + "' __share", {uid: o.uid, gid: o.gid, change: root, sid: 0 - 1})
+
+fn shr_ops() = {start: start_child, write: ppr_write, read: ppr_read, close: ppr_close}
+
+priv fn kid_none() = {up: false, p: 0, out: "", inb: "", q: Nil, next: 0}
+
+priv fn kid_of(v, name) = map_get_or(v.kids, name, kid_none())
+
+# ---- Connections
+
+priv fn no_req() = {method: "", path: "", headers: Nil, size: 0, chunked: false}
+
+priv fn conn_new(fd, key, ip, tls, now) = {fd: fd, key: key, ip: ip, tls: tls, inb: "", pend: "", stage: "head", busy: false, q: no_req(), share: "", rel: "", body: "", left: 0, over: false, part: "", at_byte: 0, until: 0, what: "", last: now, close: false}
+
+fn shr_open(ip, port, shares) =
+    let l = net_tcp_listen_addr(ip, port) in
+    let z = if l >= 0 then net_set_nonblocking(l, 1) else 0 in
+    {ok: l >= 0, err: if l >= 0 then "" else "cannot listen on " + ip + ":" + str(port), v: {l: l, shares: shares, conns: map_new(), kids: map_new(), locks: Nil, seen: map_new(), gen: 1}}
+
+# w = {v, c, log}
+priv fn say(w, env, t) = {w with log: Cons("shares: " + (env.who)(w.c.ip) + " (" + w.c.ip + ") " + t, w.log)}
+
+priv fn clean(t) = seq_fold(seq_range(0, if count(t) > 200 then 200 else count(t)), "", fn(acc, i) => let o = oct_on(t, i) in acc + (if o < 32 or o == 127 then "?" else at(t, i)))
+
+priv fn out(w, bytes) =
+    let s = web_tls.web_tls_send(w.c.tls, bytes) in
+    {w with c: {w.c with tls: s.st, pend: w.c.pend + s.output}}
+
+priv fn done(w) = {w with c: {w.c with stage: "head", busy: false, part: "", body: "", what: ""}}
+
+priv fn answer(w, s, kind, body, extras) = done(out(w, if w.c.q.method == "HEAD" then dav_head_of(s, kind, count(body), extras) else dav_reply(s, kind, body, extras)))
+
+# After an error in the middle of a body the rest of it cannot be told from a new request: the connection ends.
+priv fn fail(w, s) =
+    let r = answer(w, s, "text/plain; charset=utf-8", "LumeDesk: " + (if s == 403 then "not allowed" else if s == 404 then "not found" else if s == 423 then "somebody is editing it" else "error " + str(s)) + "\n", if w.c.over then Nil else ["Connection: close\r\n"]) in
+    if w.c.over then r else {r with c: {r.c with close: true}}
+
+priv fn ask_child(w, xs, what) =
+    let k = kid_of(w.v, w.c.share) in
+    {w with v: {w.v with kids: map_put(w.v.kids, w.c.share, {k with out: k.out + shf_pack(xs), q: seq_concat(k.q, [{fd: w.c.fd, key: w.c.key}])})}, c: {w.c with busy: true, what: what}}
+
+priv fn random_hex(n) = let r = crypto.random(n) in if r.ok then oct_to_hex(r.data_bytes) else ""
+
+priv fn share_of(v, name) = seq_fold(v.shares, {found: false, s: {name: "", dir: "", rw: false}}, fn(acc, s) => if s.name == name then {found: true, s: s} else acc)
+
+priv fn right(w, env, name) =
+    let s = share_of(w.v, name) in
+    let r = if s.found then shr_right(env.rules, w.c.ip, name) else 0 in
+    if r == 2 and not s.s.rw then 1 else r
+
+priv fn split(path) =
+    let k = str_find(path, "/", 0) in
+    if k < 0 then
+        {share: path, rel: ""}
+    else
+        {share: slice(path, 0, k), rel: slice(path, k + 1, count(path))}
+
+priv fn writes(m) = has(["PUT", "DELETE", "MKCOL", "MOVE", "COPY", "PROPPATCH", "LOCK", "UNLOCK"], m)
+
+priv fn top(w, env) =
+    let mine = seq_filter(w.v.shares, fn(s) => right(w, env, s.name) > 0) in
+    let es = Cons({kind: 2, size: 0, time: env.unix, name: ""}, if dav_value(w.c.q, "depth") == "0" then Nil else seq_map(mine, fn(s) => {kind: 2, size: 0, time: env.unix, name: s.name})) in
+    if mine == Nil then fail(w, 403)
+    else if w.c.q.method == "PROPFIND" then answer(w, 207, "application/xml; charset=utf-8", dav_multi("", es), Nil)
+    else if w.c.q.method == "GET" or w.c.q.method == "HEAD" then answer(w, 200, "text/html; charset=utf-8", dav_page("", es), Nil)
+    else fail(w, 403)
+
+# Who opened what, and who was refused, is told once every 10 minutes: each program opens many connections.
+priv fn note(w, env, key, t) =
+    let k = w.c.ip + " " + key in
+    if map_has(w.v.seen, k) == 1 and env.now - map_get_or(w.v.seen, k, 0) < 600000 then w else say({w with v: {w.v with seen: map_put(if map_size(w.v.seen) < 1000 then w.v.seen else map_new(), k, env.now)}}, env, t)
+
+priv fn refused(w, env) = note(w, env, "no " + w.c.share, "refused: " + clean(w.c.q.method) + " /" + clean(w.c.q.path))
+
+# The head is known: who may do it, whether someone is editing it, then the request itself.
+priv fn begin(w0, env) =
+    let q = w0.c.q in
+    let p = split(q.path) in
+    let w = {w0 with c: {w0.c with share: p.share, rel: p.rel}} in
+    let r = right(w, env, p.share) in
+    let m = q.method in
+    if m == "OPTIONS" then answer(w, 200, "", "", ["DAV: 1, 2\r\nMS-Author-Via: DAV\r\nAllow: OPTIONS, GET, HEAD, PROPFIND, PUT, DELETE, MKCOL, MOVE, COPY, PROPPATCH, LOCK, UNLOCK\r\n"])
+    else if q.path == "" then top(w, env)
+    else if r == 0 or (writes(m) and r < 2) then fail(refused(w, env), 403)
+    else
+        method(note(w, env, p.share, "opened " + p.share), env, m)
+
+priv fn method(w, env, m) =
+    let q = w.c.q in
+    let locked = fn(path, deep) => dav_locked(w.v.locks, path, deep, q) in
+    if m == "PROPFIND" then ask_child(w, ["list", w.c.rel, if dav_value(q, "depth") == "0" then "0" else "1"], "find")
+    else if m == "GET" or m == "HEAD" then ask_child(w, ["list", w.c.rel, "1"], "get")
+    else if m == "UNLOCK" then
+        let left = seq_filter(w.v.locks, fn(l) => not (l.path == q.path and dav_token_in(q, l.token))) in
+        (if count(left) == count(w.v.locks) then fail(w, 409) else answer({w with v: {w.v with locks: left}}, 204, "", "", Nil))
+    else if m == "LOCK" then lock(w, env)
+    else if not writes(m) then fail(w, 405)
+    else if locked(q.path, m == "DELETE" or m == "MOVE") then fail(w, 423)
+    else if m == "MKCOL" then ask_child(w, ["mkdir", w.c.rel], "mkdir")
+    else if m == "DELETE" then ask_child(say(w, env, "deletes /" + clean(q.path)), ["remove", w.c.rel], "remove")
+    else if m == "PROPPATCH" then answer(w, 207, "application/xml; charset=utf-8", dav_patched(q.path), Nil)
+    else
+        let d = dav_path(dav_value(q, "destination")) in
+        let t = split(d.path) in
+        if not d.ok or t.share != w.c.share or t.rel == "" then fail(w, if t.share != w.c.share then 403 else 400)
+        else if locked(d.path, true) then fail(w, 423)
+        else ask_child(say(w, env, (if m == "MOVE" then "moves /" else "copies /") + clean(q.path) + " to /" + clean(d.path)), [if m == "MOVE" then "move" else "copy", w.c.rel, t.rel, if dav_value(q, "overwrite") == "F" then "F" else "T"], "carry")
+
+priv fn lock(w, env) =
+    let q = w.c.q in
+    let mine = seq_filter(w.v.locks, fn(l) => l.path == q.path and dav_token_in(q, l.token)) in
+    let l = {path: q.path, token: "opaquelocktoken:" + random_hex(16), until: env.now + dav_lock_s() * 1000} in
+    if mine != Nil then
+        (let o = {(seq_nth(mine, 0)) with until: l.until} in answer({w with v: {w.v with locks: seq_map(w.v.locks, fn(x) => if x.token == o.token then o else x)}}, 200, "application/xml; charset=utf-8", dav_lock_text(o), Nil))
+    else if dav_locked(w.v.locks, q.path, true, q) then fail(w, 423)
+    else if count(w.v.locks) >= 1000 or count(l.token) != 48 then fail(w, 503)
+    else ask_child({w with v: {w.v with locks: Cons(l, w.v.locks)}}, ["touch", w.c.rel], "lock " + l.token)
+
+priv fn entries(xs) = entries_go(xs, Nil)
+
+priv fn entries_go(xs, acc) = match xs
+    Nil        => seq_rev(acc)
+    Cons(k, t) => entries_go(seq_drop(t, 3), Cons({kind: toint(k), size: toint(seq_nth(t, 0)), time: toint(seq_nth(t, 1)), name: seq_nth(t, 2)}, acc))
+
+priv fn status_of(code) =
+    if code == "none" then
+        404
+    else if code == "denied" then
+        403
+    else if code == "conflict" then
+        409
+    else if code == "exists" then
+        412
+    else
+        500
+
+# A file goes out in pieces, each asked for only when the one before has left.
+priv fn next_piece(w) =
+    if w.c.at_byte >= w.c.until then done(w)
+    else if count(w.c.pend) > max_pend() / 2 then {w with c: {w.c with busy: false, stage: "send"}}
+    else ask_child({w with c: {w.c with stage: "send"}}, ["read", w.c.rel, str(w.c.at_byte), str(if w.c.until - w.c.at_byte < piece() then w.c.until - w.c.at_byte else piece())], "piece")
+
+priv fn got_file(w, e) =
+    let r = dav_range(dav_value(w.c.q, "range"), e.size) in
+    let extras = ["Accept-Ranges: bytes\r\nLast-Modified: " + dav_date(e.time) + "\r\nETag: " + dav_etag(e) + "\r\n" + (if r.st == 1 then "Content-Range: bytes " + str(r.from) + "-" + str(r.to - 1) + "/" + str(e.size) + "\r\n" else if r.st == 2 then "Content-Range: bytes */" + str(e.size) + "\r\n" else "")] in
+    if r.st == 2 then answer(w, 416, "", "", extras)
+    else
+        let w1 = out(w, dav_head_of(if r.st == 1 then 206 else 200, "application/octet-stream", r.to - r.from, extras)) in
+        if w.c.q.method == "HEAD" then done(w1) else next_piece({w1 with c: {w1.c with at_byte: r.from, until: r.to}})
+
+priv fn child_said(w, env, xs) =
+    let code = seq_nth(xs, 0) in
+    let k = w.c.what in
+    let made = if count(xs) > 1 and seq_nth(xs, 1) == "new" then 201 else 204 in
+    if k == "" then w
+    else if slice(k, 0, 5) == "lock " and code != "ok" then fail({w with v: {w.v with locks: seq_filter(w.v.locks, fn(l) => l.token != slice(k, 5, count(k)))}}, status_of(code))
+    else if k == "piece" and (code != "ok" or count(xs) != 2 or seq_nth(xs, 1) == "") then {w with c: {w.c with close: true, busy: false}}
+    else if k == "mkdir" and code == "exists" then fail(w, 405)
+    else if code != "ok" then fail(if w.c.part != "" then drop_part(w) else w, status_of(code))
+    else if k == "find" then answer(w, 207, "application/xml; charset=utf-8", dav_multi(w.c.q.path, entries(seq_drop(xs, 1))), Nil)
+    else if k == "get" then
+        let es = entries(seq_drop(xs, 1)) in
+        (if es != Nil and (seq_nth(es, 0)).kind == 1 then got_file(w, seq_nth(es, 0)) else answer(w, 200, "text/html; charset=utf-8", dav_page(w.c.q.path, es), Nil))
+    else if k == "piece" then next_piece(out({w with c: {w.c with at_byte: w.c.at_byte + count(seq_nth(xs, 1))}}, seq_nth(xs, 1)))
+    else if k == "write" then {w with c: {w.c with busy: false}}
+    else if k == "commit" then answer(say(w, env, "wrote /" + clean(w.c.q.path) + " (" + str(w.c.at_byte) + " bytes)"), made, "", "", Nil)
+    else if k == "carry" then answer(w, made, "", "", Nil)
+    else if k == "mkdir" then answer(w, 201, "", "", Nil)
+    else if slice(k, 0, 5) == "lock " then
+        let l = {path: w.c.q.path, token: slice(k, 5, count(k)), until: 0} in
+        answer(w, if made == 201 then 201 else 200, "application/xml; charset=utf-8", dav_lock_text(l), ["Lock-Token: <" + l.token + ">\r\n"])
+    else answer(w, 204, "", "", Nil)
+
+priv fn drop_part(w) =
+    let k = kid_of(w.v, w.c.share) in
+    {w with v: {w.v with kids: map_put(w.v.kids, w.c.share, {k with out: k.out + shf_pack(["drop", w.c.part]), q: seq_concat(k.q, [{fd: 0 - 1, key: 0}])})}, c: {w.c with part: ""}}
+
+# Moves the body of the request from inb to body: {c, bad}. over = the whole body is here.
+priv fn take_body(c) =
+    if c.over then
+        {c: c, bad: false}
+    else if c.q.chunked then
+        let r = dav_chunks(c.left, c.inb) in
+        {c: {c with left: r.left, inb: r.rest, body: c.body + r.data, over: r.end}, bad: r.bad}
+    else
+        let n = if c.left < count(c.inb) then c.left else count(c.inb) in
+        {c: {c with left: c.left - n, inb: slice(c.inb, n, count(c.inb)), body: c.body + slice(c.inb, 0, n), over: c.left == n}, bad: false}
+
+# An empty file has no piece: one empty write creates it, and "until" remembers that it was made.
+priv fn put_step(w, env, n) =
+    let c = w.c in
+    let empty = c.over and c.body == "" and c.at_byte == 0 and c.until == 0 in
+    if count(c.body) >= piece() or c.over and c.body != "" or empty then
+        let d = slice(c.body, 0, piece()) in
+        ask_child({w with c: {c with until: 1, body: slice(c.body, count(d), count(c.body)), at_byte: c.at_byte + count(d)}}, ["write", c.part, str(c.at_byte), d], "write")
+    else if c.over then
+        ask_child(w, ["commit", c.part, c.rel], "commit")
+    else
+        w
+
+priv fn step(w, env, n) =
+    let c = w.c in
+    if c.busy or c.close or n > 32 then
+        w
+    else if c.stage == "send" then
+        (if count(c.pend) > max_pend() / 2 then w else next_piece(w))
+    else if c.stage == "head" then
+        let h = dav_head(c.inb) in
+        if h.st == 0 then w
+        else if h.st == 2 then fail({w with c: {c with over: false, q: no_req()}}, h.status)
+        else
+            let p = split(h.q.path) in
+            let w1 = {w with c: {c with inb: h.rest, q: h.q, left: if h.q.chunked then 0 - 1 else h.q.size, over: not h.q.chunked and h.q.size == 0, body: "", at_byte: 0, until: 0, share: p.share, rel: p.rel}} in
+            if h.q.method == "PUT" then step(put_begin(w1, env), env, n + 1)
+            else if h.q.size > 65536 then fail(w1, 413)
+            else step({w1 with c: {w1.c with stage: "body"}}, env, n + 1)
+    else
+        let b = take_body(c) in
+        let w1 = {w with c: b.c} in
+        if b.bad then fail(if c.part != "" then drop_part(w1) else w1, 400)
+        else if c.stage == "put" then put_step(w1, env, n)
+        else if count(b.c.body) > 65536 then fail({w1 with c: {b.c with over: false}}, 413)
+        else if b.c.over then step(begin(w1, env), env, n + 1)
+        else w1
+
+priv fn put_begin(w, env) =
+    let part = ".lumedesk-" + random_hex(14) + ".part" in
+    if right(w, env, w.c.share) < 2 or w.c.rel == "" then fail(refused(w, env), 403)
+    else if dav_locked(w.v.locks, w.c.q.path, false, w.c.q) then fail(w, 423)
+    else if count(part) != 43 then fail(w, 503)
+    else
+        let w1 = {w with c: {w.c with stage: "put", part: part}} in
+        if dav_value(w.c.q, "expect") == "100-continue" then out(w1, "HTTP/1.1 100 Continue\r\n\r\n") else w1
+
+priv fn leave(w) =
+    let w1 = if w.c.part != "" then drop_part(w) else w in
+    let z = net_close(w.c.fd) in
+    {w1 with v: {w1.v with conns: map_remove(w1.v.conns, w.c.fd)}}
+
+priv fn receive(c, now, k) =
+    if k >= 4 or count(c.inb) > max_pend() / 2 or count(c.pend) > max_pend() then
+        {c: c, gone: false}
+    else
+        let r = net_recv_some(c.fd, 65536) in
+        if r.n == 0 - 2 then
+            {c: c, gone: false}
+        else if r.n <= 0 then
+            {c: c, gone: true}
+        else
+            let t = web_tls.web_tls_recv(c.tls, r.data) in
+            let c1 = {c with tls: t.st, pend: c.pend + t.output, inb: c.inb + t.data_bytes, last: now} in
+            if t.alert != 0 or t.st.phase == "erro" or t.st.phase == "fechado" then {c: {c1 with close: true}, gone: false} else receive(c1, now, k + 1)
+
+# A transfer in progress ends as soon as the permission leaves.
+priv fn lost_right(w, env) = w.c.stage == "send" and right(w, env, w.c.share) < 1 or w.c.stage == "put" and right(w, env, w.c.share) < 2
+
+priv fn serve(w0, env) =
+    let r = if w0.c.close then {c: w0.c, gone: false} else receive(w0.c, env.now, 0) in
+    if r.gone or lost_right(w0, env) then
+        leave({w0 with c: r.c})
+    else
+        let w = step({w0 with c: r.c}, env, 0) in
+        let n = if w.c.pend == "" then 0 else net_send_some(w.c.fd, w.c.pend) in
+        let c = {w.c with pend: if n > 0 then slice(w.c.pend, n, count(w.c.pend)) else w.c.pend, last: if n > 0 then env.now else w.c.last} in
+        let w1 = {w with c: c, v: {w.v with conns: map_put(w.v.conns, c.fd, c)}} in
+        if n == 0 - 1 or (c.close and c.pend == "") or (env.now - c.last > idle_ms() and not c.busy) or env.now - c.last > idle_ms() * 10 then leave(w1) else w1
+
+# Windows opens a connection for each operation and leaves the old ones open. When the places are taken, the connection
+# that has been quiet for longest, with nothing asked and nothing to send, leaves; one at work never does.
+fn shr_quietest(conns, ip) =
+    (map_fold(conns, {fd: 0 - 1, last: 0}, fn(acc, f, c) => if (ip == "" or c.ip == ip) and c.stage == "head" and not c.busy and c.inb == "" and c.pend == "" and (acc.fd < 0 or c.last < acc.last) then {fd: f, last: c.last} else acc)).fd
+
+priv fn make_room(v, ip) =
+    let same = map_fold(v.conns, 0, fn(acc, f, c) => if c.ip == ip then acc + 1 else acc) in
+    let full = map_size(v.conns) >= max_conns() in
+    let old = if same >= max_per_ip() then shr_quietest(v.conns, ip) else if full then shr_quietest(v.conns, "") else 0 - 1 in
+    if same < max_per_ip() and not full then
+        {v: v, ok: true}
+    else if old < 0 then
+        {v: v, ok: false}
+    else
+        let z = net_close(old) in
+        {v: {v with conns: map_remove(v.conns, old)}, ok: true}
+
+priv fn accept(v, env, k) =
+    let fd = if k >= 4 or env.chain == Nil then 0 - 1 else net_tcp_accept_now(v.l) in
+    if fd < 0 then
+        v
+    else
+        let ip = (net_peer_addr(fd)).ip in
+        let m = make_room(v, ip) in
+        let r = crypto.random(64) in
+        if not m.ok or not r.ok then
+            (let z = net_close(fd) in accept(m.v, env, k + 1))
+        else
+            let z = net_set_nonblocking(fd, 1) + net_tcp_nodelay(fd, 1) in
+            let tls = web_tls.web_tls_new(env.chain, env.p256, slice(r.data_bytes, 0, 32), slice(r.data_bytes, 32, 64)) in
+            accept({m.v with gen: v.gen + 1, conns: map_put(m.v.conns, fd, conn_new(fd, v.gen, ip, tls, env.now))}, env, k + 1)
+
+# ---- The children
+
+# Everybody waiting for a child that ended hears it at once; the next one is started 2 s later at the earliest.
+priv fn kid_lost(w, env, name, k, why) =
+    let z = if k.up then (env.ops.close)(k.p) else 0 in
+    let v1 = {w.v with kids: map_put(w.v.kids, name, {kid_none() with next: if why == "" then k.next else env.now + 2000})} in
+    let w1 = {w with v: v1, log: if why == "" then w.log else Cons("shares: " + name + ": " + why, w.log)} in
+    seq_fold(k.q, w1, fn(acc, o) => let c = map_get_or(acc.v.conns, o.fd, {w.c with key: 0 - 1}) in if c.key != o.key then acc else let r = fail({acc with c: {c with over: false, part: ""}}, 503) in {r with v: {r.v with conns: map_put(r.v.conns, o.fd, r.c)}})
+
+priv fn kid_answers(w, env, name, k) =
+    let m = shf_unpack(k.inb) in
+    if m.st == 0 then
+        {w with v: {w.v with kids: map_put(w.v.kids, name, k)}}
+    else if m.st == 2 or k.q == Nil then
+        kid_lost(w, env, name, k, "its process answered nonsense")
+    else
+        let o = seq_nth(k.q, 0) in
+        let w1 = {w with v: {w.v with kids: map_put(w.v.kids, name, {k with inb: m.rest, q: seq_drop(k.q, 1)})}} in
+        let c = map_get_or(w1.v.conns, o.fd, {w.c with key: 0 - 1}) in
+        let opened = o.fd == 0 - 2 in
+        if opened and seq_nth(m.xs, 0) != "ok" then kid_lost(w1, env, name, kid_of(w1.v, name), "the folder cannot be opened")
+        else
+            let w2 = if opened or c.key != o.key then w1 else (let r = child_said({w1 with c: c}, env, m.xs) in {r with v: {r.v with conns: map_put(r.v.conns, o.fd, r.c)}}) in
+            kid_answers(w2, env, name, kid_of(w2.v, name))
+
+priv fn kid_run(w, env, s, k) =
+    let n = if k.out == "" then 0 else (env.ops.write)(k.p, k.out) in
+    let r = (env.ops.read)(k.p, false, 1048576) in
+    let k1 = {k with out: if n > 0 then slice(k.out, n, count(k.out)) else k.out, inb: k.inb + r.data} in
+    if n < 0 or r.n == 0 then kid_lost(w, env, s.name, k1, "its process ended") else kid_answers(w, env, s.name, k1)
+
+priv fn kid_turn(w, env, s) =
+    let k = kid_of(w.v, s.name) in
+    if k.up then kid_run(w, env, s, k)
+    else if k.out == "" then w
+    else if env.now < k.next then kid_lost(w, env, s.name, k, "")
+    else
+        let st = (env.ops.start)(s) in
+        if not st.ok then kid_lost(w, env, s.name, k, st.err) else kid_run(w, env, s, {k with up: true, p: st.p, out: shf_pack(["root", s.dir]) + k.out, q: Cons({fd: 0 - 2, key: 0}, k.q)})
+
+fn shr_turn(v, env) =
+    let v1 = accept({v with locks: if v.locks == Nil then Nil else seq_filter(v.locks, fn(l) => l.until > env.now)}, env, 0) in
+    let w0 = {v: v1, c: conn_new(0 - 1, 0 - 1, "", 0, env.now), log: Nil} in
+    let a = map_fold(v1.conns, w0, fn(acc, fd, c) => let r = serve({acc with c: c}, env) in {r with c: w0.c}) in
+    let b = seq_fold(v.shares, a, fn(acc, s) => kid_turn({acc with c: w0.c}, env, s)) in
+    {v: b.v, log: seq_rev(b.log)}
+
+fn shr_close(v, ops) = map_fold(v.conns, 0, fn(acc, fd, c) => net_close(fd)) + map_fold(v.kids, 0, fn(acc, n, k) => if k.up then (ops.close)(k.p) else 0) + (if v.l >= 0 then net_close(v.l) else 0)
+
+# ---- Tests
+
+fn test_shr_quietest() =
+    let c = fn(ip, last) => conn_new(0, 1, ip, 0, last) in
+    let m = map_put(map_put(map_put(map_put(map_new(), 5, {c("a", 1) with busy: true}), 6, c("a", 30)), 7, c("a", 20)), 8, c("b", 10)) in
+    let work = map_put(map_put(map_put(map_new(), 1, {c("a", 1) with pend: "x"}), 2, {c("a", 1) with inb: "GET"}), 3, {c("a", 1) with stage: "put"}) in
+    shr_quietest(m, "a") == 7 and shr_quietest(m, "") == 8 and shr_quietest(m, "z") == 0 - 1 and shr_quietest(work, "a") == 0 - 1
+
+fn test_shr_right() =
+    let rs = ["100.64.0.2,100.64.0.3|docs|r", "100.64.0.2|*|rw", "broken", "100.64.0.4|docs|other"] in
+    shr_right(rs, "100.64.0.2", "docs") == 2 and shr_right(rs, "100.64.0.3", "docs") == 1 and shr_right(rs, "100.64.0.3", "fotos") == 0 and shr_right(rs, "100.64.0.4", "docs") == 0 and shr_right(rs, "", "docs") == 0 and shr_right([",|*|rw"], "", "docs") == 0 and shr_right(Nil, "100.64.0.2", "docs") == 0

@@ -1,0 +1,228 @@
+# x11_clip.src — the clipboard of a Linux desktop (X11 selections: texts and pictures), for the session's shared clipboard
+#
+#   xclip_none() -> k                        closed
+#   xclip_turn(k, now_ms) -> k               opens the server when it is not open (one try every 3 s), answers whoever
+#                                            pastes, and notes a new content: k.gen grows; k.dib is it when k.dib != "",
+#                                            else k.text
+#   xclip_set(k, text) -> k                  text of the other computer: this program becomes the owner of the clipboard
+#   xclip_set_image(k, dib) -> k             the same with a picture (packed DIB, as Windows keeps it)
+#   xclip_close(k) -> 0
+#
+# In X11 the clipboard is a promise: the owner is asked at every paste, so the connection stays open and nothing here
+# waits (replies and events are read as they come). A long content arrives in pieces (INCR) and leaves in one request
+# (BIG-REQUESTS).
+
+use std/seq
+use ../codec/octets
+use x11
+use dib
+
+fn xclip_max() = 8388608
+
+# What one reading of the property brings, in units of 4 bytes.
+priv fn piece_units() = 240000
+
+law xclip_piece(n: int) = if n >= 0 and n <= 240000 then 4 * n <= 1048576 else 1 == 1
+
+fn xclip_none() = {on: false, c: x11_none(), win: 0, clip: 0, utf8: 0, targets: 0, prop: 0, png: 0, bmp: 0, incr: 0, off: 0, most: 262140, ev: 0 - 1, again: 0, gen: 0, text: "", dib: "", mine: false, out: "", pic: "", wait: 0 - 1, want: "", part: false, got: ""}
+
+priv fn u16(n) = chr(bit_and(n, 255)) + chr(bit_and(bit_shr(n, 8), 255))
+
+priv fn u32(n) = u16(bit_and(n, 65535)) + u16(bit_and(bit_shr(n, 16), 65535))
+
+priv fn rd16(t, i) = ord(at(t, i)) + 256 * ord(at(t, i + 1))
+
+priv fn rd32(t, i) = rd16(t, i) + 65536 * rd16(t, i + 2)
+
+priv fn pad(n) = oct_repeat(0, (4 - n % 4) % 4)
+
+fn xclip_atom_request(name) = "\x10\0" + u16(2 + (count(name) + 3) / 4) + u16(count(name)) + u16(0) + name + pad(count(name))
+
+# ChangeProperty, replace: format 8 (text, picture) or 32 (list of atoms); a long one has its length in 32 bits.
+fn xclip_put_request(win, prop, kind, bits, data) =
+    let units = 6 + (count(data) + 3) / 4 in
+    let body = u32(win) + u32(prop) + u32(kind) + chr(bits) + "\0\0\0" + u32(count(data) / (bits / 8)) + data + pad(count(data)) in
+    if units <= 65535 then
+        "\x12\0" + u16(units) + body
+    else
+        "\x12\0\0\0" + u32(units + 1) + body
+
+# SendEvent of a SelectionNotify to the window that asked; prop 0 = refused.
+fn xclip_answer_request(asker, time, sel, target, prop) = "\x19\0" + u16(11) + u32(asker) + u32(0) + "\x1f\0" + u16(0) + u32(time) + u32(asker) + u32(sel) + u32(target) + u32(prop) + oct_repeat(0, 8)
+
+fn xclip_convert_request(win, sel, target, prop) = "\x18\0" + u16(6) + u32(win) + u32(sel) + u32(target) + u32(prop) + u32(0)
+
+priv fn atom(c, name) = let r = x11_ask(c, xclip_atom_request(name)) in {c: r.c, v: if r.ok then rd32(r.head, 8) else 0}
+
+priv fn open(k, now) =
+    let c0 = x11_open() in
+    let back = {k with on: false, c: x11_none(), again: now + 3000, mine: false, wait: 0 - 1} in
+    if not c0.ok then
+        back
+    else
+        let f = x11_extension(c0, "XFIXES") in
+        let v = if f.major > 0 then x11_ask(f.c, x11_version_request(f.major, 2, 0)) else {ok: false, c: f.c} in
+        let a = atom(v.c, "CLIPBOARD") in
+        let b = atom(a.c, "UTF8_STRING") in
+        let t = atom(b.c, "TARGETS") in
+        let p = atom(t.c, "LUMEDESK_CLIP") in
+        let g = atom(p.c, "image/png") in
+        let m = atom(g.c, "image/bmp") in
+        let i = atom(m.c, "INCR") in
+        let big = x11_extension(i.c, "BIG-REQUESTS") in
+        let l = if big.major > 0 then x11_ask(big.c, chr(big.major) + "\0" + u16(1)) else {ok: false, c: big.c, head: ""} in
+        let most = if l.ok and rd32(l.head, 8) > 65535 then (if rd32(l.head, 8) > 16777216 then 67108864 else 4 * rd32(l.head, 8)) else 262140 in
+        let win = p.c.base + 1 in
+
+        # An unmapped 1x1 input-only window that hears of its properties; XFixesSelectSelectionInput with "the owner changed".
+        let c1 = x11_tell(l.c, "\x01\0" + u16(9) + u32(win) + u32(p.c.root) + u16(0) + u16(0) + u16(1) + u16(1) + u16(0) + u16(2) + u32(0) + u32(2048) + u32(4194304)) in
+        let c2 = if v.ok then x11_tell(c1, chr(f.major) + "\x02" + u16(4) + u32(win) + u32(a.v) + u32(1)) else c1 in
+        if not v.ok or not c2.ok or a.v == 0 or b.v == 0 or p.v == 0 then
+            (let z = x11_close(c2) in {back with again: now + 60000})
+        else
+            # What is there now is asked for too, as on Windows.
+            {k with on: true, c: x11_tell(c2, xclip_convert_request(win, a.v, t.v, p.v)), want: "targets", part: false, got: "", png: g.v, bmp: m.v, incr: i.v, most: most, win: win, clip: a.v, utf8: b.v, targets: t.v, prop: p.v, ev: f.ev, mine: false, wait: 0 - 1}
+
+priv fn answer(k, d) =
+    let time = rd32(d, 4) in
+    let asker = rd32(d, 12) in
+    let sel = rd32(d, 16) in
+    let target = rd32(d, 20) in
+    # An old program gives no property: the name of the target is used.
+    let prop = if rd32(d, 24) == 0 then target else rd32(d, 24) in
+    let list = if k.pic != "" then u32(k.png) + u32(k.bmp) else u32(k.utf8) + u32(31) in
+    let data = if k.pic != "" and target == k.bmp then dib_to_bmp(k.pic) else if k.pic != "" and target == k.png then dib_to_png(k.pic) else if k.pic == "" and (target == k.utf8 or target == 31) then k.out else "" in
+    let c1 = if not k.mine or sel != k.clip then {c: k.c, ok: false} else if target == k.targets then {c: x11_tell(k.c, xclip_put_request(asker, prop, 4, 32, u32(k.targets) + list)), ok: true} else if data == "" or count(data) + 32 > k.most then {c: k.c, ok: false} else {c: x11_tell(k.c, xclip_put_request(asker, prop, target, 8, data)), ok: true} in
+    {k with c: x11_tell(c1.c, xclip_answer_request(asker, time, sel, target, if c1.ok then prop else 0))}
+
+# Another program is the owner now: its text is asked for, and comes as a SelectionNotify and then as a property.
+priv fn owner_changed(k, d) =
+    let owner = rd32(d, 8) in
+    if owner == k.win then
+        k
+    else if owner == 0 then
+        {k with mine: false}
+    else
+        convert({k with mine: false}, "targets", k.targets)
+
+priv fn convert(k, want, target) = {k with want: want, part: false, got: "", wait: 0 - 1, c: x11_tell(k.c, xclip_convert_request(k.win, k.clip, target, k.prop))}
+
+priv fn idle(k) = {k with want: "", part: false, got: "", wait: 0 - 1}
+
+# The property from the given byte on; the server deletes it with its last part, which is how a piece is acknowledged.
+priv fn read_from(k, off) =
+    let c1 = x11_tell(k.c, "\x14\x01" + u16(6) + u32(k.win) + u32(k.prop) + u32(0) + u32(off / 4) + u32(piece_units())) in
+    {k with c: c1, wait: c1.seq, off: off}
+
+priv fn most_of(k) = if k.want == "targets" then 65536 else if k.want == "text" then xclip_max() else dib_max() + 14
+
+priv fn has_atom(list, a) = seq_any(seq_range(0, count(list) / 4), fn(i) => rd32(list, 4 * i) == a) == 1
+
+priv fn whole(k0, s) =
+    let k = idle(k0) in
+    if k0.want == "targets" then
+        (if has_atom(s, k.utf8) then convert(k, "text", k.utf8) else if has_atom(s, k.bmp) then convert(k, "bmp", k.bmp) else if has_atom(s, k.png) then convert(k, "png", k.png) else k)
+    else if k0.want == "text" then
+        (if s == "" then k else {k with text: s, dib: "", gen: k.gen + 1})
+    else
+        let d = if k0.want == "bmp" then dib_from_bmp(s) else dib_from_png(s) in
+        if d == "" then k else {k with text: "", dib: d, gen: k.gen + 1}
+
+priv fn arrived(k, d, data) =
+    let kind = rd32(d, 8) in
+    let left = rd32(d, 12) in
+    let n = rd32(d, 16) * (ord(at(d, 1)) / 8) in
+    if n > count(data) or count(k.got) + n > most_of(k) then
+        idle(k)
+    else if kind == 0 then
+        (if k.part then {k with wait: 0 - 1} else idle(k))
+    else if kind == k.incr then
+        {k with part: true, got: "", wait: 0 - 1}
+    else
+        let all = k.got + slice(data, 0, n) in
+        if left > 0 then
+            (if n == 0 or n % 4 != 0 then idle(k) else read_from({k with got: all}, k.off + n))
+        else if not k.part then
+            whole(k, all)
+        else if n == 0 and k.off == 0 then
+            whole(k, k.got)
+        else
+            {k with got: all, wait: 0 - 1}
+
+priv fn one(k, d, data) =
+    let kind = bit_and(ord(at(d, 0)), 127) in
+    if kind == 1 and rd16(d, 2) == k.wait then
+        arrived(k, d, data)
+    else if kind == 28 and k.part and k.wait < 0 and rd32(d, 8) == k.prop and ord(at(d, 16)) == 0 then
+        read_from(k, 0)
+    else if kind == 30 then
+        answer(k, d)
+    else if kind == 31 and rd32(d, 20) == k.prop and k.want != "" then
+        read_from(k, 0)
+    else if kind == 31 and rd32(d, 20) == 0 and k.want == "targets" then
+        # A program too old to say what it has: a text is asked for.
+        convert(k, "text", k.utf8)
+    else if kind == k.ev then
+        owner_changed(k, d)
+    else
+        k
+
+priv fn drain(k, n) =
+    if n >= 64 or not k.c.ok then
+        k
+    else
+        let e = x11_event(k.c) in
+        if not e.has then {k with c: e.c} else drain(one({k with c: e.c}, e.head, e.data), n + 1)
+
+fn xclip_turn(k, now) =
+    if not k.on then
+        (if os_platform() != "linux" or now < k.again then k else open(k, now))
+    else
+        let r = if x11_moved(k.c) then {k with c: {k.c with ok: false}} else drain(k, 0) in
+        if r.c.ok then r else (let z = x11_close(r.c) in {r with on: false, c: x11_none(), again: now + 1000, mine: false, wait: 0 - 1, want: "", part: false, got: ""})
+
+fn xclip_set(k, text) =
+    if not k.on or text == "" or count(text) > xclip_max() then
+        k
+    else
+        {k with mine: true, out: text, pic: "", c: x11_tell(k.c, "\x16\0" + u16(4) + u32(k.win) + u32(k.clip) + u32(0))}
+
+fn xclip_set_image(k, dib) =
+    if not k.on or dib_to_bmp(dib) == "" then
+        k
+    else
+        {k with mine: true, out: "", pic: dib, c: x11_tell(k.c, "\x16\0" + u16(4) + u32(k.win) + u32(k.clip) + u32(0))}
+
+fn xclip_close(k) = if k.on then x11_close(k.c) else 0
+
+fn test_xclip_requests() = count(xclip_atom_request("CLIPBOARD")) == 20 and slice(xclip_atom_request("CLIPBOARD"), 2, 4) == u16(5) and count(xclip_put_request(1, 2, 3, 8, "abcde")) == 32 and rd16(xclip_put_request(1, 2, 3, 8, "abcde"), 2) == 8 and rd32(xclip_put_request(1, 2, 4, 32, u32(7) + u32(8)), 20) == 2 and count(xclip_answer_request(1, 2, 3, 4, 5)) == 44
+
+priv fn t_reply(kind, bits, left, n) = "\x01" + chr(bits) + u16(9) + u32(2) + u32(kind) + u32(left) + u32(n) + oct_repeat(0, 12)
+
+priv fn t_wait(want) = {(xclip_none()) with on: true, utf8: 300, png: 301, bmp: 302, incr: 303, prop: 77, wait: 9, want: want}
+
+# Only the reply that was waited for, with all the bytes it announces, becomes the text.
+fn test_xclip_reply() =
+    let k = t_wait("text") in
+    let a = one(k, t_reply(300, 8, 0, 5), "hello\0\0\0") in
+    a.text == "hello" and a.gen == 1 and a.wait == 0 - 1 and (one(k, t_reply(300, 8, 0, 50), "hello\0\0\0")).gen == 0 and (one({k with wait: 8}, t_reply(300, 8, 0, 5), "hello\0\0\0")).gen == 0
+
+# A long text in pieces: the mark, two pieces, the empty one that ends it; more than the limit is dropped.
+fn test_xclip_pieces() =
+    let a = one(t_wait("text"), t_reply(303, 32, 0, 1), "\0\0\0\x01") in
+    let b = one({a with wait: 9}, t_reply(300, 8, 0, 4), "abcd") in
+    let c = one({b with wait: 9}, t_reply(300, 8, 0, 3), "efg\0") in
+    let d = one({c with wait: 9}, t_reply(300, 8, 0, 0), "") in
+    a.part and a.gen == 0 and c.gen == 0 and d.gen == 1 and d.text == "abcdefg" and not d.part and (one({b with wait: 9, got: oct_repeat(65, 65537), want: "targets"}, t_reply(300, 8, 0, 4), "abcd")).want == ""
+
+fn test_xclip_choice() =
+    let of = fn(a, b) => (one(t_wait("targets"), t_reply(4, 32, 0, 2), u32(a) + u32(b))).want in
+    of(301, 300) == "text" and of(301, 302) == "bmp" and of(5, 301) == "png" and of(5, 6) == "" and count(xclip_put_request(1, 2, 3, 8, oct_repeat(65, 300000))) == 300028
+
+fn test_xclip_picture() =
+    let dib = oct_le(40, 4) + oct_le(1, 4) + oct_le(1, 4) + oct_le(1, 2) + oct_le(32, 2) + oct_repeat(0, 24) + "\x01\x02\x03\xff" in
+    let f = dib_to_bmp(dib) in
+    let a = one(t_wait("bmp"), t_reply(302, 8, 0, count(f)), f + "\0\0") in
+    a.dib == dib and a.gen == 1 and (one(t_wait("bmp"), t_reply(302, 8, 0, 5), "hello\0\0\0")).gen == 0
+
+fn test_xclip_off() = let k = xclip_set(xclip_none(), "x") in not k.on and not k.mine and xclip_close(k) == 0

@@ -1,0 +1,95 @@
+# voice_call.src — talking by voice during a session (16 §26)
+#
+# The viewer asks (envelope Voice, kind ask); the agent shows a question to the person at that computer, and only a
+# "yes" there opens the microphones, the one there and the one here. Either side ends it. The sound is mono, 16 kHz,
+# IMA ADPCM in 20 ms packets (about 17 KB/s each way), each carrying the one before it, inside the AudioFrame of audio_link.src,
+# which also plays it and never lets the delay grow.
+#
+#   vcl_off() -> v                          no call: {phase: "off" | "asking" | "on", ...}
+#   vcl_asking(v, question, now_ms) -> v    waiting for the answer (question: the child of consent_ask, or cas_none())
+#   vcl_open(v) -> v                        the call starts: the microphone opens (v.mic = false when there is none)
+#   vcl_turn(v, now_us) -> {v, frames}      what the microphone caught, as AudioFrame bodies
+#   vcl_sound(v, body) -> v                 plays what came; nothing while there is no call
+#   vcl_close(v, now_ms) -> v               ends it: microphone, speakers and question closed
+#   vcl_may_ask(v, now_ms) -> bool          not twice at once, nor right after a refusal
+#
+# Nothing here opens a microphone by itself: the callers open it after the "yes" (agent) or after the answer to a
+# question they themselves sent (viewer).
+
+use std/seq
+use ../media/sound
+use ../codec/protobuf
+use ../codec/session
+use ../media/adpcm
+use audio_link
+use consent_ask
+
+fn vcl_rate() = 16000
+
+fn vcl_packet() = 320
+
+fn vcl_poll_ms() = 40
+
+# After a refusal the same session may ask again only after this long, so nobody is pestered with questions.
+fn vcl_pause_ms() = 30000
+
+# The viewer gives up waiting a little after the question over there has ended by itself.
+fn vcl_patience_ms() = 40000
+
+law vcl_packet_is_20ms() = vcl_packet() * 50 == vcl_rate()
+
+# Windows keeps 200 ms of sound: the microphone is read well before that.
+law vcl_reads_in_time() = vcl_poll_ms() * 4 < 200
+
+law vcl_outlasts_the_question() = vcl_patience_ms() > consent_ask.cas_timeout_s() * 1000 + consent_ask.cas_grace_ms()
+
+fn vcl_off() = {phase: "off", mic: false, h: 0, pend: "", seq: 0, prev: "", play: audio_link.alk_viewer_new(), ask: consent_ask.cas_none(), since: 0, not_before: 0}
+
+fn vcl_may_ask(v, now) = v.phase == "off" and now >= v.not_before
+
+fn vcl_asking(v, question, now) = {v with phase: "asking", ask: question, since: now}
+
+fn vcl_open(v) =
+    let m = snd_capture("mic", vcl_rate(), 1) in
+    if m.ok == 1 then {v with phase: "on", mic: true, h: m.h, pend: "", prev: ""} else {v with phase: "on", mic: false, pend: "", prev: ""}
+
+fn vcl_close(v, now) =
+    let z = if v.mic then snd_capture_close(v.h) else 0 in
+    let q = consent_ask.cas_cancel(v.ask) in
+    {(vcl_off()) with play: audio_link.alk_viewer_close(v.play), not_before: if v.phase == "off" then v.not_before else now}
+
+fn vcl_refused(v, now) = {(vcl_close(v, now)) with not_before: now + vcl_pause_ms()}
+
+fn vcl_turn(v, now_us) =
+    if v.phase != "on" or not v.mic then
+        {v: v, frames: Nil}
+    else
+        let got = snd_read(v.h, vcl_packet() * 10) in
+        let p = v.pend + buf_to_str(got, 0, buf_len(got)) in
+        pieces(v, p, now_us, Nil)
+
+priv fn pieces(v, p, now_us, acc) =
+    let size = 2 * vcl_packet() in
+    if count(p) < size then
+        {v: {v with pend: p}, frames: acc}
+    else
+        let data = adpcm.adp_encode(buf_from_str(slice(p, 0, size)), 1) in
+        let body = ses_e_audio_frame_ext({sequence: v.seq + 1, captured_at_micros: now_us, sample_rate: vcl_rate(), channels: 1, opus_data: data, codec: audio_link.alk_codec_adpcm(), previous: v.prev, frames: vcl_packet()}) in
+        pieces({v with seq: v.seq + 1, prev: data}, slice(p, size, count(p)), now_us, seq_concat(acc, [body]))
+
+fn vcl_sound(v, body) = if v.phase != "on" then v else {v with play: audio_link.alk_viewer_frame(v.play, body)}
+
+# ---- Tests (none opens a real microphone)
+
+fn test_vcl_frames() =
+    let v = {(vcl_off()) with phase: "on", mic: true} in
+    let r = pieces(v, buf_to_str(buf_new(1290), 0, 1290), 7, Nil) in
+    let f = ses_d_audio_frame_ext(pb_open(seq_nth(r.frames, 1))) in
+    count(r.frames) == 2 and count(r.v.pend) == 10 and f.sequence == 2 and f.channels == 1 and f.sample_rate == 16000 and f.previous != "" and audio_link.alk_frame_ok(f) and count(seq_nth(r.frames, 1)) < ses_voice_sound_max()
+
+# A refusal is respected for a while; nothing is played or recorded outside a call.
+fn test_vcl_rules() =
+    let v = vcl_off() in
+    let a = vcl_asking(v, consent_ask.cas_none(), 1000) in
+    let r = vcl_refused(a, 2000) in
+    vcl_may_ask(v, 0) and not vcl_may_ask(a, 1000) and not vcl_may_ask(r, 31999) and vcl_may_ask(r, 32000) and (vcl_turn(v, 0)).frames == Nil and (vcl_turn(a, 0)).frames == Nil and (vcl_sound(a, "x")).phase == "asking" and (vcl_close(a, 5)).phase == "off" and vcl_may_ask(vcl_close(a, 5), 5)

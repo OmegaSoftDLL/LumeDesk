@@ -25,11 +25,11 @@
 use std/h264
 use colors
 use bits
-use seq
+use std/seq
 use h264_residual
 use h264_filter
 use h264_inter
-use par
+use std/par
 
 fn mbs(n) = (n + 15) / 16
 
@@ -87,12 +87,12 @@ fn with_bitrate(st, bps) =
     let t = st.rate in
     {st with rate: {t with active: true, bps: limit_bps(bps)}, qp: (if st.qp == 0 then qp_default() else st.qp)}
 
-fn limit_qp_rate(q)
+fn limit_qp_rate(q: int)
   ensures result >= 16 and result <= 51
 = if q < 16 then 16 else if q > 51 then 51 else q
 
 # Intervalo desde o último quadro, em [0, 10 s] (relógio que volta ou pausa longa não estouram a conta).
-priv fn period(latest, now)
+priv fn period(latest: int, now: int)
   ensures result >= 0 and result <= 10000000
 = if latest < 0 or now <= latest then 0 else if now - latest > 10000000 then 10000000 else now - latest
 
@@ -192,7 +192,7 @@ fn pps() =
     let p2 = bits.write(b, p1, 0, 2) in
     let p3 = bits.ue(b, bits.ue(b, bits.ue(b, p2, 0), 0), 0) in
     let p4 = bits.write(b, p3, 0, 3) in
-    let p5 = bits.when(b, bits.when(b, bits.when(b, p4, 0), 0), 0) in
+    let p5 = bits.bits_se(b, bits.bits_se(b, bits.bits_se(b, p4, 0), 0), 0) in
     let p6 = bits.write(b, p5, 4, 3) in
     bits.bytes_of(b, bits.halted(b, p6))
 
@@ -208,13 +208,13 @@ fn header_idr_at(b, st, first, idc) =
     let p2 = bits.write(b, bits.ue(b, p1, 0), 0, 4) in
     let p3 = bits.ue(b, p2, st.idr_id) in
     let p4 = bits.write(b, p3, 0, 2) in
-    deblocking(b, bits.when(b, p4, delta_qp(st)), idc)
+    deblocking(b, bits.bits_se(b, p4, delta_qp(st)), idc)
 
 fn header_p_at(b, st, first, idc) =
     let p1 = bits.ue(b, bits.ue(b, 0, first), 5) in
     let p2 = bits.write(b, bits.ue(b, p1, 0), st.frame_num, 4) in
     let p3 = bits.write(b, p2, 0, 3) in
-    deblocking(b, bits.when(b, p3, delta_qp(st)), idc)
+    deblocking(b, bits.bits_se(b, p3, delta_qp(st)), idc)
 
 # Filtro de desbloqueio só no IDR com perdas (disable_deblocking_filter_idc 0, deslocamentos alfa/beta 0). Nos quadros
 # P fica desligado (idc 1): o macrobloco parado vai em P_Skip e nunca é recodificado (a mudança é detectada contra a
@@ -231,7 +231,7 @@ fn deblocking(b, p, idc) =
     if idc == 1 then
         bits.ue(b, p, 1)
     else
-        bits.when(b, bits.when(b, bits.ue(b, p, idc), 0), 0)
+        bits.bits_se(b, bits.bits_se(b, bits.ue(b, p, idc), 0), 0)
 
 priv fn lines(b, p, src, o, step, wid, n) =
     if n <= 0 then
@@ -690,12 +690,12 @@ fn writes_i4_mb(st, fc, b, p0, mb, c4, cm, cbpc, base) =
     let cbp = cbpl + 16 * cbpc in
     let p1 = modes4(fc, b, bits.ue(b, p0, base), mb, 0) in
     let p2 = bits.ue(b, bits.ue(b, p1, cm), code_cbp_intra(cbp)) in
-    let p3 = if cbp > 0 then bits.when(b, p2, 0) else p2 in
+    let p3 = if cbp > 0 then bits.bits_se(b, p2, 0) else p2 in
     if cbp > 0 then luma_mb(fc, b, p3, mb, c4, 0, cbpl, 64, 0) else (let q = h264_residual.fills(fc.fig.nz, 24 * mb, 16, 0) in p3)
 
 fn writes_i16_mb(st, fc, b, p0, mb, l16, cm, cbpc, base) =
     let cbpl = if l16.cbpl then 15 else 0 in
-    let p1 = bits.when(b, bits.ue(b, bits.ue(b, p0, base + 1 + l16.mode + 4 * cbpc + (if l16.cbpl then 12 else 0)), cm), 0) in
+    let p1 = bits.bits_se(b, bits.ue(b, bits.ue(b, p0, base + 1 + l16.mode + 4 * cbpc + (if l16.cbpl then 12 else 0)), cm), 0) in
     luma_mb(fc, b, p1, mb, l16.cfg, 1, cbpl, 96, 24)
 
 fn writes_i4(st, fc, b, p0, mb, blocks, cm, cbpc, base) =
@@ -703,11 +703,11 @@ fn writes_i4(st, fc, b, p0, mb, blocks, cm, cbpc, base) =
     let cbp = cbpl + 16 * cbpc in
     let p1 = modes4(fc, b, bits.ue(b, p0, base), mb, 0) in
     let p2 = bits.ue(b, bits.ue(b, p1, cm), code_cbp_intra(cbp)) in
-    let p3 = if cbp > 0 then bits.when(b, p2, 0) else p2 in
+    let p3 = if cbp > 0 then bits.bits_se(b, p2, 0) else p2 in
     luma4(st, fc, b, p3, mb, blocks, cbpl, 0)
 
 fn writes_i16(st, fc, b, p0, mb, mode, l16, cm, cbpc, base) =
-    let p1 = bits.when(b, bits.ue(b, bits.ue(b, p0, base + 1 + mode + 4 * cbpc + (if l16.cbpl then 12 else 0)), cm), 0) in
+    let p1 = bits.bits_se(b, bits.ue(b, bits.ue(b, p0, base + 1 + mode + 4 * cbpc + (if l16.cbpl then 12 else 0)), cm), 0) in
     let e = h264_residual.write_block(st.tab, b, p1, l16.dc, 16, h264_residual.nc_of(fc, mb, 0, 0, 0)) in
     if l16.cbpl then ac16(st, fc, b, e.p, mb, l16.acs, 0) else (let q = h264_residual.fills(fc.fig.nz, 24 * mb, 16, 0) in e.p)
 
@@ -1145,7 +1145,7 @@ fn inter_code_mb(st, fc, pl, b, p0, mb, inter) =
     let q2 = buf_set(fig.qpf, mb, st.qp) in
     let p1 = writes_mvds(b, writes_kind(b, p0, 0), inter.parts) in
     let p2 = bits.ue(b, p1, code_cbp_inter(cbp)) in
-    let p3 = if cbp > 0 then bits.when(b, p2, 0) else p2 in
+    let p3 = if cbp > 0 then bits.bits_se(b, p2, 0) else p2 in
     let p4 = if r.cbpl > 0 then luma_mb(fc, b, p3, mb, r.lp, 0, r.cbpl, 64, 0) else (let q = h264_residual.fills(fig.nz, 24 * mb, 16, 0) in p3) in
     if not r.ok then 0 - 1 else chroma_mb(fc, b, p4, mb, r.lev_c, r.cbpc)
 
@@ -1250,7 +1250,7 @@ fn writes_kind(b, p0, type_tag) =
 
 fn writes_mvds(b, p, parts) = match parts
     Nil => p
-    Cons(q, resto) => writes_mvds(b, bits.when(b, bits.when(b, p, q.mx - q.mvp.mx), q.my - q.mvp.my), resto)
+    Cons(q, resto) => writes_mvds(b, bits.bits_se(b, bits.bits_se(b, p, q.mx - q.mvp.mx), q.my - q.mvp.my), resto)
 
 fn inter_code_ref(st, fc, pl, b, p0, mb, inter) =
     let fig = fc.fig in
@@ -1274,7 +1274,7 @@ fn inter_code_ref(st, fc, pl, b, p0, mb, inter) =
     let q5 = h264_residual.rebuilds_chroma(fig.v, cw, x0 / 2, y0 / 2, pred.v, cr.dc, cr.acs, qpc) in
     let p1 = writes_mvds(b, writes_kind(b, p0, inter.type_tag), inter.parts) in
     let p2 = bits.ue(b, p1, code_cbp_inter(cbp)) in
-    let p3 = if cbp > 0 then bits.when(b, p2, 0) else p2 in
+    let p3 = if cbp > 0 then bits.bits_se(b, p2, 0) else p2 in
     writes_chroma(st, fc, b, luma4(st, fc, b, p3, mb, blocks, cbpl, 0), mb, cb, cr, cbpc)
 
 # ---- Quadro P com perdas: percorre todos os macroblocos.
@@ -1288,7 +1288,7 @@ fn stopped_vector(st, fc, b, p0, mb, v) =
     let q0 = buf_set(fig.type_tag, mb, 2) in
     let q1 = h264_inter.mv_writes(fig, mb, 0, 0, 16, 16, 0, 0) in
     let q2 = buf_set(fig.qpf, mb, st.qp) in
-    bits.ue(b, bits.when(b, bits.when(b, bits.ue(b, p0, 0), 0 - v.mx), 0 - v.my), 0)
+    bits.ue(b, bits.bits_se(b, bits.bits_se(b, bits.ue(b, p0, 0), 0 - v.mx), 0 - v.my), 0)
 
 fn skipped_code(st, fc, mb) = let q0 = buf_set(fc.fig.type_tag, mb, 2) in buf_set(fc.fig.qpf, mb, st.qp)
 
@@ -1406,10 +1406,10 @@ fn with_threads(st, k0) =
     else
         let n = st.mbw * st.mbh in
         let s = slice_count(k, st.mbh) in
-        let outs = seq_map(seq_range(0, s), fn(j) => buf_shared(slice_size(slice_rows(j, s, st.mbh), st.mbw))) in
-        let bgra = buf_shared(4 * st.w * st.h) in
-        let i420 = buf_shared(st.w * st.h * 3 / 2) in
-        let sh = shared_new(fn(m) => buf_shared(m), n, outs, s, bgra, i420) in
+        let outs = seq_map(seq_range(0, s), fn(j) => (unsafe buf_shared(slice_size(slice_rows(j, s, st.mbh), st.mbw)))) in
+        let bgra = (unsafe buf_shared(4 * st.w * st.h)) in
+        let i420 = (unsafe buf_shared(st.w * st.h * 3 / 2)) in
+        let sh = shared_new(fn(m) => (unsafe buf_shared(m)), n, outs, s, bgra, i420) in
         let q = par_queue() in
         let st0 = {st with par: no_par(), quick: true} in
         let pool = par_pool(k, fn(w, job) => if job >= 3 then front_jobs(st0, sh, q, s, job, 0) else slice_jobs(st0, sh, q, s, 0)) in

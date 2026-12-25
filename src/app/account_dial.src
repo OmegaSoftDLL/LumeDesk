@@ -1,0 +1,47 @@
+# account_dial.src — opening the network for a person who joined it through an account (16 §15), over viewer_io.src
+#
+#   adl_open(cfg, target, id, now_ms) -> {o, cfg, tg}   o = viewer_io.io_open_mesh's answer; cfg and tg are what worked,
+#                                                       so a session that drops opens again the same way
+#
+# A computer that joined with "lumedesk account join" spent the one-use key of the account, and the program that connects
+# or sends files has an identity of its own, so the server refuses that key. With the login of the account saved here, for
+# this same server, the program asks for a key of its own, once: an enrolled identity is always recognised afterwards.
+# A nine-digit ID that is not in this network is then looked up on the server, as "lumedesk account find" does.
+
+use std/seq
+use ../codec/control
+use ../codec/octets
+use ../mesh/node
+use ../session/viewer_io
+use account_app
+
+# What to ask the account for after an answer: "key", "find" or "" (nothing).
+priv fn next_step(o, has_login, by_id) =
+    if o.ok or not has_login then "" else if o.code == ctl_error_invalid_preauth_key() then "key" else if o.missing and by_id then "find" else ""
+
+priv fn shut(o) = node.node_shut(o.t.node)
+
+priv fn found(cfg, tg, id, now, o) =
+    let a = account_app.acct_find(cfg.target) in
+    let t2 = viewer_io.mesh_target(a.address) in
+    if not a.ok or a.address == "" or not t2.ok then
+        {o: if a.ok then o else {o with err: a.err}, cfg: cfg, tg: tg}
+    else
+        let z = shut(o) in
+        let c2 = {cfg with target: a.address} in
+        {o: viewer_io.io_open_mesh(c2, t2, id, now), cfg: c2, tg: t2}
+
+fn adl_open(cfg, tg, id, now) =
+    let login = account_app.acct_login_of(cfg.server, cfg.server_pub) in
+    let a = viewer_io.io_open_mesh(cfg, tg, id, now) in
+    let k = if next_step(a, login, tg.qs) == "key" then account_app.acct_key() else {ok: false, err: "", address: ""} in
+    let c1 = if k.ok then {cfg with preauth: k.address} else cfg in
+    let b = if k.ok then viewer_io.io_open_mesh(c1, tg, id, now_ms()) else if k.err != "" then {a with err: k.err} else a in
+    if next_step(b, login, tg.qs) == "find" then found(c1, tg, id, now_ms(), b) else {o: b, cfg: c1, tg: tg}
+
+law adl_refused_key_is_not_zero(x: int) = ctl_error_invalid_preauth_key() != 0
+
+fn test_adl_next_step() =
+    let o = {ok: false, code: 0, missing: false} in
+    let used = {o with code: ctl_error_invalid_preauth_key()} in
+    next_step(used, true, false) == "key" and next_step(used, false, true) == "" and next_step({o with missing: true}, true, true) == "find" and next_step({o with missing: true}, true, false) == "" and next_step({used with ok: true}, true, true) == "" and next_step(o, true, true) == ""

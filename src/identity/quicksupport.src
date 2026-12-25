@@ -12,7 +12,7 @@
 #
 # Uso: use ../identidade/quicksupport e quicksupport.proposta(did).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/strings
 use identity
@@ -22,7 +22,7 @@ fn space() = 1000000000
 fn of_u32(v) = if v >= 0 and v < space() then {ok: true, v: v} else {ok: false, v: 0}
 
 # Resto por 10^9 de um valor sem sinal.
-fn modulus_space(v)
+fn modulus_space(v: int)
   requires v >= 0
   ensures result >= 0 and result < 1000000000
 = v % 1000000000

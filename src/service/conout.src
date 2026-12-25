@@ -16,3 +16,15 @@ priv fn con_result(wrote) = if wrote == 1 then 1 else 0
 law con_result_bit(w: int) = if w == 1 then con_result(w) == 1 else con_result(w) == 0
 
 fn test_con_out() = con_out("") >= 0 and con_result(0) == 0
+
+# Linux: what is typed at the terminal is shown or not (TCGETS, ECHO in c_lflag, TCSETS); a pipe has no terminal.
+fn con_echo_unix(on) =
+    let b = buf_new(64) in
+    if os_platform() != "linux" or (unsafe sys_call(16, 0, 21505, buf_addr(b), 0, 0)) != 0 then
+        0
+    else
+        let c = buf_set(b, 12, if on then bit_or(buf_get(b, 12), 8) else bit_and(buf_get(b, 12), 247)) in
+        if (unsafe sys_call(16, 0, 21506, buf_addr(c), 0, 0)) == 0 then
+            1
+        else
+            0

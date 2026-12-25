@@ -8,7 +8,7 @@
 #   rotulo_arquivo(s); uri(nome, segredo_texto)
 # A comparação do código é feita sem desvio dependente do segredo (ct_eq).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/strings
 use ../codec/base32
@@ -22,7 +22,7 @@ fn size_key_material_generated() = 20
 
 priv fn max_label() = 48
 
-fn counter(unix_s)
+fn counter(unix_s: int)
   requires unix_s >= 0
   ensures result >= 0 and result <= unix_s
 = unix_s / 30

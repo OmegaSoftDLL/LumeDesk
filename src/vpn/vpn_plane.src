@@ -15,8 +15,8 @@
 # "spoofed", "not_mine", "filter", "fragment", "unknown_peer"). A packet without a peer gets an ICMP unreachable back
 # on the TUN; an exit node that left the netmap drops internet traffic (fail closed, 15 §7).
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/address
 use routes
 use filter
@@ -107,6 +107,13 @@ priv fn udp_payload(pkt, p) =
 priv fn be16(n) = chr(n / 256) + chr(n % 256)
 
 # The DNS reply as an IPv4/UDP packet from 198.19.0.53:53 back to the asker (checksum 0 is valid in IPv4 UDP).
+# A question to the node's own DNS address: {ok, p, q}; plane_dns_reply makes the packet that answers it.
+fn plane_dns_query(pkt) =
+    let r = if count(pkt) >= 40 and slice(pkt, 16, 20) == (routes.dns_ip()).b and ord(at(pkt, 9)) == 17 then filter.pkt_parse(pkt) else filter.pkt_parse("") in
+    if r.ok and r.p.v == 4 and same(r.p.dst, routes.dns_ip()) and r.p.dport == dns_port() then {ok: true, p: r.p, q: udp_payload(pkt, r.p)} else {ok: false, p: r.p, q: ""}
+
+fn plane_dns_reply(p, data_bytes) = dns_reply(p, data_bytes)
+
 priv fn dns_reply(p, data_bytes) =
     let total = 28 + count(data_bytes) in
     let h0 = "\x45\x00" + be16(total) + "\x00\x00\x00\x00\x40\x11\x00\x00" + p.dst.b + p.src.b in
@@ -190,6 +197,8 @@ fn plane_in(v, key, pkt, now) =
         {v: v, to_tun: Nil, why: "malformed"}
     else if not q.found then
         {v: v, to_tun: Nil, why: "unknown_peer"}
+    else if not q.p.vpn then
+        {v: v, to_tun: Nil, why: "not_vpn"}
     else
         let p = r.p in
         let src_peer = {mesh_ip: if q.p.ips == Nil then address.ip_empty() else seq_nth(q.p.ips, 0), routes: q.p.routes, is_my_exit: v.exit_key != "" and key == v.exit_key} in
@@ -198,7 +207,7 @@ fn plane_in(v, key, pkt, now) =
             {v: v, to_tun: Nil, why: "spoofed"}
         else if plane_is_broadcast(p) then
             (if v.bcast and from_peer_ip and not v.f.shields then {v: plane_flow_note(v, "in", p, count(pkt)), to_tun: [pkt], why: ""} else {v: v, to_tun: Nil, why: "broadcast"})
-        else if not mine(v, p.dst) and not v.me.is_exit and seq_any(v.me.routes, fn(c) => routes.cidr_contains(c, p.dst)) == 0 then
+        else if not mine(v, p.dst) and not (v.me.is_exit and routes.routes_is_public(p.dst)) and seq_any(v.me.routes, fn(c) => routes.cidr_contains(c, p.dst)) == 0 then
             {v: v, to_tun: Nil, why: "not_mine"}
         else
             let a = filter.filter_in(v.f, p, now) in

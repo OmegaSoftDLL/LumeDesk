@@ -9,7 +9,7 @@
 # or read another agent's topic. Stricter than the Rust: a topic longer than topic_max_len() is refused before it is
 # split, and an empty authenticated device never matches.
 
-use seq
+use std/seq
 
 fn topic_max_len() = 128
 

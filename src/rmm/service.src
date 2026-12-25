@@ -18,8 +18,8 @@
 #   - item 8: "overdue" usa a hora em que o coordenador recebeu o último relatório, não o relógio do agente.
 #   - percentuais com bytes muito grandes (relatório vindo da rede) não estouram: a conta é reescalada.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/strings
 use ../codec/control
 use alerting
@@ -38,7 +38,7 @@ fn service_new() = {lan: map_new(), vault: map_new(), vault_ext: map_new(), invs
 
 # ---- Percentuais (sem estouro com valores enormes vindos da rede)
 
-fn pct(used0, total)
+fn pct(used0: int, total: int)
   requires used0 >= 0 and total >= 0
   ensures result >= 0 and result <= 100
 = let used = if used0 > total then total else used0 in
@@ -116,6 +116,19 @@ fn test_svc_seen() =
     let s2 = service_seen(service_disconnected(s1, "d1", 1, 140), "d1", 170) in
     (inv(s1, "d1")).last_online == 130 and (inv(s2, "d1")).last_online == 140 and map_size((service_seen(s0, "other", 1)).invs) == 1
 
+# A machine that is gone for good (removed by the operator, or ephemeral and left) leaves the list, its queue and its
+# alerts; what ran on it stays in the results.
+fn service_forget(s, did) =
+    let without = fn(m) => if map_has(m, did) == 1 then map_remove(m, did) else m in
+    let key = did + ":" in
+    let evl = {s.evl with alerting: map_fold(s.evl.alerting, s.evl.alerting, fn(m, k, a) => if count(k) > count(key) and slice(k, 0, count(key)) == key then map_remove(m, k) else m)} in
+    if map_has(s.invs, did) == 0 then s else dirty({s with evl: evl, invs: without(s.invs), sessions: without(s.sessions), output: without(s.output), queue: without(s.queue)})
+
+fn test_service_forget() =
+    let a = did_connect(did_connect(service_new(), "d1", "t", "one", "", 1, 10), "d2", "t", "two", "", 2, 10) in
+    let f = service_forget(a, "d1") in
+    map_has(f.invs, "d1") == 0 and map_has(f.invs, "d2") == 1 and map_has(f.sessions, "d1") == 0 and map_size((service_forget(f, "zz")).invs) == 1
+
 fn service_disconnected(s, did, generation, now) =
     if map_get_or(s.sessions, did, 0 - 1) != generation then
         s
@@ -168,7 +181,7 @@ priv fn evaluate(s, did, now, only_offline) =
     seq_fold(e.checks, {s: s, transitions: Nil}, fn(acc, c) => if only_offline and c.type_tag.k != "offline" then acc else let v = alerting.alerting_evaluate(c, a) in if not v.decided then acc else let r = verdict(acc.s, did, c, v, now, tpl) in {s: r.s, transitions: seq_concat(acc.transitions, r.trans)})
 
 # u64 acima de 2^62 (ou acima de 2^63, que chega negativo) satura: nada de percentual negativo nem estouro.
-fn u64_sat(x)
+fn u64_sat(x: int)
   ensures result >= 0 and result <= 4611686018427387903
 = if x < 0 or x > 4611686018427387903 then 4611686018427387903 else x
 

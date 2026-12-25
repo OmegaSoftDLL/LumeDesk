@@ -6,11 +6,11 @@
 #
 # Not recursive: A/AAAA for <name>.lume and the legacy <name>.omega from the netmap (TTL 60), NXDOMAIN for an
 # unknown .lume/.omega name, NOERROR with no answer for another type of a known name, REFUSED for any other domain
-# (the OS sends only the lume domain here). FORMERR for QDCOUNT != 1, a name over 255 bytes, a label over 63 bytes
+# but the exact names of the policy's "dns_records" (the OS sends only those and the lume domain here). FORMERR for QDCOUNT != 1, a name over 255 bytes, a label over 63 bytes
 # or a compression pointer in the question; NOTIMP for an opcode other than QUERY. Replies never pass 512 bytes:
 # beyond that only the header and the question go back, with TC set. Names compare without case.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/strings
 
@@ -56,6 +56,14 @@ priv fn read_name(q, i, acc, total) =
             let label = strings.lowercase(slice(q, i + 1, i + 1 + n)) in
             read_name(q, i + 1 + n, if acc == "" then label else acc + "." + label, total + n + 1)
 
+# The first question of a query: {ok, name, end (the offset after its type and class)}.
+fn dns_question(q) =
+    if count(q) < 17 or bit_and(oct_on(q, 2), 248) != 0 or u16(q, 4) != 1 then
+        {ok: false, name: "", end: 0}
+    else
+        let n = read_name(q, 12, "", 1) in
+        {ok: n.ok and n.end + 4 <= count(q), name: n.name, end: n.end + 4}
+
 priv fn ends_with(s, x) = count(s) >= count(x) and slice(s, count(s) - count(x), count(s)) == x
 
 # The netmap knows names as <label>.lume; the legacy suffix .omega maps to the same machine.
@@ -93,21 +101,23 @@ fn dns_answer(q, names) =
                 let question = slice(q, 12, n.end + 4) in
                 let qtype = u16(q, n.end) in
                 let qclass = u16(q, n.end + 2) in
-                if not ours(n.name) then
-                    finish(id, rd, rcode_refused(), question, Nil)
+                let goal = canonical(n.name) in
+                let hit = seq_fold(names, {found: false, e: {fqdn: "", v4: Nil, v6: Nil}}, fn(acc, e) => if not acc.found and strings.lowercase(e.fqdn) == goal then {found: true, e: e} else acc) in
+                if not hit.found then
+                    finish(id, rd, if ours(n.name) then rcode_nxdomain() else rcode_refused(), question, Nil)
+                else if qclass != 1 then
+                    finish(id, rd, 0, question, Nil)
+                else if qtype == type_a() then
+                    finish(id, rd, 0, question, seq_map(seq_filter(hit.e.v4, fn(b) => count(b) == 4), fn(b) => record(type_a(), b)))
+                else if qtype == type_aaaa() then
+                    finish(id, rd, 0, question, seq_map(seq_filter(hit.e.v6, fn(b) => count(b) == 16), fn(b) => record(type_aaaa(), b)))
                 else
-                    let goal = canonical(n.name) in
-                    let hit = seq_fold(names, {found: false, e: {fqdn: "", v4: Nil, v6: Nil}}, fn(acc, e) => if not acc.found and strings.lowercase(e.fqdn) == goal then {found: true, e: e} else acc) in
-                    if not hit.found then
-                        finish(id, rd, rcode_nxdomain(), question, Nil)
-                    else if qclass != 1 then
-                        finish(id, rd, 0, question, Nil)
-                    else if qtype == type_a() then
-                        finish(id, rd, 0, question, seq_map(seq_filter(hit.e.v4, fn(b) => count(b) == 4), fn(b) => record(type_a(), b)))
-                    else if qtype == type_aaaa() then
-                        finish(id, rd, 0, question, seq_map(seq_filter(hit.e.v6, fn(b) => count(b) == 16), fn(b) => record(type_aaaa(), b)))
-                    else
-                        finish(id, rd, 0, question, Nil)
+                    finish(id, rd, 0, question, Nil)
+
+fn test_dns_extra_record() =
+    let names = [{fqdn: "app.corp.com", v4: ["\x0a\x00\x00\x05", "\x0a\x00\x00\x06"], v6: Nil}] in
+    let a = dns_answer(query(9, "App.corp.com", 1), names) in
+    rcode(a) == 0 and ancount(a) == 2 and rcode(dns_answer(query(9, "x.app.corp.com", 1), names)) == 5 and rcode(dns_answer(query(9, "corp.com", 1), names)) == 5
 
 # ---- Tests
 

@@ -10,7 +10,7 @@
 # antes de esperar o corpo; controle <= 125 bytes e sem fragmento; mensagem fragmentada limitada no total; texto em
 # UTF-8 válido (1007); códigos de close conferidos.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/base64
 use ../codec/protobuf

@@ -7,12 +7,12 @@
 # the edges are smooth at every size. The .ico holds 32-bit BMP images (BGRA with alpha, bottom-up, plus the empty
 # AND mask) at 16, 24, 32, 48, 64, 128 and 256 pixels; the PNG is the 256-pixel image over white, for documents.
 
-use seq
+use std/seq
 use ../src/media/png
 
-priv fn le16(v) = chr(v % 256) + chr((v / 256) % 256)
+priv fn le16(v) = chr(v % 256) + chr(v / 256 % 256)
 
-priv fn le32(v) = le16(v % 65536) + le16((v / 65536) % 65536)
+priv fn le32(v) = le16(v % 65536) + le16(v / 65536 % 65536)
 
 priv fn larger(a, b) = if a > b then a else b
 

@@ -1,0 +1,49 @@
+name: Checks
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  rules:
+    name: Rules of the project
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Commits are signed off
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          bad=0
+          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            git show -s --format=%B "$c" | grep -q '^Signed-off-by: .* <.*>' || { echo "::error::$c has no Signed-off-by (git commit -s)"; bad=1; }
+          done
+          exit $bad
+      - name: Only Lume
+        run: |
+          # The Wintun driver is the one file from outside, shipped unmodified under its own license.
+          bad=$(git ls-files | grep -E '\.(py|go|rs|js|ts|c|cc|cpp|h|java|cs|rb|php|pl|exe|dll|so|dylib|pem|key|pfx|p12|env|secret)$' | grep -v -x 'assets/wintun/wintun.dll' || true)
+          if [ -n "$bad" ]; then echo "$bad"; echo "::error::these files do not enter the project"; exit 1; fi
+      - name: LF line endings and '#' comments
+        run: |
+          bad=0
+          if git ls-files -z -- '*.src' '*.md' '*.toml' | xargs -0 grep -lI $'\r'; then echo "::error::CRLF line endings"; bad=1; fi
+          if git ls-files -z -- '*.src' | xargs -0 grep -nE '^[[:space:]]*//'; then echo "::error::comments use '#', not '//'"; bad=1; fi
+          exit $bad
+      - name: No private keys
+        run: |
+          # A real key has a full base64 line after its header; the test fixtures and the RFC vectors in vectors/ do not count.
+          if git ls-files -z -- ':!vectors/' | xargs -0 grep -hIA1 -E -e '-----BEGIN [A-Z ]*PRIVATE[ ]KEY-----' | grep -E '^[[:space:]"]*[A-Za-z0-9+/]{60,}'; then
+            echo "::error::a private key"; exit 1
+          fi
+      - name: One version
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' lume.toml)
+          grep -q "^fn ver_text() = \"$v\"" src/codec/version.src || { echo "::error::lume.toml says $v, src/codec/version.src does not"; exit 1; }

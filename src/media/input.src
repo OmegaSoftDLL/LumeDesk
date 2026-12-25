@@ -16,7 +16,7 @@
 #   ent_cliente_novo() / ent_cliente_tecla(c, hid, pressed, locks) -> {c, eventos} / ent_cliente_soltar(c)
 #   ent_mov_novo() / ent_mov(m, x, y, botoes, agora_ms) / ent_mov_tick(m, agora_ms)   agrupa movimentos do mouse
 
-use seq
+use std/seq
 
 # ---- Constantes (§3.3, §5.5)
 

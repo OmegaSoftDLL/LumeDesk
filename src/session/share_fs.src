@@ -1,0 +1,317 @@
+# share_fs.src — the files of a shared folder, touched only by a process of its own (16 §34, item T5)
+#
+#   lumedesk __share            the child: reads one request at a time on its input and answers on its output, in order.
+#                               The first request is ["root", folder]; it ends when its input ends.
+#   shf_pack(xs) -> bytes ; shf_unpack(buf) -> {st, xs, rest}     st 0 = more bytes needed, 1 = one message, 2 = broken
+#   shf_parse(text) -> {ok, err, s}    the option "--share name=folder[:rw]"
+#   shf_serve(root, xs) -> [code, field...]                       code "ok", "none", "denied", "conflict" or "error"
+#
+# Requests: ["list", path, depth "0" or "1"] -> ok, then kind, size, time, name for the path itself (name "") and, with
+# depth 1, for each entry; ["read", path, from, n]; ["write", part, at, data] appends to a file still being received;
+# ["commit", part, path]; ["drop", part]; ["touch", path] (ok "new" or "there"); ["mkdir", path]; ["remove", path];
+# ["move" or "copy", from, to, "T" or "F" (replace)] -> ok "new" or "there".
+#
+# The child runs as the owner of the folder (Linux) or as the person logged in (Windows), never as root or SYSTEM, so
+# the worst a mistake here can reach is what that person already reaches. Besides that: a path is checked part by part,
+# ".." and the like never pass, and a link on the way is refused, so nothing outside the folder is served.
+
+use std/seq
+use std/text
+use std/process
+use std/winsys
+use ../codec/octets
+use files
+
+fn shf_max_frame() = 4194304
+
+fn shf_max_list() = 20000
+
+fn shf_max_tree() = 100000
+
+fn shf_max_read() = 262144
+
+law shf_read_fits_frame(n: int) = if n >= 0 and n <= 262144 then n + 64 <= shf_max_frame() else 1 == 1
+
+# ---- The option "--share name=folder[:rw]"
+
+priv fn name_ok(n) = count(n) >= 1 and count(n) <= 32 and seq_all(seq_range(0, count(n)), fn(i) => let o = oct_on(n, i) in o >= 97 and o <= 122 or o >= 48 and o <= 57 or o == 45) == 1
+
+fn shf_parse(t) =
+    let k = str_find(t, "=", 0) in
+    let n = if k < 1 then "" else slice(t, 0, k) in
+    let d0 = if k < 1 then "" else slice(t, k + 1, count(t)) in
+    let rw = count(d0) > 3 and slice(d0, count(d0) - 3, count(d0)) == ":rw" in
+    let d = if rw then slice(d0, 0, count(d0) - 3) else d0 in
+    let full = at(d, 0) == "/" or (at(d, 1) == ":" and (at(d, 2) == "\\" or at(d, 2) == "/")) in
+    if not name_ok(n) then {ok: false, err: "the name has 1 to 32 letters a to z, digits or \"-\"", s: {name: "", dir: "", rw: false}}
+    else if not full then {ok: false, err: "the folder must be a full path", s: {name: "", dir: "", rw: false}}
+    else {ok: true, err: "", s: {name: n, dir: d, rw: rw}}
+
+# ---- Messages
+
+fn shf_pack(xs) =
+    let b = oct_unite(seq_map(xs, fn(x) => oct_u32be(count(x)) + x)) in
+    oct_u32be(count(b)) + b
+
+priv fn u32(b, i) = ((oct_on(b, i) * 256 + oct_on(b, i + 1)) * 256 + oct_on(b, i + 2)) * 256 + oct_on(b, i + 3)
+
+priv fn fields(b, i, end, acc) =
+    if i == end then
+        {ok: true, xs: seq_rev(acc)}
+    else if i + 4 > end then
+        {ok: false, xs: Nil}
+    else
+        let n = u32(b, i) in
+        if n > end - i - 4 then
+            {ok: false, xs: Nil}
+        else
+            fields(b, i + 4 + n, end, Cons(slice(b, i + 4, i + 4 + n), acc))
+
+fn shf_unpack(b) =
+    if count(b) < 4 then
+        {st: 0, xs: Nil, rest: b}
+    else
+        let n = u32(b, 0) in
+        if n > shf_max_frame() then
+            {st: 2, xs: Nil, rest: ""}
+        else if count(b) < 4 + n then
+            {st: 0, xs: Nil, rest: b}
+        else
+            let f = fields(b, 4, 4 + n, Nil) in
+            {st: if f.ok and f.xs != Nil then 1 else 2, xs: f.xs, rest: slice(b, 4 + n, count(b))}
+
+# ---- The disk
+
+priv fn win() = os_platform() == "windows"
+
+priv fn sep() = if win() then "\\" else "/"
+
+# kind: 0 nothing, 1 file, 2 folder, 3 anything else (a link, a device). Time in unix seconds.
+fn shf_info(p) =
+    if win() then
+        let b = buf_new(40) in
+        let w = ws_wstr(p) in
+        let ok = (unsafe ws_call("kernel32.dll", "GetFileAttributesExW", ws_l3(buf_addr(w), 0, buf_addr(b)))) in
+        let a = ws_u32(b, 0) in
+        if ok == 0 then
+            {kind: 0, size: 0, time: 0}
+        else
+            {kind: if bit_and(a, 1024) != 0 then 3 else if bit_and(a, 16) != 0 then 2 else 1, size: ws_u32(b, 28) * 4294967296 + ws_u32(b, 32), time: ws_u64(b, 20) / 10000000 - 11644473600}
+    else
+        let b = buf_new(144) in
+        let c = ws_cz(p) in
+        let r = (unsafe sys_call(6, buf_addr(c), buf_addr(b), 0, 0, 0)) in
+        let t = bit_and(ws_u32(b, 24), 61440) in
+        if r != 0 then
+            {kind: 0, size: 0, time: 0}
+        else
+            {kind: if t == 32768 then 1 else if t == 16384 then 2 else 3, size: ws_u64(b, 48), time: ws_u64(b, 88)}
+
+# Who a folder belongs to on Linux.
+fn shf_owner(p) =
+    let b = buf_new(144) in
+    let c = ws_cz(p) in
+    if win() or (unsafe sys_call(4, buf_addr(c), buf_addr(b), 0, 0, 0)) != 0 then
+        {ok: false, uid: 0 - 1, gid: 0 - 1}
+    else
+        {ok: true, uid: ws_u32(b, 28), gid: ws_u32(b, 32)}
+
+priv fn nowhere(code) = {ok: false, code: code, path: "", i: {kind: 0, size: 0, time: 0}}
+
+priv fn walk(at_path, segs) =
+    let i = shf_info(at_path) in
+    if segs == Nil then
+        (if i.kind == 3 then nowhere("denied") else {ok: true, code: "", path: at_path, i: i})
+    else if i.kind != 2 then
+        nowhere(if i.kind == 3 then "denied" else "conflict")
+    else
+        walk(at_path + sep() + seq_nth(segs, 0), seq_drop(segs, 1))
+
+# The real place of a path of the share ("" = the folder itself). Found or not, everything before its last part is a
+# real folder.
+fn shf_place(root, rel) =
+    if rel == "" then
+        walk(root, Nil)
+    else if not (safe_path(rel)).ok or str_has(rel, "\\") then
+        nowhere("denied")
+    else
+        walk(root, segmentos(rel))
+
+priv fn str_has(t, c) = seq_any(seq_range(0, count(t)), fn(i) => at(t, i) == c) == 1
+
+priv fn lines(t) = seq_rev((seq_fold(seq_range(0, count(t)), {from: 0, xs: Nil}, fn(acc, i) => if at(t, i) == "\n" then {from: i + 1, xs: if i > acc.from then Cons(slice(t, acc.from, i), acc.xs) else acc.xs} else acc)).xs)
+
+# A file still being received; it is not shown, and only this name can be written.
+fn shf_part_ok(n) = count(n) == 43 and slice(n, 0, 10) == ".lumedesk-" and slice(n, 38, 43) == ".part" and seq_all(seq_range(10, 38), fn(i) => let o = oct_on(n, i) in o >= 48 and o <= 57 or o >= 97 and o <= 102) == 1
+
+priv fn entry(name, i) = [str(i.kind), str(i.size), str(i.time), name]
+
+priv fn list(root, rel, depth) =
+    let p = shf_place(root, rel) in
+    if not p.ok then
+        [p.code]
+    else if p.i.kind == 0 then
+        ["none"]
+    else if depth != "1" or p.i.kind != 2 then
+        seq_concat(["ok"], entry("", p.i))
+    else
+        let names = seq_take(seq_filter(lines(fs_read_dir(p.path)), fn(n) => (safe_path(n)).ok and not str_has(n, "\\") and not shf_part_ok(n)), shf_max_list()) in
+        let all = seq_filter(seq_map(names, fn(n) => {n: n, i: shf_info(p.path + sep() + n)}), fn(x) => x.i.kind == 1 or x.i.kind == 2) in
+        seq_concat(["ok"], seq_concat(entry("", p.i), seq_flatten(seq_map(all, fn(x) => entry(x.n, x.i)))))
+
+priv fn num(t) =
+    if count(t) < 1 or count(t) > 18 then
+        0 - 1
+    else
+        seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => let o = oct_on(t, i) in if acc < 0 or o < 48 or o > 57 then 0 - 1 else acc * 10 + o - 48)
+
+priv fn read(root, rel, from, n) =
+    let p = shf_place(root, rel) in
+    if not p.ok then [p.code]
+    else if p.i.kind != 1 then [if p.i.kind == 0 then "none" else "conflict"]
+    else if from < 0 or n < 1 or n > shf_max_read() then ["error"]
+    else ["ok", fs_read_range(p.path, from, n)]
+
+# A part lives in the shared folder itself, so the final rename never crosses a disk.
+priv fn write(root, part, from, data) =
+    let f = root + sep() + part in
+    let i = shf_info(f) in
+    if not shf_part_ok(part) or i.kind > 1 then ["denied"]
+    else if from != (if i.kind == 1 then i.size else 0) then ["conflict"]
+    else if (if from == 0 and i.kind == 0 then fs_write_sync(f, data) else fs_append_sync(f, data)) == 1 then ["ok"]
+    else ["error"]
+
+# Links inside are removed as links and never followed (on Windows a link to a folder is removed as a folder). budget = how many entries may still be touched.
+priv fn remove_tree(p, budget) =
+    let i = shf_info(p) in
+    if budget <= 0 then
+        0
+    else if i.kind != 2 then
+        (if fs_remove(p) == 1 or (i.kind == 3 and fs_rmdir(p) == 1) then budget - 1 else 0)
+    else
+        let left = seq_fold(lines(fs_read_dir(p)), budget - 1, fn(acc, n) => if acc <= 0 then 0 else remove_tree(p + sep() + n, acc)) in
+        if left > 0 and fs_rmdir(p) == 1 then left else 0
+
+priv fn copy_tree(a, b, budget) =
+    let i = shf_info(a) in
+    if budget <= 0 then 0
+    else if i.kind == 3 then budget - 1
+    else if i.kind == 1 then (if fs_copy(a, b) == 1 then budget - 1 else 0)
+    else if fs_mkdir(b) != 1 then 0
+    else seq_fold(lines(fs_read_dir(a)), budget - 1, fn(acc, n) => if acc <= 0 then 0 else copy_tree(a + sep() + n, b + sep() + n, acc))
+
+priv fn inside(a, b) = a == b or count(b) > count(a) and slice(b, 0, count(a) + 1) == a + sep()
+
+priv fn carry(root, op, from, to, replace) =
+    let a = shf_place(root, from) in
+    let b = shf_place(root, to) in
+    if from == "" or to == "" then ["denied"]
+    else if not a.ok then [a.code]
+    else if not b.ok then [b.code]
+    else if a.i.kind == 0 then ["none"]
+    else if inside(a.path, b.path) or inside(b.path, a.path) then ["denied"]
+    else if b.i.kind != 0 and not replace then ["exists"]
+    else if b.i.kind != 0 and remove_tree(b.path, shf_max_tree()) <= 0 then ["error"]
+    else if (if op == "move" then fs_rename(a.path, b.path) else copy_tree(a.path, b.path, shf_max_tree())) > 0 then ["ok", if b.i.kind == 0 then "new" else "there"]
+    else ["error"]
+
+priv fn commit(root, part, rel) =
+    let p = shf_place(root, rel) in
+    let f = root + sep() + part in
+    if not shf_part_ok(part) or rel == "" then ["denied"]
+    else if not p.ok then [p.code]
+    else if p.i.kind == 2 then ["conflict"]
+    else if fs_rename(f, p.path) == 1 then ["ok", if p.i.kind == 0 then "new" else "there"]
+    else ["error"]
+
+fn shf_serve(root, xs) =
+    let op = seq_nth(xs, 0) in
+    let n = count(xs) in
+    let a = if n > 1 then seq_nth(xs, 1) else "" in
+    let b = if n > 2 then seq_nth(xs, 2) else "" in
+    let c = if n > 3 then seq_nth(xs, 3) else "" in
+    if op == "list" and n == 3 then list(root, a, b)
+    else if op == "read" and n == 4 then read(root, a, num(b), num(c))
+    else if op == "write" and n == 4 then write(root, a, num(b), c)
+    else if op == "commit" and n == 3 then commit(root, a, b)
+    else if op == "drop" and n == 2 then (if shf_part_ok(a) and fs_remove(root + sep() + a) == 1 then ["ok"] else ["none"])
+    else if (op == "move" or op == "copy") and n == 4 then carry(root, op, a, b, c == "T")
+    else
+        let p = shf_place(root, a) in
+        if n != 2 or a == "" then ["denied"]
+        else if not p.ok then [p.code]
+        else if op == "mkdir" then (if p.i.kind != 0 then ["exists"] else if fs_mkdir(p.path) == 1 then ["ok"] else ["error"])
+        else if op == "touch" then (if p.i.kind == 1 then ["ok", "there"] else if p.i.kind != 0 then ["conflict"] else if fs_write_sync(p.path, "") == 1 then ["ok", "new"] else ["error"])
+        else if op == "remove" then (if p.i.kind == 0 then ["none"] else if remove_tree(p.path, shf_max_tree()) > 0 then ["ok"] else ["error"])
+        else ["denied"]
+
+# ---- The child
+
+# Waits for input; "" = it ended.
+priv fn wait_input() =
+    let b = buf_new(65536) in
+    if win() then
+        let h = (unsafe ws_callq("kernel32.dll", "GetStdHandle", ws_l1(0 - 10))) in
+        let g = buf_new(8) in
+        let ok = (unsafe ws_call("kernel32.dll", "ReadFile", [h, buf_addr(b), 65536, buf_addr(g), 0])) in
+        if ok == 0 then "" else buf_to_str(b, 0, ws_u32(g, 0))
+    else
+        let n = (unsafe sys_call(0, 0, buf_addr(b), 65536, 0, 0)) in
+        if n <= 0 then "" else buf_to_str(b, 0, n)
+
+priv fn loop(root, buf) =
+    let m = shf_unpack(buf) in
+    if m.st == 2 then
+        1
+    else if m.st == 0 then
+        let d = wait_input() in
+        if d == "" then 0 else loop(root, buf + d)
+    else if root == "" then
+        (if count(m.xs) == 2 and seq_nth(m.xs, 0) == "root" and (shf_info(seq_nth(m.xs, 1))).kind == 2 then (let z = os_fd_write(1, shf_pack(["ok"])) in loop(seq_nth(m.xs, 1), m.rest)) else let z = os_fd_write(1, shf_pack(["none"])) in 1)
+    else
+        let z = os_fd_write(1, shf_pack(shf_serve(root, m.xs))) in
+        loop(root, m.rest)
+
+fn shf_main() = loop("", "")
+
+# ---- Tests, on a real folder
+
+priv fn with_dir(f) =
+    let d = ".tmp-shf-" + str(os_getpid()) + "-" + str(os_monotonic_ns()) in
+    let m = fs_mkdir(d) in
+    let r = f(d) in
+    let z = remove_tree(d, 1000) in
+    r
+
+priv fn code(xs) = seq_nth(xs, 0)
+
+priv fn t_part() = ".lumedesk-0123456789abcdef0123456789ab.part"
+
+fn test_shf_messages() =
+    let m = shf_pack(["a", "", "b\0c"]) in
+    let r = shf_unpack(m + "zz") in
+    r.st == 1 and r.xs == ["a", "", "b\0c"] and r.rest == "zz" and (shf_unpack(slice(m, 0, count(m) - 1))).st == 0 and (shf_unpack("\x7f\xff\xff\xff")).st == 2 and (shf_unpack("\0\0\0\x05\0\0\0\x09x")).st == 2 and (shf_unpack("\0\0\0\0")).st == 2
+
+fn test_shf_files() = with_dir(fn(d) =>
+    let s = fn(xs) => shf_serve(d, xs) in
+    let a = [code(s(["mkdir", "docs"])), code(s(["mkdir", "docs"])), code(s(["mkdir", "no/docs"])), code(s(["write", t_part(), "0", "hello "])), code(s(["write", t_part(), "6", "world"])), code(s(["write", t_part(), "3", "x"])), code(s(["commit", t_part(), "docs/a b.txt"]))] in
+    let l = s(["list", "docs", "1"]) in
+    let r = s(["read", "docs/a b.txt", "6", "100"]) in
+    let m = [s(["copy", "docs", "two", "F"]), s(["copy", "docs", "two", "F"]), s(["move", "two", "docs", "T"]), s(["move", "docs", "docs/in", "T"]), s(["remove", "nothing"]), s(["remove", ""])] in
+    a == ["ok", "exists", "conflict", "ok", "ok", "conflict", "ok"] and count(l) == 9 and seq_nth(l, 5) == "1" and seq_nth(l, 6) == "11" and seq_nth(l, 8) == "a b.txt" and r == ["ok", "world"] and m == [["ok", "new"], ["exists"], ["ok", "there"], ["denied"], ["none"], ["denied"]] and code(s(["remove", "docs"])) == "ok" and count(s(["list", "", "1"])) == 5)
+
+fn test_shf_stays_inside() = with_dir(fn(d) =>
+    let w = fs_write_sync(d + "/ok.txt", "x") in
+    let bad = ["../x", "a/../../x", "/etc/passwd", "C:/x", "a\\b", "..", "x\0y", "a//b", "./a"] in
+    seq_all(bad, fn(p) => code(shf_serve(d, ["read", p, "0", "1"])) == "denied" and code(shf_serve(d, ["list", p, "1"])) == "denied" and code(shf_serve(d, ["copy", "ok.txt", p, "T"])) == "denied") == 1 and code(shf_serve(d, ["write", "other.txt", "0", "x"])) == "denied" and code(shf_serve(d, ["commit", "ok.txt", "new.txt"])) == "denied" and code(shf_serve(d, ["drop", "ok.txt"])) == "none" and code(shf_serve(d, ["read", "ok.txt", "0", "99999999"])) == "error")
+
+fn test_shf_links() = win() or with_dir(fn(d) =>
+    let a = ws_cz("/etc") in
+    let b = ws_cz(d + "/link") in
+    let l = (unsafe sys_call(88, buf_addr(a), buf_addr(b), 0, 0, 0)) in
+    l == 0 and code(shf_serve(d, ["read", "link/hostname", "0", "10"])) == "denied" and code(shf_serve(d, ["list", "link", "1"])) == "denied" and count(shf_serve(d, ["list", "", "1"])) == 5 and code(shf_serve(d, ["mkdir", "link/x"])) == "denied")
+
+fn test_shf_parse() =
+    let a = shf_parse("docs=/home/ana/docs:rw") in
+    let b = shf_parse("fotos=C:\\Fotos") in
+    a.ok and a.s.name == "docs" and a.s.dir == "/home/ana/docs" and a.s.rw and b.ok and b.s.dir == "C:\\Fotos" and not b.s.rw and not (shf_parse("docs")).ok and not (shf_parse("Docs=/x")).ok and not (shf_parse("a/b=/x")).ok and not (shf_parse("docs=x")).ok and not (shf_parse("=/x")).ok

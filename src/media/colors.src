@@ -8,7 +8,7 @@
 # V = clamp(((112R - 94G - 18B + 128) >> 8) + 128); >> aritmético. Limites conferidos antes de alocar:
 # 2 <= w, h <= 8192 depois de arredondar, stride >= w e a entrada tem stride * h * 4 bytes.
 
-use seq
+use std/seq
 
 fn max_dim() = 8192
 
@@ -23,7 +23,7 @@ fn chroma_u(r, g, b) = clamp8(bit_shr(0 - 38 * r - 74 * g + 112 * b + 128, 8) + 
 fn chroma_v(r, g, b) = clamp8(bit_shr(112 * r - 94 * g - 18 * b + 128, 8) + 128)
 
 # Tamanho de um plano de luma: no máximo 8192 * 8192.
-fn size_luma(w, h)
+fn size_luma(w: int, h: int)
   requires w >= 0 and w <= 8192 and h >= 0 and h <= 8192
   ensures result >= 0
 = w * h

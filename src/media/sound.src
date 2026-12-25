@@ -1,0 +1,34 @@
+# sound.src: the sound of this computer on any system: std/audio (WASAPI) on Windows, pulse.src on Linux
+#
+# The functions answer as those of std/audio; a handle of one system is never given to the other.
+
+use std/audio
+use pulse
+
+priv fn linux() = os_platform() == "linux"
+
+fn snd_capture(source, rate, ch) =
+    if linux() then
+        pls_capture(source, rate, ch)
+    else
+        audio_capture_open(source, rate, ch)
+
+fn snd_capture_close(h) = if linux() then pls_close(h) else audio_capture_close(h)
+
+fn snd_read(h, frames) = if linux() then pls_read(h, frames) else audio_capture_read(h, frames)
+
+fn snd_play(rate, ch) = if linux() then pls_play(rate, ch) else audio_play_open(rate, ch)
+
+fn snd_play_close(h) = if linux() then pls_close(h) else audio_play_close(h)
+
+fn snd_queued(h) = if linux() then pls_queued(h) else audio_play_queued(h)
+
+fn snd_write(h, pcm) = if linux() then pls_write(h, pcm) else audio_play_write(h, pcm)
+
+fn snd_set_mute(on) = if linux() then pls_set_mute(on) else audio_set_mute(on)
+
+fn snd_get_mute() = if linux() then pls_get_mute() else audio_get_mute()
+
+law snd_same(n: int) = n == n
+
+fn test_snd_refuses() = (snd_capture("x", 48000, 2)).ok == 0

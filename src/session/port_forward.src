@@ -1,0 +1,280 @@
+# port_forward.src — TCP ports of the remote computer reached through the session, without the VPN (16 §24)
+#
+# Viewer (`lumedesk connect ... --forward 8080=127.0.0.1:3389`): listens on 127.0.0.1:8080; each connection there asks
+# the agent (envelope 79, kind open) for one to the target; once the agent has it (kind answer) a QUIC stream of the
+# session carries the bytes both ways.
+# Agent (`--allow-forward local | any`, off by default): dials the target without blocking. "local" = only the ports of
+# that computer itself; "any" = also what it reaches.
+#
+#   pfw_listen(text) -> {ok, err, p}            the viewer's side, listeners open ("" = nothing to do)
+#   pfw_agent(mode) -> p
+#   pfw_message(p, m, allow, now) -> p          one message of the other side
+#   pfw_stream(p, id, data) -> {p, mine}        the agent: is this new stream of the viewer a forward? (after the bytes
+#                                               it starts with, see below; mine = "yes" | "no" | "more")
+#   pfw_owns(p, id)                             this stream is already one of ours: pfw_pump reads it, nobody else
+#   pfw_pump(p, c, now) -> {p, c}               moves the bytes; p.out = messages to send, p.log = lines; pfw_taken(p)
+#   pfw_wait(p) -> ms until the next pump, or -1
+#   pfw_stop(p) -> p                            not allowed any more: every connection is cut
+#   pfw_close(p) -> p                           the session ended
+#
+# The stream starts with a zero byte and the ref of the request (4 bytes, big endian). A file transfer starts with the
+# length of its first frame, never zero, so the two cannot be taken for each other. The viewer opens the stream only
+# after the answer, so an agent that does not know the message 79 never sees one.
+
+use std/seq
+use std/netctl
+use ../codec/octets
+use ../codec/address
+use ../codec/dialer
+use ../codec/session
+use ../quic/connection
+
+fn pfw_max() = 32
+
+priv fn max_rules() = 8
+
+priv fn max_buf() = 262144
+
+priv fn chunk() = 65536
+
+priv fn answer_ms() = 20000
+
+priv fn dial_ms() = 10000
+
+fn pfw_new() = {side: "none", mode: "off", ls: Nil, ts: Nil, pre: Nil, next: 1, out: Nil, log: Nil, seen: Nil, moved: 0}
+
+fn pfw_agent(mode) = {(pfw_new()) with side: "agent", mode: mode}
+
+fn pfw_taken(p) = {p with out: Nil, log: Nil}
+
+priv fn msg(ref, kind, err) = {id: ref, kind: kind, host: "", port: 0, error: err}
+
+priv fn send(p, m) = {p with out: seq_concat(p.out, [m])}
+
+# The same line only once in a session (a browser opens many connections to one place).
+priv fn say(p, t) =
+    if seq_any(p.seen, fn(s) => s == t) == 1 or count(p.seen) >= 64 then
+        p
+    else
+        {p with log: seq_concat(p.log, [t]), seen: seq_concat(p.seen, [t])}
+
+# ---- Rules: "8080=127.0.0.1:3389,2222=22" (only a port = a port of the remote computer itself)
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == sep then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
+
+priv fn port_of(t) =
+    if t == "" or count(t) > 5 or seq_any(seq_range(0, count(t)), fn(i) => ord(at(t, i)) < 48 or ord(at(t, i)) > 57) == 1 or toint(t) < 1 or toint(t) > 65535 then
+        0
+    else
+        toint(t)
+
+priv fn rule(t) =
+    let s = cut(t, "=") in
+    if count(s) != 2 then
+        {port: 0, host: "", tport: 0}
+    else
+        let goal = seq_nth(s, 1) in
+        let only = port_of(goal) in
+        let h = address.split_host_port(goal) in
+        {port: port_of(seq_nth(s, 0)), host: if only > 0 then "127.0.0.1" else if h.ok then h.host else "", tport: if only > 0 then only else if h.ok then h.port else 0}
+
+fn pfw_rules(text) =
+    if text == "" then
+        {ok: true, xs: Nil}
+    else
+        let xs = seq_map(cut(text, ","), fn(t) => rule(t)) in
+        {ok: count(xs) <= max_rules() and seq_all(xs, fn(r) => r.port > 0 and r.tport > 0 and r.tport <= 65535 and r.host != "" and count(r.host) <= session.ses_forward_host_max()) == 1, xs: xs}
+
+fn pfw_listen(text) =
+    let r = pfw_rules(text) in
+    if not r.ok then
+        {ok: false, err: "invalid --forward (like 8080=127.0.0.1:3389,2222=22; at most 8)", p: pfw_new()}
+    else if r.xs == Nil then
+        {ok: true, err: "", p: pfw_new()}
+    else
+        let ls = seq_map(r.xs, fn(e) => let fd = net_tcp_listen_addr("127.0.0.1", e.port) in let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in {fd: fd, port: e.port, host: e.host, tport: e.tport}) in
+        let bad = seq_filter(ls, fn(l) => l.fd < 0) in
+        let p = {(pfw_new()) with side: "viewer", ls: ls} in
+        if bad != Nil then (let z = pfw_close(p) in {ok: false, err: "cannot listen on TCP port " + str((seq_nth(bad, 0)).port) + " of this computer (in use?)", p: pfw_new()}) else {ok: true, err: "", p: p}
+
+# What the agent may dial: "" = not allowed.
+fn pfw_target(mode, host) =
+    let here = host == "127.0.0.1" or host == "localhost" or host == "::1" in
+    if mode != "local" and mode != "any" then
+        ""
+    else if here then
+        "127.0.0.1"
+    else if mode == "any" then
+        host
+    else
+        ""
+
+# ---- One connection: {ref, id (stream, -1 until it has one), fd, ab, ph, up (TCP -> stream), down (stream -> TCP), ...}
+# ph: viewer "ask" -> "bind" -> "pipe"; agent "dial" -> "wait" -> "pipe"; then "gone"
+
+priv fn conn_new(ref, fd, ph, until) = {ref: ref, id: 0 - 1, fd: fd, ab: dialer.dialer_fail(""), ph: ph, until: until, up: "", down: "", eof: false, fin: false, rfin: false, shut: false, label: ""}
+
+priv fn shut_tcp(t) =
+    let z = if t.ph == "dial" then dialer.dialer_shut(t.ab) else if t.fd >= 0 then net_close(t.fd) else 0 in
+    {t with fd: 0 - 1, up: "", down: "", eof: true}
+
+# The connection ended badly on this side: a stream still has its two ends to finish, anything else is just gone.
+priv fn cut_one(t) = let t1 = shut_tcp(t) in if t.ph == "pipe" then t1 else {t1 with ph: "gone"}
+
+fn pfw_stop(p) = {p with ts: seq_filter(seq_map(p.ts, fn(t) => cut_one(t)), fn(t) => t.ph != "gone"), out: seq_concat(p.out, seq_map(p.ts, fn(t) => msg(t.ref, session.ses_forward_reset(), "")))}
+
+fn pfw_close(p) =
+    let z = seq_fold(p.ls, 0, fn(acc, l) => if l.fd >= 0 then acc + net_close(l.fd) else acc) in
+    let y = seq_fold(p.ts, 0, fn(acc, t) => let g = shut_tcp(t) in acc) in
+    pfw_new()
+
+fn pfw_owns(p, id) = seq_any(p.ts, fn(t) => t.id == id) == 1
+
+fn pfw_wait(p) = if p.ts == Nil then (if p.ls == Nil then 0 - 1 else 20) else if p.moved > 0 then 1 else 5
+
+# ---- Messages
+
+fn pfw_message(p, m, allow, now) =
+    let has = seq_any(p.ts, fn(t) => t.ref == m.id) == 1 in
+    if p.side == "agent" and m.kind == session.ses_forward_open() then
+        (if has then p else open_one(p, m, allow, now))
+    else if p.side == "viewer" and m.kind == session.ses_forward_answer() then
+        (if m.error == "" then {p with ts: seq_map(p.ts, fn(t) => if t.ref == m.id and t.ph == "ask" then {t with ph: "bind"} else t)}
+        else if not has then p
+        else say({p with ts: seq_filter(seq_map(p.ts, fn(t) => if t.ref == m.id and t.ph == "ask" then cut_one(t) else t), fn(t) => t.ph != "gone")}, "port forward: " + shown(m.error)))
+    else if m.kind == session.ses_forward_reset() then
+        {p with ts: seq_filter(seq_map(p.ts, fn(t) => if t.ref == m.id then cut_one(t) else t), fn(t) => t.ph != "gone")}
+    else
+        p
+
+# A text of the other side, on one line.
+priv fn shown(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => if ord(at(t, i)) < 32 or ord(at(t, i)) == 127 then acc else acc + at(t, i))
+
+priv fn open_one(p, m, allow, now) =
+    let goal = shown(m.host) + ":" + str(m.port) in
+    let host = if allow then pfw_target(p.mode, m.host) else "" in
+    if host == "" then
+        say(send(p, msg(m.id, session.ses_forward_answer(), "the other computer does not allow a connection to " + goal)), "refused a port forward to " + goal)
+    else if count(p.ts) >= pfw_max() then
+        send(p, msg(m.id, session.ses_forward_answer(), "too many connections at once"))
+    else
+        let v6 = seq_any(seq_range(0, count(host)), fn(i) => at(host, i) == ":") == 1 in
+        let ab = dialer.dialer_open((if v6 then "[" + host + "]" else host) + ":" + str(m.port), dial_ms(), now) in
+        say({p with ts: seq_concat(p.ts, [{(conn_new(m.id, 0 - 1, "dial", now + answer_ms())) with ab: ab, label: goal}])}, "port forward to " + goal)
+
+# ---- The agent: the first bytes of a stream the viewer opened
+
+fn pfw_stream(p, id, data) =
+    let w = seq_filter(p.pre, fn(x) => x.id == id) in
+    let all = (if w == Nil then "" else (seq_nth(w, 0)).data) + data in
+    let rest = {p with pre: seq_filter(p.pre, fn(x) => x.id != id)} in
+    if all == "" then
+        {p: p, mine: "more"}
+    else if p.side != "agent" or ord(at(all, 0)) != 0 then
+        {p: rest, mine: "no"}
+    else if count(all) < 5 then
+        {p: {rest with pre: seq_concat(rest.pre, [{id: id, data: all}])}, mine: "more"}
+    else
+        let ref = oct_read_be(all, 1, 4) in
+        # A ref nobody asked for, or one that gave up meanwhile: the stream is only finished.
+        let known = seq_any(p.ts, fn(t) => t.ref == ref and t.ph == "wait") == 1 in
+        let bytes = slice(all, 5, count(all)) in
+        {p: {rest with ts: if known then seq_map(p.ts, fn(t) => if t.ref == ref and t.ph == "wait" then {t with id: id, ph: "pipe", down: bytes} else t) else seq_concat(p.ts, [{(conn_new(0 - 1, 0 - 1, "pipe", 0)) with id: id, eof: true}])}, mine: "yes"}
+
+# ---- Turns
+
+priv fn ready(fd, what) =
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 7, what) in
+    let w = epoll_wait_ev(ep, 0) in
+    let z = net_close(ep) in
+    w.tag == 7
+
+priv fn accept_go(p, l, now, k) =
+    if k >= 8 or count(p.ts) >= pfw_max() then
+        p
+    else
+        let fd = net_tcp_accept_now(l.fd) in
+        if fd < 0 then
+            p
+        else
+            let nb = net_set_nonblocking(fd, 1) + net_tcp_nodelay(fd, 1) in
+            let ref = p.next in
+            let t = conn_new(ref, fd, "ask", now + answer_ms()) in
+            accept_go({p with next: if ref >= 2147483647 then 1 else ref + 1, ts: seq_concat(p.ts, [t]), out: seq_concat(p.out, [{(msg(ref, session.ses_forward_open(), "")) with host: l.host, port: l.tport}])}, l, now, k + 1)
+
+fn pfw_pump(p0, c0, now) =
+    if p0.side == "none" then
+        {p: p0, c: c0}
+    else
+        let p1 = seq_fold(p0.ls, {p0 with moved: 0}, fn(acc, l) => accept_go(acc, l, now, 0)) in
+        let r = seq_fold(p1.ts, {p: {p1 with ts: Nil}, c: c0}, fn(acc, t) => one(acc.p, acc.c, t, now)) in
+        {p: {r.p with ts: seq_filter(r.p.ts, fn(t) => t.ph != "gone")}, c: r.c}
+
+priv fn keep(p, c, t) = {p: {p with ts: seq_concat(p.ts, [t])}, c: c}
+
+priv fn one(p, c, t, now) =
+    if t.ph == "pipe" then
+        pipe(p, c, t)
+    else if t.ph == "ask" or t.ph == "wait" then
+        (if now < t.until then keep(p, c, t) else keep(if t.ph == "ask" then say(p, "port forward: the other computer did not answer (an older version?)") else p, c, {(shut_tcp(t)) with ph: "gone"}))
+    else if t.ph == "bind" then
+        (let o = connection.open(c, true) in
+        if not o.ok then keep(send(p, msg(t.ref, session.ses_forward_reset(), "")), o.c, {(shut_tcp(t)) with ph: "gone"})
+        else keep(p, (connection.connection_write(o.c, o.id, chr(0) + oct_u32be(t.ref), false)).c, {t with id: o.id, ph: "pipe"}))
+    else if t.ph == "dial" then
+        (let a1 = if t.ab.phase == "resolvendo" and ready(t.ab.rs.fd, epoll_in()) then dialer.read_dns(t.ab, now) else if t.ab.phase == "conectando" and ready(t.ab.fd, epoll_out()) then dialer.finish(t.ab) else t.ab in
+        let a2 = dialer.dialer_tick(a1, now) in
+        if a2.phase == "conectado" then keep(send(p, msg(t.ref, session.ses_forward_answer(), "")), c, {t with fd: a2.fd, ph: "wait", until: now + answer_ms()})
+        else if a2.phase == "falhou" then keep(send(p, msg(t.ref, session.ses_forward_answer(), "no connection to " + t.label + " from the other computer")), c, {t with ph: "gone"})
+        else keep(p, c, {t with ab: a2}))
+    else
+        keep(p, c, t)
+
+# The bytes of one connection, both ways. Each way stops reading while what it read before has nowhere to go, so a slow
+# side holds the fast one back instead of filling the memory.
+priv fn pipe(p, c, t) =
+    let r = if t.eof or t.up != "" or connection.pending(c, t.id) >= max_buf() then {n: 0 - 2, data: ""} else net_recv_some(t.fd, chunk()) in
+    let t1 = if r.n > 0 then {t with up: r.data} else if r.n == 0 then {t with eof: true} else t in
+    let w = if t1.fin or (t1.up == "" and not t1.eof) then {ok: false, c: c} else connection.connection_write(c, t1.id, t1.up, t1.eof) in
+    let t2 = if w.ok then {t1 with up: "", fin: t1.eof} else t1 in
+    let l = if t2.rfin or count(t2.down) >= max_buf() then {data_bytes: "", fin: false, c: w.c} else connection.parse(w.c, t2.id) in
+    let t3 = {t2 with down: if t2.fd < 0 then "" else t2.down + l.data_bytes, rfin: t2.rfin or l.fin} in
+    let k = if t3.down == "" then 0 else net_send_some(t3.fd, t3.down) in
+    let t4 = if k > 0 then {t3 with down: slice(t3.down, k, count(t3.down))} else t3 in
+    let dead = r.n == 0 - 1 or k < 0 in
+    let t5 = if dead then shut_tcp(t4) else t4 in
+    let p1 = {(if dead then send(p, msg(t.ref, session.ses_forward_reset(), "")) else p) with moved: p.moved + (if r.n > 0 or l.data_bytes != "" then 1 else 0)} in
+    if t5.fin and t5.rfin and t5.down == "" then
+        keep(p1, l.c, {(shut_tcp(t5)) with ph: "gone"})
+    else if t5.rfin and t5.down == "" and not t5.shut and t5.fd >= 0 then
+        (let z = net_shutdown_write(t5.fd) in keep(p1, l.c, {t5 with shut: true}))
+    else
+        keep(p1, l.c, t5)
+
+law pfw_refs_stay_positive(ref: int) = if ref >= 1 and ref < 2147483647 then ref + 1 >= 1 and ref + 1 <= 2147483647 else 1 == 1
+
+# ---- Tests
+
+fn test_pfw_rules() =
+    let a = pfw_rules("8080=192.168.0.10:80,2222=22") in
+    a.ok and count(a.xs) == 2 and (seq_nth(a.xs, 0)) == {port: 8080, host: "192.168.0.10", tport: 80} and (seq_nth(a.xs, 1)) == {port: 2222, host: "127.0.0.1", tport: 22} and (pfw_rules("")).ok and not (pfw_rules("8080")).ok and not (pfw_rules("0=1:1")).ok and not (pfw_rules("70000=22")).ok and not (pfw_rules("80=host:")).ok and not (pfw_rules("1=1,2=1,3=1,4=1,5=1,6=1,7=1,8=1,9=1")).ok
+
+fn test_pfw_target() = pfw_target("off", "127.0.0.1") == "" and pfw_target("local", "localhost") == "127.0.0.1" and pfw_target("local", "192.168.0.1") == "" and pfw_target("any", "192.168.0.1") == "192.168.0.1" and pfw_target("any", "::1") == "127.0.0.1"
+
+# Off, not allowed in this session, or another computer with "local": refused by an answer, nothing is dialled.
+fn test_pfw_refuses() =
+    let m = {id: 5, kind: session.ses_forward_open(), host: "10.0.0.1", port: 80, error: ""} in
+    let no = fn(p) => p.ts == Nil and count(p.out) == 1 and (seq_nth(p.out, 0)).id == 5 and (seq_nth(p.out, 0)).error != "" and count(p.log) == 1 in
+    no(pfw_message(pfw_agent("off"), m, true, 0)) and no(pfw_message(pfw_agent("any"), m, false, 0)) and no(pfw_message(pfw_agent("local"), m, true, 0)) and (pfw_message(pfw_new(), m, true, 0)).out == Nil
+
+# The first bytes tell a forward from a file, also when they come one by one; an unknown ref is only finished.
+fn test_pfw_stream_start() =
+    let p = {(pfw_agent("local")) with ts: [{(conn_new(258, 0 - 1, "wait", 100)) with label: "x"}]} in
+    let a = pfw_stream(p, 4, chr(0) + chr(0)) in
+    let b = pfw_stream(a.p, 4, chr(0) + chr(1) + chr(2) + "hi") in
+    let f = pfw_stream(p, 8, chr(12) + "abc") in
+    let z = pfw_stream(p, 8, chr(0) + chr(0) + chr(0) + chr(0) + chr(9)) in
+    a.mine == "more" and not pfw_owns(a.p, 4) and b.mine == "yes" and pfw_owns(b.p, 4) and (seq_nth(b.p.ts, 0)).down == "hi" and b.p.pre == Nil and f.mine == "no" and (pfw_stream(p, 8, "")).mine == "more" and z.mine == "yes" and (seq_nth(z.p.ts, 1)).eof and (seq_nth(z.p.ts, 0)).ph == "wait"

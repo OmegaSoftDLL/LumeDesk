@@ -5,7 +5,7 @@
 #
 # Each line starts with the monotonic time in milliseconds. Transitions only: joined, refused, echo on (direct or relay),
 # echo lost, control down, control up.
-use seq
+use std/seq
 use ../src/codec/octets
 use ../src/codec/address
 use ../src/identity/identity

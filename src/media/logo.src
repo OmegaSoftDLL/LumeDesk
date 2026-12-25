@@ -7,8 +7,8 @@
 # amber light ("lume" is light) glowing from the centre. Every pixel is the average of 4 x 4 samples, so the edges are
 # smooth at every size. scripts/make_icon.src writes the .ico and the PNG from logo_pixel.
 
-use sysinfo
-use seq
+use std/sysinfo
+use std/seq
 use png
 
 priv fn larger(a, b) = if a > b then a else b

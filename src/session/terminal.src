@@ -11,7 +11,7 @@
 #   trm_close_all(t, ops) -> t               the session ended: every shell is closed (16 §3: the process dies with it)
 #   trm_pty_ops() -> ops                     the real pseudo-terminal (use pty: ConPTY on Windows, /dev/ptmx on Linux)
 #
-# ops = {spawn(cmdline, cols, rows) -> {ok, err, p}, write(p, data) -> int, read(p, max) -> string,
+# ops = {spawn(cmdline, cols, rows) -> {ok, err, p}, spawn_admin (the same), write(p, data) -> int, read(p, max) -> string,
 #        resize(p, cols, rows) -> int, close(p) -> int}; the tests pass fakes, the agent passes trm_pty_ops().
 #
 # Rules (16 §3): without the TERMINAL bit of the grant (permissions.server_cmd) nothing is created; at most
@@ -25,12 +25,17 @@
 # pty_spawn_as_session); only SYSTEM can ask for that token, so when it fails the agent is either a
 # program the user started (the shell opens as that user) or SYSTEM with nobody logged in (refused: trm_direct_ok).
 # A Linux node running as root is refused.
+#
+# As administrator (16 §3.3): the same logged-in user, with the elevated token Windows keeps for an administrator
+# (what UAC hands out after its question). Never SYSTEM, never another account; off unless the owner of the computer
+# turned it on (--allow-admin-terminal), and a user who is not an administrator gets the reason instead.
 
-use seq
-use map
-use pty
-use winsys
-use text
+use std/seq
+use ../service/linux_seat
+use std/map
+use std/pty
+use std/winsys
+use std/text
 use ../codec/protobuf
 use ../codec/session
 use ../policy/asciicast
@@ -67,9 +72,13 @@ fn trm_account(plat, profile, euid) =
 fn trm_direct_ok(profile, user) =
     profile != "" and user != "" and at(user, count(user) - 1) != "$" and not has(lower(profile), "\\systemprofile") and lower(user) != "system"
 
-priv fn spawn_windows(cmd, cols, rows) =
+# The terminal of a session is always the one of the agent's session; only the SSH server asks for another (pipe_proc's
+# ppr_session), for the person the policy names.
+priv fn spawn_windows(cmd, cols, rows) = trm_spawn_session(process_session_id(os_getpid()), cmd, cols, rows)
+
+fn trm_spawn_session(sid, cmd, cols, rows) =
     let o = pty_open(cols, rows) in
-    let a = pty_spawn_as_session(o, cmd, process_session_id(os_getpid())) in
+    let a = pty_spawn_as_session(o, cmd, sid) in
     if a.ok == 1 then
         {ok: true, err: "", p: a}
     else
@@ -79,12 +88,97 @@ priv fn spawn_windows(cmd, cols, rows) =
         else
             started(pty_run(cmd, cols, rows))
 
+# Which token to start the shell with, from the kind of the user's token (TokenElevationType: 1 = no split, 2 = the
+# elevated half, 3 = the limited half, whose other half is the elevated one) and whether it is elevated already.
+fn trm_token_choice(kind, elevated) = if kind == 3 then "linked" else if elevated then "own" else "none"
+
+priv fn token_info(token, cls, size) =
+    let b = buf_new(8) in
+    let n = buf_new(8) in
+    let ok = (unsafe ws_callq("advapi32.dll", "GetTokenInformation", [token, cls, buf_addr(b), size, buf_addr(n)])) in
+    if bit_and(ok, 4294967295) == 0 then 0 else if size == 8 then ws_u64(b, 0) else ws_u32(b, 0)
+
+# An elevated primary token of the person logged in to that session (0 = none), to be closed by the caller.
+priv fn admin_token(sid) =
+    let tk = buf_new(8) in
+    let q = (unsafe ws_call("wtsapi32.dll", "WTSQueryUserToken", ws_l2(sid, buf_addr(tk)))) in
+    if q == 0 then
+        {ok: false, err: "nobody is logged in to this computer, or the agent is not the installed service", token: 0}
+    else
+        let mine = ws_u64(tk, 0) in
+        let choice = trm_token_choice(token_info(mine, 18, 4), token_info(mine, 20, 4) != 0) in
+        if choice == "own" then
+            {ok: true, err: "", token: mine}
+        else
+            let other = if choice == "linked" then token_info(mine, 19, 8) else 0 in
+            let z = token_close(mine) in
+            if other != 0 and token_info(other, 20, 4) != 0 then
+                {ok: true, err: "", token: other}
+            else
+                let z2 = token_close(other) in
+                {ok: false, err: "the person logged in is not an administrator of this computer", token: 0}
+
+priv fn token_close(h) = if h == 0 then 0 else (unsafe ws_call("kernel32.dll", "CloseHandle", ws_l1(h)))
+
+# CreateProcessAsUserW with that token on the pseudo-console, with the user's environment and profile folder.
+priv fn spawn_token(o, cmd, token) =
+    let line = ws_wstr(cmd) in
+    let eb = buf_new(8) in
+    let ce = (unsafe ws_call("userenv.dll", "CreateEnvironmentBlock", ws_l3(buf_addr(eb), token, 0))) in
+    let envp = if ce == 0 then 0 else ws_u64(eb, 0) in
+    let dir = buf_new(1040) in
+    let dlen = ws_put64(buf_new(8), 0, 260, 0) in
+    let gp = (unsafe ws_call("userenv.dll", "GetUserProfileDirectoryW", ws_l3(token, buf_addr(dir), buf_addr(dlen)))) in
+    let sz = buf_new(8) in
+    let z0 = (unsafe ws_call("kernel32.dll", "InitializeProcThreadAttributeList", ws_l4(0, 1, 0, buf_addr(sz)))) in
+    let need = ws_u64(sz, 0) in
+    if need <= 0 or need > 65536 then
+        0
+    else
+        let al = buf_new(need) in
+        let z1 = (unsafe ws_call("kernel32.dll", "InitializeProcThreadAttributeList", ws_l4(buf_addr(al), 1, 0, buf_addr(sz)))) in
+        let z2 = (unsafe ws_call("kernel32.dll", "UpdateProcThreadAttribute", [buf_addr(al), 0, 131094, o.hpc, 8, 0, 0])) in
+        # STARTUPINFOEXW: cb = 112, STARTF_USESTDHANDLES without handles (the console is the pseudo one), the list at 104.
+        let si = ws_put64(buf_set(buf_set(buf_new(112), 0, 112), 61, 1), 104, buf_addr(al), 0) in
+        let pi = buf_new(24) in
+        let ok = if z1 == 0 or z2 == 0 then 0 else (unsafe ws_call("advapi32.dll", "CreateProcessAsUserW", [token, 0, buf_addr(line), 0, 0, 0, if envp == 0 then 524288 else 525312, envp, if gp == 0 then 0 else buf_addr(dir), buf_addr(si), buf_addr(pi)])) in
+        let z3 = if envp == 0 then 0 else (unsafe ws_call("userenv.dll", "DestroyEnvironmentBlock", ws_l1(envp))) in
+        let z4 = if z1 == 0 then 0 else (unsafe ws_call("kernel32.dll", "DeleteProcThreadAttributeList", ws_l1(buf_addr(al)))) in
+        let z5 = if ok == 0 then 0 else token_close(ws_u64(pi, 8)) in
+        if ok == 0 then 0 else {hproc: ws_u64(pi, 0), pid: ws_u32(pi, 16)}
+
+priv fn spawn_admin_windows(cmd, cols, rows) =
+    # A program its user started "as administrator" already has those rights.
+    if win_is_elevated() == 1 and trm_direct_ok(os_getenv("USERPROFILE"), os_getenv("USERNAME")) then
+        started(pty_run(cmd, cols, rows))
+    else
+        let t = admin_token(process_session_id(os_getpid())) in
+        if not t.ok then
+            {ok: false, err: t.err, p: pty_none()}
+        else
+            let o = pty_open(cols, rows) in
+            let r = if o.ok == 1 then spawn_token(o, cmd, t.token) else {hproc: 0, pid: 0} in
+            let z = token_close(t.token) in
+            if r.hproc == 0 then
+                (let c = if o.ok == 1 then pty_close(o) else 0 in {ok: false, err: "Windows refused to start the shell as administrator", p: pty_none()})
+            else
+                {ok: true, err: "", p: {o with hproc: r.hproc, pid: r.pid}}
+
+priv fn spawn_linux(cmd, cols, rows) =
+    if not lst_root() then
+        started(pty_run(cmd, cols, rows))
+    else
+        let who = lst_person() in
+        if who.ok then started(pty_run_as(lst_command(who, ""), cols, rows, who.uid, who.gid)) else {ok: false, err: who.err, p: pty_none()}
+
 priv fn started(p) = {ok: p.ok == 1, err: if p.ok == 1 then "" else "the shell could not be started on a pseudo-terminal", p: p}
 
 # The account of this process: USERPROFILE on Windows, the effective uid on Linux (geteuid, syscall 107).
 fn trm_account_here() =
     let p = os_platform() in
-    trm_account(p, os_getenv("USERPROFILE"), if p == "linux" then sys_call(107, 0, 0, 0, 0, 0) else 0 - 1)
+    # The installed service: the shell is the one of the person at the screen, or none.
+    let who = if lst_root() then lst_person() else {ok: false, err: ""} in
+    if who.ok then {ok: true, err: ""} else if who.err != "" then {ok: false, err: who.err + "; the terminal never opens as root"} else trm_account(p, os_getenv("USERPROFILE"), if p == "linux" then (unsafe sys_call(107, 0, 0, 0, 0, 0)) else 0 - 1)
 
 fn trm_shell(plat, comspec, shell) =
     if plat == "windows" then
@@ -111,7 +205,7 @@ priv fn cast_write(e, now, kind, data) =
 priv fn opened(t, ops, req) =
     let cols = clamp(req.cols, trm_max_cols()) in
     let rows = clamp(req.rows, trm_max_rows()) in
-    let s = (ops.spawn)(req.shell, cols, rows) in
+    let s = if req.admin then (ops.spawn_admin)(req.shell, cols, rows) else (ops.spawn)(req.shell, cols, rows) in
     if not s.ok then
         {t: t, log: "terminal " + str(req.id) + " refused: " + s.err}
     else
@@ -119,7 +213,7 @@ priv fn opened(t, ops, req) =
         let f = if req.rec_dir == "" then "" else cast_path(req.rec_dir, req.rec_name, req.id) in
         let ok = if f == "" then 1 else fs_write_private(f, asciicast.cast_header(c)) in
         let e = {id: req.id, p: s.p, cols: cols, rows: rows, cast: c, cast_file: if ok == 1 then f else ""} in
-        {t: {t with terms: seq_concat(t.terms, [e])}, log: "terminal " + str(req.id) + " opened (" + str(cols) + "x" + str(rows) + ")" + (if f != "" and ok != 1 then "; the recording could not be created" else "")}
+        {t: {t with terms: seq_concat(t.terms, [e])}, log: "terminal " + str(req.id) + " opened " + (if req.admin then "as administrator " else "") + "(" + str(cols) + "x" + str(rows) + ")" + (if f != "" and ok != 1 then "; the recording could not be created" else "")}
 
 fn trm_resize(t, ops, req) =
     let known = find(t, req.id) in
@@ -131,6 +225,8 @@ fn trm_resize(t, ops, req) =
         {t: swap(t, {e with cols: cols, rows: rows}), log: ""}
     else if bit_and(req.perms, permissions.server_cmd()) == 0 then
         {t: t, log: "terminal " + str(req.id) + " refused: the grant has no TERMINAL permission"}
+    else if req.admin and not req.admin_ok then
+        {t: t, log: "terminal " + str(req.id) + " refused: this computer does not allow a terminal as administrator (--allow-admin-terminal)"}
     else if not req.account.ok then
         {t: t, log: "terminal " + str(req.id) + " refused: " + req.account.err}
     else if count(t.terms) >= trm_max_terms() then
@@ -175,8 +271,9 @@ fn trm_parked_new() = map_new()
 fn trm_park(pk, ops, subject, t, now) =
     if trm_count(t) == 0 then
         pk
-    else if subject == "" or (map_size(pk) >= trm_max_parked() and map_has(pk, subject) == 0) then
-        (let z = trm_close_all(t, ops) in pk)
+    else if subject == "" or map_size(pk) >= trm_max_parked() and map_has(pk, subject) == 0 then
+        let z = trm_close_all(t, ops) in
+        pk
     else
         let old = map_get_or(pk, subject, {t: trm_new(), until: 0, back: Nil}) in
         let z = trm_close_all(old.t, ops) in
@@ -209,12 +306,12 @@ fn trm_close_all(t, ops) =
 fn trm_count(t) = count(t.terms)
 
 fn trm_pty_ops() =
-    {spawn: fn(cmd, cols, rows) => if os_platform() == "windows" then spawn_windows(cmd, cols, rows) else started(pty_run(cmd, cols, rows)), write: fn(p, d) => pty_write(p, d), read: fn(p, mx) => pty_read_max(p, mx), resize: fn(p, c, r) => pty_resize(p, c, r), close: fn(p) => pty_close(p), alive: fn(p) => pty_alive(p)}
+    {spawn_admin: fn(cmd, cols, rows) => if os_platform() == "windows" then spawn_admin_windows(cmd, cols, rows) else {ok: false, err: "on Linux use sudo inside the terminal", p: pty_none()}, spawn: fn(cmd, cols, rows) => if os_platform() == "windows" then spawn_windows(cmd, cols, rows) else spawn_linux(cmd, cols, rows), write: fn(p, d) => pty_write(p, d), read: fn(p, mx) => pty_read_max(p, mx), resize: fn(p, c, r) => pty_resize(p, c, r), close: fn(p) => pty_close(p), alive: fn(p) => pty_alive(p)}
 
 # ---- Tests
 
 priv fn fake_ops(log_file) =
-    {spawn: fn(cmd, cols, rows) => {ok: cmd != "fail", err: "spawn failed", p: {cmd: cmd}}, write: fn(p, d) => fs_append_sync(log_file, d), read: fn(p, mx) => "out:" + p.cmd, resize: fn(p, c, r) => 1, close: fn(p) => fs_append_sync(log_file, "|closed"), alive: fn(p) => if p.cmd == "exits" then 0 else 1}
+    {spawn_admin: fn(cmd, cols, rows) => {ok: true, err: "", p: {cmd: "admin"}}, spawn: fn(cmd, cols, rows) => {ok: cmd != "fail", err: "spawn failed", p: {cmd: cmd}}, write: fn(p, d) => fs_append_sync(log_file, d), read: fn(p, mx) => "out:" + p.cmd, resize: fn(p, c, r) => 1, close: fn(p) => fs_append_sync(log_file, "|closed"), alive: fn(p) => if p.cmd == "exits" then 0 else 1}
 
 # A shell that ended is closed and dropped after its last output was sent.
 fn test_trm_shell_ends() =
@@ -238,7 +335,7 @@ fn test_trm_park() =
     let gone = trm_parked_pump(pk, ops, 1000 + trm_park_ms()) in
     not other.found and back.found and trm_count(back.t) == 1 and count(back.send) == 1 and map_size(back.pk) == 0 and map_size(gone) == 0 and fs_read_file(lf) == "|closed" and map_size(trm_park(trm_parked_new(), ops, "", t, 1000)) == 0
 
-priv fn req_of(perms, id) = {perms: perms, account: {ok: true, err: ""}, id: id, cols: 80, rows: 24, now_ms: 1000, rec_dir: "", rec_name: "", shell: "sh"}
+priv fn req_of(perms, id) = {admin: false, admin_ok: false, perms: perms, account: {ok: true, err: ""}, id: id, cols: 80, rows: 24, now_ms: 1000, rec_dir: "", rec_name: "", shell: "sh"}
 
 priv fn tmp_dir() = "/tmp/lumedesk-trm-" + str(os_getpid())
 
@@ -251,6 +348,14 @@ fn test_trm_permission() =
     let m = ses_d_envelope(seq_nth(p.send, 0)) in
     let d = ses_d_terminal_data(pb_open(m.msg_body)) in
     trm_count(a.t) == 0 and str_find(a.log, "no TERMINAL", 0) >= 0 and trm_count(b.t) == 1 and count(p.send) == 1 and m.n == ses_terminal_data() and d.session_id == 1 and d.data == "out:sh"
+
+# 16 §3.3: as administrator only where the owner allowed it, and never without the terminal permission.
+fn test_trm_admin() =
+    let ops = fake_ops(tmp_dir() + "-adm.log") in
+    let ask = fn(perms, ok) => trm_resize(trm_new(), ops, {(req_of(perms, 1)) with admin: true, admin_ok: ok}) in
+    let y = ask(permissions.server_cmd(), true) in
+    let n = ask(permissions.server_cmd(), false) in
+    (seq_nth(y.t.terms, 0)).p.cmd == "admin" and str_find(y.log, "as administrator", 0) > 0 and trm_count(n.t) == 0 and str_find(n.log, "does not allow", 0) > 0 and trm_count((ask(permissions.see(), true)).t) == 0 and trm_token_choice(3, false) == "linked" and trm_token_choice(1, false) == "none" and trm_token_choice(1, true) == "own" and trm_token_choice(2, true) == "own"
 
 # Never as SYSTEM or root (16 §3.1); a refused account creates nothing.
 fn test_trm_account() =
@@ -301,6 +406,9 @@ fn test_trm_real_pty() =
     # Windows waits for the ConPTY fix: today the shell's output goes to the parent's console.
     if plat != "linux" then
         true
+    else if lst_root() and not (lst_person()).ok then
+        # The service with nobody at the screen: no shell at all, never one of root.
+        (let r = (ops.spawn)("echo no", 80, 24) in not r.ok and not (trm_account_here()).ok)
     else
         let s = (ops.spawn)("echo lumedesk-pty-ok", 80, 24) in
         let out = seq_fold(seq_range(0, 20), "", fn(acc, i) => if str_find(acc, "lumedesk-pty-ok", 0) >= 0 then acc else acc + pty_read_wait(s.p, 250)) in

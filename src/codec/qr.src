@@ -10,7 +10,7 @@
 # Reed-Solomon blocks, interleaved; from version 7 the version itself is written twice (18 bits, BCH). The mask is the
 # one of lowest penalty (the four rules of the standard), as a reader expects.
 
-use seq
+use std/seq
 
 fn qr_max_bytes() = 213
 

@@ -13,16 +13,18 @@
 # and the mesh-only flags are ignored. --preauth-key and --deployment-token exclude each other; --privacy needs
 # --virtual-display; --generate-totp-secret conflicts with --totp-secret.
 
-use seq
+use std/seq
 use ../codec/address
 use ../codec/invite
 use ../codec/octets
+use ../codec/proxy
 use files
+use share_fs
 use ../codec/strings
 
-priv fn defaults() = {tcp_proxy: false, links: "backup", hide_wallpaper: false, expose: "", socks5: "", socks5_open: false, wg_listen: "", capture: "", forward_broadcast: false, record_parts: "all", sub: Nil, flow_log: "", on_session: "", idle_minutes: "", max_minutes: "", no_advertise: Nil, listen: "0.0.0.0:7070", display: 0, encoder: "auto", bitrate_mbps: 8, fps: "60", password: "", no_input: false, allow_terminal: false, shields: false, lock_on_end: false, no_clipboard: false, receive_dir: "", send_files: Nil, name: "lumedesk-agent", server: "", server_key: "", preauth: "", deployment: "", credential: "", relay_only: false, virtual_display: "", privacy: false, key_file: "", totp_secret: "", generate_totp: false, recordings_dir: "", audit_log: "", inventory_minutes: "", mesh: false, help: false, bad: "", tun: false, advertise_routes: Nil, advertise_exit: false, exit_node: "", vnc: false, release_key: "", join: "", consent: "", no_files: false, paused: false}
+priv fn defaults() = {identity_token: "", shares: Nil, cert_dir: "", ssh: false, lock_key: "", tcp_proxy: false, links: "backup", hide_wallpaper: false, expose: "", socks5: "", socks5_open: false, one_way_clipboard: false, findable: false, proxy: "", allow_admin_terminal: false, allow_camera: false, allow_drop: false, map_port: false, no_snat: false, forward: "off", wg_listen: "", capture: "", forward_broadcast: false, record_parts: "all", sub: Nil, flow_log: "", on_session: "", idle_minutes: "", max_minutes: "", no_advertise: Nil, listen: "0.0.0.0:7070", display: 0 - 1, encoder: "auto", bitrate_mbps: 8, fps: "60", password: "", no_input: false, allow_terminal: false, shields: false, lock_on_end: false, no_clipboard: false, receive_dir: "", send_files: Nil, name: "lumedesk-agent", server: "", server_key: "", preauth: "", deployment: "", credential: "", relay_only: false, virtual_display: "", privacy: false, key_file: "", totp_secret: "", generate_totp: false, recordings_dir: "", audit_log: "", inventory_minutes: "", mesh: false, help: false, bad: "", tun: false, advertise_routes: Nil, advertise_exit: false, exit_node: "", vnc: false, release_key: "", join: "", consent: "", no_files: false, paused: false}
 
-priv fn asks_value(n) = seq_any(["--links", "--expose", "--socks5", "--wg-listen", "--capture", "--record-parts", "--listen", "--flow-log", "--on-session", "--idle-minutes", "--max-minutes", "--no-advertise", "--display", "--encoder", "--bitrate-mbps", "--fps", "--password", "--receive-dir", "--send-file", "--name", "--server", "--server-key", "--preauth-key", "--deployment-token", "--virtual-display", "--key-file", "--totp-secret", "--recordings-dir", "--audit-log", "--inventory-interval-minutes", "--advertise-routes", "--exit-node", "--release-key", "--join", "--consent"], fn(x) => x == n) == 1
+priv fn asks_value(n) = seq_any(["--identity-token-file", "--lock-key", "--share", "--cert-dir", "--links", "--expose", "--socks5", "--wg-listen", "--capture", "--record-parts", "--listen", "--flow-log", "--on-session", "--idle-minutes", "--max-minutes", "--no-advertise", "--display", "--encoder", "--bitrate-mbps", "--fps", "--password", "--receive-dir", "--send-file", "--name", "--server", "--server-key", "--preauth-key", "--deployment-token", "--virtual-display", "--key-file", "--totp-secret", "--recordings-dir", "--audit-log", "--inventory-interval-minutes", "--advertise-routes", "--exit-node", "--release-key", "--join", "--consent", "--proxy"], fn(x) => x == n) == 1
 
 priv fn digits(t) = count(t) > 0 and count(t) <= 9 and seq_all(seq_range(0, count(t)), fn(i) => at(t, i) >= "0" and at(t, i) <= "9") == 1
 
@@ -39,10 +41,13 @@ priv fn with_value(c, n, v) =
     else if n == "--server" then {c with server: v}
     else if n == "--server-key" then {c with server_key: v}
     else if n == "--preauth-key" then {c with preauth: v}
+    else if n == "--identity-token-file" then {c with identity_token: v}
     else if n == "--deployment-token" then {c with deployment: v}
     else if n == "--virtual-display" then {c with virtual_display: v}
     else if n == "--key-file" then {c with key_file: v}
     else if n == "--totp-secret" then {c with totp_secret: v}
+    else if n == "--share" then {c with shares: seq_concat(c.shares, [v])}
+    else if n == "--cert-dir" then {c with cert_dir: v}
     else if n == "--recordings-dir" then {c with recordings_dir: v}
     else if n == "--audit-log" then {c with audit_log: v}
     else if n == "--flow-log" then {c with flow_log: v}
@@ -50,6 +55,7 @@ priv fn with_value(c, n, v) =
     else if n == "--wg-listen" then {c with wg_listen: v}
     else if n == "--socks5" then {c with socks5: v}
     else if n == "--expose" then {c with expose: v}
+    else if n == "--proxy" then (if (proxy.prx_parse(v)).ok then {c with proxy: v} else {c with bad: "invalid value for '--proxy' (like http://host:3128 or socks5://user:password@host:1080)"})
     else if n == "--on-session" then {c with on_session: v}
     else if n == "--record-parts" then {c with record_parts: v}
     else if n == "--idle-minutes" then {c with idle_minutes: v}
@@ -58,6 +64,7 @@ priv fn with_value(c, n, v) =
     else if n == "--no-advertise" then {c with no_advertise: seq_concat(c.no_advertise, seq_filter(split_comma(v), fn(t) => t != ""))}
     else if n == "--advertise-routes" then {c with advertise_routes: seq_concat(c.advertise_routes, seq_filter(split_comma(v), fn(t) => t != ""))}
     else if n == "--exit-node" then {c with exit_node: v}
+    else if n == "--lock-key" then {c with lock_key: v}
     else if n == "--release-key" then {c with release_key: v}
     else if n == "--join" then {c with join: v}
     else if n == "--consent" then (if v == "none" or v == "notify" or v == "ask" or v == "ask_allow" then {c with consent: v} else {c with bad: "invalid value '" + v + "' for '--consent <CONSENT>' [possible values: none, notify, ask, ask_allow]"})
@@ -81,7 +88,16 @@ priv fn read_go(xs, c) = match xs
             Cons(v, t2) => read_go(t2, with_value(c, a, v)))
         else if a == "--no-input" then read_go(t, {c with no_input: true})
         else if a == "--no-clipboard" then read_go(t, {c with no_clipboard: true})
+        else if a == "--one-way-clipboard" then read_go(t, {c with one_way_clipboard: true})
+        else if a == "--map-port" then read_go(t, {c with map_port: true})
+        else if a == "--no-snat" then read_go(t, {c with no_snat: true})
+        else if a == "--findable" then read_go(t, {c with findable: true})
+        else if a == "--allow-forward" then read_go(t, {c with forward: if c.forward == "any" then "any" else "local"})
+        else if a == "--allow-forward-any" then read_go(t, {c with forward: "any"})
         else if a == "--no-files" then read_go(t, {c with no_files: true})
+        else if a == "--allow-camera" then read_go(t, {c with allow_camera: true})
+        else if a == "--allow-drop" then read_go(t, {c with allow_drop: true})
+        else if a == "--allow-admin-terminal" then read_go(t, {c with allow_admin_terminal: true})
         else if a == "--allow-terminal" then read_go(t, {c with allow_terminal: true})
         else if a == "--shields-up" then read_go(t, {c with shields: true})
         else if a == "--forward-broadcast" then read_go(t, {c with forward_broadcast: true})
@@ -94,6 +110,7 @@ priv fn read_go(xs, c) = match xs
         else if a == "--privacy" then read_go(t, {c with privacy: true})
         else if a == "--tun" then read_go(t, {c with tun: true})
         else if a == "--vnc" then read_go(t, {c with vnc: true})
+        else if a == "--ssh" then read_go(t, {c with ssh: true})
         else if a == "--advertise-exit-node" then read_go(t, {c with advertise_exit: true})
         else if a == "--generate-totp-secret" then read_go(t, {c with generate_totp: true})
         else if a == "--help" or a == "-h" then read_go(t, {c with help: true})
@@ -122,28 +139,34 @@ fn read_agent_args(args, env) =
             fail("the following required arguments were not provided: --virtual-display <VIRTUAL_DISPLAY>")
         else if c.preauth != "" and c.deployment != "" then
             fail("the argument '--preauth-key <PREAUTH_KEY>' cannot be used with '--deployment-token <DEPLOYMENT_TOKEN>'")
+        else if c.identity_token != "" and (c.preauth != "" or c.deployment != "" or c.server == "" or fs_path_exists(c.identity_token) != 1) then
+            fail("invalid value for '--identity-token-file <FILE>' (an existing file, with --server and without --preauth-key or --deployment-token)")
         else if c.server != "" and c.server_key == "" then
             fail("the following required arguments were not provided: --server-key <SERVER_KEY>")
-        else if c.server != "" and c.preauth == "" and c.deployment == "" then
+        else if c.server != "" and c.preauth == "" and c.deployment == "" and c.identity_token == "" then
             fail("the following required arguments were not provided: <--preauth-key <PREAUTH_KEY>|--deployment-token <DEPLOYMENT_TOKEN>>")
         else if not (address.read_socket(c.listen)).ok then
             fail("invalid value '" + c.listen + "' for '--listen <LISTEN>'")
         else if (c.tun or c.advertise_routes != Nil or c.advertise_exit or c.exit_node != "") and c.server == "" then
             fail("the following required arguments were not provided: --server <SERVER> (the VPN runs on the mesh)")
-        else if (c.advertise_routes != Nil or c.advertise_exit or c.exit_node != "" or c.vnc or c.tcp_proxy) and not c.tun then
+        else if (c.advertise_routes != Nil or c.advertise_exit or c.exit_node != "" or c.vnc or c.ssh or c.shares != Nil or c.cert_dir != "" or c.tcp_proxy) and not c.tun then
             fail("the following required arguments were not provided: --tun")
+        else if count(c.shares) > 16 or seq_any(c.shares, fn(t) => not (shf_parse(t)).ok) == 1 then
+            fail("invalid value for '--share <NAME=FOLDER[:rw]>' (a name of a to z, digits or -, and the full path of the folder; at most 16)")
         else if c.on_session != "" and fs_path_exists(c.on_session) != 1 then
             fail("invalid value for '--on-session <PROGRAM>': the program does not exist")
         else if c.record_parts != "all" and c.record_parts != "screen" and c.record_parts != "input" then
             fail("invalid value for '--record-parts' (all, screen or input)")
         else if not agent_minutes_ok(c.idle_minutes) or not agent_minutes_ok(c.max_minutes) then
             fail("invalid value for '--idle-minutes' or '--max-minutes' (0 to 10080)")
+        else if c.lock_key != "" and (count(c.lock_key) != 64 or c.server == "" or not (oct_of_hex(c.lock_key)).ok) then
+            fail("invalid value for '--lock-key <64 hex>' (the owner's lock public key, from: lumedesk lock keygen)")
         else if c.release_key != "" and (count(c.release_key) != 64 or c.server == "" or not (oct_of_hex(c.release_key)).ok) then
             fail("invalid value for '--release-key <64 hex>' (the agent release public key; self-update runs on the mesh)")
         else if c.server != "" and not digits(c.inventory_minutes) then
             fail("invalid value '" + c.inventory_minutes + "' for '--inventory-interval-minutes <INVENTORY_INTERVAL_MINUTES>'")
         else
-            {ok: true, err: "", c: {c with mesh: c.server != "", credential: or_else(c.preauth, c.deployment)}}
+            {ok: true, err: "", c: {c with mesh: c.server != "", credential: if c.identity_token != "" then "jwtfile:" + c.identity_token else or_else(c.preauth, c.deployment)}}
 
 fn password_min() = 8
 
@@ -186,7 +209,7 @@ fn agent_join_into(c) =
     else
         let d = invite.invite_decode(strings.trim(c.join)) in
         if not d.ok then {ok: false, err: "invalid --join: " + d.err, c: c}
-        else {ok: true, err: "", c: {c with server: if c.server == "" then d.server else c.server, server_key: if c.server_key == "" then oct_to_hex(d.server_key) else c.server_key, preauth: if c.preauth == "" and c.deployment == "" and slice(d.token, 0, 4) != "ldl_" then d.token else c.preauth, deployment: if c.preauth == "" and c.deployment == "" and slice(d.token, 0, 4) == "ldl_" then d.token else c.deployment}}
+        else {ok: true, err: "", c: {c with lock_key: if c.lock_key == "" then oct_to_hex(d.lock_key) else c.lock_key, server: if c.server == "" then d.server else c.server, server_key: if c.server_key == "" then oct_to_hex(d.server_key) else c.server_key, preauth: if c.preauth == "" and c.deployment == "" and slice(d.token, 0, 4) != "ldl_" then d.token else c.preauth, deployment: if c.preauth == "" and c.deployment == "" and slice(d.token, 0, 4) == "ldl_" then d.token else c.deployment}}
 
 # Item 42: "" or digits up to 10080 (a week); anything else is 0 (no limit), refused earlier by the check below.
 fn agent_minutes(t) =
@@ -199,7 +222,7 @@ fn agent_minutes_ok(t) = t == "" or agent_minutes(t) > 0 or t == "0"
 
 fn test_agent_minutes() = agent_minutes("30") == 30 and agent_minutes("") == 0 and agent_minutes("10081") == 0 and agent_minutes_ok("0") and not agent_minutes_ok("x") and not agent_minutes_ok("99999")
 
-fn agent_help() = "LumeDesk remote-access agent" + chr(10) + chr(10) + "Usage: lumedesk-agent [OPTIONS] [COMMAND]" + chr(10) + chr(10) + "Commands:" + chr(10) + "  service  install | uninstall | start | stop | run (Windows service)" + chr(10) + chr(10) + "Options:" + chr(10) + "      --listen <LISTEN>                [default: 0.0.0.0:7070]" + chr(10) + "      --display <DISPLAY>              [default: 0]" + chr(10) + "      --encoder <ENCODER>              [default: auto] [possible values: auto, hardware, software]" + chr(10) + "      --bitrate-mbps <BITRATE_MBPS>    [default: 8]" + chr(10) + "      --fps <FPS>                      [default: 60]" + chr(10) + "      --password <PASSWORD>            [env: LUMEDESK_PASSWORD=]" + chr(10) + "      --no-input" + chr(10) + "      --no-clipboard" + chr(10) + "      --no-files                       refuse file transfer in both directions" + chr(10) + "      --allow-terminal                 let whoever connects open a terminal as the logged-in user" + chr(10) + "      --lock-on-end                    lock Windows when the last remote session ends" + chr(10) + "      --hide-wallpaper                 a plain black desktop while a remote session lasts (less to send)" + chr(10) + "      --shields-up                     refuse every new connection that comes in through the VPN" + chr(10) + "      --forward-broadcast              copy UDP broadcast to the other computers of the mesh (LAN games, discovery)" + chr(10) + "      --tcp-proxy                      with --tun, carry TCP to computers that accept it as a reliable stream (better on lossy links)" + chr(10) + "  --wg-listen <PORT>               with --tun, let phones with the WireGuard app join through this computer (lumedesk phone add)" + chr(10) + "  --socks5 <PORT>                  SOCKS5 on 127.0.0.1:<PORT> to the network, with or without --tun (user and password in socks5.txt)" + chr(10) + "  --socks5-open                    SOCKS5 without the password (a computer with one user only)" + chr(10) + "  --expose <P=HOST:PORT,...>       open public TCP port P here and carry it to HOST:PORT of the network (like 8443=web.lume:443)" + chr(10) + "      --paused                         refuse every remote session (the mesh and the VPN keep running)" + chr(10) + "      --consent <CONSENT>              when someone connects [possible values: none, notify, ask, ask_allow]" + chr(10) + "      --receive-dir <RECEIVE_DIR>" + chr(10) + "      --send-file <SEND_FILE>" + chr(10) + "      --name <NAME>                    [default: lumedesk-agent]" + chr(10) + "      --server <SERVER>                [env: LUMEDESK_SERVER=]" + chr(10) + "      --server-key <SERVER_KEY>        [env: LUMEDESK_SERVER_KEY=]" + chr(10) + "      --preauth-key <PREAUTH_KEY>      [env: LUMEDESK_PREAUTH_KEY=]" + chr(10) + "      --deployment-token <TOKEN>       [env: LUMEDESK_DEPLOYMENT_TOKEN=]" + chr(10) + "      --relay-only" + chr(10) + "      --virtual-display <WxH[@hz]>" + chr(10) + "      --privacy" + chr(10) + "      --key-file <KEY_FILE>            [env: LUMEDESK_AGENT_KEY_FILE=]" + chr(10) + "      --totp-secret <TOTP_SECRET>      [env: LUMEDESK_TOTP_SECRET=]" + chr(10) + "      --generate-totp-secret" + chr(10) + "      --recordings-dir <DIR>           [env: LUMEDESK_RECORDINGS_DIR=]" + chr(10) + "      --audit-log <FILE>               [env: LUMEDESK_AUDIT_LOG=]" + chr(10) + "      --inventory-interval-minutes <M> [env: LUMEDESK_INVENTORY_INTERVAL_MINUTES=] [default: 15]" + chr(10) + "      --tun                            general VPN on the mesh (Linux: root; Windows: administrator and wintun.dll)" + chr(10) + "      --advertise-routes <CIDR,...>    subnets reachable through this node (needs approval)" + chr(10) + "      --no-advertise <CIDR,...>        local networks never offered for direct connections" + chr(10) + "      --links <LINKS>                  several paths to each peer: backup (default, instant switch), redundant (each packet on two paths), off" + chr(10) + "      --record-parts <all|screen|input> what the session recording keeps (default all)" + chr(10) + "      --idle-minutes <N>               end a session after N minutes without keyboard or mouse (0 = never)" + chr(10) + "      --max-minutes <N>                end every session after N minutes (0 = never)" + chr(10) + "      --on-session <PROGRAM>           run \"PROGRAM start|end <who>\" when a session starts or ends (Windows)" + chr(10) + "      --flow-log <FILE>                with --tun, append the VPN flows of each minute (no payload)" + chr(10) + "      --capture <FILE.pcap>            with --tun, write the VPN packets to a pcap file for Wireshark (stops at 100 MiB)" + chr(10) + "      --advertise-exit-node            offer this node as an exit node (needs approval)" + chr(10) + "      --exit-node <NAME>               send internet traffic through this exit node" + chr(10) + "      --join <ldi_...>                 join a network with one invite (server, server key and token)" + chr(10) + "      --release-key <64 HEX>           accept self-updates signed by this release key (off without it)" + chr(10) + "      --vnc                            VNC server (RFB 3.8) on the mesh address, port 5900 (needs --tun)" + chr(10) + "  -h, --help"
+fn agent_help() = "LumeDesk remote-access agent" + chr(10) + chr(10) + "Usage: lumedesk-agent [OPTIONS] [COMMAND]" + chr(10) + chr(10) + "Commands:" + chr(10) + "  service  install | uninstall | start | stop | run (Windows service)" + chr(10) + chr(10) + "Options:" + chr(10) + "      --listen <LISTEN>                [default: 0.0.0.0:7070]" + chr(10) + "      --display <DISPLAY>              [default: 0]" + chr(10) + "      --encoder <ENCODER>              [default: auto] [possible values: auto, hardware, software]" + chr(10) + "      --bitrate-mbps <BITRATE_MBPS>    [default: 8]" + chr(10) + "      --fps <FPS>                      [default: 60]" + chr(10) + "      --password <PASSWORD>            [env: LUMEDESK_PASSWORD=]" + chr(10) + "      --no-input" + chr(10) + "      --no-clipboard" + chr(10) + "      --one-way-clipboard              the clipboard only comes into this computer, nothing leaves" + chr(10) + "      --allow-forward                  a session that controls this computer may reach its TCP ports (connect --forward)" + chr(10) + "      --allow-forward-any              the same, and also what this computer reaches on its networks" + chr(10) + "      --proxy <URL>                    reach the coordinator and the relays through http://[user:password@]host:port or socks5://... [env: LUMEDESK_PROXY=]" + chr(10) + "      --map-port                       ask the router to open this node's UDP port (PCP, NAT-PMP), for direct paths" + chr(10) + "      --allow-drop                     take files from the other computers of the same user without a session (lumedesk send)" + chr(10) + "      --allow-camera                   the cameras of this computer are in the list of screens of a session" + chr(10) + "      --allow-admin-terminal           with --allow-terminal: the terminal may also open with the administrator rights of the person logged in" + chr(10) + "      --findable                       answer LumeDesk computers of the same local network that look for others (UDP 7072)" + chr(10) + "      --no-files                       refuse file transfer in both directions" + chr(10) + "      --allow-terminal                 let whoever connects open a terminal as the logged-in user" + chr(10) + "      --lock-on-end                    lock Windows when the last remote session ends" + chr(10) + "      --hide-wallpaper                 a plain black desktop while a remote session lasts (less to send)" + chr(10) + "      --shields-up                     refuse every new connection that comes in through the VPN" + chr(10) + "      --forward-broadcast              copy UDP broadcast to the other computers of the mesh (LAN games, discovery)" + chr(10) + "      --tcp-proxy                      with --tun, carry TCP to computers that accept it as a reliable stream (better on lossy links)" + chr(10) + "  --wg-listen <PORT>               with --tun, let phones with the WireGuard app join through this computer (lumedesk phone add)" + chr(10) + "  --socks5 <PORT>                  SOCKS5 on 127.0.0.1:<PORT> to the network, with or without --tun (user and password in socks5.txt)" + chr(10) + "  --socks5-open                    SOCKS5 without the password (a computer with one user only)" + chr(10) + "  --expose <P=HOST:PORT,...>       open public TCP port P here and carry it to HOST:PORT of the network (like 8443=web.lume:443)" + chr(10) + "      --paused                         refuse every remote session (the mesh and the VPN keep running)" + chr(10) + "      --consent <CONSENT>              when someone connects [possible values: none, notify, ask, ask_allow]" + chr(10) + "      --receive-dir <RECEIVE_DIR>" + chr(10) + "      --send-file <SEND_FILE>" + chr(10) + "      --name <NAME>                    [default: lumedesk-agent]" + chr(10) + "      --server <SERVER>                [env: LUMEDESK_SERVER=]" + chr(10) + "      --server-key <SERVER_KEY>        [env: LUMEDESK_SERVER_KEY=]" + chr(10) + "      --preauth-key <PREAUTH_KEY>      [env: LUMEDESK_PREAUTH_KEY=]" + chr(10) + "      --deployment-token <TOKEN>       [env: LUMEDESK_DEPLOYMENT_TOKEN=]" + chr(10) + "      --relay-only" + chr(10) + "      --virtual-display <WxH[@hz]>" + chr(10) + "      --privacy" + chr(10) + "      --key-file <KEY_FILE>            [env: LUMEDESK_AGENT_KEY_FILE=]" + chr(10) + "      --totp-secret <TOTP_SECRET>      [env: LUMEDESK_TOTP_SECRET=]" + chr(10) + "      --generate-totp-secret" + chr(10) + "      --recordings-dir <DIR>           [env: LUMEDESK_RECORDINGS_DIR=]" + chr(10) + "      --audit-log <FILE>               [env: LUMEDESK_AUDIT_LOG=]" + chr(10) + "      --inventory-interval-minutes <M> [env: LUMEDESK_INVENTORY_INTERVAL_MINUTES=] [default: 15]" + chr(10) + "      --tun                            general VPN on the mesh (Linux: root; Windows: administrator and wintun.dll)" + chr(10) + "      --advertise-routes <CIDR,...>    subnets reachable through this node (needs approval)" + chr(10) + "      --no-advertise <CIDR,...>        local networks never offered for direct connections" + chr(10) + "      --links <LINKS>                  several paths to each peer: backup (default, instant switch), redundant (each packet on two paths), off" + chr(10) + "      --record-parts <all|screen|input> what the session recording keeps (default all)" + chr(10) + "      --idle-minutes <N>               end a session after N minutes without keyboard or mouse (0 = never)" + chr(10) + "      --max-minutes <N>                end every session after N minutes (0 = never)" + chr(10) + "      --on-session <PROGRAM>           run \"PROGRAM start|end <who>\" when a session starts or ends (Windows)" + chr(10) + "      --flow-log <FILE>                with --tun, append the VPN flows of each minute (no payload)" + chr(10) + "      --capture <FILE.pcap>            with --tun, write the VPN packets to a pcap file for Wireshark (stops at 100 MiB)" + chr(10) + "      --advertise-exit-node            offer this node as an exit node (needs approval)" + chr(10) + "      --no-snat                        on Linux, do not forward and translate addresses for the offered routes by itself" + chr(10) + "      --exit-node <NAME>               send internet traffic through this exit node" + chr(10) + "      --join <ldi_...>                 join a network with one invite (server, server key and token)" + chr(10) + "      --lock-key <64 HEX>              accept only computers signed by this owner key (network lock)" + chr(10) + "      --release-key <64 HEX>           accept self-updates signed by this release key (off without it)" + chr(10) + "      --vnc                            VNC server (RFB 3.8) on the mesh address, port 5900 (needs --tun)" + chr(10) + "      --ssh                            SSH server on the mesh address, port 22, for who the policy's \"ssh\" rules let in (needs --tun)" + chr(10) + "      --share <NAME=FOLDER[:rw]>       Share a folder with the private network (https port 7443), read only without :rw, for who the policy's \"shares\" let in, or the same person's machines (repeatable, needs --tun)" + chr(10) + "      --identity-token-file <FILE>     Join with the identity token of the cloud, Kubernetes or CI job this runs in, instead of a key; the file is read again at every join" + chr(10) + "      --cert-dir <FOLDER>              Keep a TLS certificate for this computer's name there, renewed by itself (needs --tun)" + chr(10) + "  -h, --help"
 
 # 15 §6: the VPN flags need the mesh, and routes / exit node need --tun; routes split on commas.
 fn test_aargs_vpn() =
@@ -224,8 +247,14 @@ fn test_agent_consent_and_files() =
     let a = read_agent_args(["--consent", "ask", "--no-files", "--allow-terminal"], fn(n) => "") in
     let b = read_agent_args(["--consent=maybe"], fn(n) => "") in
     let d = read_agent_args(Nil, fn(n) => "") in
-    let p = read_agent_args(["--paused"], fn(n) => "") in
-    p.c.paused and not d.c.paused and a.ok and a.c.consent == "ask" and a.c.no_files and a.c.allow_terminal and not d.c.allow_terminal and not b.ok and b.err == "invalid value 'maybe' for '--consent <CONSENT>' [possible values: none, notify, ask, ask_allow]" and d.c.consent == "" and not d.c.no_files
+    let p = read_agent_args(["--paused", "--one-way-clipboard"], fn(n) => "") in
+    let fw = read_agent_args(["--allow-forward-any", "--allow-forward"], fn(n) => "") in
+    let px = fn(v) => read_agent_args(["--proxy", v], fn(n) => "") in
+    (read_agent_args(["--map-port"], fn(n) => "")).c.map_port and (read_agent_args(["--no-snat"], fn(n) => "")).c.no_snat and not (px("http://p:1")).c.no_snat and not (px("http://p:1")).c.map_port and
+    (read_agent_args(["--allow-drop"], fn(n) => "")).c.allow_drop and not (px("http://p:1")).c.allow_drop and (read_agent_args(["--allow-camera"], fn(n) => "")).c.allow_camera and not (px("http://p:1")).c.allow_camera and
+    (read_agent_args(["--allow-admin-terminal"], fn(n) => "")).c.allow_admin_terminal and not (px("http://p:1")).c.allow_admin_terminal and
+    (px("socks5://a:b@p:1080")).c.proxy == "socks5://a:b@p:1080" and not (px("https://p:1")).ok and
+    fw.c.forward == "any" and d.c.forward == "off" and (read_agent_args(["--allow-forward"], fn(n) => "")).c.forward == "local" and p.c.one_way_clipboard and not d.c.one_way_clipboard and p.c.paused and not d.c.paused and a.ok and a.c.consent == "ask" and a.c.no_files and a.c.allow_terminal and not d.c.allow_terminal and not b.ok and b.err == "invalid value 'maybe' for '--consent <CONSENT>' [possible values: none, notify, ask, ask_allow]" and d.c.consent == "" and not d.c.no_files
 
 # Item 70: --links chooses how the mesh uses several paths to a peer; backup is the default.
 fn test_aargs_links() =

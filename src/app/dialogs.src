@@ -1,0 +1,244 @@
+# dialogs.src: message boxes and menus. Windows draws its own; on Linux they are drawn here like the rest of LumeDesk
+#
+#   dlg_message(hwnd, title, text, kind) -> 1 (OK) | 6 (Yes) | 7 (No)     kind as MessageBoxW: 4 in the low digit = Yes/No
+#   dlg_menu(items, x, y, hwnd) -> id     items = [{id, text}], an empty text is a line; 0 = nothing chosen
+
+use std/seq
+use std/utf8
+use std/winsys
+use ../media/x11_win
+use ui_model
+use ui_render
+use lang
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn sc(v, s) = (v * s + 50) / 100
+
+# Words into lines of at most n characters; a word longer than a line is cut.
+fn dlg_wrap(text, n) = seq_fold(split(replace(text, chr(13), ""), chr(10)), Nil, fn(acc, l) => seq_concat(acc, wrap_one(split(l, " "), n, "", Nil)))
+
+priv fn wrap_one(ws, n, cur, acc) = match ws
+    Nil        => seq_rev(Cons(cur, acc))
+    Cons(w, r) => if utf8_len(w) > n then
+            wrap_one(Cons(utf8_slice(w, 0, n), Cons(utf8_slice(w, n, utf8_len(w)), r)), n, cur, acc)
+        else if cur == "" then
+            wrap_one(r, n, w, acc)
+        else if utf8_len(cur) + 1 + utf8_len(w) <= n then
+            wrap_one(r, n, cur + " " + w, acc)
+        else
+            wrap_one(r, n, w, Cons(cur, acc))
+
+priv fn ctl(id, kind, text, x, y, w, h) = {id: id, kind: kind, text: text, x: x, y: y, w: w, h: h, enabled: true, checked: false, items: Nil}
+
+fn dlg_max_lines() = 30
+
+fn dlg_screen(title, text, yes_no) =
+    let ls = seq_take(dlg_wrap(text, 74), dlg_max_lines()) in
+    let rows = seq_map(seq_range(0, count(ls)), fn(i) => ctl("l" + str(i), "label", seq_nth(ls, i), 24, 20 + 24 * i, 512, 24)) in
+    let y = 20 + 24 * count(ls) + 18 in
+    let bs = if yes_no then [ctl("yes", "default_button", lang.lng_t("Yes"), 328, y, 100, 32), ctl("no", "button", lang.lng_t("No"), 436, y, 100, 32)] else [ctl("ok", "default_button", "OK", 436, y, 100, 32)] in
+    {title: title, w: 560, h: y + 52, controls: seq_concat(rows, bs)}
+
+priv fn scale() = (xw_screen()).dpi * 100 / 96
+
+fn dlg_message(hwnd, title, text, kind) =
+    if os_platform() != "linux" then
+        win_message_box(hwnd, title, text, kind)
+    else
+        let yes_no = bit_and(kind, 15) == 4 in
+        let sn = dlg_screen(title, text, yes_no) in
+        let s = scale() in
+        let win = xw_open_over(title, sc(sn.w, s), sc(sn.h, s), hwnd) in
+        if win == 0 then
+            let e = os_fd_write(2, title + ": " + text + chr(10)) in
+            if yes_no then
+                7
+            else
+                1
+        else
+            let r = box_loop(win, sn, uir_new(), s, true, if yes_no then 7 else 1) in
+            let z = xw_destroy(win) in
+            let y = if hwnd > 0 then seq_len(xw_events(hwnd)) else 0 in
+            r
+
+# A secret typed by the person ("" = cancelled); it is never shown, copied or written anywhere.
+fn dlg_secret(title, text) =
+    let ls = seq_take(dlg_wrap(text, 74), dlg_max_lines()) in
+    let s = scale() in
+    let win = xw_open(title, sc(560, s), sc(24 * count(ls) + 130, s)) in
+    if win == 0 then
+        ""
+    else
+        let f = xw_activate(win) in
+        let r = secret_loop(win, title, ls, "", {(uir_new()) with focus: "pin"}, s, true) in
+        let z = xw_destroy(win) in
+        r
+
+fn dlg_secret_screen(title, ls, typed) =
+    let y = 20 + 24 * count(ls) + 8 in
+    {title: title, w: 560, h: y + 102, controls: seq_concat(seq_map(seq_range(0, count(ls)), fn(i) => ctl("l" + str(i), "label", seq_nth(ls, i), 24, 20 + 24 * i, 512, 24)), [ctl("pin", "password", typed, 24, y, 512, 28), ctl("ok", "default_button", "OK", 328, y + 50, 100, 32), ctl("no", "button", lang.lng_t("Cancel"), 436, y + 50, 100, 32)])}
+
+priv fn secret_loop(win, title, ls, typed, ui, s, dirty) =
+    let sn = dlg_secret_screen(title, ls, typed) in
+    let size = xw_client_size(win) in
+    let fit = uir_fit(sn, s, size.width, size.height) in
+    let ui1 = if dirty then (let d = uir_draw(sn, ui, fit, fn(t, f, p, c) => xw_text(t, f, p, c)) in let z = xw_draw_rect(win, d.buf, d.w, d.h, 4 * d.w, 0, 0, d.w, d.h) in d.ui) else ui in
+    let evs = xw_events(win) in
+    let r = uir_input(sn, ui1, evs, fit, fn() => "") in
+    let hit = seq_fold(r.out, "", fn(acc, e) => if acc != "" then acc else if e.kind == "close" then "no" else if e.kind == "click" then e.id else "") in
+    let now = seq_fold(evs, typed, fn(acc, e) => if e.kind != "char" or count(acc) > 250 then acc else (seq_fold((uir_input(dlg_secret_screen(title, ls, acc), {ui1 with focus: "pin"}, [e], fit, fn() => "")).out, acc, fn(a, o) => if o.kind == "text" then o.text else a))) in
+    if hit == "ok" then
+        now
+    else if hit != "" or xw_alive(win) == 0 then
+        ""
+    else
+        let z = if evs == Nil then os_sleep_ms(15) else 0 in
+        secret_loop(win, title, ls, now, {r.ui with focus: "pin"}, s, now != typed or r.ui.hover != ui1.hover or seq_any(evs, fn(e) => e.kind == "other" and e.msg == 15) == 1)
+
+fn test_dlg_secret_screen() =
+    let k = seq_nth((dlg_secret_screen("t", ["a", "b"], "1234")).controls, 2) in
+    k.kind == "password" and k.text == "1234" and k.y == 76
+
+# A Yes/No question that ends by itself: 0 = yes, 1 = no, 2 = nobody answered in secs seconds.
+fn dlg_ask(title, text, secs) =
+    let sn = dlg_screen(title, text, true) in
+    let s = scale() in
+    let win = xw_open(title, sc(sn.w, s), sc(sn.h, s)) in
+    if win == 0 then
+        2
+    else
+        let f = xw_activate(win) in
+        let r = ask_loop(win, sn, uir_new(), s, true, now_ms() + 1000 * secs) in
+        let z = xw_destroy(win) in
+        r
+
+# The question comes over what the person was typing: Enter or Space of that text must not say yes, so only the mouse
+# answers.
+priv fn ask_loop(win, sn, ui, s, dirty, until) =
+    let size = xw_client_size(win) in
+    let fit = uir_fit(sn, s, size.width, size.height) in
+    let ui1 = if dirty then (let d = uir_draw(sn, ui, fit, fn(t, f, p, c) => xw_text(t, f, p, c)) in let z = xw_draw_rect(win, d.buf, d.w, d.h, 4 * d.w, 0, 0, d.w, d.h) in d.ui) else ui in
+    let evs = seq_filter(xw_events(win), fn(e) => e.kind != "char" and e.kind != "key_down" and e.kind != "key_up") in
+    let r = uir_input(sn, ui1, evs, fit, fn() => "") in
+    let hit = seq_fold(r.out, "", fn(acc, e) => if acc != "" then acc else if e.kind == "close" then "no" else if e.kind == "click" then e.id else "") in
+    if hit == "yes" then
+        0
+    else if hit != "" or xw_alive(win) == 0 then
+        1
+    else if now_ms() >= until then
+        2
+    else
+        let z = if evs == Nil then os_sleep_ms(15) else 0 in
+        ask_loop(win, sn, r.ui, s, r.ui.hover != ui1.hover or seq_any(evs, fn(e) => e.kind == "other" and e.msg == 15) == 1, until)
+
+priv fn box_loop(win, sn, ui, s, dirty, none) =
+    let size = xw_client_size(win) in
+    let fit = uir_fit(sn, s, size.width, size.height) in
+    let ui1 = if dirty then (let d = uir_draw(sn, ui, fit, fn(t, f, p, c) => xw_text(t, f, p, c)) in let z = xw_draw_rect(win, d.buf, d.w, d.h, 4 * d.w, 0, 0, d.w, d.h) in d.ui) else ui in
+    let evs = xw_events(win) in
+    let r = uir_input(sn, ui1, evs, fit, fn() => "") in
+    let hit = seq_fold(r.out, "", fn(acc, e) => if acc != "" then acc else if e.kind == "close" then "close" else if e.kind == "click" then e.id else "") in
+    if hit == "yes" then
+        6
+    else if hit != "" or xw_alive(win) == 0 then
+        none
+    else
+        let z = if evs == Nil then os_sleep_ms(15) else 0 in
+        box_loop(win, sn, r.ui, s, r.ui.hover != ui1.hover or seq_any(evs, fn(e) => e.kind == "other" and e.msg == 15) == 1, none)
+
+# ---- Menus
+
+priv fn row_h(it, s) = if it.text == "" then sc(9, s) else sc(28, s)
+
+fn dlg_menu_rows(items, s) = seq_rev((seq_fold(items, {y: sc(4, s), xs: Nil}, fn(acc, it) => {y: acc.y + row_h(it, s), xs: Cons({id: it.id, text: it.text, y: acc.y, h: row_h(it, s)}, acc.xs)})).xs)
+
+fn dlg_menu_hit(rows, w, x, y) =
+    if x < 0 or x >= w then
+        0
+    else
+        seq_fold(rows, 0, fn(acc, r) => if r.text != "" and y >= r.y and y < r.y + r.h then r.id else acc)
+
+# A menu opens where the mouse is and never leaves the screen: above or to the left when there is no room.
+fn dlg_menu_at(v, len, room) =
+    if v + len <= room then
+        (if v < 0 then 0 else v)
+    else if v - len >= 0 then
+        v - len
+    else if room > len then
+        room - len
+    else
+        0
+
+fn dlg_menu(items, x, y, hwnd) =
+    if os_platform() != "linux" then
+        win_menu_popup(items, x, y, hwnd)
+    else if items == Nil then
+        0
+    else
+        let s = scale() in
+        let wide = seq_fold(items, 0, fn(acc, it) => if it.text == "" then acc else let t = xw_text(it.text, uir_font(), 10, 0) in if t.w > acc then t.w else acc) in
+        let rows = dlg_menu_rows(items, s) in
+        let last = seq_nth(rows, count(rows) - 1) in
+        let w = wide + sc(44, s) in
+        let h = last.y + last.h + sc(4, s) in
+        let sn = xw_screen() in
+        let win = xw_open_popup(dlg_menu_at(x, w, sn.w), dlg_menu_at(y, h, sn.h), w, h) in
+        if win == 0 then
+            0
+        else
+            let g = xw_grab_all(win) in
+            let r = menu_loop(win, hwnd, rows, w, h, s, 0, true, now_ms() + 120000) in
+            let u = xw_ungrab_all() in
+            let z = xw_destroy(win) in
+            let q = if hwnd > 0 then seq_len(xw_events(hwnd)) else 0 in
+            r
+
+priv fn menu_draw(win, rows, w, h, s, hot) =
+    let c0 = uir_frame(uir_canvas(w, h, uir_card()), 0, 0, w, h, 1, uir_border()) in
+    let c = seq_fold(rows, c0, fn(acc, r) =>
+        if r.text == "" then
+            uir_fill(acc, sc(8, s), r.y + r.h / 2, w - sc(16, s), 1, uir_border())
+        else
+            let bg = if r.id == hot then uir_accent() else uir_card() in
+            let a = uir_fill(acc, sc(3, s), r.y, w - 2 * sc(3, s), r.h, bg) in
+            let t = uir_text_pic(uir_new(), fn(tx, f, p, col) => xw_text(tx, f, p, col), uir_font(), r.text, 10, if r.id == hot then uir_white() else uir_text(), bg) in
+            uir_blit(a, t.pic, sc(20, s), r.y + (r.h - t.pic.h) / 2, w - sc(24, s))) in
+    xw_draw_rect(win, c.buf, w, h, 4 * w, 0, 0, w, h)
+
+priv fn next_row(rows, hot, step) =
+    let ids = seq_map(seq_filter(rows, fn(r) => r.text != ""), fn(r) => r.id) in
+    let n = count(ids) in
+    let i = seq_fold(seq_range(0, n), 0 - 1, fn(acc, k) => if seq_nth(ids, k) == hot then k else acc) in
+    if n == 0 then 0 else seq_nth(ids, if i < 0 then (if step > 0 then 0 else n - 1) else (i + step + n) % n)
+
+# The release that ends the click that opened the menu is not a choice: only one after a press or a move inside is.
+priv fn menu_loop(win, owner, rows, w, h, s, hot0, dirty, until) =
+    let z = if dirty then menu_draw(win, rows, w, h, s, hot0) else 0 in
+    let evs = xw_events(win) in
+    let out = if owner > 0 then seq_any(xw_events(owner), fn(e) => e.kind == "button_down" or e.kind == "key_down" and e.key == 27) == 1 else false in
+    let r = seq_fold(evs, {hot: hot0, done: false, id: 0}, fn(acc, e) =>
+        if acc.done then acc
+        else if e.kind == "mouse_move" then {acc with hot: dlg_menu_hit(rows, w, e.x, e.y)}
+        else if e.kind == "button_down" and (e.x < 0 or e.y < 0 or e.x >= w or e.y >= h) then {acc with done: true}
+        else if e.kind == "button_up" and dlg_menu_hit(rows, w, e.x, e.y) != 0 then {hot: acc.hot, done: true, id: dlg_menu_hit(rows, w, e.x, e.y)}
+        else if e.kind == "key_down" and e.key == 27 then {acc with done: true}
+        else if e.kind == "key_down" and e.key == 13 and acc.hot != 0 then {acc with done: true, id: acc.hot}
+        else if e.kind == "key_down" and (e.key == 40 or e.key == 38) then {acc with hot: next_row(rows, acc.hot, if e.key == 40 then 1 else 0 - 1)}
+        else acc) in
+    if r.done or out or xw_alive(win) == 0 or now_ms() > until then
+        r.id
+    else
+        let y = if evs == Nil then os_sleep_ms(10) else 0 in
+        menu_loop(win, owner, rows, w, h, s, r.hot, r.hot != hot0 or seq_any(evs, fn(e) => e.kind == "other" and e.msg == 15) == 1, until)
+
+fn test_dlg_wrap() = dlg_wrap("one two three", 7) == ["one two", "three"] and dlg_wrap("a\r\n\nb", 9) == ["a", "", "b"] and dlg_wrap("abcdefgh", 3) == ["abc", "def", "gh"] and dlg_wrap("", 5) == [""]
+
+fn test_dlg_screen() =
+    let a = dlg_screen("t", "x", true) in
+    let b = dlg_screen("t", "x", false) in
+    count(a.controls) == 3 and count(b.controls) == 2 and a.h == b.h and (dlg_screen("t", seq_fold(seq_range(0, 200), "", fn(s, i) => s + "a\n"), false)).h < 900
+
+fn test_dlg_menu() =
+    let rows = dlg_menu_rows([{id: 1, text: "a"}, {id: 0, text: ""}, {id: 2, text: "b"}], 100) in
+    dlg_menu_hit(rows, 100, 5, 10) == 1 and dlg_menu_hit(rows, 100, 5, 34) == 0 and dlg_menu_hit(rows, 100, 5, 50) == 2 and dlg_menu_hit(rows, 100, 100, 10) == 0 and next_row(rows, 0, 1) == 1 and next_row(rows, 1, 1) == 2 and next_row(rows, 1, 0 - 1) == 2 and dlg_menu_at(90, 20, 100) == 70 and dlg_menu_at(10, 20, 100) == 10 and dlg_menu_at(5, 200, 100) == 0

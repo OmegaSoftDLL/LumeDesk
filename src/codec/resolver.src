@@ -14,10 +14,10 @@
 # sorteado (16 bits), porta de origem efêmera sorteada pelo sistema, resposta aceita só do IP e da
 # porta 53 do servidor consultado e com o mesmo id; resposta truncada passa ao próximo servidor.
 
-use seq
+use std/seq
 use test_ports
-use netctl
-use dns
+use std/netctl
+use std/dns
 use octets
 use address
 use ../crypto/crypto
@@ -49,8 +49,6 @@ fn dnsr_is_localhost(n) =
 priv fn dnsr_lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = ord(at(s, i)) in acc + (if o >= 65 and o <= 90 then chr(o + 32) else at(s, i)))
 
 fn resolver_new(display_name, now) = if (address.read_ip(display_name)).ok then ready(display_name, [display_name]) else if count(display_name) == 0 or count(display_name) > 253 then {(resolver_empty(display_name)) with err: "nome_invalido"} else if dnsr_is_localhost(display_name) then ready(display_name, ["127.0.0.1", "::1"]) else let h = dnsr_hosts_lookup(fs_read_file(dnsr_hosts_path()), display_name) in if h != Nil then ready(display_name, h) else let ss = dnsr_nameservers(dnsr_resolv_text()) in if ss == Nil then {(resolver_empty(display_name)) with err: "sem_servidor_dns"} else let u = open_udp_dual() in if u.fd < 0 then {(resolver_empty(display_name)) with err: "sem_socket"} else lookup({(resolver_empty(display_name)) with phase: "consultando", fd: u.fd, dual: u.dual, servers: ss, end: now + deadline_total()}, t_a(), now)
-
-fn open_udp() = (open_udp_dual()).fd
 
 # {fd, dual}: dual = bound to :: (IPv4 servers are then addressed as ::ffff:a.b.c.d, see address_send_text).
 fn open_udp_dual() =
@@ -154,7 +152,7 @@ fn test_res_localhost_via_hosts() =
 fn test_res_localhost_rfc6761() = dnsr_is_localhost("LocalHost.") and dnsr_is_localhost("app.localhost") and not dnsr_is_localhost("localhost.example.com") and not dnsr_is_localhost("notlocalhost") and (resolver_new("x.localhost", 0)).ips == ["127.0.0.1", "::1"]
 
 # Resposta forjada (id errado, origem errada) é descartada; prazo esgotado passa ao próximo e falha no total.
-priv fn with_server(srv, port) = {(resolver_empty("exemplo.test")) with phase: "consultando", fd: open_udp(), servers: [srv], port: port, end: 5000}
+priv fn with_server(srv, port) = let u = open_udp_dual() in {(resolver_empty("exemplo.test")) with phase: "consultando", fd: u.fd, dual: u.dual, servers: [srv], port: port, end: 5000}
 
 fn test_res_deadlines() =
     let r0 = lookup(with_server("127.0.0.1", 53), t_a(), 0) in
@@ -192,7 +190,7 @@ priv fn wait_for(r, deadline) =
 fn test_res_discards_forged() =
     let fd = net_udp_bind_addr("127.0.0.1", 0) in
     let port = net_local_port(fd) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => dns_falso(fd, 2000)))
     else

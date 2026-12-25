@@ -1,0 +1,133 @@
+# linux_desktop.src: LumeDesk among the programs of a Linux desktop (freedesktop.org), as the shortcuts are on Windows
+#
+#   ldt_install(exe, autostart) -> bool      the menu entry, its icons, the lumedesk:// links and, at every login,
+#                                                 the icon next to the clock (administrator rights)
+#   ldt_autostart(exe, on) -> bool                only the last one
+#   ldt_remove()                                  takes everything away again
+#   ldt_stale(exe) -> bool                        the menu entry is missing or is of another version
+#   ldt_downloads() / ldt_folder(text, home, key) the person's folder of downloads, whatever its language
+#   ldt_shortcut() -> bool                        the entry also on the person's desktop
+#   ldt_open(target)                              a file, a folder or an address in the program the person uses for it
+
+use std/seq
+use std/process
+use ../media/logo
+use ../media/png
+
+priv fn apps() = "/usr/share/applications"
+
+fn ldt_entry_path() = apps() + "/lumedesk.desktop"
+
+fn ldt_autostart_path() = "/etc/xdg/autostart/lumedesk-tray.desktop"
+
+priv fn icons() = "/usr/share/icons/hicolor"
+
+fn ldt_sizes() = [32, 48, 64, 128, 256]
+
+fn ldt_icon_path(n) = icons() + "/" + str(n) + "x" + str(n) + "/apps/lumedesk.png"
+
+fn ldt_entry(exe) = "[Desktop Entry]\nType=Application\nVersion=1.0\nName=LumeDesk\nGenericName=Remote access\nGenericName[pt_BR]=Acesso remoto\nComment=Remote access and private network\nComment[pt_BR]=Acesso remoto e rede privada\nExec=" + exe + " %u\nTryExec=" + exe + "\nIcon=lumedesk\nTerminal=false\nCategories=Network;RemoteAccess;\nKeywords=remote;desktop;vpn;remoto;acesso;tela;\nMimeType=x-scheme-handler/lumedesk;\nStartupNotify=false\nStartupWMClass=LumeDesk\n"
+
+fn ldt_autostart_entry(exe) = "[Desktop Entry]\nType=Application\nVersion=1.0\nName=LumeDesk\nComment=The LumeDesk icon next to the clock\nComment[pt_BR]=O ícone do LumeDesk perto do relógio\nExec=" + exe + " tray\nTryExec=" + exe + "\nIcon=lumedesk\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+
+# A file everyone can read, written whole: a new one with 0644 takes the place of the old.
+priv fn publish(path, bytes) =
+    let t = path + ".new" in
+    let w = if bytes == "" then 0 else fs_write_sync(t, bytes) in
+    let p = buf_from_str(t + "\0") in
+    let m = if w == 1 then (unsafe sys_call(90, buf_addr(p), 420, 0, 0, 0)) else 0 - 1 in
+    m == 0 and buf_len(p) > 0 and fs_rename(t, path) == 1
+
+priv fn picture(n) =
+    let b = seq_fold(seq_range(0, n), "", fn(acc, y) => acc + seq_fold(seq_range(0, n), "", fn(row, x) => row + logo_pixel(x, y, n))) in
+    png_of_square(b, n)
+
+priv fn dirs(path) = (os_run_capture_limit("/usr/bin/install", ["-d", "-m", "755", path], 4096, 10000)).exit_code == 0
+
+priv fn icon(n) = dirs(icons() + "/" + str(n) + "x" + str(n) + "/apps") and publish(ldt_icon_path(n), picture(n))
+
+# The desktops keep lists made from these folders; the programs that make them again are part of the system, and
+# without them the desktop reads the folders itself.
+priv fn refresh() =
+    let run = fn(exe, xs) => if fs_path_exists(exe) == 1 then (os_run_capture_limit(exe, xs, 4096, 20000)).exit_code else 0 in
+    run("/usr/bin/update-desktop-database", ["-q", apps()]) + run("/usr/bin/gtk-update-icon-cache", ["-q", "-t", "-f", icons()])
+
+fn ldt_autostart(exe, on) =
+    if on then
+        dirs("/etc/xdg/autostart") and publish(ldt_autostart_path(), ldt_autostart_entry(exe))
+    else
+        let z = if fs_path_exists(ldt_autostart_path()) == 1 then fs_remove(ldt_autostart_path()) else 0 in
+        fs_path_exists(ldt_autostart_path()) == 0
+
+fn ldt_stale(exe) = os_platform() == "linux" and (fs_path_exists(ldt_entry_path()) != 1 or fs_read_file(ldt_entry_path()) != ldt_entry(exe) or seq_any(ldt_sizes(), fn(n) => fs_path_exists(ldt_icon_path(n)) != 1) == 1)
+
+fn ldt_install(exe, autostart) =
+    let i = seq_all(ldt_sizes(), icon) == 1 in
+    let e = dirs(apps()) and publish(ldt_entry_path(), ldt_entry(exe)) in
+    let a = ldt_autostart(exe, autostart) in
+    let r = refresh() in
+    i and e and a
+
+fn ldt_files() = seq_concat([ldt_entry_path(), ldt_autostart_path()], seq_map(ldt_sizes(), ldt_icon_path))
+
+fn ldt_remove() =
+    let z = seq_fold(ldt_files(), 0, fn(acc, p) => if fs_path_exists(p) == 1 then fs_remove(p) else 0) in
+    let r = refresh() in
+    seq_all(ldt_files(), fn(p) => fs_path_exists(p) != 1) == 1
+
+# ---- The person's folders (~/.config/user-dirs.dirs: XDG_DOWNLOAD_DIR="$HOME/Downloads")
+
+# The person's pictures folder, "" when the system names none.
+fn ldt_pictures() =
+    let home = os_getenv("HOME") in
+    let f = home + "/.config/user-dirs.dirs" in
+    let d = if home != "" and fs_path_exists(f) == 1 and fs_size(f) <= 65536 then ldt_folder(fs_read_file(f), home, "XDG_PICTURES_DIR") else "" in
+    if d != "" and d != home and d != home + "/" and fs_path_exists(d) == 1 then
+        d
+    else
+        ""
+
+fn ldt_folder(text, home, key) =
+    let head = key + "=\"" in
+    seq_fold(split(text, chr(10)), "", fn(acc, l) =>
+        if slice(l, 0, count(head)) != head or at(l, count(l) - 1) != "\"" then
+            acc
+        else
+            let v = slice(l, count(head), count(l) - 1) in
+            if slice(v, 0, 6) == "$HOME/" then home + slice(v, 5, count(v)) else if at(v, 0) == "/" then v else acc)
+
+fn ldt_downloads() =
+    let home = os_getenv("HOME") in
+    let f = home + "/.config/user-dirs.dirs" in
+    let d = if home != "" and fs_path_exists(f) == 1 and fs_size(f) <= 65536 then ldt_folder(fs_read_file(f), home, "XDG_DOWNLOAD_DIR") else "" in
+    if home == "" then
+        ""
+    else if d != "" and d != home + "/" then
+        d
+    else
+        home + "/Downloads"
+
+# A shortcut on the person's desktop, made by the person's own program.
+fn ldt_shortcut() =
+    let home = os_getenv("HOME") in
+    let f = home + "/.config/user-dirs.dirs" in
+    let d = if home != "" and fs_path_exists(f) == 1 and fs_size(f) <= 65536 then ldt_folder(fs_read_file(f), home, "XDG_DESKTOP_DIR") else "" in
+    let goal = (if d != "" then d else home + "/Desktop") + "/lumedesk.desktop" in
+    if home == "" or fs_path_exists(ldt_entry_path()) != 1 or fs_path_exists(if d != "" then d else home + "/Desktop") != 1 or d == home + "/" then
+        false
+    else
+        let w = fs_write_sync(goal, fs_read_file(ldt_entry_path())) in
+        let p = buf_from_str(goal + "\0") in
+        w == 1 and (unsafe sys_call(90, buf_addr(p), 493, 0, 0, 0)) == 0 and buf_len(p) > 0
+
+fn ldt_open(target) =
+    let k = if os_platform() == "linux" and target != "" and at(target, 0) != "-" then os_spawn_capture("/usr/bin/xdg-open", [target], "/dev/null", "/dev/null") else 0 - 1 in
+    if k > 0 then 0 else 0 - 1
+
+fn test_ldt_folder() =
+    let t = "# x\nXDG_DESKTOP_DIR=\"$HOME/Área de trabalho\"\nXDG_DOWNLOAD_DIR=\"/d/down\"\n" in
+    ldt_folder(t, "/home/a", "XDG_DESKTOP_DIR") == "/home/a/Área de trabalho" and ldt_folder(t, "/home/a", "XDG_DOWNLOAD_DIR") == "/d/down" and ldt_folder(t, "/h", "XDG_MUSIC_DIR") == ""
+
+fn test_ldt_entry() = ldt_folder("a", "b", "c") == "" and count(ldt_files()) == 7 and seq_nth(split(ldt_entry("/x"), chr(10)), 0) == "[Desktop Entry]"
+
+law ldt_scale(n: int) = if n >= 0 and n <= 5000 then n * 9 <= 45000 else 1 == 1

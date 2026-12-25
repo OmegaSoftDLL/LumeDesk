@@ -12,8 +12,8 @@
 #       err "versao_diferente" | "assinatura_invalida"
 #   tofu() -> t; fixar(t, host, pub_ass) -> {estado, t}; estado "primeiro_uso" | "fixado" | "conflito"
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/strings
 use ../codec/wire

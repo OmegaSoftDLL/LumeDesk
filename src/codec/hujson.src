@@ -108,7 +108,7 @@ fn huj_read(s) = jsn_read(huj_sanitize(s))
 fn huj_error_syntax(m) = "policy is not valid HuJSON: " + m
 
 # A sanitização nunca aumenta o texto.
-fn huj_size_out(input, removed)
+fn huj_size_out(input: int, removed: int)
   requires removed >= 0 and removed <= input
   ensures result >= 0 and result <= input
 = input - removed

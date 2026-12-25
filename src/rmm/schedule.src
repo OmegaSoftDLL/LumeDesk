@@ -7,8 +7,8 @@
 #   enfileirar(fila, d, script) -> fila    sem duplicata (§9 item 3)
 # ag: {id, nome, tenant, script, intervalo, inicio, proximo, ultimo (-1), na_conexao, dispositivos, sites}
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/strings
 
 priv fn step_s(i) = if i == "hourly" then 3600 else if i == "daily" then 86400 else if i == "weekly" then 604800 else 0

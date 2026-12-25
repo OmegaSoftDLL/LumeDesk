@@ -15,7 +15,7 @@
 #
 # Uso: use rfc e rfc.hex(8032, 1307, 1308).
 
-use seq
+use std/seq
 use ../codec/octets
 
 priv fn file(n) = "vectors/crypto/rfc" + str(n) + ".txt"
@@ -31,7 +31,7 @@ priv fn lines_go(s, i, end, acc) =
 priv fn lines(s) = lines_go(s, count(s) - 1, count(s), Nil)
 
 # Quantas linhas um intervalo ini..fim tem.
-fn size_stretch(ini, end)
+fn size_stretch(ini: int, end: int)
   requires ini >= 1 and end >= ini - 1
   ensures result >= 0
 = end - ini + 1

@@ -20,7 +20,7 @@
 # sessão; FileTransfer* no controle é ignorado; todo SelectDisplay recebe um DisplayList, mesmo inválido.
 # Diferença do Rust (§9.2-1): o clipboard do host para o cliente passa pelo DLP antes de sair.
 
-use seq
+use std/seq
 use ../codec/protobuf
 use ../codec/session
 use clipboard
@@ -62,11 +62,11 @@ fn chat_send(id, sender, now_us, text) =
 # session can be picked too; the monitors stay as they were.
 fn agt_is_select(bytes) = let e = session.ses_d_envelope(bytes) in e.ok and e.n == session.ses_select_display()
 
-fn agt_with_windows(st, ws) = {st with cat: {st.cat with displays: seq_concat(seq_filter(st.cat.displays, fn(d) => not session.ses_is_window(d.index)), ws)}}
+fn agt_with_windows(st, ws) = {st with cat: {st.cat with displays: seq_concat(seq_filter(st.cat.displays, fn(d) => not session.ses_is_window(d.index) and not session.ses_is_camera(d.index)), ws)}}
 
 fn loop_agent(cfg) =
     let cat = monitors.catalog_or_synthetic(cfg.displays, cfg.preferred) in
-    {profile: 0, cat: cat, monitor: cat.active, qos: qos.qos_agent(cfg.bitrate_bps, cfg.max_fps), idr: qos.filter_idr(), clip: clipboard.clipboard_new(), clip_on: cfg.clipboard, pol: cfg.pol, keyframe: true, end: "", budget: {bps: 0, fps: session.ses_budget_free()}}
+    {profile: 0, cat: cat, monitor: cat.active, qos: qos.qos_agent(cfg.bitrate_bps, cfg.max_fps), idr: qos.filter_idr(), clip: clipboard.clipboard_new(), clip_in: cfg.clipboard, clip_out: cfg.clipboard, pol: cfg.pol, keyframe: true, end: "", budget: {bps: 0, fps: session.ses_budget_free()}}
 
 # Items 16 and 56: the viewer's ceiling (VideoBudget) over the QoS. fps 0 = paused (a hidden tab); bps 0 = no ceiling.
 fn loop_fps(st) = let q = loop_fps_cap(st.profile, st.qos.fps) in if st.budget.fps < q then st.budget.fps else q
@@ -141,6 +141,12 @@ fn agt_envelope(st, bytes, now_ms, now_us) =
             loop_r(st, Nil, [action("speed", "", e.n, e.msg_body)])
         else if e.n == session.ses_security_key() then
             loop_r(st, Nil, [action("seckey", "", e.n, e.msg_body)])
+        else if e.n == session.ses_session_control() then
+            loop_r(st, Nil, [action("control", "", e.n, e.msg_body)])
+        else if e.n == session.ses_port_forward() then
+            loop_r(st, Nil, [action("forward", "", e.n, e.msg_body)])
+        else if e.n == session.ses_voice() then
+            loop_r(st, Nil, [action("voice", "", e.n, e.msg_body)])
         else if e.n == session.ses_video_budget() then
             loop_r(loop_budget(st, session.ses_d_budget(m), now_ms), Nil, Nil)
         else if e.n == session.ses_audio_control() then
@@ -158,8 +164,9 @@ fn agt_envelope(st, bytes, now_ms, now_us) =
         else
             loop_r(st, Nil, Nil)
 
+# Each way of the clipboard has its own permission (16 §21): clip_in = from the other side, clip_out = to it.
 fn agt_clipboard_remote(st, ev) =
-    if not st.clip_on then
+    if not st.clip_in then
         loop_r(st, Nil, Nil)
     else
         let d = dlp.check_clipboard(st.pol, "cliente_para_host", count(ev.data)) in
@@ -175,7 +182,7 @@ fn agt_clipboard_local(st, text) = agt_clip_out(st, clipboard.read_local(st.clip
 fn agt_clipboard_image(st, dib) = agt_clip_out(st, clipboard.clp_read_image(st.clip, dib))
 
 priv fn agt_clip_out(st, l) =
-    if not st.clip_on then
+    if not st.clip_out then
         loop_r(st, Nil, Nil)
     else if not l.send then
         loop_r({st with clip: l.sync}, Nil, Nil)
@@ -195,7 +202,7 @@ fn agt_probe_sent(st, seq, bytes, now_us) = {st with qos: qos.qos_probe_sent(st.
 
 # ---- Cliente
 
-fn cl_new(clip_on, now_ms) = {mon: monitors.state_empty(), clip: clipboard.clipboard_new(), clip_on: clip_on, seq: 0, start: now_ms, next_ping: now_ms, rtt_us: 0 - 1}
+fn cl_new(clip_on, now_ms) = {mon: monitors.state_empty(), clip: clipboard.clipboard_new(), clip_in: clip_on, clip_out: clip_on, seq: 0, start: now_ms, next_ping: now_ms, rtt_us: 0 - 1}
 
 fn since_start_us(c, now_ms) = (now_ms - c.start) * 1000
 
@@ -216,7 +223,7 @@ fn cl_envelope(c, bytes, now_ms) =
             {c: {c with rtt_us: since_start_us(c, now_ms) - (session.ses_d_pong(m)).ping_sent_at_micros}, action_list: Nil, end: false}
         else if e.n == session.ses_display_list() then
             {c: {c with mon: monitors.state_of(session.ses_d_display_list(m))}, action_list: Nil, end: false}
-        else if e.n == session.ses_clipboard_event() and c.clip_on then
+        else if e.n == session.ses_clipboard_event() and c.clip_in then
             let a = clipboard.apply_remote(c.clip, session.ses_d_clipboard(m)) in
             {c: {c with clip: a.sync}, action_list: if a.write then [action(if a.image then "escrever_imagem" else "escrever_clipboard", a.text, 0, "")] else Nil, end: false}
         else if e.n == session.ses_chat_message() then
@@ -229,7 +236,7 @@ fn cl_envelope(c, bytes, now_ms) =
             {c: c, action_list: Nil, end: false}
 
 fn cl_clipboard_local(c, text) =
-    if not c.clip_on then
+    if not c.clip_out then
         {c: c, send: Nil}
     else
         let l = clipboard.read_local(c.clip, text) in
@@ -237,7 +244,7 @@ fn cl_clipboard_local(c, text) =
 
 # Request 41: an image copied on the viewer's computer.
 fn cl_clipboard_image(c, dib) =
-    if not c.clip_on then
+    if not c.clip_out then
         {c: c, send: Nil}
     else
         let l = clipboard.clp_read_image(c.clip, dib) in
@@ -253,6 +260,14 @@ fn cl_key(c, mods, hid) =
         {consumed: true, c: c, send: if t.has then [env(session.ses_select_display(), session.ses_e_select_display(monitors.select_display(t.index)))] else Nil}
 
 law ping_a_each_500(x: int) = interval_ping_ms() == 500
+
+# One way only (16 §21): with clip_out off nothing leaves, and what comes in is still written; and the opposite.
+fn test_loop_clip_one_way() =
+    let st = loop_agent(loop_cfg()) in
+    let ev = (clipboard.read_local(clipboard.clipboard_new(), "there")).ev in
+    let inward = {st with clip_out: false} in
+    let outward = {st with clip_in: false} in
+    (agt_clipboard_local(inward, "here")).send == Nil and (agt_clipboard_remote(inward, ev)).action_list != Nil and (agt_clipboard_local(outward, "here")).send != Nil and (agt_clipboard_remote(outward, ev)).action_list == Nil and (cl_clipboard_local({(cl_new(true, 0)) with clip_out: false}, "x")).send == Nil
 
 # ---- Testes
 
@@ -387,7 +402,7 @@ fn test_loop_terminal() =
     a.type_tag == "terminal_resize" and a.n == 3 and r.cols == 120 and r.rows == 40 and b.type_tag == "terminal_data" and b.n == 3 and b.text == "ls\r\x1b[A" and c.type_tag == "terminal_data" and c.text == "ls\r\x1b[A"
 
 # Request 51: a monitor size the agent accepts (640 x 480 up to 7680 x 4320).
-fn loop_size_ok(w, h)
+fn loop_size_ok(w: int, h: int)
   requires w >= 0 and h >= 0
   ensures result == (w >= 640 and w <= 7680 and h >= 480 and h <= 4320)
 = w >= 640 and w <= 7680 and h >= 480 and h <= 4320

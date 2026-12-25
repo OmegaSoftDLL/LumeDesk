@@ -11,7 +11,7 @@
 # Validada com o rastro do RFC 8448 §3 (a suíte de lá é AES-128-GCM, mas a key
 # schedule só depende de SHA-256, HKDF e X25519).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../crypto/crypto
 use ../crypto/rfc
@@ -153,7 +153,7 @@ fn a_extension() = 109
 
 priv fn a_alpn() = 120
 
-fn code_quic(alert)
+fn code_quic(alert: int)
   requires alert >= 0 and alert <= 255
   ensures result >= 256 and result <= 511
 = 256 + alert
@@ -280,9 +280,12 @@ fn share_of(d, i, grp, len) =
     else
         let g = oct_read_be(d, i, 2) in
         let n = oct_read_be(d, i + 2, 2) in
-        if i + 4 + n > count(d) then ""
-        else if g == grp and n == len then oct_slice_part(d, i + 4, i + 4 + n)
-        else share_of(d, i + 4 + n, grp, len)
+        if i + 4 + n > count(d) then
+            ""
+        else if g == grp and n == len then
+            oct_slice_part(d, i + 4, i + 4 + n)
+        else
+            share_of(d, i + 4 + n, grp, len)
 
 # key_share do cliente: a chave x25519 de 32 bytes, se oferecida.
 fn share_x25519(d, i) =

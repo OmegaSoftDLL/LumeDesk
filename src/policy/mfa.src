@@ -18,8 +18,8 @@
 #   - 9.2-3: o desafio pendente sai do verificador em toda saída do step-up (erro, 3 erros, prazo, desconexão).
 #   - 9.2-9: toda rejeição de MFA também gera session_denied, além do mfa_failed.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/session
 use totp
 

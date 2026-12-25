@@ -9,7 +9,7 @@
 # AWS Signature Version 4 with the payload hash signed (x-amz-content-sha256): the secret never travels, a captured
 # request cannot be changed, and it is refused by S3 after 15 minutes. Only https:// (the fetch child refuses others).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../crypto/crypto
 

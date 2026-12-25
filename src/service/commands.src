@@ -8,7 +8,7 @@
 # Melhoria sobre o Rust: --pipe só aceita a instância que o supervisor gera
 # ("<pid>.<contador>", dígitos e um ponto); --session e --display são u32 validados (lixo é erro, não 0).
 
-use seq
+use std/seq
 use ../codec/strings
 
 fn display_name() = "LumeDeskAgent"

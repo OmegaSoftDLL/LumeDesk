@@ -4,7 +4,7 @@
 #   over the agent's own control connection (ops_connection), and
 #   over the mesh node's control session (ops_node), as lumedesk-agent runs it in mesh mode.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../control/client
@@ -54,7 +54,7 @@ priv fn connect(pc) = server.connect_as(pc, 1, "agente-e2e", server.token())
 priv fn with_coordinator(f) =
     let pc = port(1) in
     let pa = port(2) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => server_e2e(pc, pa, 12000)))
     else

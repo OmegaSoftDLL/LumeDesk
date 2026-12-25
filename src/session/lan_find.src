@@ -1,0 +1,221 @@
+# lan_find.src — finding the LumeDesk computers of the local network (16 §23)
+#
+#   lfd_open(on, name, id, port) -> h          the side that is found; on = false opens nothing
+#   lfd_turn(h, now_ms) -> h                   answers at most lfd_max_per_s() questions a second
+#   lfd_scan(ifaces, nonce) -> k               the side that looks: asks each address of the local /24 networks
+#   lfd_scan_turn(k, now_ms) -> k              k.on until lfd_scan_ms(); k.xs = [{name, id, ip, port}]
+#   lfd_target(x) -> what to type in "ID, name or IP"
+#
+# One question and one answer, each a UDP datagram to or from port lfd_port(). The question has lfd_size() bytes and the
+# answer never more, so nobody can use it to flood somebody else. Only private IPv4 addresses are answered. The answer
+# is a claim, not a proof: it only fills in the target, and the connection still checks who is there (the ID at the
+# coordinator, or the certificate in LAN mode) and asks for the password.
+
+use std/seq
+use std/netctl
+use std/process
+use ../codec/octets
+use ../codec/wire
+
+# Not 7071: that one is vpn/tcpq.src's, inside the mesh.
+fn lfd_port() = 7072
+
+fn lfd_size() = 512
+
+fn lfd_max_per_s() = 20
+
+fn lfd_scan_ms() = 2000
+
+priv fn max_name() = 64
+
+priv fn max_found() = 64
+
+priv fn max_nets() = 4
+
+priv fn size_nonce() = 16
+
+# ---- Addresses
+
+priv fn octets4(ip) =
+    let parts = seq_fold(seq_range(0, count(ip)), {xs: Nil, cur: ""}, fn(acc, i) => if at(ip, i) == "." then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(ip, i)}) in
+    seq_map(seq_concat(parts.xs, [parts.cur]), fn(t) => if t != "" and count(t) <= 3 and seq_all(seq_range(0, count(t)), fn(k) => ord(at(t, k)) >= 48 and ord(at(t, k)) <= 57) == 1 then toint(t) else 0 - 1)
+
+# 10/8, 172.16/12 and 192.168/16.
+fn lfd_private(ip) =
+    let o = octets4(ip) in
+    count(o) == 4 and seq_all(o, fn(x) => x >= 0 and x <= 255) == 1 and (seq_nth(o, 0) == 10 or seq_nth(o, 0) == 192 and seq_nth(o, 1) == 168 or seq_nth(o, 0) == 172 and seq_nth(o, 1) >= 16 and seq_nth(o, 1) <= 31)
+
+priv fn net24(ip) = let o = octets4(ip) in str(seq_nth(o, 0)) + "." + str(seq_nth(o, 1)) + "." + str(seq_nth(o, 2)) + "."
+
+# The /24 around each private address of this computer (a larger network is only searched there), at most four, and
+# without this computer itself.
+fn lfd_targets(ips) =
+    let mine = seq_filter(ips, fn(ip) => lfd_private(ip)) in
+    let nets = seq_take(seq_fold(mine, Nil, fn(acc, ip) => let n = net24(ip) in if seq_any(acc, fn(x) => x == n) == 1 then acc else seq_concat(acc, [n])), max_nets()) in
+    seq_fold(nets, Nil, fn(acc, n) => seq_concat(acc, seq_filter(seq_map(seq_range(1, 255), fn(i) => n + str(i)), fn(ip) => seq_any(mine, fn(m) => m == ip) == 0)))
+
+# ---- The two datagrams
+
+# Only what can be shown on one line; "|" separates fields in our status files.
+priv fn clean(t) = seq_fold(seq_range(0, if count(t) > max_name() then max_name() else count(t)), "", fn(acc, i) => let c = at(t, i) in if ord(c) < 32 or ord(c) == 127 or c == "|" then acc else acc + c)
+
+priv fn digits9(t) = count(t) == 9 and seq_all(seq_range(0, 9), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1
+
+fn lfd_question(nonce) =
+    let q = wire.magic_find_question() + nonce in
+    q + oct_repeat(0, lfd_size() - count(q))
+
+# "" = no answer.
+fn lfd_answer(d, from_ip, me) =
+    let m = wire.magic_find_question() in
+    if count(d) != lfd_size() or slice(d, 0, count(m)) != m or not lfd_private(from_ip) then
+        ""
+    else
+        let n = clean(me.name) in
+        let id = if digits9(me.id) then me.id else "" in
+        wire.magic_find_answer() + slice(d, count(m), count(m) + size_nonce()) + oct_u16be(me.port) + chr(count(id)) + id + chr(count(n)) + n
+
+fn lfd_read(d, nonce, from_ip) =
+    let m = wire.magic_find_answer() in
+    let a = count(m) + size_nonce() in
+    let none = {ok: false, x: {name: "", id: "", ip: "", port: 0}} in
+    if count(d) < a + 4 or count(d) > lfd_size() or slice(d, 0, count(m)) != m or slice(d, count(m), a) != nonce then
+        none
+    else
+        let li = ord(at(d, a + 2)) in
+        if li != 0 and li != 9 or count(d) < a + 4 + li then
+            none
+        else
+            let ln = ord(at(d, a + 3 + li)) in
+            let id = slice(d, a + 3, a + 3 + li) in
+            if ln > max_name() or count(d) != a + 4 + li + ln or (li == 9 and not digits9(id)) then none else {ok: true, x: {name: clean(slice(d, a + 4 + li, count(d))), id: id, ip: from_ip, port: ord(at(d, a)) * 256 + ord(at(d, a + 1))}}
+
+fn lfd_target(x) =
+    if x.id != "" then
+        slice(x.id, 0, 3) + " " + slice(x.id, 3, 6) + " " + slice(x.id, 6, 9)
+    else
+        x.ip + ":" + str(x.port)
+
+# ---- The side that is found
+
+priv fn closed() = {on: false, fd: 0 - 1, me: {name: "", id: "", port: 0}, since: 0, used: 0}
+
+fn lfd_open(on, name, id, port) =
+    let fd = if on then net_udp_bind_addr("0.0.0.0", lfd_port()) else 0 - 1 in
+    let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+    if fd < 0 then closed() else {(closed()) with on: true, fd: fd, me: {name: name, id: id, port: port}}
+
+# How many may still be answered in this second.
+fn lfd_left(used: int) -> int
+  requires used >= 0
+  ensures result >= 0 and result <= 20
+= if used >= 20 then 0 else 20 - used
+
+fn lfd_turn(h, now) =
+    if not h.on then
+        h
+    else
+        let h1 = if now - h.since >= 1000 then {h with since: now, used: 0} else h in
+        answer_go(h1, 0)
+
+# At most 32 datagrams a turn; those over the limit are read and thrown away.
+priv fn answer_go(h, k) =
+    if k >= 32 then
+        h
+    else
+        let d = net_udp_recv_from(h.fd, lfd_size() + 1) in
+        if d == "" then
+            h
+        else
+            let ip = net_last_peer_ip() in
+            let port = net_last_peer_port() in
+            let a = if lfd_left(h.used) > 0 then lfd_answer(d, ip, h.me) else "" in
+            let z = if a != "" then net_udp_send_to(h.fd, ip, port, a) else 0 in
+            answer_go(if a != "" then {h with used: h.used + 1} else h, k + 1)
+
+# ---- The side that looks
+
+fn lfd_none() = {on: false, fd: 0 - 1, nonce: "", to: Nil, t0: 0 - 1, sent: 0, xs: Nil}
+
+# ips: the IPv4 addresses of the real adapters of this computer.
+fn lfd_scan(ips, nonce) =
+    let to = lfd_targets(ips) in
+    let fd = if to != Nil and count(nonce) == size_nonce() then net_udp_bind_addr("0.0.0.0", 0) else 0 - 1 in
+    let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+    if fd < 0 then lfd_none() else {(lfd_none()) with on: true, fd: fd, nonce: nonce, to: to}
+
+# The questions go out twice: the first one to a computer is often lost while its hardware address is being looked up.
+fn lfd_scan_turn(k, now) =
+    if not k.on then
+        k
+    else
+        let k0 = if k.t0 < 0 then {k with t0: now} else k in
+        let due = k0.sent == 0 or k0.sent == 1 and now - k0.t0 >= 700 in
+        let z = if due then (let q = lfd_question(k0.nonce) in seq_fold(k0.to, 0, fn(acc, ip) => acc + net_udp_send_to(k0.fd, ip, lfd_port(), q))) else 0 in
+        let k1 = found_go(if due then {k0 with sent: k0.sent + 1} else k0, 0) in
+        if now - k0.t0 >= lfd_scan_ms() then (let c = net_close(k1.fd) in {k1 with on: false, fd: 0 - 1}) else k1
+
+priv fn found_go(k, n) =
+    if n >= 64 then
+        k
+    else
+        let d = net_udp_recv_from(k.fd, lfd_size() + 1) in
+        if d == "" then
+            k
+        else
+            let ip = net_last_peer_ip() in
+            let r = if seq_any(k.to, fn(t) => t == ip) == 1 then lfd_read(d, k.nonce, ip) else lfd_read("", k.nonce, ip) in
+            let new = r.ok and count(k.xs) < max_found() and seq_any(k.xs, fn(x) => x.ip == ip) == 0 in
+            found_go(if new then {k with xs: seq_concat(k.xs, [r.x])} else k, n + 1)
+
+law lfd_never_larger(id: int, name: int) = if id >= 0 and id <= 9 and name >= 0 and name <= 64 then 18 + 16 + 2 + 1 + id + 1 + name <= 512 else 1 == 1
+
+# ---- Tests
+
+priv fn me_t() = {name: "DELL|G3" + chr(10), id: "123456789", port: 7070}
+
+fn test_lfd_round() =
+    let n = oct_repeat(7, 16) in
+    let q = lfd_question(n) in
+    let a = lfd_answer(q, "192.168.0.9", me_t()) in
+    let r = lfd_read(a, n, "192.168.0.5") in
+    let l = lfd_read(lfd_answer(q, "10.0.0.1", {(me_t()) with id: ""}), n, "192.168.0.5") in
+    count(q) == 512 and count(a) <= count(q) and r.ok and r.x == {name: "DELLG3", id: "123456789", ip: "192.168.0.5", port: 7070} and lfd_target(r.x) == "123 456 789" and l.ok and lfd_target(l.x) == "192.168.0.5:7070"
+
+# No answer to a short question (an answer would be larger), to a public address or to another magic; an answer to
+# someone else's question, cut short or with junk at the end is thrown away.
+fn test_lfd_refuses() =
+    let n = oct_repeat(7, 16) in
+    let q = lfd_question(n) in
+    let a = lfd_answer(q, "192.168.0.9", me_t()) in
+    lfd_answer(slice(q, 0, 511), "192.168.0.9", me_t()) == "" and lfd_answer(q, "8.8.8.8", me_t()) == "" and lfd_answer(q, "100.64.0.1", me_t()) == "" and lfd_answer(oct_repeat(1, 512), "10.0.0.1", me_t()) == "" and not (lfd_read(a, oct_repeat(8, 16), "x")).ok and not (lfd_read(a + "z", n, "x")).ok and seq_all(seq_range(0, count(a)), fn(i) => not (lfd_read(slice(a, 0, i), n, "x")).ok) == 1 and count((lfd_read(lfd_answer(q, "10.0.0.1", {(me_t()) with name: oct_repeat(97, 300)}), n, "x")).x.name) == 64
+
+fn test_lfd_targets() =
+    let t = lfd_targets(["192.168.0.89", "100.67.85.21", "192.168.0.90", "10.1.2.3", "169.254.1.1"]) in
+    count(t) == 252 + 253 and seq_any(t, fn(x) => x == "192.168.0.89") == 0 and seq_any(t, fn(x) => x == "192.168.0.254") == 1 and seq_any(t, fn(x) => x == "10.1.2.1") == 1 and lfd_targets(["8.8.8.8"]) == Nil and not lfd_private("10.1.2") and not lfd_private("10.1.2.300") and not lfd_private("172.32.0.1")
+
+fn test_lfd_limit() = lfd_left(0) == 20 and lfd_left(20) == 0 and lfd_left(500) == 0 and not (lfd_open(false, "a", "", 1)).on
+
+# Both sides over real UDP, through a private address of this machine (the search leaves this computer out, so the test
+# puts it back). A machine without one has nothing to try.
+priv fn both_go(h, k, n) =
+    if n == 0 or k.xs != Nil then
+        {h: h, k: k}
+    else
+        let now = os_monotonic_ns() / 1000000 in
+        let k1 = lfd_scan_turn(k, now) in
+        let h1 = lfd_turn(h, now) in
+        let z = os_sleep_ms(5) in
+        both_go(h1, k1, n - 1)
+
+fn test_lfd_real_udp() =
+    let mine = seq_filter(os_ipv4_interfaces(), fn(ip) => lfd_private(ip)) in
+    if mine == Nil then
+        true
+    else
+        let ip = seq_nth(mine, 0) in
+        let h = lfd_open(true, "PC", "123456789", 7070) in
+        let k = {(lfd_scan(mine, oct_repeat(5, 16))) with to: [ip]} in
+        let r = both_go(h, k, 200) in
+        let z = net_close(r.h.fd) + net_close(r.k.fd) in
+        h.on and k.on and r.k.xs == [{name: "PC", id: "123456789", ip: ip, port: 7070}] and r.h.used == 1

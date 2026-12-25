@@ -10,8 +10,8 @@
 # Keys are never kept nor shown: PrivateKey, PublicKey and PresharedKey lines are read past. At most wgi_max_bytes()
 # of input, wgi_max_peers() peers and wgi_max_allowed() addresses per peer (fail closed beyond them).
 
-use seq
-use text
+use std/seq
+use std/text
 use ../codec/strings
 use routes
 
@@ -89,7 +89,9 @@ fn wgi_parse(text) =
         else
             {ok: r.ok, err: r.err, address: r.address, peers: if r.ok then r.peers else Nil, skipped: r.skipped}
 
-priv fn is_host(t) = let c = routes.cidr_parse(t) in c.ok and ((c.c.v == 4 and c.c.bits == 32) or (c.c.v == 6 and c.c.bits == 128))
+priv fn is_host(t) =
+    let c = routes.cidr_parse(t) in
+    c.ok and ((c.c.v == 4 and c.c.bits == 32) or (c.c.v == 6 and c.c.bits == 128))
 
 priv fn host_ip(t) = let s = str_find(t, "/", 0) in if s < 0 then t else slice(t, 0, s)
 

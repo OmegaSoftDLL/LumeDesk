@@ -24,8 +24,8 @@
 #   - durante o handshake um frame passa de 64 KiB só como erro (o Hello real tem menos de 1 KiB);
 #   - senha vazia no agente não aceita nada (falha fechada).
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/protobuf
 use ../codec/session
@@ -53,7 +53,7 @@ law delay_password_1s(x: int) = delay_password_ms() == 1000
 
 fn no_deferred() = {has: false, until: 0, send: Nil, action_list: Nil, phase: ""}
 
-fn handshake_new(cfg, now) = {phase: "hello", cfg: cfg, fr: fra_new_lim(max_frame_handshake()), deadline: now + deadline_hello_ms(), deferred: no_deferred(), hello: ses_d_hello(pb_open("")), codec: 0, mfa_st: mfa.st_empty(), r: access.reject(0, "", {label: "", user: "", subject: ""}, Nil), dialer: {audit: Nil, save: false, has_dlp: false, dlp: {max_copy_of_host: 0, max_paste_node_host: 0, max_keypresses_per_s: 0}, mask: Nil, mark: {has: false, user_name: "", ip: "", session: "", opacity: 0}, perms: 0}, who: {label: "", user: "", subject: ""}, srp_st: srp_flow.agent_none(), guest: ""}
+fn handshake_new(cfg, now) = {dropping: false, phase: "hello", cfg: cfg, fr: fra_new_lim(max_frame_handshake()), deadline: now + deadline_hello_ms(), deferred: no_deferred(), hello: ses_d_hello(pb_open("")), codec: 0, mfa_st: mfa.st_empty(), r: access.reject(0, "", {label: "", user: "", subject: ""}, Nil), dialer: {audit: Nil, save: false, has_dlp: false, dlp: {max_copy_of_host: 0, max_paste_node_host: 0, max_keypresses_per_s: 0}, mask: Nil, mark: {has: false, user_name: "", ip: "", session: "", opacity: 0}, perms: 0}, who: {label: "", user: "", subject: ""}, srp_st: srp_flow.agent_none(), guest: ""}
 
 priv fn res(st, amb, send, action_list) = {st: st, amb: amb, send: send, action_list: action_list}
 
@@ -99,7 +99,9 @@ priv fn hello(r, n, msg_body, now) =
     else
         let h = ses_d_hello(pb_open(msg_body)) in
         let st = {r.st with hello: h} in
-        if h.share != "" and (h.protocol_version == ses_version_protocol() or h.protocol_version == ses_version_srp()) then
+        if h.drop then
+            drop_access({r with st: {st with dropping: true}}, now)
+        else if h.share != "" and (h.protocol_version == ses_version_protocol() or h.protocol_version == ses_version_srp()) then
             check_access({r with st: {st with guest: h.share}}, now)
         else if h.protocol_version == ses_version_srp() and st.cfg.srp.has then
             {r with st: {st with phase: "srp_start"}}
@@ -109,6 +111,25 @@ priv fn hello(r, n, msg_body, now) =
             postpone({r with st: {st with phase: "atraso"}}, now + delay_password_ms(), [error_frame(ses_error_unauthorized(), "invalid password")], [action_reject("invalid password", true)], "fim")
         else
             check_access({r with st: st}, now)
+
+# 16 §28: files with no session. mine = the user of this computer in the network, "" while the owner did not allow it
+# (or while this computer has no user, as a tagged one). The peer is known by its node key, never by what it says.
+fn hs_drop_ok(a, mine) = mine != "" and a.mode == "mesh" and a.peer.has and a.peer.user == mine
+
+priv fn drop_access(r, now) =
+    let a = access.authorize(ctx_of(r.st)) in
+    let r1 = with_actions({r with st: {r.st with r: a, who: a.who}}, audits(a.audit)) in
+    if r.st.hello.protocol_version != ses_version_protocol() then
+        reject(r1, ses_error_unsupported_version(), "unsupported protocol version")
+    else if not hs_drop_ok(r.st.cfg.access, r.st.cfg.drop_user) then
+        reject(r1, ses_error_unauthorized(), "this computer does not take files without a session from this device")
+    else if a.stage == "rejeitar" then
+        reject(r1, a.error_info.code, a.error_info.message)
+    else if a.stage == "mfa" then
+        reject(r1, ses_error_unauthorized(), "the network asks for a second factor: open a session to send files")
+    else
+        let ab = access.access_open(a, ctx_of(r.st), r.st.cfg.session_id, false) in
+        with_actions({r1 with st: {r1.st with dialer: ab, phase: "gate", deadline: now + r.st.cfg.deadline_gate_ms}}, [{k: "soltar"}])
 
 # Protocol v2 (16 §1): SrpStart -> SrpChallenge, SrpProof -> SrpConfirm, then the same access checks as v1. A wrong
 # proof is answered like a wrong v1 password (same delay, same message, same brute-force accounting). Before any
@@ -307,7 +328,7 @@ priv fn wrong() = slice(password_t(), 1, count(password_t())) + "z"
 
 fn ctx_lan() = {mode: "lan", policy_active: false, peer: {has: false, signing_key: "", fqdn: "", id: "", user: "", has_session: false, grant: ""}, remote_ip: {v: 4, b: "\x7f\x00\x00\x01"}, remote_txt: "127.0.0.1:50000", has_dir_recording: false}
 
-fn cfg_t(gate) = {password: password_t(), display_name: "Reception PC", key: key_agent(), encoders: [ses_codec_h264()], gate: gate, deadline_gate_ms: 40000, access: ctx_lan(), mfa: {has_key_material: false, key: "", goal: "agente"}, session_id: "s1", skew_unix_ms: 0, srp: srp_flow.srp_off()}
+fn cfg_t(gate) = {password: password_t(), display_name: "Reception PC", key: key_agent(), encoders: [ses_codec_h264()], gate: gate, deadline_gate_ms: 40000, access: ctx_lan(), mfa: {has_key_material: false, key: "", goal: "agente"}, session_id: "s1", skew_unix_ms: 0, srp: srp_flow.srp_off(), drop_user: ""}
 
 fn amb_t() = {g: mfa.keeps_agent(), v: mfa.verifier(), srp_lim: srp_limit.srp_limit_new(), trust: map_new()}
 
@@ -384,6 +405,16 @@ fn test_handshake_closed() =
     (rejection(a.action_list)).has and b.st.phase == "fim" and (rejection(b.action_list)).password and b.send == Nil
 
 # Mesh: chave do Hello diferente da identidade do par no netmap.
+# 16 §28: no password, only between computers of the same user, with the key of the node and the owner's permission.
+fn test_handshake_drop() =
+    let hi = frame(ses_hello(), ses_e_hello_drop({protocol_version: 1, device_public_key: key_technician(), device_name: "pc", has_capabilities: false, capabilities: {decoders: Nil, encoders: Nil}, access_password: "", has_posture: false, posture: {os_family: "", os_major: 0, os_minor: 0, os_patch: 0}})) in
+    let mesh = {ctx_lan() with mode: "mesh", peer: {has: true, signing_key: key_technician(), fqdn: "pc.lume", id: "x", user: "ana", has_session: false, grant: ""}} in
+    let go = fn(ctx, mine) => feed(handshake_new({cfg_t(true) with access: ctx, drop_user: mine}, 0), amb_t(), hi, 1) in
+    let no = fn(r) => (rejection(r.action_list)).has and r.st.phase == "fim" in
+    let good = go(mesh, "ana") in
+    let opened = gate(good.st, good.amb, true, "", 2) in
+    seq_any(good.action_list, fn(a) => a.k == "soltar") == 1 and good.st.dropping and opened.st.phase == "aceito" and no(go(mesh, "")) and no(go(mesh, "bia")) and no(go({mesh with mode: "lan"}, "ana")) and no(go({mesh with peer: {mesh.peer with has: false}}, "ana")) and no(go({mesh with peer: {mesh.peer with user: ""}}, "")) and no(go({mesh with peer: {mesh.peer with signing_key: oct_repeat(9, 32)}}, "ana"))
+
 fn test_handshake_mesh_key_impostor() =
     let ctx = {ctx_lan() with mode: "mesh", peer: {has: true, signing_key: oct_repeat(9, 32), fqdn: "tec.acme.lume", id: "x", user: "", has_session: false, grant: ""}} in
     let r = feed(handshake_new({cfg_t(false) with access: ctx}, 0), amb_t(), hello_t(password_t(), [1]), 1) in

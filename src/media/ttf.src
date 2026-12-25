@@ -1,0 +1,477 @@
+# ttf.src: TrueType text for the systems that give a program no text drawing (Linux windows, x11_win.src)
+#
+#   ttf_open(rd) -> font {ok, ...}            rd(off, n) -> a buffer of n bytes of the font file, or an empty one
+#   ttf_gid(f, cp) -> glyph number            0 = the font does not have the character
+#   ttf_cell(f, gid, px) -> {w, h, left, top, adv, cov}     one glyph at px pixels per em: cov = w * h coverage bytes,
+#                                             left / top = where it starts from the pen and above the baseline
+#   ttf_text(fonts, px, text, color, look, keep) -> {w, h, bgra}     a line of text in the colour, with the coverage in the alpha byte;
+#                                             the first font that has a character draws it. look(key) / keep(key, cell) are
+#                                             the caller's store of glyphs already drawn (ttf_no_look, ttf_no_keep = none)
+#
+# Outlines are quadratic curves (glyf), drawn with exact coverage: every edge adds the signed area it covers to the
+# cells it crosses, and a running sum along the row gives how much of each pixel is inside. Fonts are files of the
+# system, but every offset and count read from them is checked: a broken font gives empty glyphs, never a stop.
+
+use std/seq
+use std/utf8
+
+fn ttf_max_points() = 4096
+
+fn ttf_max_px() = 400
+
+# A glyph is never drawn larger than this, whatever its box says.
+fn ttf_side(v: int, most: int) -> int
+  requires most >= 0
+  ensures result >= 0 and result <= most
+= if v < 0 then 0 else if v > most then most else v
+
+law ttf_side_bounded(v: int) = ttf_side(v, 1024) <= 1024 and ttf_side(v, 1024) >= 0
+
+priv fn be16(b, o) = if o < 0 or o + 2 > buf_len(b) then 0 else buf_get(b, o) * 256 + buf_get(b, o + 1)
+
+priv fn bs16(b, o) = let v = be16(b, o) in if v >= 32768 then v - 65536 else v
+
+priv fn be32(b, o) = be16(b, o) * 65536 + be16(b, o + 2)
+
+priv fn floor_div(a, n) = if a >= 0 then a / n else 0 - (n - 1 - a) / n
+
+fn ttf_none() = {ok: false, upem: 1000, asc: 0, desc: 0, loca: 0, glyf: 0, hmtx: 0, nhm: 0, ngl: 0, long: false, cmap: 0, fmt: 0, rd: fn(o, n) => buf_new(0)}
+
+priv fn table(dir, n, tag) = seq_fold(seq_range(0, n), 0, fn(acc, i) => if acc == 0 and buf_len(dir) >= 16 * i + 16 and buf_to_str(dir, 16 * i, 4) == tag then be32(dir, 16 * i + 8) else acc)
+
+# The Unicode map: format 12 (every character) before format 4 (the first 65536).
+priv fn cmap_of(rd, at_cmap) =
+    let h = rd(at_cmap, 4) in
+    let n = ttf_side(be16(h, 2), 64) in
+    let t = rd(at_cmap + 4, 8 * n) in
+    seq_fold(seq_range(0, n), {off: 0, fmt: 0}, fn(acc, i) =>
+        let pid = be16(t, 8 * i) in
+        let eid = be16(t, 8 * i + 2) in
+        if not (pid == 0 or pid == 3 and (eid == 1 or eid == 10)) then
+            acc
+        else
+            let o = at_cmap + be32(t, 8 * i + 4) in
+            let f = be16(rd(o, 2), 0) in
+            if f == 12 or f == 4 and acc.fmt != 12 then {off: o, fmt: f} else acc)
+
+fn ttf_open(rd) =
+    let h0 = rd(0, 16) in
+    let base = if buf_len(h0) == 16 and buf_to_str(h0, 0, 4) == "ttcf" then be32(h0, 12) else 0 in
+    let h = rd(base, 12) in
+    let kind = be32(h, 0) in
+    let n = ttf_side(be16(h, 4), 128) in
+    let dir = rd(base + 12, 16 * n) in
+    let glyf = table(dir, n, "glyf") in
+    let loca = table(dir, n, "loca") in
+    let head = rd(table(dir, n, "head"), 54) in
+    let hhea = rd(table(dir, n, "hhea"), 36) in
+    let maxp = rd(table(dir, n, "maxp"), 6) in
+    let upem = be16(head, 18) in
+    let cm = cmap_of(rd, table(dir, n, "cmap")) in
+    if kind != 65536 and kind != 1953658213 or glyf == 0 or loca == 0 or cm.fmt == 0 or upem < 16 or upem > 16384 then
+        ttf_none()
+    else
+        {ok: true, upem: upem, asc: bs16(hhea, 4), desc: 0 - bs16(hhea, 6), loca: loca, glyf: glyf, hmtx: table(dir, n, "hmtx"), nhm: be16(hhea, 34), ngl: be16(maxp, 4), long: be16(head, 50) == 1, cmap: cm.off, fmt: cm.fmt, rd: rd}
+
+# ---- Character -> glyph
+
+# The first segment whose last character (2 bytes at ends) is not before cp.
+priv fn seg4(ends, lo, hi, cp) =
+    if lo >= hi then
+        lo
+    else
+        let m = (lo + hi) / 2 in
+        if be16(ends, 2 * m) >= cp then
+            seg4(ends, lo, m, cp)
+        else
+            seg4(ends, m + 1, hi, cp)
+
+priv fn gid4(f, cp) =
+    let n = be16((f.rd)(f.cmap + 6, 2), 0) / 2 in
+    let ends = (f.rd)(f.cmap + 14, 2 * n) in
+    let i = seg4(ends, 0, n, cp) in
+    if i >= n or cp > 65535 then
+        0
+    else
+        let first = be16((f.rd)(f.cmap + 16 + 2 * n + 2 * i, 2), 0) in
+        let delta = be16((f.rd)(f.cmap + 16 + 4 * n + 2 * i, 2), 0) in
+        let at_ro = f.cmap + 16 + 6 * n + 2 * i in
+        let ro = be16((f.rd)(at_ro, 2), 0) in
+        if cp < first then
+            0
+        else if ro == 0 then
+            (cp + delta) % 65536
+        else
+            let g = be16((f.rd)(at_ro + ro + 2 * (cp - first), 2), 0) in
+            if g == 0 then 0 else (g + delta) % 65536
+
+priv fn gid12(f, lo, hi, cp) =
+    if lo >= hi then
+        0
+    else
+        let m = (lo + hi) / 2 in
+        let g = (f.rd)(f.cmap + 16 + 12 * m, 12) in
+        if cp < be32(g, 0) then
+            gid12(f, lo, m, cp)
+        else if cp > be32(g, 4) then
+            gid12(f, m + 1, hi, cp)
+        else
+            be32(g, 8) + cp - be32(g, 0)
+
+fn ttf_gid(f, cp) =
+    if not f.ok or cp < 0 then
+        0
+    else
+        let g = if f.fmt == 12 then gid12(f, 0, ttf_side(be32((f.rd)(f.cmap + 12, 4), 0), 1000000), cp) else gid4(f, cp) in
+        if g > 0 and g < f.ngl then g else 0
+
+fn ttf_advance(f, gid) =
+    if f.nhm < 1 then
+        f.upem / 2
+    else
+        be16((f.rd)(f.hmtx + 4 * (if gid < f.nhm then gid else f.nhm - 1), 2), 0)
+
+# ---- Outlines: a list of contours, each a list of {x, y, on} in font units
+
+priv fn glyph_data(f, gid) =
+    if gid < 0 or gid >= f.ngl then
+        buf_new(0)
+    else
+        let a = if f.long then be32((f.rd)(f.loca + 4 * gid, 4), 0) else 2 * be16((f.rd)(f.loca + 2 * gid, 2), 0) in
+        let b = if f.long then be32((f.rd)(f.loca + 4 * gid + 4, 4), 0) else 2 * be16((f.rd)(f.loca + 2 * gid + 2, 2), 0) in
+        if b <= a or b - a > 262144 then buf_new(0) else (f.rd)(f.glyf + a, b - a)
+
+# One flag for each point (a flag with bit 3 is repeated), then where the coordinates start.
+priv fn flags(d, o, n, acc, k) =
+    if k >= n or o >= buf_len(d) then
+        {xs: seq_rev(acc), o: o, ok: k >= n}
+    else
+        let v = buf_get(d, o) in
+        let more = if bit_and(v, 8) != 0 and o + 1 < buf_len(d) then buf_get(d, o + 1) else 0 in
+        let times = if k + 1 + more > n then n - k else 1 + more in
+        flags(d, if bit_and(v, 8) != 0 then o + 2 else o + 1, n, seq_fold(seq_range(0, times), acc, fn(a, i) => Cons(v, a)), k + times)
+
+# Coordinates of one axis: short = the bit of a one-byte step, same = its sign, or "no step" for a long one.
+priv fn axis(d, o, fs, short, same) =
+    seq_fold(fs, {o: o, v: 0, xs: Nil}, fn(acc, v) =>
+        if bit_and(v, short) != 0 then
+            let s = if acc.o < buf_len(d) then buf_get(d, acc.o) else 0 in
+            let q = if bit_and(v, same) != 0 then acc.v + s else acc.v - s in
+            {o: acc.o + 1, v: q, xs: Cons(q, acc.xs)}
+        else if bit_and(v, same) != 0 then
+            {acc with xs: Cons(acc.v, acc.xs)}
+        else
+            let q = acc.v + bs16(d, acc.o) in
+            {o: acc.o + 2, v: q, xs: Cons(q, acc.xs)})
+
+priv fn points(fs, xs, ys, acc) = match fs
+    Nil        => seq_rev(acc)
+    Cons(v, r) => match xs
+        Nil         => seq_rev(acc)
+        Cons(x, rx) => match ys
+            Nil         => seq_rev(acc)
+            Cons(y, ry) => points(r, rx, ry, Cons({x: x, y: y, on: bit_and(v, 1) != 0}, acc))
+
+priv fn simple(d, nc) =
+    let ends = seq_map(seq_range(0, nc), fn(i) => be16(d, 10 + 2 * i)) in
+    let n = be16(d, 10 + 2 * (nc - 1)) + 1 in
+    if n > ttf_max_points() then
+        Nil
+    else
+        let o = 10 + 2 * nc + 2 + be16(d, 10 + 2 * nc) in
+        let fs = flags(d, o, n, Nil, 0) in
+        if not fs.ok then
+            Nil
+        else
+            let xs = axis(d, fs.o, fs.xs, 2, 16) in
+            let ys = axis(d, xs.o, fs.xs, 4, 32) in
+            let ps = points(fs.xs, seq_rev(xs.xs), seq_rev(ys.xs), Nil) in
+            seq_rev((seq_fold(ends, {rest: ps, from: 0, cs: Nil}, fn(acc, e) => let k = e + 1 - acc.from in if k <= 0 then acc else {rest: seq_drop(acc.rest, k), from: e + 1, cs: Cons(seq_take(acc.rest, k), acc.cs)})).cs)
+
+priv fn signed8(v) = if v >= 128 then v - 256 else v
+
+# A glyph made of others (accented letters): each part moved and perhaps scaled (2.14 numbers).
+priv fn parts(f, d, o, depth, left, acc) =
+    if o + 4 > buf_len(d) or left <= 0 then
+        acc
+    else
+        let fl = be16(d, o) in
+        let g = be16(d, o + 2) in
+        let words = bit_and(fl, 1) != 0 in
+        let xy = bit_and(fl, 2) != 0 in
+        let dx = if not xy then 0 else if words then bs16(d, o + 4) else signed8(be16(d, o + 4) / 256) in
+        let dy = if not xy then 0 else if words then bs16(d, o + 6) else signed8(be16(d, o + 4) % 256) in
+        let o1 = if words then o + 8 else o + 6 in
+        let one = 16384 in
+        let m = if bit_and(fl, 8) != 0 then {a: bs16(d, o1), b: 0, c: 0, d: bs16(d, o1), o: o1 + 2} else if bit_and(fl, 64) != 0 then {a: bs16(d, o1), b: 0, c: 0, d: bs16(d, o1 + 2), o: o1 + 4} else if bit_and(fl, 128) != 0 then {a: bs16(d, o1), b: bs16(d, o1 + 2), c: bs16(d, o1 + 4), d: bs16(d, o1 + 6), o: o1 + 8} else {a: one, b: 0, c: 0, d: one, o: o1} in
+        let cs = seq_map(outline(f, g, depth + 1), fn(c) => seq_map(c, fn(p) => {x: (p.x * m.a + p.y * m.c) / one + dx, y: (p.x * m.b + p.y * m.d) / one + dy, on: p.on})) in
+        let acc1 = seq_concat(acc, cs) in
+        if bit_and(fl, 32) != 0 then parts(f, d, m.o, depth, left - 1, acc1) else acc1
+
+priv fn outline(f, gid, depth) =
+    let d = glyph_data(f, gid) in
+    if buf_len(d) < 12 or depth > 4 then
+        Nil
+    else
+        let nc = bs16(d, 0) in
+        if nc > 0 and nc <= 512 then
+            simple(d, nc)
+        else if nc < 0 then
+            parts(f, d, 10, depth, 16, Nil)
+        else
+            Nil
+
+fn ttf_outline(f, gid) = if f.ok then outline(f, gid, 0) else Nil
+
+# ---- Curves -> straight edges. Positions are in 1/256 of a pixel, y down from the top of the glyph's box.
+
+# A contour as on-curve points with at most one control point between two of them.
+priv fn edges(c, conv, acc0, join) =
+    let n = seq_len(c) in
+    if n < 2 then
+        acc0
+    else
+        let ps = seq_map(c, conv) in
+        let p0 = seq_nth(ps, 0) in
+        let pl = seq_nth(ps, n - 1) in
+        let s = if p0.on then p0 else if pl.on then pl else {x: (p0.x + pl.x) / 2, y: (p0.y + pl.y) / 2, on: true} in
+        let r = seq_fold(ps, {cur: s, ctl: s, has: false, acc: acc0}, fn(a, p) =>
+            if p.on and a.has then {cur: p, ctl: p, has: false, acc: curve(a.cur, a.ctl, p, a.acc, join)}
+            else if p.on then {cur: p, ctl: p, has: false, acc: join(a.acc, a.cur, p)}
+            else if a.has then (let m = {x: (a.ctl.x + p.x) / 2, y: (a.ctl.y + p.y) / 2, on: true} in {cur: m, ctl: p, has: true, acc: curve(a.cur, a.ctl, m, a.acc, join)})
+            else {a with ctl: p, has: true}) in
+        if r.has then curve(r.cur, r.ctl, s, r.acc, join) else join(r.acc, r.cur, s)
+
+priv fn mag(v) = if v < 0 then 0 - v else v
+
+priv fn curve(a, c, b, acc, join) =
+    let bend = mag(a.x - 2 * c.x + b.x) + mag(a.y - 2 * c.y + b.y) in
+    let n = if bend < 64 then 1 else if bend < 512 then 3 else if bend < 4096 then 6 else 12 in
+    let r = seq_fold(seq_range(1, n + 1), {p: a, acc: acc}, fn(st, i) =>
+        let j = n - i in
+        let q = if i == n then b else {x: (j * j * a.x + 2 * i * j * c.x + i * i * b.x) / (n * n), y: (j * j * a.y + 2 * i * j * c.y + i * i * b.y) / (n * n), on: true} in
+        {p: q, acc: join(st.acc, st.p, q)}) in
+    r.acc
+
+# ---- Coverage. cells = (w + 2) signed 64-bit numbers for each row; a full pixel is 65536.
+
+priv fn add_cell(m, i, v) = buf_set_u64le(m.cells, 8 * i, buf_get_u64le(m.cells, 8 * i) + v)
+
+priv fn row_part(m, base, xa, xb, d) =
+    let lo = if xa < xb then xa else xb in
+    let hi = if xa < xb then xb else xa in
+    let c0 = lo / 256 in
+    if hi <= c0 * 256 + 256 then
+        let mid = (lo + hi) / 2 - c0 * 256 in
+        let z = add_cell(m, base + c0, d * (256 - mid)) in
+        add_cell(m, base + c0 + 1, d * mid)
+    else
+        row_cells(m, base, lo, hi, d, c0, 0)
+
+priv fn row_cells(m, base, lo, hi, d, c, done) =
+    let xs = if lo > c * 256 then lo else c * 256 in
+    let xe = if hi < c * 256 + 256 then hi else c * 256 + 256 in
+    let upto = if xe >= hi then d else d * (xe - lo) / (hi - lo) in
+    let mid = (xs + xe) / 2 - c * 256 in
+    let z = add_cell(m, base + c, (upto - done) * (256 - mid)) in
+    let y = add_cell(m, base + c + 1, (upto - done) * mid) in
+    if xe >= hi then
+        m.cells
+    else
+        row_cells(m, base, lo, hi, d, c + 1, upto)
+
+priv fn rows(m, a, b, dir, row) =
+    let top = if a.y > row * 256 then a.y else row * 256 in
+    let bot = if b.y < row * 256 + 256 then b.y else row * 256 + 256 in
+    if bot <= top or row >= m.h then
+        m
+    else
+        let x = fn(y) => inside(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y), 256 * m.w) in
+        let z = row_part(m, row * (m.w + 2), x(top), x(bot), dir * (bot - top)) in
+        rows(m, a, b, dir, row + 1)
+
+priv fn inside(v, most) = if v < 0 then 0 else if v > most then most else v
+
+priv fn edge(m, a, b) =
+    if a.y == b.y then
+        m
+    else if a.y < b.y then
+        rows(m, a, b, 1, (if a.y < 0 then 0 else a.y) / 256)
+    else
+        rows(m, b, a, 0 - 1, (if b.y < 0 then 0 else b.y) / 256)
+
+priv fn sum_row(m, out, y, x, acc) =
+    if x >= m.w then
+        out
+    else
+        let s = acc + buf_get_u64le(m.cells, 8 * (y * (m.w + 2) + x)) in
+        let v = (mag(s) * 255 + 32768) / 65536 in
+        let z = buf_set(out, y * m.w + x, if v > 255 then 255 else v) in
+        sum_row(m, out, y, x + 1, s)
+
+fn ttf_empty_cell(adv) = {w: 0, h: 0, left: 0, top: 0, adv: adv, cov: buf_new(0)}
+
+fn ttf_cell(f, gid, px) = ttf_shape(ttf_outline(f, gid), f.upem, ttf_advance(f, gid), px)
+
+# Any outline (the drawn icons too): contours of {x, y, on} on a grid of upem units to the em, y up.
+fn ttf_shape(cs, upem, advance, px0) =
+    let px = ttf_side(px0, ttf_max_px()) in
+    let adv = (advance * px + upem / 2) / upem in
+    if cs == Nil or px < 1 then
+        ttf_empty_cell(adv)
+    else
+        let k = fn(v) => floor_div(v * px * 256, upem) in
+        let box = seq_fold(cs, {x0: 1000000000, y0: 1000000000, x1: 0 - 1000000000, y1: 0 - 1000000000}, fn(a, c) => seq_fold(c, a, fn(q, p) => {x0: if p.x < q.x0 then p.x else q.x0, y0: if p.y < q.y0 then p.y else q.y0, x1: if p.x > q.x1 then p.x else q.x1, y1: if p.y > q.y1 then p.y else q.y1})) in
+        let left = floor_div(k(box.x0), 256) in
+        let top = floor_div(k(box.y1), 256) + 1 in
+        let w = ttf_side(floor_div(k(box.x1), 256) + 1 - left, 4 * ttf_max_px()) in
+        let h = ttf_side(top - floor_div(k(box.y0), 256), 4 * ttf_max_px()) in
+        if w < 1 or h < 1 then
+            ttf_empty_cell(adv)
+        else
+            let m = {w: w, h: h, cells: buf_new(8 * (w + 2) * h)} in
+            let conv = fn(p) => {x: k(p.x) - 256 * left, y: 256 * top - k(p.y), on: p.on} in
+            let z = seq_fold(cs, m, fn(a, c) => edges(c, conv, a, edge)) in
+            let out = buf_new(w * h) in
+            let y = seq_fold(seq_range(0, h), out, fn(a, r) => sum_row(m, a, r, 0, 0)) in
+            {w: w, h: h, left: left, top: top, adv: adv, cov: out}
+
+# ---- A line of text
+
+# Every pixel in the colour (0xRRGGBB) with no coverage yet, by doubling.
+priv fn tinted(b, color) =
+    if buf_len(b) < 4 then
+        b
+    else
+        let a = buf_set(buf_set(buf_set(b, 0, bit_and(color, 255)), 1, bit_and(bit_shr(color, 8), 255)), 2, bit_and(bit_shr(color, 16), 255)) in
+        doubled(a, 4)
+
+priv fn doubled(b, have) =
+    if have >= buf_len(b) then
+        b
+    else
+        let k = if 2 * have > buf_len(b) then buf_len(b) - have else have in
+        doubled(buf_copy(b, have, b, 0, k), have + k)
+
+fn ttf_no_look() = fn(key) => {has: false, cell: ttf_empty_cell(0)}
+
+fn ttf_no_keep() = fn(key, cell) => 0
+
+priv fn pick_font(fonts, i, cp) = match fonts
+    Nil        => {i: 0, gid: 0, has: false, f: ttf_none()}
+    Cons(f, r) => let g = ttf_gid(f, cp) in if g > 0 then {i: i, gid: g, has: true, f: f} else pick_font(r, i + 1, cp)
+
+# A character no font has is drawn as the first font's "missing" box.
+priv fn cell_of(fonts, px, cp, look, keep) =
+    let key = {px: px, cp: cp} in
+    let hit = look(key) in
+    if hit.has then
+        hit.cell
+    else
+        let p0 = pick_font(fonts, 0, cp) in
+        let p = if p0.has then p0 else {i: 0, gid: 0, has: true, f: seq_nth(fonts, 0)} in
+        let c = ttf_cell(p.f, p.gid, px) in
+        let z = keep(key, c) in
+        c
+
+priv fn paint(out, w, h, c, x0, y0, y) =
+    if y >= c.h then
+        out
+    else
+        let z = if y0 + y < 0 or y0 + y >= h then 0 else paint_row(out, w, c, x0, y0 + y, y, 0) in
+        paint(out, w, h, c, x0, y0, y + 1)
+
+priv fn paint_row(out, w, c, x0, ty, y, x) =
+    if x >= c.w then
+        0
+    else
+        let v = buf_get(c.cov, y * c.w + x) in
+        let tx = x0 + x in
+        let z = if v == 0 or tx < 0 or tx >= w then out else let o = 4 * (ty * w + tx) + 3 in let old = buf_get(out, o) in if v > old then buf_set(out, o, v) else out in
+        paint_row(out, w, c, x0, ty, y, x + 1)
+
+fn ttf_line(f, px) = {asc: (f.asc * px + f.upem - 1) / f.upem, h: (f.asc * px + f.upem - 1) / f.upem + (f.desc * px + f.upem - 1) / f.upem}
+
+fn ttf_max_chars() = 2000
+
+fn ttf_text(fonts, px, text, color, look, keep) =
+    if fonts == Nil or px < 1 or text == "" then
+        {w: 0, h: 0, bgra: buf_new(0)}
+    else
+        let cps = seq_filter(seq_take(utf8_decode(text), ttf_max_chars()), fn(cp) => cp >= 32) in
+        let ln = ttf_line(seq_nth(fonts, 0), px) in
+        let r = seq_fold(cps, {x: 0, cs: Nil}, fn(acc, cp) => let c = cell_of(fonts, px, cp, look, keep) in {x: acc.x + c.adv, cs: Cons({x: acc.x, c: c}, acc.cs)}) in
+        let last = match r.cs
+            Nil        => 0
+            Cons(e, z) => e.x + e.c.left + e.c.w in
+        let w = ttf_side(if last > r.x then last else r.x, 16384) in
+        if w < 1 or ln.h < 1 then
+            {w: 0, h: 0, bgra: buf_new(0)}
+        else
+            let out = tinted(buf_new(4 * w * ln.h), color) in
+            let z = seq_fold(r.cs, out, fn(acc, e) => paint(acc, w, ln.h, e.c, e.x + e.c.left, ln.asc - e.c.top, 0)) in
+            {w: w, h: ln.h, bgra: out}
+
+# ---- Tests: a font made here with a square (glyph 1, "A"), a round shape (glyph 2, "B") and "A" moved (glyph 3, "C")
+
+priv fn w16(v) = let u = if v < 0 then v + 65536 else v in chr(u / 256) + chr(u % 256)
+
+priv fn w32(v) = w16(v / 65536) + w16(v % 65536)
+
+priv fn even(s) = s + (if count(s) % 4 == 0 then "" else slice("\0\0\0", 0, 4 - count(s) % 4))
+
+priv fn test_font() =
+    let sq = w16(1) + w16(100) + w16(0) + w16(600) + w16(500) + w16(3) + w16(0) + "\x01\x01\x01\x01" + w16(100) + w16(500) + w16(0) + w16(0 - 500) + w16(0) + w16(0) + w16(500) + w16(0) in
+    let rd = w16(1) + w16(0) + w16(0) + w16(1000) + w16(1000) + w16(3) + w16(0) + "\0\0\0\0" + w16(0) + w16(1000) + w16(0) + w16(0 - 1000) + w16(0) + w16(0) + w16(1000) + w16(0) in
+    let mv = w16(0 - 1) + w16(0) + w16(0) + w16(0) + w16(0) + w16(3) + w16(1) + w16(200) + w16(0 - 100) in
+    let g1 = even(sq) in
+    let g2 = even(rd) in
+    let g3 = even(mv) in
+    let glyf = g1 + g2 + g3 in
+    let a = count(g1) in
+    let b = a + count(g2) in
+    let loca = w32(0) + w32(0) + w32(a) + w32(b) + w32(b + count(g3)) in
+    let head = seq_fold(seq_range(0, 9), "", fn(s, i) => s + w16(0)) + w16(1000) + seq_fold(seq_range(0, 15), "", fn(s, i) => s + w16(0)) + w16(1) + w16(0) in
+    let hhea = w32(65536) + w16(800) + w16(0 - 200) + seq_fold(seq_range(0, 13), "", fn(s, i) => s + w16(0)) + w16(1) in
+    let maxp = w32(65536) + w16(4) in
+    let hmtx = w16(700) + w16(0) + w16(0) + w16(0) + w16(0) in
+    let cmap = w16(0) + w16(1) + w16(3) + w16(1) + w32(12) + w16(4) + w16(32) + w16(0) + w16(4) + w16(0) + w16(0) + w16(0) + w16(67) + w16(65535) + w16(0) + w16(65) + w16(65535) + w16(0 - 64) + w16(1) + w16(0) + w16(0) in
+    let ts = [{t: "cmap", d: cmap}, {t: "glyf", d: glyf}, {t: "head", d: head}, {t: "hhea", d: hhea}, {t: "hmtx", d: hmtx}, {t: "loca", d: loca}, {t: "maxp", d: maxp}] in
+    let r = seq_fold(ts, {dir: "", body: "", at_o: 12 + 16 * 7}, fn(acc, t) => let e = even(t.d) in {dir: acc.dir + t.t + w32(0) + w32(acc.at_o) + w32(count(t.d)), body: acc.body + e, at_o: acc.at_o + count(e)}) in
+    w32(65536) + w16(7) + w16(0) + w16(0) + w16(0) + r.dir + r.body
+
+fn ttf_reader(s) = fn(o, n) => if o < 0 or n < 0 or o + n > count(s) then buf_new(0) else buf_from_str(slice(s, o, o + n))
+
+fn test_ttf_open() =
+    let f = ttf_open(ttf_reader(test_font())) in
+    f.ok and f.upem == 1000 and f.asc == 800 and f.desc == 200 and ttf_gid(f, 65) == 1 and ttf_gid(f, 67) == 3 and ttf_gid(f, 68) == 0 and ttf_gid(f, 200000) == 0 and ttf_advance(f, 3) == 700
+
+fn test_ttf_square_is_exact() =
+    let c = ttf_cell(ttf_open(ttf_reader(test_font())), 1, 10) in
+    let px = fn(x, y) => buf_get(c.cov, y * c.w + x) in
+    c.adv == 7 and c.left == 1 and c.top == 6 and px(0, 1) == 255 and px(4, 5) == 255 and px(0, 0) == 0 and px(5, 3) == 0
+
+# The composite is the same square two pixels to the right and one lower; half a pixel gives half the coverage.
+fn test_ttf_parts_and_halves() =
+    let f = ttf_open(ttf_reader(test_font())) in
+    let c = ttf_cell(f, 3, 10) in
+    let h = ttf_cell(f, 1, 5) in
+    c.left == 3 and c.top == 5 and buf_get(c.cov, c.w) == 255 and h.left == 0 and buf_get(h.cov, h.w * 1) >= 120 and buf_get(h.cov, h.w * 1) <= 136
+
+# The round shape covers less than its box and more than the diamond inside it.
+fn test_ttf_curve() =
+    let c = ttf_cell(ttf_open(ttf_reader(test_font())), 2, 40) in
+    let s = seq_fold(seq_range(0, c.w * c.h), 0, fn(a, i) => a + buf_get(c.cov, i)) / 255 in
+    s > 40 * 40 / 2 and s < 40 * 40 * 95 / 100 and buf_get(c.cov, (c.h / 2) * c.w + 20) == 255
+
+fn test_ttf_text() =
+    let f = ttf_open(ttf_reader(test_font())) in
+    let t = ttf_text([f], 10, "AA", 255, ttf_no_look(), ttf_no_keep()) in
+    let al = fn(x, y) => buf_get(t.bgra, 4 * (y * t.w + x) + 3) in
+    t.w == 14 and t.h == 10 and al(1, 4) == 255 and al(6, 4) == 0 and al(8, 4) == 255 and al(1, 9) == 0 and (ttf_text(Nil, 10, "A", 255, ttf_no_look(), ttf_no_keep())).w == 0 and (ttf_text([f], 10, "", 255, ttf_no_look(), ttf_no_keep())).w == 0
+
+# A font cut at any point, or with any byte changed, is refused or gives some picture; nothing stops the program.
+fn test_ttf_broken_fonts() =
+    let s = test_font() in
+    let one = fn(t) => let f = ttf_open(ttf_reader(t)) in seq_fold([65, 66, 67], true, fn(a, cp) => a and (ttf_cell(f, ttf_gid(f, cp), 12)).w <= 4 * ttf_max_px()) in
+    seq_all(seq_range(0, count(s) / 7), fn(i) => one(slice(s, 0, 7 * i))) == 1 and seq_all(seq_range(0, count(s)), fn(i) => one(slice(s, 0, i) + chr((ord(at(s, i)) + 129) % 256) + slice(s, i + 1, count(s)))) == 1

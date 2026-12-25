@@ -7,7 +7,7 @@
 # round constants, the rho offsets and the pi permutation are the tables of FIPS 202 §3.2 (computed from the
 # definitions, not copied). Inputs are padded whole (pad10*1 with the domain bits 01 for SHA-3, 1111 for SHAKE).
 
-use seq
+use std/seq
 use ../codec/octets
 
 fn sha3_max_out() = 1048576
@@ -37,22 +37,36 @@ priv fn kc_zero() = seq_map(seq_range(0, 25), fn(i) => 0)
 
 priv fn kc_pad(data, rate, domain) =
     let p = rate - count(data) % rate in
-    if p == 1 then data + chr(domain + 128) else data + chr(domain) + oct_repeat(0, p - 2) + chr(128)
+    if p == 1 then
+        data + chr(domain + 128)
+    else
+        data + chr(domain) + oct_repeat(0, p - 2) + chr(128)
 
 priv fn kc_xor_block(st, m, off, rate) = seq_map(seq_range(0, 25), fn(i) => if i < rate / 8 then bit_xor(seq_nth(st, i), oct_read_le(m, off + 8 * i, 8)) else seq_nth(st, i))
 
-priv fn kc_absorb(st, m, off, rate) = if off >= count(m) then st else kc_absorb(sha3_permute(kc_xor_block(st, m, off, rate)), m, off + rate, rate)
+priv fn kc_absorb(st, m, off, rate) =
+    if off >= count(m) then
+        st
+    else
+        kc_absorb(sha3_permute(kc_xor_block(st, m, off, rate)), m, off + rate, rate)
 
 priv fn kc_bytes(st, rate) = oct_unite(seq_map(seq_take(st, rate / 8), fn(l) => oct_u64le(l)))
 
 priv fn kc_squeeze(st, rate, n, acc) =
     let out = acc + kc_bytes(st, rate) in
-    if count(out) >= n then slice(out, 0, n) else kc_squeeze(sha3_permute(st), rate, n, out)
+    if count(out) >= n then
+        slice(out, 0, n)
+    else
+        kc_squeeze(sha3_permute(st), rate, n, out)
+
+# The output length used: 0 (an empty answer) when the one asked for is outside 0..sha3_max_out().
+fn sha3_out_len(n: int) = if n < 0 or n > sha3_max_out() then 0 else n
 
 priv fn kc_sponge(data, rate, domain, n) =
-    if n < 0 or n > sha3_max_out() then ""
-    else if n == 0 then ""
-    else kc_squeeze(kc_absorb(kc_zero(), kc_pad(data, rate, domain), 0, rate), rate, n, "")
+    if sha3_out_len(n) == 0 then
+        ""
+    else
+        kc_squeeze(kc_absorb(kc_zero(), kc_pad(data, rate, domain), 0, rate), rate, n, "")
 
 fn sha3_256(data) = kc_sponge(data, 136, 6, 32)
 
@@ -62,7 +76,7 @@ fn sha3_shake128(data, n) = kc_sponge(data, 168, 31, n)
 
 fn sha3_shake256(data, n) = kc_sponge(data, 136, 31, n)
 
-law sha3_out_bounded(n: int) = if n > sha3_max_out() then count(sha3_shake128("", n)) == 0 else 1 == 1
+law sha3_out_bounded(n: int) = sha3_out_len(n) >= 0 and sha3_out_len(n) <= sha3_max_out()
 
 # ---- Tests: the examples of FIPS 202 / NIST CSRC
 
@@ -73,4 +87,7 @@ fn test_sha3_512_example() = oct_to_hex(sha3_512("abc")) == "b751850b1a57168a569
 fn test_sha3_shake_examples() = oct_to_hex(sha3_shake128("", 32)) == "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26" and oct_to_hex(sha3_shake256("", 32)) == "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"
 
 # A longer output is the shorter one extended (the XOF property ML-KEM's sampling relies on), across block borders.
-fn test_sha3_shake_prefix() = let a = sha3_shake128("seed", 168) in let b = sha3_shake128("seed", 600) in count(b) == 600 and slice(b, 0, 168) == a and count(sha3_shake128("x", sha3_max_out() + 1)) == 0 and count(sha3_256(oct_repeat(97, 136))) == 32 and sha3_256(oct_repeat(97, 135)) != sha3_256(oct_repeat(97, 136))
+fn test_sha3_shake_prefix() =
+    let a = sha3_shake128("seed", 168) in
+    let b = sha3_shake128("seed", 600) in
+    count(b) == 600 and slice(b, 0, 168) == a and count(sha3_shake128("x", sha3_max_out() + 1)) == 0 and count(sha3_256(oct_repeat(97, 136))) == 32 and sha3_256(oct_repeat(97, 135)) != sha3_256(oct_repeat(97, 136))

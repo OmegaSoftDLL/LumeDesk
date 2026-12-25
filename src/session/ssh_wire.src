@@ -1,0 +1,529 @@
+# ssh_wire.src — the server's side of SSH-2 without I/O (16, item T6): transport, authentication and channels
+#
+#   ssh_new(host_seed, rnd) -> s          rnd(n) gives n random bytes; host_seed = 32 bytes of the Ed25519 host key
+#   ssh_feed(s, bytes) -> s               what came from the client; s.dead != "" = the connection ends (why)
+#   ssh_out(s) -> {s, out}                what to send
+#   ssh_events(s) -> {s, evs}             what happened, for the server (ssh_server.src):
+#       {k: "auth", user, data: method}   somebody wants in ("none" or "keyboard-interactive"; only the second may be
+#                                         answered with ssh_auth_ask): answer with ssh_auth_yes, ssh_auth_ask or ssh_auth_no
+#       {k: "code", user, data}           the typed code, same answers
+#       {k: "start", ch, data, pty, cols, rows}   a shell (data "") or a command: answer with ssh_started
+#       {k: "data" | "eof" | "size" | "close", ch, data, cols, rows}
+#   ssh_room(s, ch) -> bytes that ssh_data may take now;  ssh_data(s, ch, bytes, is_err) -> s
+#   ssh_took(s, ch, n) -> s               the program read n bytes: the client may send n more
+#   ssh_end(s, ch, code) -> s             the program ended
+#   ssh_host_key(seed) -> blob;  ssh_fingerprint(blob) -> "SHA256:..."
+#
+# Algorithms (RFC 4253, 8731, 8709, 5647 as OpenSSH does it): mlkem768x25519-sha256 (post-quantum and X25519 together) or
+# curve25519-sha256 for older clients, ssh-ed25519, aes128-gcm@openssh.com, no compression. Every size is checked before anything is kept. While the server has not
+# answered an "auth" or "code" event nothing else of the client is read, so nothing runs before the answer.
+
+use std/seq
+use std/text
+use ../codec/octets
+use ../crypto/crypto
+use ../crypto/mlkem
+
+fn ssh_version() = "SSH-2.0-LumeDesk"
+
+fn ssh_max_packet() = 35000
+
+fn ssh_max_data() = 32768
+
+fn ssh_window() = 262144
+
+fn ssh_max_channels() = 8
+
+fn ssh_max_tries() = 6
+
+priv fn max_in() = 524288
+
+priv fn max_packets() = 2147483648
+
+law ssh_data_fits_packet(n: int) = if n >= 0 and n <= 32768 then n + 14 <= ssh_max_packet() else 1 == 1
+
+law ssh_window_bounded(left: int, n: int) = if n >= 0 and n <= left and left <= 262144 then left - n <= ssh_window() and left - n >= 0 else 1 == 1
+
+# ---- Values
+
+priv fn text(x) = oct_u32be(count(x)) + x
+
+# A positive number, from its big-endian bytes.
+priv fn mpint(b) =
+    let k = seq_fold(seq_range(0, count(b)), 0 - 1, fn(acc, i) => if acc < 0 and oct_on(b, i) != 0 then i else acc) in
+    let n = if k < 0 then "" else slice(b, k, count(b)) in
+    text(if n != "" and oct_on(n, 0) >= 128 then "\0" + n else n)
+
+# Readers: p = {b, i, ok}; each gives {v, p}, and a short or oversized value turns ok off for good.
+priv fn rd(b, i) = {b: b, i: i, ok: true}
+
+priv fn bad(p) = {p with ok: false}
+
+priv fn r_byte(p) = if p.ok and p.i < count(p.b) then {v: oct_on(p.b, p.i), p: {p with i: p.i + 1}} else {v: 0, p: bad(p)}
+
+priv fn r_u32(p) =
+    if p.ok and p.i + 4 <= count(p.b) then
+        {v: oct_read_be(p.b, p.i, 4), p: {p with i: p.i + 4}}
+    else
+        {v: 0, p: bad(p)}
+
+priv fn r_text(p) =
+    let n = r_u32(p) in
+    if n.p.ok and n.v <= ssh_max_packet() and n.p.i + n.v <= count(p.b) then {v: slice(p.b, n.p.i, n.p.i + n.v), p: {n.p with i: n.p.i + n.v}} else {v: "", p: bad(p)}
+
+priv fn in_list(names, want) = str_find("," + names + ",", "," + want + ",", 0) >= 0
+
+priv fn first_of(names) = let k = str_find(names, ",", 0) in if k < 0 then names else slice(names, 0, k)
+
+# ---- The host key
+
+priv fn key_blob(public) = text("ssh-ed25519") + text(public)
+
+fn ssh_host_key(seed) = key_blob((crypto.ed25519_public(seed)).key)
+
+priv fn b64_char(v) = at("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", v)
+
+priv fn b64(b) = seq_fold(seq_range(0, (count(b) * 8 + 5) / 6), "", fn(acc, i) => let k = i * 6 in let hi = oct_on(b, k / 8) in let lo = if k / 8 + 1 < count(b) then oct_on(b, k / 8 + 1) else 0 in acc + b64_char((hi * 256 + lo) / (if k % 8 == 0 then 1024 else if k % 8 == 6 then 16 else if k % 8 == 4 then 64 else 256) % 64))
+
+fn ssh_fingerprint(blob) = "SHA256:" + b64(crypto.crypto_sha256(blob))
+
+# ---- State
+
+priv fn off() = {on: false, key: "", fixed: "", base: 0, n: 0}
+
+fn ssh_new(host_seed, rnd) =
+    let k = kex_init(rnd(16), kex_names()) in
+    let s = {seed: host_seed, rnd: rnd, dead: "", inb: "", out: ssh_version() + "\r\n", peer: "", rx: off(), tx: off(), sid: "", stage: 1, kex: "", mine: k, theirs: "", skip: false, next_rx: off(), evs: Nil, hold: false, user: "", authed: false, service: false, asked: false, tries: 0, chans: Nil, next_ch: 0} in
+    send(s, k)
+
+fn ssh_out(s) = {s: {s with out: ""}, out: s.out}
+
+fn ssh_events(s) = {s: {s with evs: Nil}, evs: s.evs}
+
+priv fn ev(s, e) = {s with evs: seq_concat(s.evs, [e])}
+
+priv fn event(k, ch, data) = {k: k, ch: ch, data: data, user: "", pty: false, cols: 0, rows: 0}
+
+priv fn die(s, why) = if s.dead != "" then s else {(send(s, chr(1) + oct_u32be(2) + text(why) + text(""))) with dead: why, inb: "", evs: s.evs}
+
+# ---- Packets
+
+priv fn nonce(c) = c.fixed + oct_u64be(c.base +% c.n)
+
+priv fn send(s, payload) =
+    if s.dead != "" then
+        s
+    else
+        let block = if s.tx.on then 16 else 8 in
+        let head = if s.tx.on then 1 else 5 in
+        let r = (count(payload) + head) % block in
+        let pad0 = block - r in
+        let pad = if pad0 < 4 then pad0 + block else pad0 in
+        let size = oct_u32be(1 + count(payload) + pad) in
+        let plain = chr(pad) + payload + (s.rnd)(pad) in
+        if not s.tx.on then
+            {s with out: s.out + size + plain}
+        else if s.tx.n >= max_packets() then
+            {s with dead: "too many packets with one key"}
+        else
+            {s with out: s.out + size + sealed(s.tx, size, plain), tx: {s.tx with n: s.tx.n + 1}}
+
+priv fn sealed(c, size, plain) = (crypto.aes128_gcm_seal(c.key, nonce(c), size, plain)).data_bytes
+
+# One packet from s.inb: st 0 = more bytes needed, 1 = payload, 2 = broken.
+priv fn packet(s) =
+    let none = {st: 0, payload: "", s: s} in
+    let broken = {st: 2, payload: "", s: s} in
+    if count(s.inb) < 4 then
+        none
+    else
+        let n = oct_read_be(s.inb, 0, 4) in
+        let tag = if s.rx.on then 16 else 0 in
+        if n < 12 or n > ssh_max_packet() or (n + (if s.rx.on then 0 else 4)) % (if s.rx.on then 16 else 8) != 0 then
+            broken
+        else if count(s.inb) < 4 + n + tag then
+            none
+        else
+            let o = if s.rx.on then crypto.aes128_gcm_open(s.rx.key, nonce(s.rx), slice(s.inb, 0, 4), slice(s.inb, 4, 4 + n + tag)) else {ok: true, text: slice(s.inb, 4, 4 + n)} in
+            let pad = if o.ok and count(o.text) == n then oct_on(o.text, 0) else 0 in
+            if pad < 4 or pad + 2 > n or s.rx.n >= max_packets() then broken else {st: 1, payload: slice(o.text, 1, n - pad), s: {s with inb: slice(s.inb, 4 + n + tag, count(s.inb)), rx: {s.rx with n: s.rx.n + 1}}}
+
+fn ssh_feed(s, bytes) =
+    if s.dead != "" then
+        s
+    else if count(s.inb) + count(bytes) > max_in() then
+        die(s, "too much data waiting")
+    else
+        go({s with inb: s.inb + bytes}, 0)
+
+priv fn go(s, k) =
+    if s.dead != "" or s.hold or k > 4096 then
+        s
+    else if s.peer == "" then
+        version_line(s, k)
+    else
+        let r = packet(s) in
+        if r.st == 0 then
+            s
+        else if r.st == 2 then
+            die(s, "a packet that is not valid")
+        else
+            go(message(r.s, r.payload), k + 1)
+
+priv fn version_line(s, k) =
+    let e = str_find(slice(s.inb, 0, 256), "\n", 0) in
+    if e < 0 then
+        if count(s.inb) > 255 then {s with dead: "not an SSH client"} else s
+    else
+        let l = if e > 0 and oct_on(s.inb, e - 1) == 13 then slice(s.inb, 0, e - 1) else slice(s.inb, 0, e) in
+        if slice(l, 0, 8) != "SSH-2.0-" then {s with dead: "not an SSH client"} else go({s with peer: l, inb: slice(s.inb, e + 1, count(s.inb))}, k + 1)
+
+# ---- Key exchange
+
+priv fn kex_pq() = "mlkem768x25519-sha256"
+
+priv fn kex_names() = kex_pq() + ",curve25519-sha256,curve25519-sha256@libssh.org"
+
+# The client's first choice that this server has.
+priv fn kex_pick(names) =
+    let k = str_find(names, ",", 0) in
+    let f = first_of(names) in
+    if in_list(kex_names(), f) and f != "" then
+        f
+    else if k < 0 then
+        ""
+    else
+        kex_pick(slice(names, k + 1, count(names)))
+
+priv fn cipher() = "aes128-gcm@openssh.com"
+
+priv fn kex_init(cookie, names) = chr(20) + cookie + text(names) + text("ssh-ed25519") + text(cipher()) + text(cipher()) + text("hmac-sha2-256") + text("hmac-sha2-256") + text("none") + text("none") + text("") + text("") + "\0" + oct_u32be(0)
+
+priv fn kex_start(s, payload) =
+    let lists = seq_fold(seq_range(0, 10), {p: rd(payload, 17), xs: Nil}, fn(acc, i) => let t = r_text(acc.p) in {p: t.p, xs: seq_concat(acc.xs, [t.v])}) in
+    let follows = r_byte(lists.p) in
+    let x = fn(i) => seq_nth(lists.xs, i) in
+    if not follows.p.ok then die(s, "a key exchange that is not valid")
+    else if kex_pick(x(0)) == "" or not in_list(x(1), "ssh-ed25519") or not in_list(x(2), cipher()) or not in_list(x(3), cipher()) or not in_list(x(6), "none") or not in_list(x(7), "none") then die(s, "no algorithm in common (needs mlkem768x25519-sha256 or curve25519-sha256, ssh-ed25519 and aes128-gcm@openssh.com)")
+    else
+        let guess = first_of(x(0)) == kex_pq() and first_of(x(1)) == "ssh-ed25519" in
+        let s1 = if s.stage == 1 then s else (let k = kex_init((s.rnd)(16), kex_names()) in {(send(s, k)) with mine: k}) in
+        {s1 with stage: 2, kex: kex_pick(x(0)), theirs: payload, skip: follows.v != 0 and not guess}
+
+priv fn direction(k, h, sid, iv_letter, key_letter) =
+    let d = fn(l) => crypto.crypto_sha256(k + h + l + sid) in
+    let iv = d(iv_letter) in
+    {on: true, key: slice(d(key_letter), 0, 16), fixed: slice(iv, 0, 4), base: oct_read_be(iv, 4, 8), n: 0}
+
+priv fn kex_reply(s, payload) =
+    let q = r_text(rd(payload, 1)) in
+    let pq = s.kex == kex_pq() in
+    let at_x = if pq then mlkem.mlk_ek_bytes() else 0 in
+    let fits = q.p.ok and count(q.v) == at_x + 32 in
+    let mine = (s.rnd)(32) in
+    let a = if fits then crypto.x25519(mine, slice(q.v, at_x, at_x + 32)) else {ok: false, key: ""} in
+    let m = if pq and fits then mlkem.mlk_encaps_from(slice(q.v, 0, at_x), (s.rnd)(32)) else {ok: not pq, key: "", ct: ""} in
+    let x = crypto.x25519_public(mine) in
+    let e = {ok: x.ok, key: m.ct + x.key} in
+    if not a.ok or not m.ok or not e.ok then
+        die(s, "a key exchange that is not valid")
+    else
+        let blob = ssh_host_key(s.seed) in
+        let k = if pq then text(crypto.crypto_sha256(m.key + a.key)) else mpint(a.key) in
+        let h = crypto.crypto_sha256(text(s.peer) + text(ssh_version()) + text(s.theirs) + text(s.mine) + text(blob) + text(q.v) + text(e.key) + k) in
+        let sid = if s.sid == "" then h else s.sid in
+        let sig = text("ssh-ed25519") + text((crypto.ed25519_sign(s.seed, h)).signature) in
+        let s1 = send(send(s, chr(31) + text(blob) + text(e.key) + text(sig)), chr(21)) in
+        {s1 with sid: sid, stage: 3, tx: direction(k, h, sid, "B", "D"), next_rx: direction(k, h, sid, "A", "C")}
+
+# ---- Messages
+
+priv fn message(s, payload) =
+    let t = oct_on(payload, 0) in
+    if s.skip and t != 20 then {s with skip: false}
+    else if t == 1 then {s with dead: "the client left"}
+    else if t == 2 or t == 3 or t == 4 then s
+    else if t == 20 then (if s.stage == 0 or s.stage == 1 then kex_start(s, payload) else die(s, "a key exchange out of place"))
+    else if t == 30 then (if s.stage == 2 then kex_reply(s, payload) else die(s, "a key exchange out of place"))
+    else if t == 21 then (if s.stage == 3 then {s with stage: 0, rx: s.next_rx, next_rx: off()} else die(s, "a key exchange out of place"))
+    else if s.stage != 0 then die(s, "a message in the middle of the key exchange")
+    else if t == 5 then service(s, payload)
+    else if t == 50 or t == 61 then (if s.service then auth(s, t, payload) else die(s, "authentication out of place"))
+    else if not s.authed then die(s, "a message before authentication")
+    else if t == 80 then global(s, payload)
+    else if t == 90 then open_channel(s, payload)
+    else if t >= 93 and t <= 100 then on_channel(s, t, payload)
+    else if t == 81 or t == 82 or t == 91 or t == 92 then s
+    else send(s, chr(3) + oct_u32be(s.rx.n - 1))
+
+priv fn service(s, payload) =
+    let n = r_text(rd(payload, 1)) in
+    if not n.p.ok or n.v != "ssh-userauth" or s.service then die(s, "a service this server does not have") else {(send(s, chr(6) + text("ssh-userauth"))) with service: true}
+
+priv fn auth(s, t, payload) =
+    if s.authed then
+        s
+    else if t == 61 then
+        let n = r_u32(rd(payload, 1)) in
+        let c = r_text(n.p) in
+        if not s.asked or not c.p.ok or n.v != 1 or count(c.v) > 256 then die(s, "an answer that was not asked for") else ev({s with asked: false, hold: true}, {event("code", 0, c.v) with user: s.user})
+    else
+        let u = r_text(rd(payload, 1)) in
+        let sv = r_text(u.p) in
+        let m = r_text(sv.p) in
+        if not m.p.ok or sv.v != "ssh-connection" or count(u.v) == 0 or count(u.v) > 64 or oct_has_zero(u.v) then die(s, "an authentication that is not valid")
+        else if s.tries >= ssh_max_tries() then die(s, "too many attempts")
+        else if m.v == "none" or m.v == "keyboard-interactive" then ev({s with user: u.v, asked: false, hold: true, tries: s.tries + 1}, {event("auth", 0, m.v) with user: u.v})
+        else refuse({s with tries: s.tries + 1}, "keyboard-interactive")
+
+priv fn refuse(s, methods) = send(s, chr(51) + text(methods) + "\0")
+
+priv fn banner(s, msg) = if msg == "" then s else send(s, chr(53) + text(msg + "\r\n") + text(""))
+
+fn ssh_auth_yes(s) = if not s.hold then s else go({(send(s, chr(52))) with hold: false, authed: true}, 0)
+
+fn ssh_auth_ask(s, title, prompt) = if not s.hold then s else go({(send(s, chr(60) + text(title) + text("") + text("") + oct_u32be(1) + text(prompt) + "\0")) with hold: false, asked: true}, 0)
+
+# again = the client may try once more with the code; else there is no way in for this user.
+fn ssh_auth_no(s, why, again) = if not s.hold then s else go({(refuse(banner(s, why), if again then "keyboard-interactive" else "publickey")) with hold: false}, 0)
+
+priv fn global(s, payload) =
+    let n = r_text(rd(payload, 1)) in
+    let w = r_byte(n.p) in
+    if not w.p.ok then die(s, "a request that is not valid") else if w.v != 0 then send(s, chr(82)) else s
+
+# ---- Channels
+
+priv fn find(s, ch) = seq_filter(s.chans, fn(c) => c.id == ch)
+
+priv fn put(s, c) = {s with chans: seq_map(s.chans, fn(o) => if o.id == c.id then c else o)}
+
+priv fn open_channel(s, payload) =
+    let kind = r_text(rd(payload, 1)) in
+    let peer = r_u32(kind.p) in
+    let win = r_u32(peer.p) in
+    let mx = r_u32(win.p) in
+    if not mx.p.ok then
+        die(s, "a channel that is not valid")
+    else if kind.v != "session" then
+        send(s, chr(92) + oct_u32be(peer.v) + oct_u32be(1) + text("only terminals and commands; use the network for ports") + text(""))
+    else if count(s.chans) >= ssh_max_channels() or mx.v < 1024 then
+        send(s, chr(92) + oct_u32be(peer.v) + oct_u32be(4) + text("too many channels") + text(""))
+    else
+        let c = {id: s.next_ch, peer: peer.v, rwin: ssh_window(), swin: win.v, maxp: if mx.v > ssh_max_data() then ssh_max_data() else mx.v, pty: false, cols: 80, rows: 24, started: false, waiting: false, ended: false} in
+        {(send(s, chr(91) + oct_u32be(c.peer) + oct_u32be(c.id) + oct_u32be(ssh_window()) + oct_u32be(ssh_max_data()))) with chans: seq_concat(s.chans, [c]), next_ch: s.next_ch + 1}
+
+priv fn on_channel(s, t, payload) =
+    let n = r_u32(rd(payload, 1)) in
+    let l = find(s, n.v) in
+    if not n.p.ok then die(s, "a channel message that is not valid")
+    else if l == Nil then (if t == 97 then s else die(s, "a channel that is not open"))
+    else
+        let c = seq_nth(l, 0) in
+        if t == 93 then
+            (let a = r_u32(n.p) in if not a.p.ok or c.swin + a.v > 4294967295 then die(s, "a window that is not valid") else put(s, {c with swin: c.swin + a.v}))
+        else if t == 94 or t == 95 then
+            (let d = r_text(if t == 95 then (r_u32(n.p)).p else n.p) in
+             if not d.p.ok or count(d.v) > c.rwin then die(s, "more data than the window allows")
+             else if c.ended or not c.started or t == 95 then put(s, {c with rwin: c.rwin - count(d.v)})
+             else ev(put(s, {c with rwin: c.rwin - count(d.v)}), event("data", c.id, d.v)))
+        else if t == 96 then
+            (if c.started and not c.ended then ev(s, event("eof", c.id, "")) else s)
+        else if t == 97 then
+            (let s1 = if c.ended then s else send(s, chr(97) + oct_u32be(c.peer)) in ev({s1 with chans: seq_filter(s1.chans, fn(o) => o.id != c.id)}, event("close", c.id, "")))
+        else if t == 98 then
+            request(s, c, n.p)
+        else
+            s
+
+priv fn reply(s, c, want, ok) = if want then send(s, chr(if ok then 99 else 100) + oct_u32be(c.peer)) else s
+
+priv fn side(v, d) = if v < 1 then d else if v > 1000 then 1000 else v
+
+priv fn request(s, c, p) =
+    let k = r_text(p) in
+    let w = r_byte(k.p) in
+    let want = w.v != 0 in
+    if not w.p.ok then
+        die(s, "a request that is not valid")
+    else if k.v == "pty-req" or k.v == "window-change" then
+        let t = if k.v == "pty-req" then r_text(w.p) else {v: "", p: w.p} in
+        let a = r_u32(t.p) in
+        let b = r_u32(a.p) in
+        let c1 = {c with pty: c.pty or k.v == "pty-req", cols: side(a.v, 80), rows: side(b.v, 24)} in
+        if not b.p.ok then die(s, "a request that is not valid")
+        else if k.v == "pty-req" then reply(if c.started then s else put(s, c1), c, want, not c.started)
+        else if c.started and not c.ended then ev(put(s, c1), {event("size", c.id, "") with cols: c1.cols, rows: c1.rows})
+        else s
+    else if k.v == "shell" or k.v == "exec" then
+        let cmd = if k.v == "exec" then r_text(w.p) else {v: "", p: w.p} in
+        if not cmd.p.ok or oct_has_zero(cmd.v) or k.v == "exec" and cmd.v == "" then die(s, "a request that is not valid")
+        else if c.started then reply(s, c, want, false)
+        else ev(put(s, {c with started: true, waiting: want}), {event("start", c.id, cmd.v) with user: s.user, pty: c.pty, cols: c.cols, rows: c.rows})
+    else
+        reply(s, c, want, false)
+
+fn ssh_started(s, ch, ok) =
+    let l = find(s, ch) in
+    if l == Nil then s
+    else
+        let c = seq_nth(l, 0) in
+        reply(put(s, {c with started: ok, waiting: false}), c, c.waiting, ok)
+
+# Nothing of a channel may be sent while keys are being exchanged.
+fn ssh_room(s, ch) =
+    let l = find(s, ch) in
+    if l == Nil or s.dead != "" or s.stage != 0 then
+        0
+    else
+        let c = seq_nth(l, 0) in
+        if c.ended then
+            0
+        else if c.swin < c.maxp then
+            c.swin
+        else
+            c.maxp
+
+fn ssh_data(s, ch, bytes, is_err) =
+    if bytes == "" or count(bytes) > ssh_room(s, ch) then
+        s
+    else
+        let c = seq_nth(find(s, ch), 0) in
+        send(put(s, {c with swin: c.swin - count(bytes)}), (if is_err then chr(95) + oct_u32be(c.peer) + oct_u32be(1) else chr(94) + oct_u32be(c.peer)) + text(bytes))
+
+fn ssh_took(s, ch, n) =
+    let l = find(s, ch) in
+    if l == Nil or n <= 0 then s
+    else
+        let c = seq_nth(l, 0) in
+        let m = if c.rwin + n > ssh_window() then ssh_window() - c.rwin else n in
+        if m <= 0 then s else send(put(s, {c with rwin: c.rwin + m}), chr(93) + oct_u32be(c.peer) + oct_u32be(m))
+
+# May only be called while no key exchange is under way (ssh_quiet), as everything of a channel.
+fn ssh_quiet(s) = s.stage == 0
+
+fn ssh_end(s, ch, code) =
+    let l = find(s, ch) in
+    if l == Nil then s
+    else
+        let c = seq_nth(l, 0) in
+        if c.ended then s
+        else
+            let a = send(s, chr(96) + oct_u32be(c.peer)) in
+            let b = send(a, chr(98) + oct_u32be(c.peer) + text("exit-status") + "\0" + oct_u32be(bit_and(code, 4294967295))) in
+            put(send(b, chr(97) + oct_u32be(c.peer)), {c with ended: true})
+
+# ---- Tests: a small client made of the same pieces, with the two directions swapped
+
+priv fn t_rnd(n) = oct_repeat(7, n)
+
+priv fn t_client() = {(ssh_new(oct_repeat(1, 32), t_rnd)) with out: "", peer: ssh_version(), theirs: ""}
+
+# The client's packets reach the server; the server's are read with the client's rx.
+priv fn t_to(c, s, payload) = let a = send({c with out: ""}, payload) in {c: {a with out: ""}, s: ssh_feed(s, a.out)}
+
+priv fn t_read(c, acc) =
+    let r = packet(c) in
+    if r.st != 1 then
+        {c: r.s, st: r.st, msgs: acc}
+    else
+        t_read(r.s, seq_concat(acc, [r.payload]))
+
+priv fn t_from(c, s) =
+    let o = ssh_out(s) in
+    let r = t_read({c with inb: c.inb + o.out}, Nil) in
+    {c: r.c, s: o.s, msgs: r.msgs}
+
+priv fn t_joined() = t_joined_by(false)
+
+priv fn t_joined_by(pq) =
+    let s0 = ssh_new(oct_repeat(9, 32), t_rnd) in
+    let o = ssh_out(s0) in
+    let hello = slice(o.out, 0, count(ssh_version()) + 2) in
+    let c0 = {(t_client()) with inb: slice(o.out, count(hello), count(o.out))} in
+    let k = t_read(c0, Nil) in
+    let mine = kex_init(oct_repeat(3, 16), if pq then "other," + kex_pq() + ",curve25519-sha256" else "curve25519-sha256") in
+    let kem = if pq then mlkem.mlk_keygen_from(oct_repeat(8, 32), oct_repeat(4, 32)) else {ok: true, ek: "", dk: ""} in
+    let a = t_to(k.c, ssh_feed(o.s, "SSH-2.0-test client\r\n"), mine) in
+    let eph = oct_repeat(5, 32) in
+    let b = t_to(a.c, a.s, chr(30) + text(kem.ek + (crypto.x25519_public(eph)).key)) in
+    let r = t_from(b.c, b.s) in
+    let rep = rd(seq_nth(r.msgs, 0), 1) in
+    let blob = r_text(rep) in
+    let f = r_text(blob.p) in
+    let sig = r_text(f.p) in
+    let cl = (crypto.x25519(eph, slice(f.v, count(f.v) - 32, count(f.v)))).key in
+    let kk = if pq then text(crypto.crypto_sha256((mlkem.mlk_decaps(kem.dk, slice(f.v, 0, mlkem.mlk_ct_bytes()))).key + cl)) else mpint(cl) in
+    let h = crypto.crypto_sha256(text("SSH-2.0-test client") + text(ssh_version()) + text(mine) + text(seq_nth(k.msgs, 0)) + text(blob.v) + text(kem.ek + (crypto.x25519_public(eph)).key) + text(f.v) + kk) in
+    let good = crypto.ed25519_verify((crypto.ed25519_public(oct_repeat(9, 32))).key, h, slice(sig.v, 19, 83)) in
+    let n = t_to(r.c, r.s, chr(21)) in
+    {ok: good and hello == ssh_version() + "\r\n" and count(r.msgs) == 2, c: {n.c with tx: direction(kk, h, h, "A", "C"), rx: direction(kk, h, h, "B", "D")}, s: n.s}
+
+priv fn t_auth(j, user) =
+    let a = t_to(j.c, j.s, chr(5) + text("ssh-userauth")) in
+    t_to(a.c, a.s, chr(50) + text(user) + text("ssh-connection") + text("none"))
+
+priv fn t_kinds(msgs) = seq_map(msgs, fn(m) => oct_on(m, 0))
+
+fn test_ssh_kex_post_quantum() =
+    let j = t_joined_by(true) in
+    let a = t_to(j.c, j.s, chr(5) + text("ssh-userauth")) in
+    j.ok and a.s.dead == "" and t_kinds((t_from(a.c, a.s)).msgs) == [6] and kex_pick("x,y") == "" and kex_pick("") == "" and kex_pick("x,curve25519-sha256") == "curve25519-sha256"
+
+fn test_ssh_kex() =
+    let j = t_joined() in
+    j.ok and j.s.dead == "" and j.s.stage == 0 and j.s.rx.on and j.s.tx.on and not j.s.authed
+
+fn test_ssh_shell() =
+    let a = t_auth(t_joined(), "alice") in
+    let e = ssh_events(a.s) in
+    let held = t_to(a.c, e.s, chr(90) + text("session") + oct_u32be(3) + oct_u32be(1000) + oct_u32be(32768)) in
+    let y = ssh_auth_yes(held.s) in
+    let b = t_to(held.c, y, chr(98) + oct_u32be(0) + text("pty-req") + chr(1) + text("xterm") + oct_u32be(100) + oct_u32be(40) + oct_u32be(0) + oct_u32be(0) + text("")) in
+    let c = t_to(b.c, b.s, chr(98) + oct_u32be(0) + text("shell") + chr(1)) in
+    let st = ssh_events(c.s) in
+    let s2 = ssh_data(ssh_started(st.s, 0, true), 0, "hi", false) in
+    let d = t_to(c.c, s2, chr(94) + oct_u32be(0) + text("ls\n")) in
+    let ty = ssh_events(d.s) in
+    let z = ssh_end(ssh_took(ty.s, 0, 3), 0, 7) in
+    let r = t_from(d.c, z) in
+    (seq_nth(e.evs, 0)).user == "alice" and (seq_nth(e.evs, 0)).data == "none" and held.s.chans == Nil and (seq_nth(st.evs, 0)).cols == 100 and (seq_nth(st.evs, 0)).pty and (seq_nth(ty.evs, 0)).data == "ls\n" and ssh_room(s2, 0) == 998 and t_kinds(r.msgs) == [6, 52, 91, 99, 99, 94, 93, 96, 98, 97] and ssh_room(z, 0) == 0
+
+# Before the answer nothing runs, and a channel without authentication ends the connection.
+fn test_ssh_no_entry() =
+    let j = t_joined() in
+    let early = t_to(j.c, j.s, chr(90) + text("session") + oct_u32be(3) + oct_u32be(1000) + oct_u32be(32768)) in
+    let a = t_auth(t_joined(), "bob") in
+    let no = t_from(a.c, ssh_auth_no((ssh_events(a.s)).s, "not allowed", false)) in
+    let ask = t_auth(t_joined(), "bob") in
+    let q = t_to(ask.c, ssh_auth_ask((ssh_events(ask.s)).s, "LumeDesk", "Code: "), chr(61) + oct_u32be(1) + text("123456")) in
+    let ce = ssh_events(q.s) in
+    early.s.dead != "" and early.s.evs == Nil and t_kinds(no.msgs) == [6, 53, 51] and not no.s.authed and (seq_nth(ce.evs, 0)).k == "code" and (seq_nth(ce.evs, 0)).data == "123456" and not q.s.authed
+
+fn test_ssh_tampered() =
+    let j = t_joined() in
+    let a = send({j.c with out: ""}, chr(5) + text("ssh-userauth")) in
+    let flip = fn(i) => slice(a.out, 0, i) + chr(bit_xor(oct_on(a.out, i), 1)) + slice(a.out, i + 1, count(a.out)) in
+    seq_all(seq_range(4, count(a.out)), fn(i) => (ssh_feed(j.s, flip(i))).dead != "") == 1 and (ssh_feed(j.s, "\xff\xff\xff\xff")).dead != "" and (ssh_feed(j.s, a.out)).dead == "" and (ssh_feed(ssh_feed(j.s, a.out), a.out)).dead != ""
+
+fn test_ssh_window() =
+    let a = t_auth(t_joined(), "alice") in
+    let y = ssh_auth_yes((ssh_events(a.s)).s) in
+    let o = t_to(a.c, y, chr(90) + text("session") + oct_u32be(3) + oct_u32be(5) + oct_u32be(32768)) in
+    let sh = t_to(o.c, o.s, chr(98) + oct_u32be(0) + text("shell") + chr(1)) in
+    let s = ssh_started((ssh_events(sh.s)).s, 0, true) in
+    let big = chr(94) + oct_u32be(0) + text(oct_repeat(65, 30000)) in
+    let flood = seq_fold(seq_range(0, 9), {c: sh.c, s: s}, fn(acc, i) => let r = t_to(acc.c, acc.s, big) in {c: r.c, s: (ssh_events(r.s)).s}) in
+    ssh_room(s, 0) == 5 and ssh_room(ssh_data(s, 0, "hello", false), 0) == 0 and (ssh_data(s, 0, "hello!", false)).out == s.out and flood.s.dead != ""
+
+fn test_ssh_rekey() =
+    let a = t_auth(t_joined(), "alice") in
+    let y = ssh_auth_yes((ssh_events(a.s)).s) in
+    let k = t_to(a.c, y, kex_init(oct_repeat(4, 16), "curve25519-sha256")) in
+    let r = t_to(k.c, k.s, chr(30) + text((crypto.x25519_public(oct_repeat(6, 32))).key)) in
+    let late = t_to(r.c, r.s, chr(80) + text("x") + "\0") in
+    k.s.stage == 2 and r.s.stage == 3 and r.s.sid == y.sid and r.s.tx.key != y.tx.key and not ssh_quiet(r.s) and late.s.dead != ""
+
+fn test_ssh_fingerprint() = ssh_fingerprint("") == "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU" and mpint("\0\0\x80") == "\0\0\0\x02\0\x80" and mpint("\0") == "\0\0\0\0" and mpint("\x7f") == "\0\0\0\x01\x7f"
+
+fn test_ssh_not_ssh() = (ssh_feed(ssh_new(oct_repeat(1, 32), t_rnd), "GET / HTTP/1.1\r\n\r\n")).dead != "" and (ssh_feed(ssh_new(oct_repeat(1, 32), t_rnd), oct_repeat(65, 300))).dead != "" and (ssh_feed(ssh_new(oct_repeat(1, 32), t_rnd), "SSH-2.0-x")).dead == ""

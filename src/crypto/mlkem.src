@@ -10,7 +10,7 @@
 # tables are 17^BitRev7(i) and 17^(2 BitRev7(i)+1) mod q (FIPS 203 Appendix A, computed from the definition).
 # Decapsulation compares the re-encrypted ciphertext and selects the key without a branch on the result.
 
-use seq
+use std/seq
 use ../codec/octets
 use sha3
 use crypto
@@ -78,14 +78,23 @@ priv fn cbd2(bs) =
 priv fn prf(s, n) = sha3_shake256(s + chr(n), 128)
 
 # Algorithm 5 and 6 (ByteEncode_d, ByteDecode_d): d bits per coefficient, least significant bit first.
-priv fn flush(out, acc, n, o) = if n < 8 then {acc: acc, n: n, o: o} else (let z = buf_set(out, o, bit_and(acc, 255)) in flush(out, acc / 256, n - 8, o + 1))
+priv fn flush(out, acc, n, o) =
+    if n < 8 then
+        {acc: acc, n: n, o: o}
+    else
+        let z = buf_set(out, o, bit_and(acc, 255)) in
+        flush(out, acc / 256, n - 8, o + 1)
 
 priv fn enc(p, d) =
     let out = buf_new(32 * d) in
     let r = seq_loop(0, 256, {acc: 0, n: 0, o: 0}, fn(i, s) => flush(out, s.acc + bit_shl(pg(p, i), s.n), s.n + d, s.o)) in
     buf_to_str(out, 0, 32 * d)
 
-priv fn fill(s, acc, n, o, d) = if n >= d then {acc: acc, n: n, o: o} else fill(s, acc + bit_shl(ord(at(s, o)), n), n + 8, o + 1, d)
+priv fn fill(s, acc, n, o, d) =
+    if n >= d then
+        {acc: acc, n: n, o: o}
+    else
+        fill(s, acc + bit_shl(ord(at(s, o)), n), n + 8, o + 1, d)
 
 priv fn dec(s, d) =
     let r = seq_loop(0, 256, {p: pnew(), acc: 0, n: 0, o: 0}, fn(i, st) => let f = fill(s, st.acc, st.n, st.o, d) in let v = bit_and(f.acc, bit_shl(1, d) - 1) in {p: ps(st.p, i, if d == 12 then v % 3329 else v), acc: bit_shr(f.acc, d), n: f.n - d, o: f.o}) in
@@ -132,8 +141,11 @@ priv fn pke_decrypt(dk, c) =
 fn mlk_ek_ok(ek) = count(ek) == mlk_ek_bytes() and vec_enc(vec_dec(slice(ek, 0, 1152), 12), 12) == slice(ek, 0, 1152)
 
 fn mlk_keygen_from(d, z) =
-    if count(d) != 32 or count(z) != 32 then {ok: false, ek: "", dk: ""}
-    else (let k = pke_keygen(d) in {ok: true, ek: k.ek, dk: k.dk + k.ek + sha3_256(k.ek) + z})
+    if count(d) != 32 or count(z) != 32 then
+        {ok: false, ek: "", dk: ""}
+    else
+        let k = pke_keygen(d) in
+        {ok: true, ek: k.ek, dk: k.dk + k.ek + sha3_256(k.ek) + z}
 
 fn mlk_encaps_from(ek, m) =
     if count(m) != 32 or not mlk_ek_ok(ek) then {ok: false, key: "", ct: ""}

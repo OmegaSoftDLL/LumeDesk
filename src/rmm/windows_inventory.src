@@ -10,11 +10,11 @@
 #       sessoes: [{id, ativa, usuario, dominio}]
 #   servicos(nomes) -> nomes distintos e ordenados
 
-use seq
+use std/seq
 use ../codec/strings
 use agent
-use winsys
-use sysinfo
+use std/winsys
+use std/sysinfo
 use proc_linux
 
 fn cv() = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
@@ -269,7 +269,12 @@ fn inw_bitlocker_cache_read(text, now) =
     if sp > 0 and t > 0 and now >= t and now - t < inw_bitlocker_max_age_s() and (s == "on" or s == "off" or s == "unknown") then {fresh: true, state: s} else {fresh: false, state: ""}
 
 fn inw_bitlocker_cached(now) =
-    let path = inw_bitlocker_cache_path() in
+    if os_platform() == "windows" then
+        bitlocker_kept(inw_bitlocker_cache_path(), now)
+    else
+        "unknown"
+
+priv fn bitlocker_kept(path, now) =
     let c = if fs_path_exists(path) == 1 then inw_bitlocker_cache_read(fs_read_file(path), now) else {fresh: false, state: ""} in
     if c.fresh then
         c.state

@@ -16,7 +16,7 @@
 # e "pacote_malformado" para cabeçalhos.
 # Sem prefixo: codec.var, codec.ler_var, codec.ler_frames...
 
-use seq
+use std/seq
 use ../codec/octets
 use ../crypto/rfc
 

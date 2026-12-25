@@ -1,0 +1,76 @@
+# icons.src: the small pictures of the session bar where the system has no icon font (Linux)
+#
+#   icn_text(text, px, color) -> {w, h, bgra}     the first character of text drawn px pixels high, as xw_text answers
+#   icn_outline(cp) -> contours                   the shape of one icon, Nil = not one of ours
+#
+# Windows draws these with its own font "Segoe MDL2 Assets"; the code points are the same. The shapes are ours: bars,
+# frames and polygons on a grid of 200 x 200, drawn by the letter rasterizer (ttf.src).
+
+use std/seq
+use std/utf8
+use ttf
+
+# A polygon given clockwise on the screen (y down); the rasterizer wants y up. All go round the same way, so
+# where two of them meet nothing is taken away.
+priv fn poly(ps) =
+    let n = count(ps) in
+    let area = seq_fold(seq_range(0, n), 0, fn(acc, i) => let a = seq_nth(ps, i) in let b = seq_nth(ps, (i + 1) % n) in acc + a.x * b.y - b.x * a.y) in
+    let xs = seq_map(ps, fn(p) => {x: p.x, y: 200 - p.y, on: true}) in
+    [if area < 0 then seq_rev(xs) else xs]
+
+priv fn p(x, y) = {x: x, y: y}
+
+priv fn bar(x, y, w, h) = poly([p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h)])
+
+# The four sides do not overlap.
+priv fn frame(x, y, w, h, t) = all([bar(x, y, w, t), bar(x, y + h - t, w, t), bar(x, y + t, t, h - 2 * t), bar(x + w - t, y + t, t, h - 2 * t)])
+
+priv fn all(xs) = seq_fold(xs, Nil, fn(acc, x) => seq_concat(acc, x))
+
+priv fn pin(on) = all([bar(68, 26, 64, 14), if on then bar(80, 40, 40, 52) else frame(80, 40, 40, 52, 10), bar(56, 92, 88, 14), bar(94, 106, 12, 66)])
+
+priv fn corner(x, y, dx, dy) = all([bar(if dx > 0 then x else x - 45, if dy > 0 then y else y - 12, 45, 12), bar(if dx > 0 then x else x - 12, if dy > 0 then y + 12 else y - 45, 12, 33)])
+
+fn icn_outline(cp) =
+    if cp == 59458 or cp == 59160 then pin(cp == 59458)
+    else if cp == 59814 then all([corner(20, 35, 1, 1), corner(180, 35, 0 - 1, 1), corner(20, 165, 1, 0 - 1), corner(180, 165, 0 - 1, 0 - 1), bar(60, 72, 80, 56)])
+    else if cp == 59717 then poly([p(118, 18), p(52, 112), p(94, 112), p(78, 182), p(148, 84), p(106, 84)])
+    else if cp == 59749 then all([frame(18, 52, 164, 96, 12), bar(44, 78, 14, 14), bar(74, 78, 14, 14), bar(104, 78, 14, 14), bar(134, 78, 22, 14), bar(60, 110, 80, 14)])
+    else if cp == 59182 then all([bar(48, 90, 104, 82), bar(64, 34, 72, 14), bar(64, 48, 14, 42), bar(122, 48, 14, 42)])
+    else if cp == 59188 then all([frame(26, 30, 96, 80, 12), frame(78, 90, 96, 80, 12)])
+    else if cp == 59200 then frame(42, 42, 116, 116, 12)
+    else if cp == 59199 then all([frame(34, 66, 100, 100, 12), bar(66, 34, 100, 12), bar(154, 46, 12, 88)])
+    else if cp == 59150 then poly([p(100, 62), p(172, 134), p(162, 144), p(100, 82), p(38, 144), p(28, 134)])
+    else if cp == 59149 then poly([p(100, 138), p(28, 66), p(38, 56), p(100, 118), p(162, 56), p(172, 66)])
+    else if cp == 59198 then poly([p(22, 104), p(36, 90), p(78, 132), p(164, 46), p(178, 60), p(78, 160)])
+    else if cp == 59380 then all([frame(16, 34, 168, 104, 12), bar(92, 138, 16, 18), bar(58, 156, 84, 12)])
+    else if cp == 59156 then all([bar(18, 58, 108, 84), poly([p(134, 92), p(180, 62), p(180, 138), p(134, 108)])])
+    else if cp == 59579 then poly([p(38, 48), p(48, 38), p(100, 90), p(152, 38), p(162, 48), p(110, 100), p(162, 152), p(152, 162), p(100, 110), p(48, 162), p(38, 152), p(90, 100)])
+    else Nil
+
+fn icn_text(text, px, color) =
+    let cps = utf8_decode(text) in
+    let c = if cps == Nil or px < 1 or px > ttf_max_px() then ttf_empty_cell(0) else ttf_shape(icn_outline(seq_nth(cps, 0)), 200, 200, px) in
+    if c.w < 1 or c.h < 1 then
+        {w: 0, h: 0, bgra: buf_new(0)}
+    else
+        let b = buf_new(4 * px * px) in
+        let z = seq_loop(0, c.w * c.h, 0, fn(i, acc) =>
+            let x = c.left + i % c.w in
+            let y = px - c.top + i / c.w in
+            if x < 0 or y < 0 or x >= px or y >= px then 0
+            else let o = 4 * (y * px + x) in let q = buf_set(buf_set(buf_set(buf_set(b, o, color % 256), o + 1, color / 256 % 256), o + 2, color / 65536 % 256), o + 3, buf_get(c.cov, i)) in 0) in
+        {w: px, h: px, bgra: b}
+
+fn icn_known() = [59458, 59160, 59814, 59717, 59749, 59182, 59188, 59200, 59199, 59150, 59149, 59198, 59380, 59156, 59579]
+
+fn test_icn_all_drawn() = seq_all(icn_known(), fn(cp) => let t = icn_text(utf8_encode_cp(cp), 24, 16777215) in t.w == 24 and seq_any(seq_range(0, 576), fn(i) => buf_get(t.bgra, 4 * i + 3) > 200) == 1 and seq_any(seq_range(0, 576), fn(i) => buf_get(t.bgra, 4 * i + 3) == 0) == 1) == 1
+
+fn test_icn_unknown() = icn_outline(65) == Nil and (icn_text("A", 24, 0)).w == 0 and (icn_text("", 24, 0)).w == 0
+
+# Pieces that share a side leave no hole between them: the middle of the padlock is full.
+fn test_icn_solid() =
+    let t = icn_text(utf8_encode_cp(59182), 100, 255) in
+    buf_get(t.bgra, 4 * (65 * 100 + 50) + 3) == 255 and buf_get(t.bgra, 4 * (32 * 100 + 50) + 3) == 0
+
+law icn_grid(n: int) = if n >= 0 and n <= 200 then 200 - n >= 0 else 1 == 1

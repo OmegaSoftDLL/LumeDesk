@@ -17,7 +17,7 @@
 # wait (no time-based drop, improvement on §9 item 11). At most max_scripts() run at once; the others wait their
 # turn in arrival order. The inventory comes from proc_linux.src on Linux and windows_inventory.src on Windows.
 
-use seq
+use std/seq
 use ../crypto/crypto
 use ../control/client
 use ../control/connection
@@ -101,6 +101,9 @@ priv fn deliver(t, ops, l) =
 fn with_update(t, key, version, platform, path) = {t with upd: agent_update.au_new(key, version, platform), upd_path: path}
 
 fn take_update_log(t) = {xs: t.upd_log, t: {t with upd_log: Nil}}
+
+# version ("" = none) was tried and undone a short time ago: it is not downloaded again for now.
+fn task_update_hold(t, version) = {t with upd: {t.upd with hold: version}}
 
 priv fn ask_chunk(t, ops, l, q) =
     if not q.has or (ops.closed)(l) then

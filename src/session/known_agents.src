@@ -10,8 +10,8 @@
 # pinned goes on; conflict refuses (a different certificate at the same address can be an attack). At most
 # max_known() agents are kept; a line that does not parse is dropped.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 
 fn max_known() = 4096

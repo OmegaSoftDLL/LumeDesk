@@ -19,8 +19,10 @@
 # is used, as before. A key that went down but is no longer held (the focus left with it pressed) is released at the
 # next turn by reading the physical state (GetAsyncKeyState), so nothing stays stuck on the remote side.
 
-use seq
-use winsys
+use std/seq
+use std/winsys
+use winui
+use x11_win
 use ../session/viewer
 use avc444
 
@@ -28,14 +30,15 @@ fn vk_capital() = 20
 
 fn vk_numlock() = 144
 
-priv fn record(hwnd, hk) = {hwnd: hwnd, img: buf_new(4), i420: buf_new(4), held: Nil, hook: hk, top: 0, mode: "fit", mx: 0, my: 0, shown: "", panels: Nil, zoom: 100, draw: false, pen: {has: false, x: 0, y: 0}, rel: false, keys: "always", capture: hk != 0, minimap: false, sc: fn(c, a, s, v) => "", eaten: Nil}
+priv fn record(hwnd, hk) = {hwnd: hwnd, img: buf_new(4), i420: buf_new(4), held: Nil, hook: hk, top: 0, mode: "fit", mx: 0, my: 0, shown: "", panels: Nil, zoom: 100, draw: false, pen: {has: false, x: 0, y: 0}, rel: false, keys: "always", full: false, capture: hk != 0, minimap: false, sc: fn(c, a, s, v) => "", eaten: Nil, swap: false, inv: false}
 
 fn vw_open(title, w, h) =
-    let hwnd = win_window_open(title, w, h) in
+    let hwnd = wui_open(title, w, h) in
     if hwnd == 0 then
         {ok: false, err: "failed to create the viewer window", win: record(0, 0)}
     else
         let hk = win_kbhook_install() in
+        let gr = grab(hwnd, true) in
         let s = if hk != 0 then win_kbhook_swallow(hwnd, 1) else 0 in
         let d = win_drag_accept(hwnd, 1) in
         {ok: true, err: "", win: record(hwnd, hk)}
@@ -43,12 +46,15 @@ fn vw_open(title, w, h) =
 # Items 16 and 56: a window of the tab host. The process keeps one keyboard hook (vw_hook_new); the host lends it to
 # the window in front (vw_lend) and every other window reads its own queue.
 fn vw_open_shared(title, w, h) =
-    let hwnd = win_window_open(title, w, h) in
+    let hwnd = wui_open(title, w, h) in
     if hwnd == 0 then
         {ok: false, err: "failed to create the viewer window", win: record(0, 0)}
     else
         let d = win_drag_accept(hwnd, 1) in
         {ok: true, err: "", win: {(record(hwnd, 0)) with capture: false}}
+
+# On Linux the keys Windows gives through the hook come to the window itself while it is in front (XGrabKeyboard).
+priv fn grab(hwnd, on) = if os_platform() == "linux" then xw_grab_keys(hwnd, if on then 1 else 0) else 0
 
 fn vw_hook_new() = win_kbhook_install()
 
@@ -61,43 +67,51 @@ fn vw_lend(win, hk, front) =
     else
         {win with hook: 0, capture: false}
 
-fn vw_front(hwnd) = hwnd != 0 and win_get_foreground() == hwnd
+fn vw_front(hwnd) = hwnd != 0 and wui_front() == hwnd
 
 fn vw_swallow_for(hk, hwnd) = if hk != 0 and hwnd != 0 then win_kbhook_swallow(hwnd, 1) else 0
 
 # The screen position of the mouse; a screen point as a point of a window's client area.
 fn vw_cursor() =
-    let pt = buf_new(8) in
-    let ok = if os_platform() == "windows" then ws_callq("user32.dll", "GetCursorPos", ws_l1(buf_addr(pt))) else 0 in
-    {ok: ok != 0, x: ws_s32(pt, 0), y: ws_s32(pt, 4)}
+    if os_platform() == "linux" then
+        let p = xw_pointer() in
+        {ok: p.ok, x: p.x, y: p.y}
+    else
+        let pt = buf_new(8) in
+        let ok = if os_platform() == "windows" then (unsafe ws_callq("user32.dll", "GetCursorPos", ws_l1(buf_addr(pt)))) else 0 in
+        {ok: ok != 0, x: ws_s32(pt, 0), y: ws_s32(pt, 4)}
 
-fn vw_to_client(hwnd, x, y) =
+fn vw_to_client(hwnd, x, y) = if os_platform() == "linux" then xw_to_client(hwnd, x, y) else to_client(hwnd, x, y)
+
+priv fn to_client(hwnd, x, y) =
     let pt = buf_new(8) in
     let a = ws_put32(ws_put32(pt, 0, if x < 0 then x + 4294967296 else x), 4, if y < 0 then y + 4294967296 else y) in
-    let ok = if os_platform() == "windows" and hwnd != 0 then ws_callq("user32.dll", "ScreenToClient", ws_l2(hwnd, buf_addr(pt))) else 0 in
+    let ok = if os_platform() == "windows" and hwnd != 0 then (unsafe ws_callq("user32.dll", "ScreenToClient", ws_l2(hwnd, buf_addr(pt)))) else 0 in
     {ok: ok != 0, x: ws_s32(pt, 0), y: ws_s32(pt, 4)}
 
 # Moves a window (SetWindowPos with SWP_NOSIZE | SWP_NOZORDER) so its corner is at the screen point x, y.
 fn vw_place(hwnd, x, y) =
-    if os_platform() != "windows" or hwnd == 0 then
+    if os_platform() == "linux" then
+        xw_place(hwnd, x, y)
+    else if os_platform() != "windows" or hwnd == 0 then
         0
     else
-        ws_callq("user32.dll", "SetWindowPos", ws_l7(hwnd, 0, x, y, 0, 0, 5))
+        (unsafe ws_callq("user32.dll", "SetWindowPos", ws_l7(hwnd, 0, x, y, 0, 0, 5)))
 
-fn vw_left_held() = win_async_key_down(1) == 1
+fn vw_left_held() = wui_held(1) == 1
 
 # A picture of the tab strip or any panel, at x, y, pixel by pixel.
 fn vw_blit(win, pic, x, y) =
     if win.hwnd == 0 or pic.w <= 0 or pic.h <= 0 then
         0
     else
-        win_window_draw_rect(win.hwnd, pic.buf, pic.w, pic.h, 4 * pic.w, x, y, pic.w, pic.h)
+        wui_draw_rect(win.hwnd, pic.buf, pic.w, pic.h, 4 * pic.w, x, y, pic.w, pic.h)
 
 fn vw_black(win, x, y, w, h) =
     if win.hwnd == 0 or w <= 0 or h <= 0 then
         0
     else
-        win_window_draw_rect(win.hwnd, buf_new(16), 2, 2, 8, x, y, w, h)
+        wui_draw_rect(win.hwnd, buf_new(16), 2, 2, 8, x, y, w, h)
 
 # Item 56: a picture (4:2:0 or 4:4:4) whole inside the tile x, y, w, h, with its proportions.
 fn vw_tile_fit(fw, fh, x, y, w, h) =
@@ -115,7 +129,7 @@ fn vw_draw_tile(win, frame, x, y, w, h) =
     else
         let r = vw_tile_fit(frame.w, frame.h, x, y, w, h) in
         let img = avc444.a444_bgra(frame) in
-        win_window_draw_rect(win.hwnd, img, frame.w, frame.h, 4 * frame.w, r.x, r.y, r.w, r.h)
+        wui_draw_rect(win.hwnd, img, frame.w, frame.h, 4 * frame.w, r.x, r.y, r.w, r.h)
 
 fn test_vw_tile_fit() =
     let a = vw_tile_fit(1920, 1080, 0, 0, 400, 400) in
@@ -125,12 +139,15 @@ fn test_vw_tile_fit() =
 fn vw_close(win) =
     let r = if win.hook != 0 then win_kbhook_remove(win.hook) else 0 in
     if win.hwnd != 0 then
-        win_window_destroy(win.hwnd)
+        wui_destroy(win.hwnd)
     else
         0
 
 # The same window without the picture's keyboard hook (a terminal, the files page): Windows keeps its own keys.
-fn vw_unhook(win) = let z = if win.hook != 0 then win_kbhook_remove(win.hook) else 0 in {win with hook: 0}
+fn vw_unhook(win) =
+    let g = grab(win.hwnd, false) in
+    let z = if win.hook != 0 then win_kbhook_remove(win.hook) else 0 in
+    {win with hook: 0}
 
 # Request 29: where Win, Alt+Tab and the like go. keys = "always" (to the remote computer while the viewer is in front),
 # "full" (only while the window is enlarged to the whole screen) or "off" (they stay on this computer). With the hook
@@ -139,8 +156,9 @@ fn vw_keys_on(keys, full) = keys == "always" or keys == "full" and full
 
 fn vw_capture(win, keys, full) =
     let on = win.hook != 0 and vw_keys_on(keys, full) in
+    let gr = if keys != win.keys or full != win.full then grab(win.hwnd, vw_keys_on(keys, full)) else 0 in
     let z = if win.hook != 0 and win.hwnd != 0 then win_kbhook_swallow(win.hwnd, if on then 1 else 0) else 0 in
-    {win with keys: keys, capture: on}
+    {win with keys: keys, full: full, capture: on}
 
 # Hook events this turn: only while the viewer is in front, and never software-injected keys.
 fn vw_hook_keys(evs, front) =
@@ -149,9 +167,9 @@ fn vw_hook_keys(evs, front) =
     else
         seq_filter(evs, fn(e) => not (e.injected == 1 or e.injected == true))
 
-fn vw_title(win, text) = let z = win_window_set_title(win.hwnd, text) in win
+fn vw_title(win, text) = let z = wui_set_title(win.hwnd, text) in win
 
-priv fn locks() = {caps: (win_key_state(vk_capital())).toggled == 1, num: (win_key_state(vk_numlock())).toggled == 1}
+priv fn locks() = {caps: (wui_key(vk_capital())).toggled == 1, num: (wui_key(vk_numlock())).toggled == 1}
 
 priv fn xt_of(e) = e.scan + (if e.extended == 1 or e.extended == true then 256 else 0)
 
@@ -162,7 +180,9 @@ fn vw_msg_dropfiles() = 563
 # The files dropped on the window (WM_DROPFILES, wParam = HDROP), at most vw_max_drop() per drop; the HDROP is freed.
 fn vw_max_drop() = 64
 
-fn vw_dropped(hdrop) =
+fn vw_dropped(hdrop) = if os_platform() == "linux" then seq_take(xw_dropped(), vw_max_drop()) else drop_files(hdrop)
+
+priv fn drop_files(hdrop) =
     let n = win_drop_count(hdrop) in
     let k = if n > vw_max_drop() then vw_max_drop() else n in
     let ps = seq_filter(seq_map(seq_range(0, k), fn(i) => win_drop_path(hdrop, i)), fn(p) => p != "") in
@@ -261,24 +281,30 @@ fn test_vw_wheel_at() = (vw_wheel_at({kind: "wheel", x: 2500, y: 900, delta: 120
 # how far it went is sent; the shortcut (Ctrl+Alt+G by default) turns it on and off.
 fn vw_relative(win, on) =
     let z = if on then vw_recenter(win.hwnd) else 0 in
-    let c = win_cursor_show(not on) in
+    let c = if os_platform() == "linux" then xw_cursor(win.hwnd, not on) else win_cursor_show(not on) in
     {win with rel: on}
 
 priv fn win_cursor_show(on) =
     if os_platform() != "windows" then
         0
     else
-        ws_callq("user32.dll", "ShowCursor", ws_l1(if on then 1 else 0))
+        (unsafe ws_callq("user32.dll", "ShowCursor", ws_l1(if on then 1 else 0)))
 
 fn vw_recenter(hwnd) =
-    let s = win_window_client_size(hwnd) in
+    let s = wui_client_size(hwnd) in
+    if os_platform() == "linux" then
+        xw_warp(hwnd, s.width / 2, s.height / 2)
+    else
+        recenter(hwnd, s)
+
+priv fn recenter(hwnd, s) =
     let pt = buf_new(8) in
     let a = ws_put32(ws_put32(pt, 0, s.width / 2), 4, s.height / 2) in
-    let ok = if os_platform() == "windows" and hwnd != 0 then ws_callq("user32.dll", "ClientToScreen", ws_l2(hwnd, buf_addr(pt))) else 0 in
+    let ok = if os_platform() == "windows" and hwnd != 0 then (unsafe ws_callq("user32.dll", "ClientToScreen", ws_l2(hwnd, buf_addr(pt)))) else 0 in
     if ok == 0 then
         0
     else
-        ws_callq("user32.dll", "SetCursorPos", ws_l2(ws_s32(pt, 0), ws_s32(pt, 4)))
+        (unsafe ws_callq("user32.dll", "SetCursorPos", ws_l2(ws_s32(pt, 0), ws_s32(pt, 4))))
 
 priv fn ws_s32(b, o) = let v = ws_u32(b, o) in if v >= 2147483648 then v - 4294967296 else v
 
@@ -320,32 +346,52 @@ priv fn one_event(acc, e0, size, l, now, hooked) =
         else if e.kind == "mouse_move" then
             acc_add(a1, viewer.viewer_move(a1.st, p.x, p.y, g.w, g.h))
         else if e.kind == "button_down" or e.kind == "button_up" then
-            acc_add(a1, viewer.viewer_button(a1.st, e.button, e.kind == "button_down", p.x, p.y, g.w, g.h))
+            acc_add(a1, viewer.viewer_button(a1.st, vw_button_of(acc.swap, e.button), e.kind == "button_down", p.x, p.y, g.w, g.h))
         else
-            acc_add(a1, viewer.viewer_wheel(a1.st, if e.kind == "hwheel" then e.delta else 0, if e.kind == "wheel" then e.delta else 0, p.x, p.y, g.w, g.h))
+            let d = vw_wheel_of(acc.inv, e.delta) in
+            acc_add(a1, viewer.viewer_wheel(a1.st, if e.kind == "hwheel" then d else 0, if e.kind == "wheel" then d else 0, p.x, p.y, g.w, g.h))
     else if e.kind == "other" and e.msg == vw_msg_dropfiles() then
         {acc with drops: seq_concat(acc.drops, vw_dropped(e.wparam))}
     else
         acc
 
+# 16 §21: the left and right buttons swapped and the wheel turned around, only for what goes to the other computer.
+# mouse.txt in the person's LumeDesk folder keeps both: "swap=on" and "wheel=on", one a line.
+fn vw_button_of(swap, b) = if not swap then b else if b == 1 then 2 else if b == 2 then 1 else b
+
+fn vw_wheel_of(inv, d) = if inv then 0 - d else d
+
+fn vw_mouse_file() = "mouse.txt"
+
+fn vw_mouse_text(win) = "swap=" + (if win.swap then "on" else "off") + chr(10) + "wheel=" + (if win.inv then "on" else "off") + chr(10)
+
+fn vw_mouse_load(win, text) =
+    let has = fn(w) => seq_any(split(text, chr(10)), fn(l) => l == w or l == w + chr(13)) == 1 in
+    {win with swap: has("swap=on"), inv: has("wheel=on")}
+
+fn test_vw_mouse_choices() =
+    let w = {swap: true, inv: false} in
+    let z = {swap: false, inv: false} in
+    vw_button_of(true, 1) == 2 and vw_button_of(true, 2) == 1 and vw_button_of(true, 3) == 3 and vw_button_of(false, 1) == 1 and vw_wheel_of(true, 120) == 0 - 120 and vw_wheel_of(false, 120) == 120 and vw_mouse_load(z, vw_mouse_text(w)) == w and vw_mouse_load(w, "") == z and vw_mouse_load(z, "wheel=on\r\njunk") == {swap: false, inv: true}
+
 # Releases the keys that went down in the window but are no longer physically held.
 priv fn reconcile(acc, l, now) =
-    seq_fold(acc.held, {acc with held: Nil}, fn(a, h) => if win_async_key_down(h.vk) == 1 then {a with held: seq_concat(a.held, [h])} else acc_add(a, viewer.viewer_key(a.st, h.vk, h.xt, false, l.caps, l.num, now)))
+    seq_fold(acc.held, {acc with held: Nil}, fn(a, h) => if wui_held(h.vk) == 1 then {a with held: seq_concat(a.held, [h])} else acc_add(a, viewer.viewer_key(a.st, h.vk, h.xt, false, l.caps, l.num, now)))
 
 fn vw_events(win, st, now) =
-    let evs = win_window_events(win.hwnd) in
+    let evs = wui_events(win.hwnd) in
     let hooked = win.hook != 0 and win.capture in
     let raw = if win.hook != 0 then win_kbhook_events() else Nil in
-    let keys = if hooked then vw_hook_keys(raw, win_get_foreground() == win.hwnd) else Nil in
-    let size = win_window_client_size(win.hwnd) in
+    let keys = if hooked then vw_hook_keys(raw, wui_front() == win.hwnd) else Nil in
+    let size = wui_client_size(win.hwnd) in
     let l = locks() in
-    let a = seq_fold(evs, {draw: win.draw, pen: win.pen, rel: win.rel, hwnd: win.hwnd, st: st, send: Nil, held: win.held, closed: false, drops: Nil, bar: Nil, top: win.top, mode: win.mode, zoom: win.zoom, mx: win.mx, my: win.my, panels: win.panels, acts: Nil, eaten: win.eaten, sc: win.sc}, fn(acc, e) => one_event(acc, e, size, l, now, hooked)) in
+    let a = seq_fold(evs, {draw: win.draw, pen: win.pen, rel: win.rel, hwnd: win.hwnd, st: st, send: Nil, held: win.held, closed: false, drops: Nil, bar: Nil, top: win.top, mode: win.mode, zoom: win.zoom, mx: win.mx, my: win.my, panels: win.panels, acts: Nil, eaten: win.eaten, sc: win.sc, swap: win.swap, inv: win.inv}, fn(acc, e) => one_event(acc, e, size, l, now, hooked)) in
     let a2 = seq_fold(keys, a, fn(acc, k) => key_event(acc, k.vk, k.scan + (if k.extended == 1 or k.extended == true then 256 else 0), k.down == 1 or k.down == true, l, now)) in
     # With the hook in front, the keys are swallowed from the local system, so the async state never sees them down:
     # the hook's own key ups keep `held` right, and only losing the front releases what is held (11/12/2026: Ctrl was
     # dropped every turn, so Ctrl+V and every shortcut never matched).
-    let r = if hooked and win_get_foreground() == win.hwnd then a2 else reconcile(a2, l, now) in
-    {win: {win with held: r.held, mx: r.mx, my: r.my, eaten: r.eaten, pen: r.pen}, st: r.st, send: r.send, closed: r.closed or win_window_alive(win.hwnd) == 0, drops: r.drops, bar: r.bar, acts: r.acts}
+    let r = if hooked and wui_front() == win.hwnd then a2 else reconcile(a2, l, now) in
+    {win: {win with held: r.held, mx: r.mx, my: r.my, eaten: r.eaten, pen: r.pen}, st: r.st, send: r.send, closed: r.closed or wui_alive(win.hwnd) == 0, drops: r.drops, bar: r.bar, acts: r.acts}
 
 # The parts of the window around a picture placed at v, below the bar.
 fn vw_margins(v, top, w, h) =
@@ -420,9 +466,9 @@ priv fn piece(win, v, fw, fh, r) =
     let cw = r.x1 - r.x0 in
     let ch = r.y1 - r.y0 in
     if cw == fw and ch == fh then
-        win_window_draw_rect(win.hwnd, win.img, fw, fh, 4 * fw, d.x, d.y, d.w, d.h)
+        wui_draw_rect(win.hwnd, win.img, fw, fh, 4 * fw, d.x, d.y, d.w, d.h)
     else
-        win_window_draw_rect(win.hwnd, vw_cut(win.img, fw, r.x0, r.y0, cw, ch), cw, ch, 4 * cw, d.x, d.y, d.w, d.h)
+        wui_draw_rect(win.hwnd, vw_cut(win.img, fw, r.x0, r.y0, cw, ch), cw, ch, 4 * cw, d.x, d.y, d.w, d.h)
 
 # A rectangle of a picture w pixels wide.
 fn vw_cut(img, w, x, y, cw, ch) =
@@ -442,13 +488,13 @@ fn vw_compose(p, v, img, fw, fh) =
     let w = x1 - x0 in
     let h = y1 - y0 in
     let b = buf_new(4 * w * h) in
+    let a = seq_fold(seq_range(0, p.h), 0, fn(acc, r) => let k = buf_copy(b, 4 * ((p.y - y0 + r) * w + p.x - x0), p.buf, 4 * r * p.w, 4 * p.w) in 0) in
     let dot = fn(x, y) => let sx = if v.w <= 0 then 0 - 1 else (x - v.x) * fw / v.w in
         let sy = if v.h <= 0 then 0 - 1 else (y - v.y) * fh / v.h in
         if has and x >= v.x and y >= v.y and sx < fw and sy < fh then
             (let k = buf_copy(b, 4 * ((y - y0) * w + x - x0), img, 4 * (sy * fw + sx), 4) in 0)
         else
             (let k = buf_copy(b, 4 * ((y - y0) * w + x - x0), black(), 0, 4) in 0) in
-    let a = seq_fold(seq_range(0, p.h), 0, fn(acc, r) => let k = buf_copy(b, 4 * ((p.y - y0 + r) * w + p.x - x0), p.buf, 4 * r * p.w, 4 * p.w) in 0) in
     let c = seq_fold(p.corners, 0, fn(acc, q) => dot(p.x + q.x, p.y + q.y)) in
     let e = seq_fold(seq_range(y0, y1), 0, fn(acc, y) => if y < p.y or y >= p.y + p.h then seq_fold(seq_range(x0, x1), 0, fn(z, x) => dot(x, y)) else (let l = seq_fold(seq_range(x0, p.x), 0, fn(z, x) => dot(x, y)) in seq_fold(seq_range(p.x + p.w, x1), 0, fn(z, x) => dot(x, y)))) in
     {x: x0, y: y0, w: w, h: h, buf: b}
@@ -456,7 +502,7 @@ fn vw_compose(p, v, img, fw, fh) =
 priv fn black() = buf_new(4)
 
 # The panels alone (no picture yet).
-fn vw_panels(win) = seq_fold(win.panels, 0, fn(acc, p) => win_window_draw_rect(win.hwnd, p.buf, p.w, p.h, 4 * p.w, p.x, p.y, p.w, p.h))
+fn vw_panels(win) = seq_fold(win.panels, 0, fn(acc, p) => wui_draw_rect(win.hwnd, p.buf, p.w, p.h, 4 * p.w, p.x, p.y, p.w, p.h))
 
 # Request 33: the mini map. While the picture (zoom or real size) is larger than the window, a small copy of the whole
 # remote screen sits in the lower right corner with a white frame around the part that is shown. It is one more panel,
@@ -498,14 +544,14 @@ fn vw_minimap(win, v, fw, fh, w, h) =
 # Puts win.img (w x h) in its place and the panels over it. The rest of the window is painted black only when one of
 # the places changes (black under the picture too made a quiet screen blink; 10/12/2026).
 priv fn put(win0, w, h) =
-    let size = win_window_client_size(win0.hwnd) in
+    let size = wui_client_size(win0.hwnd) in
     let v = vw_view_zoom(win0.mode, win0.zoom, w, h, size.width, size.height, win0.top, win0.mx, win0.my) in
     let win = {win0 with panels: seq_concat(win0.panels, vw_minimap(win0, v, w, h, size.width, size.height))} in
     let key = seq_fold(win.panels, str(size.width) + "x" + str(size.height) + ":" + str(win.top) + ":" + win.mode + ":" + str(v.w) + "x" + str(v.h), fn(acc, p) => acc + ":" + str(p.x) + "," + str(p.y) + "," + str(p.w) + "," + str(p.h)) in
-    let z = if key == win.shown then 0 else seq_fold(vw_margins(v, win.top, size.width, size.height), 0, fn(acc, r) => acc + win_window_draw_rect(win.hwnd, buf_new(16), 2, 2, 8, r.x, r.y, r.w, r.h)) in
+    let z = if key == win.shown then 0 else seq_fold(vw_margins(v, win.top, size.width, size.height), 0, fn(acc, r) => acc + wui_draw_rect(win.hwnd, buf_new(16), 2, 2, 8, r.x, r.y, r.w, r.h)) in
     let ps = vw_pieces(vw_visible(v, w, h, win.top, size.width, size.height), seq_map(win.panels, fn(p) => vw_hole(v, w, h, p))) in
     let d = seq_fold(ps, 0, fn(acc, r) => acc + piece(win, v, w, h, r)) in
-    let e = seq_fold(win.panels, 0, fn(acc, p) => let c = vw_compose(p, v, win.img, w, h) in acc + win_window_draw_rect(win.hwnd, c.buf, c.w, c.h, 4 * c.w, c.x, c.y, c.w, c.h)) in
+    let e = seq_fold(win.panels, 0, fn(acc, p) => let c = vw_compose(p, v, win.img, w, h) in acc + wui_draw_rect(win.hwnd, c.buf, c.w, c.h, 4 * c.w, c.x, c.y, c.w, c.h)) in
     {win0 with shown: key}
 
 # I420 planes -> BGRA (buf_i420_to_bgra, BT.601 limited range) -> StretchDIBits into the letterbox rectangle.
@@ -540,9 +586,10 @@ fn test_vwin_hook_keys() =
     count(vw_hook_keys(evs, true)) == 2 and vw_hook_keys(evs, false) == Nil and (seq_nth(vw_hook_keys(evs, true), 1)).vk == 9
 
 # Off Windows the window cannot open and every call answers safely.
+# Without a desktop to draw on the window is refused. The test points DISPLAY at :97, where no X server listens, so it
+# never opens a window on the screen of whoever runs it (an empty DISPLAY means :0, the person's own screen).
 fn test_vwin_off_windows() =
-    let o = vw_open("x", 10, 10) in
-    os_platform() == "windows" or (not o.ok and o.err == "failed to create the viewer window")
+    os_platform() == "windows" or (let old = os_getenv("DISPLAY") in let s = os_setenv("DISPLAY", ":97") in let o = vw_open("x", 10, 10) in let r = os_setenv("DISPLAY", old) in not o.ok and o.err == "failed to create the viewer window")
 
 # The picture keeps clear of the bar in every mode, and the mouse points at the same place of the remote screen.
 fn test_vwin_view() =

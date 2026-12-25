@@ -10,7 +10,7 @@
 # Every size is checked before the buffer is allocated: t 1..16, p 1..16, m from 8p KiB to a2id_max_kib(), salt of
 # at least 8 bytes, tag of 4..1024 bytes, password, key and associated data of at most 4 KiB each.
 
-use seq
+use std/seq
 use ../codec/octets
 use blake2b
 
@@ -96,13 +96,11 @@ priv fn out_into(w, r, db, dof, keep, i) =
 
 priv fn each(i, n, f) = if i >= n then 0 else let z = f(i) in each(i + 1, n, f)
 
-# G(X, Y) of §3.5 into dst at doff: R = X xor Y, eight row rounds and eight column rounds on a copy of R, then the
-# result xor R (xor the old dst block too when keep is true, version 0x13 from the second pass on).
-# ctx.r and ctx.w are two scratch buffers of 1024 bytes.
-priv fn g_into(ctx, xb, xo, yb, yo, db, dof, keep) =
-    let r = ctx.r in
-    let w = ctx.w in
-    let a = xor_into(r, xb, xo, yb, yo, 0) in
+# G(X, Y) of §3.5 in two steps, so that X, Y and the destination may be blocks of one buffer (one owner changes a
+# buffer, readers only read): xor_into(r, X, Y) makes R = X xor Y; g_mix then runs eight row rounds and eight column
+# rounds on a copy of R in w and writes the result xor R at dof (xor the old block too when keep is true, version 0x13
+# from the second pass on). r and w are the two scratch buffers of 1024 bytes of the context.
+priv fn g_mix(r, w, db, dof, keep) =
     let c = buf_copy(w, 0, r, 0, 1024) in
     let rows = rounds(w, 0) in
     let cols = rounds_col(w, 0) in
@@ -132,8 +130,10 @@ fn a2id_index(pass, slice, index, same, seg, q, j1) =
 # Next address block: the counter (word 6 of the input block) goes up, then address = G(0, G(0, input)).
 priv fn next_addresses(ctx) =
     let c = sw(ctx.inp, 6, gw(ctx.inp, 6) +% 1) in
-    let a = g_into(ctx, ctx.zero, 0, ctx.inp, 0, ctx.addr, 0, false) in
-    g_into(ctx, ctx.zero, 0, ctx.addr, 0, ctx.addr, 0, false)
+    let a = xor_into(ctx.r, ctx.zero, 0, ctx.inp, 0, 0) in
+    let b = g_mix(ctx.r, ctx.w, ctx.addr, 0, false) in
+    let d = xor_into(ctx.r, ctx.zero, 0, ctx.addr, 0, 0) in
+    g_mix(ctx.r, ctx.w, ctx.addr, 0, false)
 
 priv fn segment(ctx, pass, slice, lane) =
     let ind = pass == 0 and slice < 2 in
@@ -150,7 +150,8 @@ priv fn fill_one(ctx, pass, slice, lane, i, ind) =
     let pr = if ind then gw(ctx.addr, i % 128) else buf_get_u64le(ctx.mem, 1024 * prev) in
     let rl = if pass == 0 and slice == 0 then lane else oct_lsr(pr, 32) % ctx.p in
     let ri = a2id_index(pass, slice, i, rl == lane, ctx.seg, ctx.q, lo32(pr)) in
-    g_into(ctx, ctx.mem, 1024 * prev, ctx.mem, 1024 * (rl * ctx.q + ri), ctx.mem, 1024 * cur, pass > 0)
+    let x = xor_into(ctx.r, ctx.mem, 1024 * prev, ctx.mem, 1024 * (rl * ctx.q + ri), 0) in
+    g_mix(ctx.r, ctx.w, ctx.mem, 1024 * cur, pass > 0)
 
 priv fn le32(n) = oct_u32le(n)
 

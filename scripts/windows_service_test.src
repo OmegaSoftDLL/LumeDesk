@@ -7,9 +7,9 @@
 # service uninstall (sempre, mesmo se um passo falhar). Sem privilégio de administrador o install falha e o teste
 # para com "rode como administrador".
 
-use seq
-use process
-use winsys
+use std/seq
+use std/process
+use std/winsys
 
 priv fn says(x) = emit(x + chr(10))
 

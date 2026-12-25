@@ -2,7 +2,7 @@
 # in a child process, and a TLS 1.3 browser stand-in (gateway/web_server test client) in the parent. Kept apart from
 # the panel modules so lumedesk-server does not carry test code.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/test_ports
 use ../control/client
@@ -91,7 +91,7 @@ fn test_panel_end_to_end() =
     let pc = port(1) in
     let pa = port(2) in
     let pp = port(3) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => panel_proc(pc, pa, pp, 12000)))
     else

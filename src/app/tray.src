@@ -18,9 +18,9 @@
 # account can reach, unlike a named pipe): window.pid names the open window; window.show is a request. The asker waits
 # until the window takes (removes) the request; if nobody does, the old pid is stale and the asker opens the window.
 
-use seq
-use winsys
-use sysinfo
+use std/seq
+use std/winsys
+use std/sysinfo
 use installer
 
 fn tray_msg() = 273
@@ -107,9 +107,17 @@ priv fn taken(n) =
         let z = os_sleep_ms(50) in
         taken(n - 1)
 
+# The process of that number is there; on Linux it must also be a LumeDesk (numbers are used again).
+priv fn running(pid) =
+    if os_platform() != "linux" then
+        process_session_id(pid) >= 0
+    else
+        let p = "/proc/" + str(pid) + "/comm" in
+        fs_path_exists(p) == 1 and slice(fs_read_file(p), 0, 8) == "lumedesk"
+
 fn tray_claim(want) =
     let pid = tray_pid(installer.ins_user_read(pid_file())) in
-    let alive = pid > 0 and pid != os_getpid() and process_session_id(pid) >= 0 in
+    let alive = pid > 0 and pid != os_getpid() and running(pid) in
     if alive and tray_ask(if want == "tray" then "ping" else "show") and taken(60) then
         false
     else

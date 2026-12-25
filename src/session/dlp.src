@@ -16,7 +16,7 @@
 #   - A fonte 5×7 e o desenho seguem a especificação: largura em caracteres Unicode,
 #     canto de baixo em sat_sub(h, th + 8), nada desenhado com w < tw + 16 ou h < th.
 
-use seq
+use std/seq
 use ../codec/strings
 
 fn policy_default() = {max_copy_of_host: 65536, max_paste_node_host: 65536, max_keypresses_per_s: 50}
@@ -34,7 +34,7 @@ fn check_clipboard(pol, direction, n) =
 
 fn keypresses(max_allowed) = {max_allowed: max_allowed, tokens: max_allowed * 1000, t: 0 - 1}
 
-priv fn dlp_reload(tokens, dt, max_allowed)
+priv fn dlp_reload(tokens: int, dt: int, max_allowed: int)
   requires tokens >= 0 and tokens <= max_allowed * 1000 and dt >= 0 and max_allowed >= 0 and max_allowed <= 10000
   ensures result >= 0 and result <= max_allowed * 1000
 = let cap = max_allowed * 1000 in
@@ -156,7 +156,7 @@ fn text_height(scale) = 7 * scale
 fn text_mark(user_name, ip, session, ts_ms) = user_name + " | " + ip + " | " + session + " | " + str(ts_ms)
 
 # c + ((255 - c)·α + 127) / 255
-fn mix_in(c, alpha)
+fn mix_in(c: int, alpha: int)
   requires c >= 0 and c <= 255 and alpha >= 0 and alpha <= 255
   ensures result >= c and result <= 255
 = c + ((255 - c) * alpha + 127) / 255
@@ -192,7 +192,11 @@ fn hand_back(q, w, s) =
 # The forensic watermark of the policy ("watermark": true) on a captured picture before it is encoded (12/12/2026: the
 # decision reached the agent but no frame was marked). Only pictures whose rows are exactly w pixels wide.
 fn dlp_watermark(bgra, stride_px, w, h, t, alpha) =
-    if alpha <= 0 or stride_px != w or count(bgra) < 4 * w * h then bgra else (let q = (mark_as(buf_from_str(bgra), w, h, t, alpha, 2)).q in buf_to_str(q, 0, buf_len(q)))
+    if alpha <= 0 or stride_px != w or count(bgra) < 4 * w * h then
+        bgra
+    else
+        let q = (mark_as(buf_from_str(bgra), w, h, t, alpha, 2)).q in
+        buf_to_str(q, 0, buf_len(q))
 
 priv fn mark_as(q, w, h, t, alpha, scale) =
     let tw = width_text(t, scale) in

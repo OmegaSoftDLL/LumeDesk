@@ -12,7 +12,7 @@
 #     a carência não é gravada e cada sessão pergunta (o Rust usava o nome declarado, que é falsificável).
 #   - §9 item 3: o estado do host (usuário logado, sessão travada) vem do chamador; nada de estado fixo.
 
-use seq
+use std/seq
 
 fn desktop_notify() = 1
 
@@ -48,7 +48,7 @@ fn required(channel) =
     else
         files_prompt()
 
-fn timeout_min(t)
+fn timeout_min(t: int)
   ensures result >= 1
 = if t < 1 then 1 else t
 

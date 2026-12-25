@@ -1,0 +1,89 @@
+# completion.src — T15: Tab completes lumedesk commands, options and the names of the computers of the network
+#
+#   lumedesk completion powershell|bash     prints the text to put in the shell's profile; nothing is installed
+#   lumedesk __complete <words> -- <cur>    what that text asks at each Tab: one candidate per line
+#
+# Options are read from the help texts, so they never differ from what the program takes. Names come from the node's
+# status file and pass a filter (letters, digits, "-" and "."), since they were chosen on other computers and the shell
+# puts them on its command line.
+
+use std/seq
+use std/sysinfo
+use netdiag
+use ../session/agent_args
+use ../session/client_args
+use ../service/conout
+
+priv fn starts(t, p) = count(t) >= count(p) and slice(t, 0, count(p)) == p
+
+fn cpl_name_ok(t) = count(t) >= 1 and count(t) <= 253 and at(t, 0) != "-" and at(t, 0) != "." and seq_all(seq_range(0, count(t)), fn(i) => let o = ord(at(t, i)) in (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 45 or o == 46) == 1
+
+fn cpl_commands() = ["connect", "send", "account", "network", "book", "wol", "import-wg", "status", "ping", "netcheck", "whois", "nc", "phone", "lock", "tpm", "passkeys", "support", "coordinator", "relay", "admin", "panel", "release", "invite", "play", "mcp", "install", "uninstall", "service", "completion", "help", "version"]
+
+priv fn second(cmd) =
+    if cmd == "network" then ["create", "setup", "restore", "vpn", "exit", "settings"]
+    else if cmd == "account" then ["register", "verify", "login", "join", "find", "share", "accept", "shares", "unshare", "recover", "reset", "logout", "status"]
+    else if cmd == "book" then ["list", "add", "remove"]
+    else if cmd == "phone" then ["add", "list", "remove"]
+    else if cmd == "lock" then ["keygen", "machines", "sign", "add", "remove", "on", "off", "show"]
+    else if cmd == "tpm" then ["on", "off", "status"]
+    else if cmd == "passkeys" then ["prepare", "on", "off", "status"]
+    else if cmd == "service" then ["install", "uninstall", "start", "stop"]
+    else if cmd == "completion" then ["powershell", "bash"]
+    else Nil
+
+# The "--words" of a help text, each once.
+fn cpl_options_of(text) =
+    let z = count(text) in
+    let ok = fn(i) => i < z and (let o = ord(at(text, i)) in (o >= 97 and o <= 122) or (o >= 48 and o <= 57) or o == 45) in
+    let r = seq_fold(seq_range(0, z + 1), {from: 0 - 1, xs: Nil}, fn(acc, i) => if acc.from < 0 then (if i + 2 < z and slice(text, i, i + 2) == "--" and ok(i + 2) and at(text, i + 2) != "-" and (i == 0 or at(text, i - 1) != "-") then {acc with from: i} else acc) else if ok(i) then acc else (let w = slice(text, acc.from, i) in {from: 0 - 1, xs: if seq_any(acc.xs, fn(x) => x == w) == 1 then acc.xs else Cons(w, acc.xs)})) in
+    seq_rev(r.xs)
+
+# words = what is already typed after "lumedesk"; cur = the beginning of the word at the cursor. Nothing = the shell
+# completes files, as it does by itself.
+fn cpl_candidates(words, cur, names) =
+    let cmd = if words == Nil then "" else seq_nth(words, 0) in
+    let n = count(words) in
+    let to_pc = cmd == "connect" or cmd == "send" or cmd == "ping" or cmd == "whois" or cmd == "nc" in
+    let xs = if starts(cur, "-") then (if cmd == "connect" or cmd == "send" then cpl_options_of(client_help()) else if cmd == "" or starts(cmd, "-") then cpl_options_of(agent_help()) else Nil)
+        else if n == 0 then cpl_commands()
+        else if n == 1 and to_pc then names
+        else if n == 1 then second(cmd)
+        else if n == 2 and words == ["network", "vpn"] then ["on", "off"]
+        else if n == 2 and words == ["network", "exit"] then Cons("off", names)
+        else Nil in
+    seq_filter(xs, fn(x) => starts(x, cur))
+
+# The last "--" splits the typed words from the one at the cursor (absent when it is empty).
+fn cpl_split(args) =
+    let k = seq_fold(seq_range(0, count(args)), 0 - 1, fn(acc, i) => if seq_nth(args, i) == "--" then i else acc) in
+    if k < 0 then {words: args, cur: ""} else {words: seq_take(args, k), cur: if k + 1 < count(args) then seq_nth(args, k + 1) else ""}
+
+fn cpl_main(args) =
+    let p = cpl_split(args) in
+    let xs = cpl_candidates(p.words, p.cur, seq_filter(ndg_names(), fn(n) => cpl_name_ok(n))) in
+    let o = con_out(seq_fold(xs, "", fn(acc, x) => acc + x + chr(10))) in
+    0
+
+priv fn powershell_text() = "Register-ArgumentCompleter -Native -CommandName lumedesk,lumedesk.exe -ScriptBlock \{" + chr(10) + "  param($word, $ast, $pos)" + chr(10) + "  $w = @($ast.CommandElements | Select-Object -Skip 1 | ForEach-Object \{ \"$_\" })" + chr(10) + "  if ($word -ne '' -and $w.Count -gt 0) \{ $w = @($w | Select-Object -First ($w.Count - 1)) }" + chr(10) + "  & lumedesk __complete @w '--' $word | ForEach-Object \{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }" + chr(10) + "}" + chr(10)
+
+priv fn bash_text() = "_lumedesk() \{" + chr(10) + "  local IFS=$'\\n'" + chr(10) + "  COMPREPLY=($(lumedesk __complete \"$\{COMP_WORDS[@]:1:COMP_CWORD-1}\" -- \"$\{COMP_WORDS[COMP_CWORD]}\" 2>/dev/null))" + chr(10) + "}" + chr(10) + "complete -o default -F _lumedesk lumedesk" + chr(10)
+
+fn cpl_text(shell) = if shell == "powershell" then powershell_text() else if shell == "bash" then bash_text() else ""
+
+fn cpl_print_main(args) =
+    let t = if count(args) == 1 then cpl_text(seq_nth(args, 0)) else "" in
+    if t == "" then
+        let e = con_out("usage: lumedesk completion powershell|bash" + chr(10) + "  PowerShell: lumedesk completion powershell | Out-String | Invoke-Expression   (in your profile to keep it)" + chr(10) + "  bash:       source <(lumedesk completion bash)" + chr(10)) in
+        2
+    else
+        let o = con_out(t) in
+        0
+
+fn test_cpl_candidates() =
+    let names = ["acer.lume", "dell.lume"] in
+    cpl_candidates(Nil, "ne", names) == ["network", "netcheck"] and cpl_candidates(["ping"], "", names) == names and cpl_candidates(["connect"], "de", names) == ["dell.lume"] and cpl_candidates(["network"], "v", names) == ["vpn"] and cpl_candidates(["network", "vpn"], "", names) == ["on", "off"] and cpl_candidates(["network", "exit"], "", names) == ["off", "acer.lume", "dell.lume"] and cpl_candidates(["send", "pc"], "", names) == Nil and cpl_candidates(["play"], "", names) == Nil and
+    seq_any(cpl_candidates(["connect"], "--pass", Nil), fn(x) => x == "--password") == 1 and seq_any(cpl_candidates(Nil, "--tu", Nil), fn(x) => x == "--tun") == 1
+
+fn test_cpl_parts() =
+    cpl_options_of("a --one-two=<x> b--no --one-two\n---x --y") == ["--one-two", "--no", "--y"] and cpl_split(["ping", "--", "ac"]) == {words: ["ping"], cur: "ac"} and cpl_split(["ping", "--"]) == {words: ["ping"], cur: ""} and cpl_split(Nil) == {words: Nil, cur: ""} and not cpl_name_ok("a;b") and not cpl_name_ok("$(x)") and not cpl_name_ok("-x") and cpl_name_ok("pc-1.lume") and cpl_text("zsh") == "" and starts(cpl_text("bash"), "_lumedesk() \{\n") and starts(cpl_text("powershell"), "Register-ArgumentCompleter")

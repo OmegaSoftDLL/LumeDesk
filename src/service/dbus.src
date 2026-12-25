@@ -1,0 +1,304 @@
+# dbus.src: a small D-Bus client, for what a Linux desktop offers only there: notices and the icon next to the clock
+#
+#   dbus_open(address) -> fd              the session bus ("" = the one of this person), after the greeting; -1 = none
+#   dbus_send(fd, m) -> bool              m = dbus_msg(kind, serial, dest, path, iface, member, reply_to, sig, body)
+#   dbus_ask(fd, m) -> {ok, sig, body, others}     sends and waits for its answer; calls that came meanwhile are in others
+#   dbus_next(fd) -> {has, lost, m}       a message that already arrived
+#   dbus_tell(title, text) -> 1|0         a notice next to the clock for the person at this computer (any system)
+#   dbus_str, dbus_u32, dbus_i32, dbus_bool, dbus_arr, ...     put one value after what is already in a body, aligned
+#
+# Everything read is checked against its own length; a message over dbus_max() ends the connection.
+
+use std/seq
+use std/winsys
+use ../codec/octets
+use linux_seat
+
+fn dbus_max() = 1048576
+
+priv fn u32(v) = oct_le(if v < 0 then v + 4294967296 else v, 4)
+
+fn dbus_pad(s, n) = s + oct_repeat(0, (n - count(s) % n) % n)
+
+fn dbus_u32(b, v) = dbus_pad(b, 4) + u32(v)
+
+fn dbus_i32(b, v) = dbus_u32(b, v)
+
+fn dbus_bool(b, v) = dbus_u32(b, if v then 1 else 0)
+
+fn dbus_str(b, s) = dbus_u32(b, count(s)) + s + "\0"
+
+fn dbus_sig(b, s) = b + chr(count(s)) + s + "\0"
+
+# An array: its length in bytes (without the padding before the first element), the padding, the elements. each(b, x)
+# puts one element at the end of b.
+fn dbus_arr(b, align, xs, each) =
+    let h = dbus_pad(b, 4) in
+    let from = dbus_pad(h + "\0\0\0\0", align) in
+    let all = seq_fold(xs, from, each) in
+    h + u32(count(all) - count(from)) + slice(all, count(h) + 4, count(all))
+
+fn dbus_var_str(b, s) = dbus_str(dbus_sig(b, "s"), s)
+
+fn dbus_msg(kind, serial, dest, path, iface, member, reply_to, sig, body) = {kind: kind, serial: serial, dest: dest, path: path, iface: iface, member: member, reply_to: reply_to, sig: sig, body: body, sender: "", err: "", quiet: false}
+
+fn dbus_call(serial, dest, path, iface, member, sig, body) = dbus_msg(1, serial, dest, path, iface, member, 0, sig, body)
+
+fn dbus_reply(serial, m, sig, body) = dbus_msg(2, serial, m.sender, "", "", "", m.serial, sig, body)
+
+fn dbus_pack(m) =
+    let one = fn(b, code, sig, s) => if s == "" then b else (let h = dbus_sig(dbus_pad(b, 8) + chr(code), sig) in if sig == "g" then dbus_sig(h, s) else dbus_str(h, s)) in
+    let head = "l" + chr(m.kind) + (if m.kind == 1 then "\0" else "\x01") + "\x01" + u32(count(m.body)) + u32(m.serial) + "\0\0\0\0" in
+    let a = one(one(one(one(one(head, 1, "o", m.path), 6, "s", m.dest), 2, "s", m.iface), 3, "s", m.member), 4, "s", m.err) in
+    let b = if m.reply_to == 0 then a else dbus_u32(dbus_sig(dbus_pad(a, 8) + "\x05", "u"), m.reply_to) in
+    let c = one(b, 8, "g", m.sig) in
+    dbus_pad(slice(c, 0, 12) + u32(count(c) - 16) + slice(c, 16, count(c)), 8) + m.body
+
+# ---- Reading: a place in a body; past the end every value is empty and ok is false
+
+fn dbus_at(s) = {s: s, i: 0, ok: true}
+
+priv fn up(i, n) = (i + n - 1) / n * n
+
+fn dbus_r_u32(p) =
+    let i = up(p.i, 4) in
+    if not p.ok or i + 4 > count(p.s) then
+        {v: 0, p: {p with ok: false}}
+    else
+        {v: oct_read_le(p.s, i, 4), p: {p with i: i + 4}}
+
+fn dbus_r_i32(p) = let r = dbus_r_u32(p) in if r.v >= 2147483648 then {r with v: r.v - 4294967296} else r
+
+fn dbus_r_str(p) =
+    let n = dbus_r_u32(p) in
+    if not n.p.ok or n.v > dbus_max() or n.p.i + n.v + 1 > count(p.s) then
+        {v: "", p: {p with ok: false}}
+    else
+        {v: slice(p.s, n.p.i, n.p.i + n.v), p: {p with i: n.p.i + n.v + 1}}
+
+priv fn r_sig(p) =
+    let n = if p.ok and p.i < count(p.s) then ord(at(p.s, p.i)) else 0 - 1 in
+    if n < 0 or p.i + 2 + n > count(p.s) then {v: "", p: {p with ok: false}} else {v: slice(p.s, p.i + 1, p.i + 1 + n), p: {p with i: p.i + 2 + n}}
+
+priv fn fields(p, last, m) =
+    let i = up(p.i, 8) in
+    if not p.ok or i >= last then
+        m
+    else
+        let code = ord(at(p.s, i)) in
+        let g = r_sig({p with i: i + 1}) in
+        if not g.p.ok then
+            m
+        else if g.v == "s" or g.v == "o" then
+            (let r = dbus_r_str(g.p) in fields(r.p, last, if code == 1 then {m with path: r.v} else if code == 2 then {m with iface: r.v} else if code == 3 then {m with member: r.v} else if code == 4 then {m with err: r.v} else if code == 6 then {m with dest: r.v} else if code == 7 then {m with sender: r.v} else m))
+        else if g.v == "u" then
+            (let r = dbus_r_u32(g.p) in fields(r.p, last, if code == 5 then {m with reply_to: r.v} else m))
+        else if g.v == "g" then
+            (let r = r_sig(g.p) in fields(r.p, last, if code == 8 then {m with sig: r.v} else m))
+        else
+            m
+
+# The length of a whole message from its first 16 bytes; 0 = not one this program reads.
+fn dbus_length(h) =
+    if count(h) < 16 or at(h, 0) != "l" or ord(at(h, 3)) != 1 then
+        0
+    else
+        let body = oct_read_le(h, 4, 4) in
+        let f = oct_read_le(h, 12, 4) in
+        if body > dbus_max() or f > 65536 then
+            0
+        else
+            up(16 + f, 8) + body
+
+fn dbus_unpack(s) =
+    let n = dbus_length(s) in
+    let none = dbus_msg(0, 0, "", "", "", "", 0, "", "") in
+    if n == 0 or n > count(s) then
+        none
+    else
+        let f = oct_read_le(s, 12, 4) in
+        fields({s: s, i: 16, ok: true}, 16 + f, {none with kind: ord(at(s, 1)), quiet: ord(at(s, 2)) % 2 == 1, serial: oct_read_le(s, 8, 4), body: slice(s, up(16 + f, 8), n)})
+
+# ---- The connection
+
+priv fn write_all(fd, b, off, n) =
+    if n <= 0 then
+        true
+    else
+        let k = (unsafe sys_call(1, fd, buf_addr(b) + off, n, 0, 0)) in
+        if k <= 0 then
+            false
+        else
+            write_all(fd, b, off + k, n - k)
+
+priv fn put_text(fd, s) = let b = buf_from_str(s) in let ok = write_all(fd, b, 0, count(s)) in ok and buf_len(b) == count(s)
+
+priv fn read_all(fd, b, off, n) =
+    if n <= 0 then
+        true
+    else
+        let k = (unsafe sys_call(0, fd, buf_addr(b) + off, n, 0, 0)) in
+        if k <= 0 then
+            false
+        else
+            read_all(fd, b, off + k, n - k)
+
+priv fn take(fd, n) =
+    if n < 1 then
+        {ok: n == 0, s: ""}
+    else
+        let b = buf_new(n) in
+        if read_all(fd, b, 0, n) then
+            {ok: true, s: buf_to_str(b, 0, n)}
+        else
+            {ok: false, s: ""}
+
+priv fn line(fd, acc) =
+    let c = take(fd, 1) in
+    if not c.ok or count(acc) > 512 then
+        ""
+    else if c.s == chr(10) then
+        acc
+    else
+        line(fd, acc + c.s)
+
+# "unix:path=/run/user/1000/bus,guid=..." or "unix:abstract=...": the socket's name ("\0" first for an abstract one).
+fn dbus_socket(address) =
+    let first = seq_nth(split(address, ";"), 0) in
+    let kv = seq_fold(split(if slice(first, 0, 5) == "unix:" then slice(first, 5, count(first)) else "", ","), "", fn(acc, p) => if slice(p, 0, 5) == "path=" then slice(p, 5, count(p)) else if slice(p, 0, 9) == "abstract=" then "\0" + slice(p, 9, count(p)) else acc) in
+    if count(kv) > 100 then "" else kv
+
+priv fn uid() = (unsafe sys_call(107, 0, 0, 0, 0, 0))
+
+priv fn dial(name) =
+    let fd = (unsafe sys_call(41, 1, 524289, 0, 0, 0)) in
+    if fd < 0 or name == "" then
+        0 - 1
+    else
+        let a = buf_new(110) in
+        let f = buf_set(a, 0, 1) in
+        let n = buf_copy(a, 2, name, 0, count(name)) in
+        let tv = buf_set(buf_new(16), 0, 2) in
+        let r1 = (unsafe sys_call(54, fd, 1, 20, buf_addr(tv), 16)) in
+        let r2 = (unsafe sys_call(54, fd, 1, 21, buf_addr(tv), 16)) in
+        let extra = if at(name, 0) == "\0" then 2 else 3 in
+        let c = (unsafe sys_call(42, fd, buf_addr(a), extra + count(name), 0, 0)) in
+        if c == 0 and buf_len(a) == 110 and buf_len(tv) == 16 then
+            fd
+        else
+            let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+            0 - 1
+
+fn dbus_close(fd) = if fd >= 0 then (unsafe sys_call(3, fd, 0, 0, 0, 0)) else 0
+
+fn dbus_open(address) =
+    if os_platform() != "linux" then
+        0 - 1
+    else
+        let env = if address != "" then address else os_getenv("DBUS_SESSION_BUS_ADDRESS") in
+        let fd = dial(dbus_socket(if env != "" then env else "unix:path=/run/user/" + str(uid()) + "/bus")) in
+        if fd < 0 then
+            0 - 1
+        else
+            let a = put_text(fd, "\0AUTH EXTERNAL " + oct_to_hex(str(uid())) + "\r\n") in
+            let l = if a then line(fd, "") else "" in
+            let b = slice(l, 0, 3) == "OK " and put_text(fd, "BEGIN\r\n") in
+            let h = if b then dbus_ask(fd, dbus_call(1, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", "")) else {ok: false} in
+            if h.ok then
+                fd
+            else
+                let z = dbus_close(fd) in
+                0 - 1
+
+fn dbus_send(fd, m) = put_text(fd, dbus_pack(m))
+
+priv fn one(fd) =
+    let h = take(fd, 16) in
+    let n = if h.ok then dbus_length(h.s) else 0 in
+    let r = if n >= 16 then take(fd, n - 16) else {ok: false, s: ""} in
+    if r.ok then
+        {ok: true, m: dbus_unpack(h.s + r.s)}
+    else
+        {ok: false, m: dbus_unpack("")}
+
+fn dbus_ask(fd, m) =
+    if dbus_send(fd, m) then
+        answer(fd, m.serial, Nil, 0)
+    else
+        {ok: false, sig: "", body: "", others: Nil}
+
+priv fn answer(fd, serial, others, n) =
+    let r = one(fd) in
+    if not r.ok or n > 1000 then
+        {ok: false, sig: "", body: "", others: seq_rev(others)}
+    else if r.m.reply_to == serial and (r.m.kind == 2 or r.m.kind == 3) then
+        {ok: r.m.kind == 2, sig: r.m.sig, body: r.m.body, others: seq_rev(others)}
+    else
+        answer(fd, serial, if r.m.kind == 1 then Cons(r.m, others) else others, n + 1)
+
+fn dbus_next(fd) =
+    let p = buf_from_str(u32(fd) + "\x01\0\0\0") in
+    let k = (unsafe sys_call(7, buf_addr(p), 1, 0, 0, 0)) in
+    if fd < 0 or k <= 0 or buf_len(p) != 8 then
+        {has: false, lost: fd < 0, m: dbus_unpack("")}
+    else
+        let r = one(fd) in
+        {has: r.ok, lost: not r.ok, m: r.m}
+
+# ---- A notice next to the clock (org.freedesktop.Notifications); 1 = the desktop took it
+
+fn dbus_notice_body(title, text) =
+    let a = dbus_str(dbus_str(dbus_u32(dbus_str("", "LumeDesk"), 0), "lumedesk"), slice(title, 0, 200)) in
+    let b = dbus_str(a, slice(dbus_plain(text), 0, 1000)) in
+    dbus_i32(dbus_arr(dbus_arr(b, 4, Nil, fn(x, y) => x), 8, Nil, fn(x, y) => x), 0 - 1)
+
+# Desktops read marks like <b> in the text of a notice; what other computers call themselves is only text.
+fn dbus_plain(t) = replace(replace(replace(t, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+
+fn dbus_notice(title, text) =
+    let fd = dbus_open("") in
+    if fd < 0 then
+        0
+    else
+        let r = dbus_ask(fd, dbus_call(2, "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", "susssasa\{sv}i", dbus_notice_body(title, text))) in
+        let z = dbus_close(fd) in
+        if r.ok then
+            1
+        else
+            0
+
+# The same from any LumeDesk process of any system. The service is root and the desktop listens only to its owner: for the
+# moment of the message the service has the person's rights (setresgid, setresuid with root kept to come back).
+fn dbus_tell(title, text) =
+    if os_platform() != "linux" then
+        win_notify(title, text)
+    else if not lst_root() then
+        dbus_notice(title, text)
+    else
+        let p = lst_person() in
+        if not p.ok then
+            0
+        else
+            lst_as(p, fn() => dbus_notice(title, text), 0)
+
+fn test_dbus_round_trip() =
+    let m = dbus_call(7, "a.b", "/c", "d.e", "F", "su", dbus_u32(dbus_str("", "hey"), 9)) in
+    let u = dbus_unpack(dbus_pack(m)) in
+    let s = dbus_r_str(dbus_at(u.body)) in
+    let r = dbus_unpack(dbus_pack(dbus_reply(8, {m with sender: ":1.5"}, "", ""))) in
+    u.kind == 1 and u.serial == 7 and u.dest == "a.b" and u.path == "/c" and u.iface == "d.e" and u.member == "F" and u.sig == "su" and s.v == "hey" and (dbus_r_u32(s.p)).v == 9 and r.reply_to == 7 and r.dest == ":1.5" and r.kind == 2
+
+# The Hello message of the D-Bus specification's layout, field by field.
+fn test_dbus_hello_bytes() =
+    let p = dbus_pack(dbus_call(1, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", "")) in
+    slice(p, 0, 16) == "l\x01\0\x01\0\0\0\0\x01\0\0\0" + u32(110) and slice(p, 16, 24) == "\x01\x01o\0" + u32(21) and slice(p, 48, 52) == "\x06\x01s\0" and count(p) == 128
+
+fn test_dbus_arrays() = dbus_arr("", 8, [1], fn(b, x) => dbus_u32(b, x)) == u32(4) + u32(0) + u32(1) and dbus_arr("", 4, Nil, fn(b, x) => b) == u32(0) and dbus_arr(u32(5), 4, [1, 2], fn(b, x) => dbus_u32(b, x)) == u32(5) + u32(8) + u32(1) + u32(2)
+
+fn test_dbus_broken() =
+    let s = dbus_pack(dbus_call(7, "a.b", "/c", "d.e", "F", "s", dbus_str("", "hey"))) in
+    seq_all(seq_range(0, count(s)), fn(i) => (dbus_unpack(slice(s, 0, i))).kind == 0 and (dbus_unpack(slice(s, 0, i) + "\xff" + slice(s, i + 1, count(s)))).kind >= 0) == 1 and not (dbus_r_str(dbus_at("\xff\xff\xff\xff"))).p.ok
+
+fn test_dbus_socket() = dbus_socket("unix:path=/run/user/1/bus,guid=1") == "/run/user/1/bus" and dbus_socket("unix:abstract=/tmp/x") == "\0/tmp/x" and dbus_socket("tcp:host=x") == "" and dbus_socket("") == ""
+
+fn test_dbus_plain() = dbus_plain("<b>&") == "&lt;b&gt;&amp;"

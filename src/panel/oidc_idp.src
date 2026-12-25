@@ -17,9 +17,9 @@
 # and a code_verifier that hashes to the challenge; the client secret is compared as SHA-256 in constant time; the
 # access token (32 random bytes) answers /oauth/userinfo for 300 s. At most idp_max_codes() codes and tokens live.
 
-use seq
-use map
-use text
+use std/seq
+use std/map
+use std/text
 use ../codec/octets
 use ../codec/json
 use ../crypto/crypto
@@ -35,9 +35,13 @@ fn idp_max_clients() = 64
 
 law idp_short_codes() = idp_code_ms() <= 60000 and idp_token_ms() <= 300000 and idp_max_codes() > 0
 
-priv fn bar_split(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+priv fn bar_split(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
 
-priv fn split_lines_idp(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+priv fn split_lines_idp(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
 
 fn idp_clients_parse(t) =
     seq_take(seq_fold(split_lines_idp(t), Nil, fn(acc, l) => let f = bar_split(l) in let h = if count(f) == 3 then oct_of_hex(seq_nth(f, 1)) else {ok: false, v: ""} in if count(l) == 0 or at(l, 0) == "#" or count(f) != 3 or seq_nth(f, 0) == "" or not h.ok or count(h.v) != 32 or slice(seq_nth(f, 2), 0, 8) != "https://" or seq_any(acc, fn(c) => c.id == seq_nth(f, 0)) == 1 then acc else seq_concat(acc, [{id: seq_nth(f, 0), secret_sha: h.v, redirect: seq_nth(f, 2)}])), idp_max_clients())
@@ -60,7 +64,9 @@ priv fn client_of(st, id) = seq_fold(st.clients, {found: false, c: {id: "", secr
 
 priv fn has_word(t, w) = seq_any(seq_filter(bar_split_sp(t), fn(x) => x != ""), fn(x) => x == w) == 1
 
-priv fn bar_split_sp(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == " " then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+priv fn bar_split_sp(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == " " then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
 
 priv fn sweep(m, now) = map_fold(m, map_new(), fn(acc, k, v) => if now > v.exp then acc else map_put(acc, k, v))
 
@@ -85,7 +91,12 @@ fn idp_authorize(st0, ask, user, now, rnd) =
 
 priv fn jerr(status, e, st) = {status: status, body: "\{\"error\": " + q(e) + "}", st: st}
 
-priv fn email_of(user) = let u = if count(user) > 5 and slice(user, 0, 5) == "oidc:" then slice(user, 5, count(user)) else user in if str_find(u, "@", 0) > 0 then u else ""
+priv fn email_of(user) =
+    let u = if count(user) > 5 and slice(user, 0, 5) == "oidc:" then slice(user, 5, count(user)) else user in
+    if str_find(u, "@", 0) > 0 then
+        u
+    else
+        ""
 
 fn idp_id_token(st, e, now) =
     let header = oidc.b64url_encode("\{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":" + q(st.kid) + "}") in
@@ -122,8 +133,11 @@ fn idp_token(st0, f, basic, now, rnd) =
 
 fn idp_userinfo(st, bearer, now) =
     let t = map_get_or(st.tokens, bearer, {user: "", exp: 0}) in
-    if bearer == "" or t.user == "" or now > t.exp then {status: 401, body: "\{\"error\": \"invalid_token\"}"}
-    else (let mail = email_of(t.user) in {status: 200, body: "\{\"sub\": " + q(t.user) + ", \"name\": " + q(t.user) + (if mail == "" then "" else ", \"email\": " + q(mail) + ", \"email_verified\": true") + "}"})
+    if bearer == "" or t.user == "" or now > t.exp then
+        {status: 401, body: "\{\"error\": \"invalid_token\"}"}
+    else
+        let mail = email_of(t.user) in
+        {status: 200, body: "\{\"sub\": " + q(t.user) + ", \"name\": " + q(t.user) + (if mail == "" then "" else ", \"email\": " + q(mail) + ", \"email_verified\": true") + "}"}
 
 fn test_idp_flow() =
     let key = crypto.crypto_sha256("idp test key") in

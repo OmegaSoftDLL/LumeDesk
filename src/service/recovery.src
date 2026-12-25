@@ -11,8 +11,8 @@
 #   rcv_install(exe) / rcv_uninstall() / rcv_stop()     installer and `service uninstall`
 #   rcv_run(exe)                                        the service body (`lumedesk service recovery`)
 
-use seq
-use winsys
+use std/seq
+use std/winsys
 use commands
 use agent_child
 
@@ -35,7 +35,7 @@ priv fn now_ms() = os_monotonic_ns() / 1000000
 fn rcv_new() = {down_since: 0 - 1, starts: 0, restored: false, last_try: 0 - 1, hold_until: 0}
 
 # The number of starts is checked: it never passes rcv_max_starts() before a restore or a backoff resets it.
-fn rcv_starts_next(n) -> int
+fn rcv_starts_next(n: int) -> int
   requires n >= 0 and n <= 3
   ensures result >= 1 and result <= 4
 = n + 1

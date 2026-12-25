@@ -1,0 +1,386 @@
+# pulse.src: the sound of a Linux desktop, over the native protocol of PulseAudio (PipeWire answers the same socket)
+#
+#   pls_capture(source, rate, ch) -> {ok, h, err}    "loopback" = what the computer plays, "mic" = the microphone
+#   pls_play(rate, ch) -> {ok, h, err}
+#   pls_read(h, frames) -> buffer                    16-bit samples that already arrived, at most frames; never waits
+#   pls_write(h, pcm) -> 0|1 ; pls_queued(h) -> frames not heard yet
+#   pls_close(h) -> 0|1
+#   pls_set_mute(on) -> 0|1 ; pls_get_mute() -> 1|0|-1
+#
+# A handle is one buffer: numbers, the bytes of the socket not understood yet and the samples not taken yet. The service
+# is root and the sound belongs to the person logged in: the socket is opened with that person's rights.
+
+use std/seq
+use ../codec/octets
+use ../service/linux_seat
+
+priv fn in_at() = 128
+
+priv fn in_cap() = 262144
+
+priv fn pcm_at() = 262272
+
+priv fn pcm_cap() = 524288
+
+law pls_layout(x: int) = 128 + 262144 == 262272 and in_cap() + pcm_cap() + 128 == 786560
+
+priv fn ld(h, i) = oct_read_le(buf_to_str(h, i, 8), 0, 8)
+
+priv fn sv(h, i, v) = let z = buf_copy(h, i, oct_le(v, 8), 0, 8) in v
+
+priv fn k_kind() = 0
+
+priv fn k_fd() = 8
+
+priv fn k_ch() = 16
+
+priv fn k_in() = 24
+
+priv fn k_pcm() = 32
+
+priv fn k_ba() = 40
+
+priv fn k_end() = 48
+
+priv fn k_rate() = 56
+
+priv fn u32(v) = chr(bit_and(bit_shr(v, 24), 255)) + chr(bit_and(bit_shr(v, 16), 255)) + chr(bit_and(bit_shr(v, 8), 255)) + chr(bit_and(v, 255))
+
+priv fn rd32(s, i) =
+    if i + 4 > count(s) then
+        0
+    else
+        16777216 * ord(at(s, i)) + 65536 * ord(at(s, i + 1)) + 256 * ord(at(s, i + 2)) + ord(at(s, i + 3))
+
+priv fn none32() = 4294967295
+
+# ---- Values of a command, each after a letter
+
+priv fn tu(v) = "L" + u32(v)
+
+priv fn ts(s) = "t" + s + "\0"
+
+priv fn tb(on) = if on then "1" else "0"
+
+priv fn spec(rate, ch) = "a\x03" + chr(ch) + u32(rate)
+
+# Mono; left and right; or the six of 5.1 in the order of a WAV file.
+priv fn positions(ch) = if ch == 1 then "\0" else if ch == 6 then "\x01\x02\x03\x07\x05\x06" else "\x01\x02"
+
+priv fn map(ch) = "m" + chr(ch) + positions(ch)
+
+priv fn volume(ch) = "v" + chr(ch) + seq_fold(seq_range(0, ch), "", fn(acc, i) => acc + u32(65536))
+
+priv fn prop(k, v) = ts(k) + tu(count(v) + 1) + "x" + u32(count(v) + 1) + v + "\0"
+
+priv fn props(media) = "P" + prop("application.name", "LumeDesk") + prop("media.name", media) + "N"
+
+fn pls_packet(cmd, tag, body) =
+    let b = tu(cmd) + tu(tag) + body in
+    u32(count(b)) + u32(none32()) + u32(0) + u32(0) + u32(0) + b
+
+priv fn data_head(n, ch) = u32(n) + u32(ch) + u32(0) + u32(0) + u32(0)
+
+priv fn version() = 13
+
+fn pls_play_body(rate, ch) =
+    let ba = 2 * ch in
+    let ms = fn(n) => tu(rate * n / 1000 * ba) in
+    spec(rate, ch) + map(ch) + tu(none32()) + "N" + ms(1000) + tb(false) + ms(80) + ms(40) + ms(10) + tu(0) + volume(ch) + tb(false) + tb(false) + tb(false) + tb(false) + tb(false) + tb(false) + tb(false) + tb(false) + tb(true) + props("remote computer")
+
+fn pls_record_body(source, rate, ch) =
+    let ba = 2 * ch in
+    spec(rate, ch) + map(ch) + tu(none32()) + ts(if source == "loopback" then "@DEFAULT_MONITOR@" else "@DEFAULT_SOURCE@") + tu(rate * ba) + tb(false) + tu(rate / 50 * ba) + tb(false) + tb(false) + tb(false) + tb(false) + tb(false) + tb(false) + tb(false) + tb(false) + tb(true) + props(if source == "loopback" then "screen sharing" else "voice call") + tu(none32())
+
+# ---- The socket
+
+priv fn put_all(fd, b, i, n) =
+    if n <= 0 then
+        true
+    else
+        let k = (unsafe sys_call(1, fd, buf_addr(b) + i, n, 0, 0)) in
+        if k <= 0 then
+            false
+        else
+            put_all(fd, b, i + k, n - k)
+
+priv fn put_text(fd, s) = let b = buf_from_str(s) in put_all(fd, b, 0, buf_len(b)) and buf_len(b) == count(s)
+
+priv fn get_all(fd, b, i, n) =
+    if n <= 0 then
+        true
+    else
+        let k = (unsafe sys_call(0, fd, buf_addr(b) + i, n, 0, 0)) in
+        if k <= 0 then
+            false
+        else
+            get_all(fd, b, i + k, n - k)
+
+priv fn take(fd, n) =
+    if n < 1 or n > in_cap() then
+        {ok: n == 0, s: ""}
+    else
+        let b = buf_new(n) in
+        let ok = get_all(fd, b, 0, n) in
+        {ok: ok, s: if ok then buf_to_str(b, 0, n) else ""}
+
+priv fn dial(path) =
+    let fd = (unsafe sys_call(41, 1, 524289, 0, 0, 0)) in
+    if fd < 0 or count(path) > 100 then
+        0 - 1
+    else
+        let a = buf_new(110) in
+        let f = buf_set(a, 0, 1) in
+        let n = buf_copy(a, 2, path, 0, count(path)) in
+        let tv = buf_set(buf_new(16), 0, 2) in
+        let r1 = (unsafe sys_call(54, fd, 1, 20, buf_addr(tv), 16)) in
+        let r2 = (unsafe sys_call(54, fd, 1, 21, buf_addr(tv), 16)) in
+        let c = (unsafe sys_call(42, fd, buf_addr(a), 3 + count(path), 0, 0)) in
+        if c == 0 and buf_len(a) == 110 and buf_len(tv) == 16 then
+            fd
+        else
+            let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+            0 - 1
+
+# Sends one command and waits for its answer; what else arrives meanwhile is let go. body = what follows the number.
+priv fn ask(fd, cmd, tag, body) =
+    if put_text(fd, pls_packet(cmd, tag, body)) then
+        answer(fd, tag, 200)
+    else
+        {ok: false, body: ""}
+
+priv fn answer(fd, tag, left) =
+    let h = take(fd, 20) in
+    let n = rd32(h.s, 0) in
+    let r = if h.ok and n > 0 and left > 0 then take(fd, n) else {ok: false, s: ""} in
+    if not r.ok then
+        {ok: false, body: ""}
+    else if rd32(h.s, 4) == none32() and count(r.s) >= 10 and rd32(r.s, 6) == tag and (rd32(r.s, 1) == 2 or rd32(r.s, 1) == 0) then
+        {ok: rd32(r.s, 1) == 2, body: slice(r.s, 10, count(r.s))}
+    else
+        answer(fd, tag, left - 1)
+
+priv fn cookie(home) =
+    let p = home + "/.config/pulse/cookie" in
+    let c = if home != "" and fs_path_exists(p) == 1 then fs_read_file(p) else "" in
+    if count(c) == 256 then
+        c
+    else
+        oct_repeat(0, 256)
+
+priv fn greet(path, home) =
+    let fd = dial(path) in
+    if fd < 0 then
+        0 - 1
+    else
+        let a = ask(fd, 8, 1, tu(version()) + "x" + u32(256) + cookie(home)) in
+        let b = if a.ok then ask(fd, 9, 2, props("LumeDesk")) else a in
+        if b.ok then
+            fd
+        else
+            let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+            0 - 1
+
+priv fn connect() =
+    if os_platform() != "linux" then
+        0 - 1
+    else if lst_root() then
+        (let p = lst_person() in if p.ok then lst_as(p, fn() => greet("/run/user/" + str(p.uid) + "/pulse/native", p.home), 0 - 1) else 0 - 1)
+    else
+        let run = os_getenv("XDG_RUNTIME_DIR") in
+        greet((if run != "" then run else "/run/user/" + str((unsafe sys_call(107, 0, 0, 0, 0, 0)))) + "/pulse/native", os_getenv("HOME"))
+
+priv fn fail(e) = {ok: 0, h: 0, err: e}
+
+priv fn args_ok(rate, ch) = rate >= 8000 and rate <= 192000 and (ch == 1 or ch == 2 or ch == 6)
+
+priv fn start(kind, cmd, body, rate, ch) =
+    if not args_ok(rate, ch) then
+        fail("sound of a form this program does not use")
+    else
+        let fd = connect() in
+        let r = if fd < 0 then {ok: false, body: ""} else ask(fd, cmd, 3, body) in
+        if not r.ok or count(r.body) < 5 then
+            (let z = if fd >= 0 then (unsafe sys_call(3, fd, 0, 0, 0, 0)) else 0 in fail(if fd < 0 then "this desktop has no sound server" else "the sound server refused"))
+        else
+            let h = buf_new(pcm_at() + pcm_cap()) in
+            let z = sv(h, k_kind(), kind) + sv(h, k_fd(), fd) + sv(h, k_ch(), rd32(r.body, 1)) + sv(h, k_ba(), 2 * ch) + sv(h, k_rate(), rate) in
+            {ok: 1, h: h, err: ""}
+
+fn pls_capture(source, rate, ch) =
+    if source != "loopback" and source != "mic" then
+        fail("source must be \"loopback\" or \"mic\"")
+    else
+        start(1, 5, pls_record_body(source, rate, ch), rate, ch)
+
+fn pls_play(rate, ch) = start(2, 3, pls_play_body(rate, ch), rate, ch)
+
+fn pls_close(h) =
+    if buf_len(h) < pcm_at() or ld(h, k_kind()) == 0 then
+        0
+    else
+        let z = (unsafe sys_call(3, ld(h, k_fd()), 0, 0, 0, 0)) in
+        let k = sv(h, k_kind(), 0) in
+        1
+
+# ---- What arrives while the stream lives
+
+# Packets of the samples of this stream go to the samples; the rest (requests, notices) is only taken away. The oldest
+# samples go when nobody takes them.
+priv fn sort_out(h, s, i) =
+    let n = rd32(s, i) in
+    if i + 20 > count(s) then
+        i
+    else if n > in_cap() - 20 then
+        0 - 1
+    else if i + 20 + n > count(s) then
+        i
+    else
+        let z = if rd32(s, i + 4) == ld(h, k_ch()) and ld(h, k_kind()) == 1 then keep(h, slice(s, i + 20, i + 20 + n)) else 0 in
+        sort_out(h, s, i + 20 + n)
+
+priv fn keep(h, d) =
+    let have = ld(h, k_pcm()) in
+    let over = have + count(d) - pcm_cap() in
+    let ba = ld(h, k_ba()) in
+    let drop = if over <= 0 then 0 else (over + ba - 1) / ba * ba in
+    let rest = if drop == 0 then have else if drop >= have then 0 else let t = buf_to_str(h, pcm_at() + drop, have - drop) in let c = buf_copy(h, pcm_at(), t, 0, count(t)) in count(t) in
+    let c = buf_copy(h, pcm_at() + rest, d, 0, count(d)) in
+    sv(h, k_pcm(), rest + count(d))
+
+fn pls_feed(h, d) =
+    let have = ld(h, k_in()) in
+    let s = buf_to_str(h, in_at(), have) + d in
+    let used = sort_out(h, s, 0) in
+    if used < 0 or count(s) - used > in_cap() then
+        false
+    else
+        let rest = slice(s, used, count(s)) in
+        let c = if rest == "" then 0 else let q = buf_copy(h, in_at(), rest, 0, count(rest)) in 0 in
+        let z = sv(h, k_in(), count(rest)) in
+        true
+
+# recvfrom that never waits (MSG_DONTWAIT), as long as there is something.
+priv fn pump(h, left) =
+    let b = buf_new(65536) in
+    let n = (unsafe sys_call(45, ld(h, k_fd()), buf_addr(b), 65536, 64, 0)) in
+    if n > 0 and buf_len(b) == 65536 then
+        (if not pls_feed(h, buf_to_str(b, 0, n)) then pls_close(h) else if left > 0 then pump(h, left - 1) else 1)
+    else if n == 0 - 11 then
+        1
+    else
+        pls_close(h)
+
+fn pls_read(h, frames) =
+    if buf_len(h) < pcm_at() or ld(h, k_kind()) != 1 or frames < 1 or frames > 1048576 then
+        buf_new(0)
+    else
+        let p = pump(h, 8) in
+        let ba = ld(h, k_ba()) in
+        let have = ld(h, k_pcm()) in
+        let n = if frames * ba < have then frames * ba else have / ba * ba in
+        if n < 1 then
+            buf_new(0)
+        else
+            let out = buf_slice(h, pcm_at(), n) in
+            let t = buf_to_str(h, pcm_at() + n, have - n) in
+            let c = if t == "" then 0 else let q = buf_copy(h, pcm_at(), t, 0, count(t)) in 0 in
+            let z = sv(h, k_pcm(), have - n) in
+            out
+
+# What was written lasts as long as its frames: the server is not asked.
+fn pls_queued(h) =
+    if buf_len(h) < pcm_at() or ld(h, k_kind()) != 2 then
+        0
+    else
+        let left = ld(h, k_end()) - os_monotonic_ns() in
+        if left <= 0 then
+            0
+        else
+            left / 1000 * ld(h, k_rate()) / 1000000
+
+fn pls_write(h, pcm) =
+    let n = buf_len(pcm) in
+    if buf_len(h) < pcm_at() or ld(h, k_kind()) != 2 or n < 1 or n > 1048576 or n % ld(h, k_ba()) != 0 then
+        0
+    else
+        let p = pump(h, 2) in
+        let fd = ld(h, k_fd()) in
+        let ok = ld(h, k_kind()) == 2 and put_text(fd, data_head(n, ld(h, k_ch()))) and put_all(fd, pcm, 0, n) in
+        if not ok then
+            (let z = pls_close(h) in 0)
+        else
+            let now = os_monotonic_ns() in
+            let from = if ld(h, k_end()) > now then ld(h, k_end()) else now in
+            let z = sv(h, k_end(), from + n / ld(h, k_ba()) * 1000000 / ld(h, k_rate()) * 1000) in
+            1
+
+# ---- The speakers
+
+fn pls_set_mute(on) =
+    let fd = connect() in
+    if fd < 0 then
+        0
+    else
+        let r = ask(fd, 39, 3, tu(none32()) + ts("@DEFAULT_SINK@") + tb(on == 1 or on == true)) in
+        let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+        if r.ok then
+            1
+        else
+            0
+
+priv fn after_text(s, i) = if i >= count(s) or at(s, i) == "N" then i + 1 else text_end(s, i + 1)
+
+priv fn text_end(s, i) = if i >= count(s) or at(s, i) == "\0" then i + 1 else text_end(s, i + 1)
+
+# Number, name, description, form, places, module, volumes and then "1" (muted) or "0".
+fn pls_mute_of(s) =
+    let i = after_text(s, after_text(s, 5)) + 7 in
+    let j = if at(s, i) == "m" and i + 1 < count(s) then i + 2 + ord(at(s, i + 1)) + 5 else count(s) in
+    let k = if at(s, j) == "v" and j + 1 < count(s) then j + 2 + 4 * ord(at(s, j + 1)) else count(s) in
+    if at(s, k) == "1" then
+        1
+    else if at(s, k) == "0" then
+        0
+    else
+        0 - 1
+
+fn pls_get_mute() =
+    let fd = connect() in
+    if fd < 0 then
+        0 - 1
+    else
+        let r = ask(fd, 21, 3, tu(none32()) + ts("@DEFAULT_SINK@")) in
+        let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+        if r.ok then
+            pls_mute_of(r.body)
+        else
+            0 - 1
+
+fn test_pls_packet() = pls_packet(8, 1, "x") == "\0\0\0\x0b\xff\xff\xff\xff" + oct_repeat(0, 12) + "L\0\0\0\x08L\0\0\0\x01x"
+
+priv fn t_handle(kind) =
+    let h = buf_new(pcm_at() + pcm_cap()) in
+    let z = sv(h, k_kind(), kind) + sv(h, k_ch(), 7) + sv(h, k_ba(), 4) + sv(h, k_fd(), 0 - 1) in
+    h
+
+# Samples come cut anywhere; another stream's and a command's bytes are not samples.
+fn test_pls_feed() =
+    let h = t_handle(1) in
+    let s = data_head(4, 7) + "abcd" + pls_packet(61, 9, "") + data_head(4, 8) + "xxxx" + data_head(8, 7) + "efghijkl" in
+    let a = pls_feed(h, slice(s, 0, 22)) in
+    let b = pls_feed(h, slice(s, 22, count(s) - 3)) in
+    let mid = ld(h, k_pcm()) in
+    let c = pls_feed(h, slice(s, count(s) - 3, count(s))) in
+    a and b and c and mid == 4 and ld(h, k_pcm()) == 12 and buf_to_str(h, pcm_at(), 12) == "abcdefghijkl" and not pls_feed(h, "\xff\xff\xff\xff" + oct_repeat(0, 16))
+
+fn test_pls_full() =
+    let h = t_handle(1) in
+    let z = keep(h, oct_repeat(1, 262000)) + keep(h, oct_repeat(2, 262000)) + keep(h, oct_repeat(3, 1000)) in
+    ld(h, k_pcm()) <= pcm_cap() and ld(h, k_pcm()) > pcm_cap() - 8 and buf_get(h, pcm_at() + ld(h, k_pcm()) - 1) == 3 and buf_get(h, pcm_at()) == 1
+
+fn test_pls_mute_of() =
+    let s = fn(m) => tu(3) + ts("alsa") + ts("Speakers") + spec(48000, 2) + map(2) + tu(9) + volume(2) + m + "rest" in
+    pls_mute_of(s("1")) == 1 and pls_mute_of(s("0")) == 0 and pls_mute_of("") == 0 - 1 and pls_mute_of(slice(s("1"), 0, 30)) == 0 - 1
+
+fn test_pls_refuses() = (pls_capture("x", 48000, 2)).ok == 0 and (pls_play(48000, 3)).ok == 0 and buf_len(pls_read(buf_new(0), 10)) == 0 and pls_write(buf_new(0), buf_new(4)) == 0 and pls_queued(buf_new(0)) == 0 and pls_close(buf_new(0)) == 0

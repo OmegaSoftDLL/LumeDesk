@@ -2,7 +2,8 @@
 #
 #   io_open_lan(destination, fingerprint, now_ms) -> {ok, err, t}
 #       QUIC straight to the agent (LAN mode), pinning the SHA-256 fingerprint of its certificate
-#   io_open_mesh(cfg, mesh_target(cfg.target), id, now_ms) -> {ok, err, t, fqdn}
+#   io_open_mesh(cfg, mesh_target(cfg.target), id, now_ms) -> {ok, err, code, missing, t, fqdn}
+#       code = the refusal of the coordinator (0 = none); missing = joined, but the target is not in this network
 #       joins the mesh (cfg: {server_pub, server, preauth, hostname, bind, relay_only, target}), resolves the target
 #       (mesh name, mesh address or a nine-digit QuickSupport ID) within 15 s and opens QUIC over the mesh
 #   io_start(t, ops, vw) -> {ok, err, s}       opens the control stream and sends Hello
@@ -13,7 +14,7 @@
 # io_ops_lan() / io_ops_mesh() give the transport functions {cxn, swap, step, shut} of each mode.
 # The events are the viewer.src events plus {type_tag: "ended"} when the QUIC connection closes.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../codec/strings
@@ -28,6 +29,9 @@ use ../quic/lan
 use ../quic/x509
 use viewer
 use transfer_io
+use port_forward
+use ../codec/session
+use ../codec/framing
 use ../identity/storage
 use ../codec/wire
 
@@ -117,38 +121,51 @@ priv fn io_retry_v6(q0, nd, ip6) =
 fn io_open_mesh(cfg, tg, id, now) =
         # Request 66: a computer by name is reached with the last map when the coordinator is down (a support ID
         # always needs the coordinator to be looked up).
-        let m = node.open_mesh_cached(id, cfg.server_pub, cfg.server, client.config(cfg.preauth, cfg.hostname, Nil), cfg.bind, cfg.relay_only, if tg.qs then "" else io_netmap_cache()) in
+        let m = node.open_mesh_cached(id, cfg.server_pub, cfg.server, {(client.config(cfg.preauth, cfg.hostname, Nil)) with proxy: cfg.proxy, lock_pin: cfg.lock_pin}, cfg.bind, cfg.relay_only, if tg.qs then "" else io_netmap_cache()) in
         if not m.ok then
-            {ok: false, err: "failed to join the mesh: " + m.err, t: {qm: (over_mesh.over_mesh_new(id)).qm, node: m.node, key: ""}, fqdn: ""}
+            {ok: false, code: m.code, missing: false, err: "failed to join the mesh: " + (if m.message != "" then m.message else m.err), t: {qm: (over_mesh.over_mesh_new(id)).qm, node: m.node, key: ""}, fqdn: ""}
         else
             let deadline = now_ms() + resolve_timeout_ms() in
             let w = if tg.qs then wait_qs(m.node, tg.id, 1, 0, deadline) else wait_name(m.node, tg.name, deadline) in
             let q0 = (over_mesh.over_mesh_new(id)).qm in
             if not w.found then
-                {ok: false, err: "failed to connect to " + cfg.target + " through the mesh: " + (if tg.qs then "no QuickSupport host with ID " + str(tg.id) + " is online in this tenant" else "no agent named `" + tg.name + "` is enrolled in this tenant"), t: {qm: q0, node: w.node, key: ""}, fqdn: ""}
+                {ok: false, code: 0, missing: true, err: "failed to connect to " + cfg.target + " through the mesh: " + (if tg.qs then "no QuickSupport host with ID " + str(tg.id) + " is online in this tenant" else "no agent named `" + tg.name + "` is enrolled in this tenant"), t: {qm: q0, node: w.node, key: ""}, fqdn: ""}
             else
                 let c = over_mesh.over_mesh_connect(q0, w.node, address.address_socket(w.peer.ipv4, agent_port()), now_ms()) in
                 if not c.ok then
-                    {ok: false, err: "failed to connect to " + cfg.target + " through the mesh: " + c.err, t: {qm: q0, node: w.node, key: ""}, fqdn: w.peer.fqdn}
+                    {ok: false, code: 0, missing: false, err: "failed to connect to " + cfg.target + " through the mesh: " + c.err, t: {qm: q0, node: w.node, key: ""}, fqdn: w.peer.fqdn}
                 else
                     let r0 = until_ready({qm: c.qm, node: w.node, key: c.key}, io_ops_mesh(), now_ms() + connect_timeout_ms()) in
                     # Item 14: when the mesh IPv4 does not answer, the peer's mesh IPv6 is tried once before giving up.
-                    let r = if r0.ok or w.peer.ipv6.v != 6 then r0 else io_retry_v6(q0, r0.t.node, w.peer.ipv6) in
-                    {ok: r.ok, err: if r.ok then "" else "failed to connect to " + cfg.target + " through the mesh: the QUIC handshake did not finish", t: r.t, fqdn: w.peer.fqdn}
+let r = if r0.ok or w.peer.ipv6.v != 6 then r0 else io_retry_v6(q0, r0.t.node, w.peer.ipv6) in {ok: r.ok, code: 0, missing: false, err: if r.ok then "" else "failed to connect to " + cfg.target + " through the mesh: the QUIC handshake did not finish", t: r.t, fqdn: w.peer.fqdn}
 
 # ---- The session loop
 
 fn io_start(t, ops, vw) =
     let a = connection.open((ops.cxn)(t), true) in
     if not a.ok then
-        {ok: false, err: "could not open the control stream", s: {t: t, vw: vw, ctrl: 0 - 1, video: Nil, done: true, xf: transfer_io.xfer_new("", Nil)}}
+        {ok: false, err: "could not open the control stream", s: {t: t, vw: vw, ctrl: 0 - 1, video: Nil, done: true, xf: transfer_io.xfer_new("", Nil), pf: port_forward.pfw_new()}}
     else
         let w = connection.connection_write(a.c, a.id, viewer.viewer_hello(vw), false) in
-        {ok: w.ok, err: if w.ok then "" else "could not send Hello", s: {t: (ops.swap)(t, w.c), vw: vw, ctrl: a.id, video: Nil, done: false, xf: transfer_io.xfer_new("", Nil)}}
+        {ok: w.ok, err: if w.ok then "" else "could not send Hello", s: {t: (ops.swap)(t, w.c), vw: vw, ctrl: a.id, video: Nil, done: false, xf: transfer_io.xfer_new("", Nil), pf: port_forward.pfw_new()}}
 
 # Files (04 §4.5.4): where incoming files go ("" refuses them) and the --send-file list, sent once the agent
 # accepted the session. Each transfer reports a line as an event {type_tag: "log", text}.
 fn io_files(s, dir, paths) = {s with xf: transfer_io.xfer_new(dir, paths)}
+
+# 16 §24: the ports of --forward ("" = none). A port that cannot be opened is said as an event "log"; the session goes on.
+fn io_forward(s, text) = let r = port_forward.pfw_listen(text) in {s with pf: if r.ok then r.p else {(port_forward.pfw_new()) with log: [r.err]}}
+
+# The forwards of one turn: messages of the agent, then bytes; what they say to the agent goes on the control stream.
+priv fn forward_turn(pf, c, ctrl, evs, active, now) =
+    if pf.side == "none" and pf.log == Nil or not active then
+        {pf: pf, c: c, ev: Nil}
+    else
+        let p1 = seq_fold(seq_filter(evs, fn(e) => e.type_tag == "forward"), pf, fn(acc, e) => let m = ses_d_forward(pb_open(e.text)) in if ses_forward_ok(m) then port_forward.pfw_message(acc, m, false, now) else acc) in
+        let r = port_forward.pfw_pump(p1, c, now) in
+        let bytes = seq_fold(r.p.out, "", fn(acc, m) => acc + (fra_encode(ses_e_envelope(ses_port_forward(), ses_e_forward(m)))).frame) in
+        let w = if bytes != "" then (connection.connection_write(r.c, ctrl, bytes, false)).c else r.c in
+        {pf: port_forward.pfw_taken(r.p), c: w, ev: seq_map(r.p.log, fn(t) => log_ev(t))}
 
 fn io_send_file(s, path) = {s with xf: transfer_io.xfer_queue(s.xf, path)}
 
@@ -186,7 +203,8 @@ fn io_turn(s, ops, wait, now, clock_us) =
     if s.done then
         {s: s, ev: Nil}
     else
-        let t1 = (ops.step)(s.t, if viewer.viewer_pending(s.vw) > 0 then 0 else wait) in
+        let pw = port_forward.pfw_wait(s.pf) in
+        let t1 = (ops.step)(s.t, if viewer.viewer_pending(s.vw) > 0 then 0 else if pw >= 0 and pw < wait then pw else wait) in
         let e = connection.event_list((ops.cxn)(t1)) in
         let ids = video_ids(s.video, e.xs) in
         let v = seq_fold(ids, {c: e.c, acc: {vw: s.vw, send: Nil, ev: Nil}}, fn(st, id) => let l = connection.parse(st.c, id) in let a1 = add(st.acc, viewer.viewer_video(st.acc.vw, l.data_bytes, now)) in {c: l.c, acc: if l.fin then add(a1, viewer.viewer_video_closed(a1.vw)) else a1}) in
@@ -199,8 +217,10 @@ fn io_turn(s, ops, wait, now, clock_us) =
         let a5 = if closed and not a4.vw.ended then add(a4, viewer.viewer_connection_lost(a4.vw)) else a4 in
         let bytes = joined(a5.send) in
         let w = if bytes != "" and not l.c.closing then (connection.connection_write(l.c, s.ctrl, bytes, false)).c else l.c in
-        let fx = files_turn(s.xf, w, s.ctrl, e.xs, a5.vw.phase == "active" and not a5.vw.ended and not w.closing, now) in
-        {s: {s with t: (ops.swap)(t1, fx.c), vw: a5.vw, video: ids, done: a5.vw.ended, xf: fx.xf}, ev: seq_concat(a5.ev, fx.ev)}
+        let going = a5.vw.phase == "active" and not a5.vw.ended and not w.closing in
+        let fx = files_turn(s.xf, w, s.ctrl, seq_filter(e.xs, fn(x) => not ((x.type_tag == "stream" or x.type_tag == "legivel") and port_forward.pfw_owns(s.pf, x.id))), going, now) in
+        let fw = forward_turn(s.pf, fx.c, s.ctrl, a5.ev, going, now) in
+        {s: {s with t: (ops.swap)(t1, fw.c), vw: a5.vw, video: ids, done: a5.vw.ended, xf: fx.xf, pf: if a5.vw.ended then port_forward.pfw_close(fw.pf) else fw.pf}, ev: seq_concat(seq_filter(a5.ev, fn(x) => x.type_tag != "forward"), seq_concat(fx.ev, fw.ev))}
 
 # Window input: the frames viewer_key / viewer_move / viewer_button / ... returned.
 fn io_input(s, ops, out) =
@@ -216,6 +236,7 @@ priv fn drain_close(t, ops, deadline) =
         drain_close((ops.step)(t, 20), ops, deadline)
 
 fn io_close(s, ops) =
+    let zf = port_forward.pfw_close(s.pf) in
     let t = (ops.swap)(s.t, connection.connection_shut((ops.cxn)(s.t), 0, "done")) in
     let f = drain_close(t, ops, now_ms() + 300) in
     (ops.shut)(f)

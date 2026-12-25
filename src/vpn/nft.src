@@ -1,0 +1,157 @@
+# nft.src — T13: the Linux kernel forwards and translates for the machine that offers routes or the internet
+#
+#   nft_on(tun, v4_prefix, v6_prefix) -> {ok, err, was}   turns IPv4 forwarding on and puts the table in
+#   nft_off(was) -> 0                                     takes the table away and puts the forwarding back as it was
+#
+# Straight to the kernel over netlink (NETLINK_NETFILTER, the interface of nftables), with no program and no library.
+# One table of our own per family, "lumedesk", with one chain (nat, postrouting): what comes from the network's
+# addresses and leaves by another interface gets the address of that interface (masquerade). A table with that name left
+# by a run that died is replaced in the same transaction, so there is never half a table, and no other table is touched.
+# IPv6 forwarding is not turned on here: it makes a machine ignore router advertisements, and could cut its own IPv6.
+
+use std/seq
+use std/sysinfo
+use ../codec/octets
+
+fn nft_table() = "lumedesk"
+
+priv fn le16(n) = chr(n % 256) + chr(n / 256 % 256)
+
+priv fn le32(n) = le16(n % 65536) + le16(n / 65536)
+
+priv fn be32(n) = chr(n / 16777216 % 256) + chr(n / 65536 % 256) + chr(n / 256 % 256) + chr(n % 256)
+
+fn nft_pad(n: int) -> int
+  requires n >= 0 and n <= 65535
+  ensures result >= 0 and result <= 3
+= (4 - n % 4) % 4
+
+# One netlink attribute: length (without the padding), type, data, padding to 4 bytes.
+priv fn attr(t, d) = le16(count(d) + 4) + le16(t) + d + oct_repeat(0, nft_pad(count(d)))
+
+priv fn nest(t, d) = attr(t + 32768, d)
+
+priv fn text(t, s) = attr(t, s + chr(0))
+
+# A message: nlmsghdr + nfgenmsg (family, version 0, res_id) + attributes.
+priv fn message(kind, flags, sequence, family, res, body) =
+    let p = chr(family) + chr(0) + res + body in
+    le32(count(p) + 16) + le16(kind) + le16(flags) + le32(sequence) + le32(0) + p
+
+# kinds of the nftables subsystem (10): new table 0, delete table 2, new chain 3, new rule 6
+priv fn table_kind(k) = 2560 + k
+
+# flags: request 1, ack 4, create 1024, append 2048
+priv fn change(kind, flags, sequence, family, body) = message(table_kind(kind), 1 + 4 + flags, sequence, family, le16(0), body)
+
+priv fn expr(name, data) = nest(1, text(1, name) + (if data == "" then "" else nest(2, data)))
+
+priv fn load_source(offset, len) = expr("payload", attr(1, be32(1)) + attr(2, be32(1)) + attr(3, be32(offset)) + attr(4, be32(len)))
+
+# op: equal 0, different 1
+priv fn compare(op, value) = expr("cmp", attr(1, be32(1)) + attr(2, be32(op)) + nest(3, attr(1, value)))
+
+# meta key 7 = name of the interface it leaves by
+priv fn load_out_name() = expr("meta", attr(1, be32(1)) + attr(2, be32(7)))
+
+priv fn name16(t) = t + oct_repeat(0, 16 - count(t))
+
+# family: IPv4 2 (source at 12), IPv6 10 (source at 8). prefix = the whole bytes of the network's prefix.
+priv fn rule_body(family, tun, prefix) = text(1, nft_table()) + text(2, "postrouting") + nest(4, load_source(if family == 2 then 12 else 8, count(prefix)) + compare(0, prefix) + load_out_name() + compare(1, name16(tun)) + expr("masq", ""))
+
+# Hook 4 = postrouting, priority 100 = source NAT.
+priv fn chain_body() = text(1, nft_table()) + text(3, "postrouting") + nest(4, attr(1, be32(4)) + attr(2, be32(100))) + text(7, "nat")
+
+priv fn begin(sequence) = message(16, 1, sequence, 0, chr(0) + chr(10), "")
+
+priv fn end(sequence) = message(17, 1, sequence, 0, chr(0) + chr(10), "")
+
+# Make, delete and make again: whatever was there before, the table starts empty.
+fn nft_put_batch(family, tun, prefix) =
+    let t = text(1, nft_table()) in
+    begin(1) + change(0, 1024, 2, family, t) + change(2, 0, 3, family, t) + change(0, 1024, 4, family, t) + change(3, 1024, 5, family, chain_body()) + change(6, 1024 + 2048, 6, family, rule_body(family, tun, prefix)) + end(7)
+
+fn nft_drop_batch(family) = begin(1) + change(2, 0, 2, family, text(1, nft_table())) + end(3)
+
+# ---- The kernel's answers: the first error of the batch (0 = all accepted)
+
+priv fn u16le(b, i) = oct_on(b, i) + oct_on(b, i + 1) * 256
+
+priv fn u32le(b, i) = u16le(b, i) + u16le(b, i + 2) * 65536
+
+fn nft_answer_error(b) =
+    let go = seq_fold(seq_range(0, count(b) / 16), {at: 0, e: 0}, fn(acc, i) => if acc.at + 20 > count(b) then acc else (let n = u32le(b, acc.at) in if n < 16 then {acc with at: count(b)} else (let code = if u16le(b, acc.at + 4) == 2 then u32le(b, acc.at + 16) else 0 in {at: acc.at + n + nft_pad(n % 65536), e: if acc.e != 0 or code == 0 then acc.e else 4294967296 - code}))) in
+    go.e
+
+priv fn close(fd) = (unsafe sys_call(3, fd, 0, 0, 0, 0))
+
+priv fn read_answers(fd, acc, left) =
+    let b = buf_new(16384) in
+    let n = if left <= 0 then 0 else (unsafe sys_call(0, fd, buf_addr(b), 16384, 0, 0)) in
+    if n <= 0 then
+        acc
+    else
+        read_answers(fd, acc + buf_to_str(b, 0, n), left - 1)
+
+# 0 = accepted, > 0 = errno. The kernel handles the batch inside the write, so its answers are already there after it.
+priv fn send(batch) =
+    if os_platform() != "linux" then
+        95
+    else
+        let fd = (unsafe sys_call(41, 16, 3 + 2048 + 524288, 12, 0, 0)) in
+        if fd < 0 then
+            0 - fd
+        else
+            let b = buf_from_str(batch) in
+            let w = (unsafe sys_call(1, fd, buf_addr(b), count(batch), 0, 0)) in
+            let a = if w < 0 then "" else read_answers(fd, "", 16) in
+            let z = close(fd) in
+            if w < 0 then
+                0 - w
+            else
+                nft_answer_error(a)
+
+fn nft_errno_text(e) =
+    if e == 1 or e == 13 then
+        "root is needed"
+    else if e == 2 or e == 93 or e == 95 or e == 97 then
+        "this kernel has no nftables NAT"
+    else
+        "error " + str(e)
+
+priv fn forward_path() = "/proc/sys/net/ipv4/ip_forward"
+
+fn nft_forwarding() = fs_path_exists(forward_path()) == 1 and slice(fs_read_file(forward_path()) + "0", 0, 1) == "1"
+
+# was = IPv4 forwarding was already on. An IPv6 table that does not go in (a kernel without it) is not an error.
+fn nft_on(tun, v4_prefix, v6_prefix) =
+    if tun == "" or count(tun) > 15 or v4_prefix == "" then
+        {ok: false, err: "no network interface", was: true}
+    else
+        let was = nft_forwarding() in
+        let e = send(nft_put_batch(2, tun, v4_prefix)) in
+        let e6 = if e == 0 and v6_prefix != "" then send(nft_put_batch(10, tun, v6_prefix)) else 0 in
+        let f = if e == 0 and not was then fs_write_sync(forward_path(), "1") else 1 in
+        if e != 0 then {ok: false, err: nft_errno_text(e), was: true} else if not nft_forwarding() then (let d = send(nft_drop_batch(2)) + send(nft_drop_batch(10)) in {ok: false, err: "IPv4 forwarding could not be turned on", was: true}) else {ok: true, err: "", was: was}
+
+fn nft_off(was) =
+    let d = send(nft_drop_batch(2)) + send(nft_drop_batch(10)) in
+    let f = if was then 1 else fs_write_sync(forward_path(), "0") in
+    0
+
+law nft_padding_small(n: int) = if n >= 0 and n <= 65535 then nft_pad(n) <= 3 else 1 == 1
+
+# linux/netlink.h: 4-byte alignment of every attribute and message; the lengths never count the padding.
+fn test_nft_attr() = attr(1, "ab") == "\x06\x00\x01\x00ab\x00\x00" and nest(4, "") == "\x04\x00\x04\x80" and text(1, "abc") == "\x08\x00\x01\x00abc\x00" and be32(100) == "\x00\x00\x00\x64" and le32(2561) == "\x01\x0a\x00\x00"
+
+# The messages follow one another with exact lengths, the batch marks at both ends.
+fn test_nft_batch() =
+    let b = nft_put_batch(2, "lumedesk0", "\xc6\x13") in
+    let w = seq_fold(seq_range(0, 7), {at: 0, kinds: Nil}, fn(acc, i) => {at: acc.at + u32le(b, acc.at), kinds: seq_concat(acc.kinds, [u16le(b, acc.at + 4)])}) in
+    w.at == count(b) and w.kinds == [16, 2560, 2562, 2560, 2563, 2566, 17] and count(b) % 4 == 0 and count(begin(1)) == 20
+
+priv fn ack(e) = le32(36) + le16(2) + le16(0) + le32(1) + le32(0) + le32(e) + oct_repeat(0, 16)
+
+fn test_nft_answers() = nft_answer_error("") == 0 and nft_answer_error(ack(0) + ack(4294967295) + ack(4294967294)) == 1 and nft_answer_error(ack(0)) == 0 and nft_answer_error("\x05\x00\x00\x00" + oct_repeat(0, 40)) == 0 and nft_answer_error("\x10\x00") == 0
+
+fn test_nft_refused() = not (nft_on("", "\xc6\x13", "")).ok and not (nft_on("0123456789abcdef", "\xc6\x13", "")).ok and (os_platform() == "linux" or (nft_on("x0", "\xc6\x13", "")).err == "this kernel has no nftables NAT")

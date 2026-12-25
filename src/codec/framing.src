@@ -24,7 +24,7 @@ fn fra_size_ok(len) = fra_fits(len, fra_max_frame())
 
 # Bytes a reservar para um frame aceito: prefixo (1..10) + corpo, nunca acima
 # de 16 MiB + 10 (o maior limite em uso).
-fn fra_reserved_attr(len, prefix)
+fn fra_reserved_attr(len: int, prefix: int)
   requires len >= 0 and len <= 16777216 and prefix >= 1 and prefix <= 10
   ensures result >= 1 and result <= 16777226
 = len + prefix
@@ -128,7 +128,7 @@ fn fra_read_raw(d, disp) =
                 fra_rb("frame", slice(s, r.pos, r.pos + r.v), fra_advance(d, r.pos + r.v), "")
 
 # O total disponível nunca fica negativo ao consumir um frame aceito.
-fn fra_size_after(nbytes, needs)
+fn fra_size_after(nbytes: int, needs: int)
   requires needs >= 1 and needs <= nbytes
   ensures result >= 0 and result < nbytes
 = nbytes - needs

@@ -12,7 +12,9 @@
 # Limits: at most cpx_max_pairs() connections; at most cpx_max_buffer() bytes waiting each way (a side that does not
 # read is closed, never buffered without end).
 
-use seq
+use std/map
+use std/netctl
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../gateway/web_tls

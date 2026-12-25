@@ -1,0 +1,148 @@
+# portmap.src — asks the router to open the mesh's UDP port, so direct paths work behind more routers (15, item T3)
+#
+#   pmp_new(nonce12, local_ip, gateway, port) -> s       nothing is sent yet
+#   pmp_turn(s, now_ms) -> {s, send: [data]}             what to send now to gateway:5351 (UDP)
+#   pmp_input(s, data, from_ip, from_port, now_ms) -> s  an answer; anything else leaves s as it was
+#   pmp_mapped(s) -> {has, ip, port}                     the public address the router gave
+#
+# Sans I/O. PCP (RFC 6887) first; a router that only knows NAT-PMP (RFC 6886) says so, or stays silent, and is asked
+# that way. UPnP is left out: it needs plain HTTP, which nothing here speaks.
+#
+# The answers are plain UDP, so each one is checked: it comes from the router's address and port, has the exact size,
+# the port that was asked, and (PCP) the random nonce of this request. A wrong one can at worst offer an address that
+# does not work: every packet of the mesh is still authenticated.
+
+use std/seq
+use ../codec/octets
+use ../codec/address
+
+fn pmp_port() = 5351
+
+# Nothing is asked when the program ends: the router forgets the mapping by itself within the hour.
+priv fn life_s() = 3600
+
+priv fn max_renew_ms() = 1200000
+
+priv fn again_ms() = 600000
+
+# how: "pcp" | "natpmp"; tries: requests sent without an answer; ip: the public address ("" = not known yet).
+fn pmp_new(nonce, local_ip, gateway, port) = {nonce: nonce, local: local_ip, gw: gateway, port: port, how: "pcp", tries: 0, next: 0, ip: "", ext: 0, until: 0}
+
+priv fn mapped4(ip) = oct_repeat(0, 10) + chr(255) + chr(255) + ip
+
+priv fn pcp_map(s, life) = chr(2) + chr(1) + oct_repeat(0, 2) + oct_u32be(life) + mapped4(s.local.b) + s.nonce + chr(17) + oct_repeat(0, 3) + oct_u16be(s.port) + oct_u16be(if s.ext > 0 then s.ext else s.port) + mapped4(oct_repeat(0, 4))
+
+priv fn nat_address() = oct_repeat(0, 2)
+
+priv fn nat_map(s, life) = chr(0) + chr(1) + oct_repeat(0, 2) + oct_u16be(s.port) + oct_u16be(if s.ext > 0 then s.ext else s.port) + oct_u32be(life)
+
+# 1, 2, 4 and 8 s between the tries of one way; then the other way, then again in ten minutes.
+fn pmp_wait(tries) = if tries <= 0 then 1000 else if tries == 1 then 2000 else if tries == 2 then 4000 else 8000
+
+law pmp_wait_bounded(t: int) = pmp_wait(t) >= 1000 and pmp_wait(t) <= 8000
+
+fn pmp_turn(s0, now) =
+    if now < s0.next then
+        {s: s0, send: Nil}
+    else
+        # A mapping the router did not renew is over.
+        let s = if s0.ext > 0 and now >= s0.until then {s0 with ext: 0, ip: ""} else s0 in
+        if s.tries >= 4 and s.how == "pcp" then
+            ask({s with how: "natpmp", tries: 0}, now)
+        else if s.tries >= 4 then
+            {s: {s with how: "pcp", tries: 0, next: now + again_ms()}, send: Nil}
+        else
+            ask(s, now)
+
+priv fn ask(s, now) = {s: {s with tries: s.tries + 1, next: now + pmp_wait(s.tries)}, send: if s.how == "pcp" then [pcp_map(s, life_s())] else [nat_address(), nat_map(s, life_s())]}
+
+# Renewed at half of what the router gave, and at least every 20 minutes (a router that restarted forgot it).
+fn pmp_renew_ms(life) = if life < 120 then 60000 else if life * 500 > max_renew_ms() then max_renew_ms() else life * 500
+
+law pmp_renew_bounded(life: int) = if life >= 0 and life <= 4294967295 then pmp_renew_ms(life) >= 60000 and pmp_renew_ms(life) <= 1200000 else 1 == 1
+
+priv fn got(s, ext, life, now) =
+    if ext < 1 or life < 1 then
+        refused(s, now)
+    else
+        {s with ext: ext, until: now + life * 1000, tries: 0, next: now + pmp_renew_ms(life)}
+
+priv fn refused(s, now) = {s with ext: 0, ip: "", tries: 0, next: now + again_ms()}
+
+fn pmp_input(s, d, from_ip, from_port, now) =
+    if from_ip != address.ip_text(s.gw) or from_port != pmp_port() or count(d) < 4 then
+        s
+    else if ord(at(d, 0)) == 2 then
+        pcp_in(s, d, now)
+    else if ord(at(d, 0)) == 0 then
+        nat_in(s, d, now)
+    else
+        s
+
+priv fn pcp_in(s, d, now) =
+    if s.how != "pcp" or count(d) != 60 or ord(at(d, 1)) != 129 or slice(d, 24, 36) != s.nonce or ord(at(d, 36)) != 17 or oct_read_be(d, 40, 2) != s.port then
+        s
+    else if ord(at(d, 3)) != 0 then
+        refused(s, now)
+    else if slice(d, 44, 56) != oct_repeat(0, 10) + chr(255) + chr(255) then
+        refused(s, now)
+    else
+        let g = got(s, oct_read_be(d, 42, 2), oct_read_be(d, 4, 4), now) in
+        if g.ext > 0 then {g with ip: address.ip_text({v: 4, b: slice(d, 56, 60)})} else g
+
+priv fn nat_in(s, d, now) =
+    let op = ord(at(d, 1)) in
+    let code = oct_read_be(d, 2, 2) in
+    if s.how == "pcp" then
+        # "Version not supported": this router only speaks NAT-PMP.
+        (if op >= 128 and code == 1 then {s with how: "natpmp", tries: 0, next: now} else s)
+    else if op == 128 and count(d) == 12 then
+        (if code == 0 then {s with ip: address.ip_text({v: 4, b: slice(d, 8, 12)})} else s)
+    else if op == 129 and count(d) == 16 and oct_read_be(d, 8, 2) == s.port then
+        (if code == 0 then got(s, oct_read_be(d, 10, 2), oct_read_be(d, 12, 4), now) else refused(s, now))
+    else
+        s
+
+# Behind a second router the address is a private one: of no use to anyone outside.
+fn pmp_outside(t) =
+    let r = address.read_ipv4(t) in
+    if not r.ok then
+        false
+    else
+        let a = ord(at(r.ip.b, 0)) in
+        let b = ord(at(r.ip.b, 1)) in
+        not (a == 0 or a == 10 or a == 127 or a >= 224 or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168) or (a == 169 and b == 254) or (a == 100 and b >= 64 and b <= 127) or (a == 198 and (b == 18 or b == 19)))
+
+fn pmp_mapped(s) = {has: s.ext > 0 and pmp_outside(s.ip), ip: s.ip, port: s.ext}
+
+# ---- Tests
+
+priv fn ip(t) = (address.read_ipv4(t)).ip
+
+priv fn start() = pmp_new(oct_repeat(7, 12), ip("192.168.0.5"), ip("192.168.0.1"), 7070)
+
+priv fn pcp_ok(nonce, code, ext, pub) = chr(2) + chr(129) + chr(0) + chr(code) + oct_u32be(3600) + oct_repeat(0, 16) + nonce + chr(17) + oct_repeat(0, 3) + oct_u16be(7070) + oct_u16be(ext) + mapped4((ip(pub)).b)
+
+fn test_pmp_pcp() =
+    let a = pmp_turn(start(), 10) in
+    let d = seq_nth(a.send, 0) in
+    let rep = pcp_ok(oct_repeat(7, 12), 0, 40001, "203.0.113.9") in
+    let g = pmp_input(a.s, rep, "192.168.0.1", 5351, 100) in
+    let m = pmp_mapped(g) in
+    let same = fn(data, from, port) => not (pmp_mapped(pmp_input(a.s, data, from, port, 100))).has in
+    count(d) == 60 and oct_to_hex(slice(d, 0, 8)) == "0201000000000e10" and slice(d, 24, 36) == oct_repeat(7, 12) and m.has and m.ip == "203.0.113.9" and m.port == 40001 and g.next == 100 + 1200000 and same(rep, "192.168.0.9", 5351) and same(rep, "192.168.0.1", 5000) and same(pcp_ok(oct_repeat(8, 12), 0, 40001, "203.0.113.9"), "192.168.0.1", 5351) and same(slice(rep, 0, 59), "192.168.0.1", 5351) and same(rep + chr(0), "192.168.0.1", 5351) and same(pcp_ok(oct_repeat(7, 12), 2, 40001, "203.0.113.9"), "192.168.0.1", 5351) and same(pcp_ok(oct_repeat(7, 12), 0, 40001, "10.0.0.2"), "192.168.0.1", 5351)
+
+fn test_pmp_natpmp() =
+    let a = pmp_turn(start(), 0) in
+    let b = pmp_input(a.s, chr(0) + chr(129) + oct_u16be(1) + oct_u32be(5), "192.168.0.1", 5351, 20) in
+    let c = pmp_turn(b, 20) in
+    let e = pmp_input(c.s, chr(0) + chr(128) + oct_repeat(0, 2) + oct_u32be(5) + (ip("203.0.113.9")).b, "192.168.0.1", 5351, 30) in
+    let g = pmp_input(e, chr(0) + chr(129) + oct_repeat(0, 2) + oct_u32be(5) + oct_u16be(7070) + oct_u16be(7070) + oct_u32be(600), "192.168.0.1", 5351, 40) in
+    let m = pmp_mapped(g) in
+    let late = pmp_turn({g with next: 0}, 700000) in
+    b.how == "natpmp" and count(c.send) == 2 and oct_to_hex(seq_nth(c.send, 0)) == "0000" and oct_to_hex(seq_nth(c.send, 1)) == "000100001b9e1b9e00000e10" and not (pmp_mapped(e)).has and m.has and m.port == 7070 and g.next == 40 + 300000 and not (pmp_mapped(late.s)).has
+
+# A silent router: four tries each way, then nothing for ten minutes.
+fn test_pmp_silence() =
+    let r = seq_fold(seq_range(0, 40), {s: start(), sent: 0, now: 0}, fn(acc, i) => let t = pmp_turn(acc.s, acc.now) in {s: t.s, sent: acc.sent + count(t.send), now: acc.now + 2000}) in
+    r.sent == 12 and (pmp_turn(r.s, r.now)).send == Nil and not (pmp_mapped(r.s)).has and pmp_input(start(), "", "192.168.0.1", 5351, 0) == start() and pmp_input(start(), chr(9) + oct_repeat(0, 59), "192.168.0.1", 5351, 0) == start()

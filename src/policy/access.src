@@ -12,8 +12,9 @@
 #     no Rust ela caía no "modo LAN" e valia só a senha.
 #   - 9.2-6: "record" sem --recordings-dir é recusado antes do MFA, sem gastar um código.
 
-use seq
+use std/seq
 use ../codec/session
+use ../codec/control
 use ../identity/identity
 use policy
 
@@ -49,7 +50,7 @@ fn authorize(ctx) =
         else
             {stage: "abrir", error_info: {code: 0, message: ""}, audit: Nil, who: who, decision: policy.denied(), has_decision: false}
     else
-        let who = {label: ctx.peer.fqdn + " (" + ctx.peer.id + ")", user: if ctx.peer.user != "" then ctx.peer.user else ctx.peer.id, subject: ctx.peer.id} in
+        let who = {label: ctx.peer.fqdn + " (" + ctx.peer.id + ")", user: if ctl_person(ctx.peer.user) != "" then ctx.peer.user else ctx.peer.id, subject: ctx.peer.id} in
         if count(ctx.key_hello) != 32 or ctx.key_hello != ctx.peer.signing_key then
             reject(session.ses_error_unauthorized(), "the device key in Hello does not match the mesh identity of the connection", {who with label: describe(ctx.key_hello)}, Nil)
         else if not ctx.peer.has_session then
@@ -88,7 +89,7 @@ law opacity_96(x: int) = opacity_mark() == 96
 
 fn access_key() = identity.public(identity.fixed())
 
-fn access_grant_of(t) = policy.to_grant((policy.evaluate_session((policy.policy_parse(t)).p, {id: "c", user: "alice@example.com", ips: [ip4()], tags: Nil, country: ""}, {id: "s", user: "", ips: Nil, tags: ["tag:prod"], country: ""})).d)
+fn access_grant_of(t) = policy.to_grant((policy.evaluate_session((policy.policy_parse(t)).p, {id: "c", user: "alice@example.com", ips: [ip4()], tags: Nil, country: "", nets: Nil}, {id: "s", user: "", ips: Nil, tags: ["tag:prod"], country: "", nets: Nil})).d)
 
 priv fn ip4() = {v: 4, b: "\x64\x40\x00\x09"}
 

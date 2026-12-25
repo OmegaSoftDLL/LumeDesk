@@ -19,7 +19,7 @@
 #   - item 2: o pipe nasce com DACL só para SYSTEM ("D:P(A;;GA;;;SY)"), além de FIRST_PIPE_INSTANCE e
 #     REJECT_REMOTE_CLIENTS (o worker roda como SYSTEM na sessão do usuário; administradores não precisam do pipe).
 
-use seq
+use std/seq
 
 fn tick_ms() = 2000
 
@@ -92,6 +92,13 @@ fn worker_exited(st0, s, now) =
     {st: st, action: if st.is_active == s then launch(s) else nothing()}
 
 fn received(st, now) = {st with last_msg_ms: now}
+
+# next = when the service should have looked at the worker again (0 = never yet); much later means the computer slept.
+fn frozen(next, now) = next > 0 and now - next > 3000
+
+fn test_sup_frozen() =
+    let st = launched(supervisor_new(), 1, 100, 0) in
+    frozen(2000, 4000000) and not frozen(2000, 5000) and not frozen(0, 4000000) and silent(st, 4000000) and not silent(received(st, 4000000), 4000100)
 
 fn silent(st, now) = st.alive and now - st.last_msg_ms >= silent_ms()
 

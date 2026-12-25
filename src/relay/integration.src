@@ -6,7 +6,7 @@
 # (roteador.src) com uma sessão de servidor por nó. Os bytes andam entre as
 # máquinas de estados como andariam pelos sockets. Só testes.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../crypto/crypto

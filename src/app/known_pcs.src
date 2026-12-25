@@ -10,7 +10,7 @@
 # The file holds names and IDs only. A password never goes into it: it goes to the Credential Manager of the person,
 # after a connection with it worked.
 
-use seq
+use std/seq
 
 fn kpc_max() = 200
 

@@ -11,7 +11,7 @@
 #   vext_request(e, token) -> {method, url, headers, body, ms}
 #   vext_value(body, field) -> {ok, v}
 
-use seq
+use std/seq
 use ../codec/json
 use service
 
@@ -21,7 +21,9 @@ fn vext_max() = 64
 
 law vext_bounded() = vext_max() <= service.service_vault_max() and vext_every_ms() >= 60000
 
-priv fn split_on(t, sep) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == sep then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+priv fn split_on(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == sep then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
 
 priv fn last_of(t, ch) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if at(t, i) == ch then i else acc)
 

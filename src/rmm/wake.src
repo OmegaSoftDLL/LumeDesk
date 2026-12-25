@@ -6,8 +6,8 @@
 # the MAC, UDP broadcast to port 9). The MAC and the addresses come from the inventory the sleeping machine sent
 # while it was on.
 
-use seq
-use map
+use std/seq
+use std/map
 use service
 
 # "00:11:22:33:44:55", "00-11-22-33-44-55" or "001122334455" -> "001122334455" ("" if it is not a MAC).
@@ -20,6 +20,9 @@ fn wak_mac(t) =
 
 priv fn strings_low_hex(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = ord(at(t, i)) in if c >= 48 and c <= 57 or c >= 97 and c <= 102 then acc + at(t, i) else if c >= 65 and c <= 70 then acc + chr(c + 32) else if c == 58 or c == 45 then acc else acc + "?")
 
+# Private IPv4 ranges by the first two octets: 10/8, 172.16/12 and 192.168/16.
+fn wak_private(a1: int, a2: int) = a1 == 10 or a1 == 172 and a2 >= 16 and a2 <= 31 or a1 == 192 and a2 == 168
+
 # "192.168.1.20/24" or "192.168.1.20" -> "192.168.1" ("" for anything that is not a private IPv4 of a LAN).
 fn wak_net24(addr) =
     let ip = cut_slash(addr) in
@@ -28,7 +31,7 @@ fn wak_net24(addr) =
     else
         let a1 = toint(seq_nth(parts, 0)) in
         let a2 = toint(seq_nth(parts, 1)) in
-        if a1 == 10 or (a1 == 172 and a2 >= 16 and a2 <= 31) or (a1 == 192 and a2 == 168) then seq_nth(parts, 0) + "." + seq_nth(parts, 1) + "." + seq_nth(parts, 2) else ""
+        if wak_private(a1, a2) then seq_nth(parts, 0) + "." + seq_nth(parts, 1) + "." + seq_nth(parts, 2) else ""
 
 priv fn cut_slash(t) = (seq_fold(seq_range(0, count(t)), {done: false, s: ""}, fn(acc, i) => if acc.done then acc else if at(t, i) == "/" then {done: true, s: acc.s} else {done: false, s: acc.s + at(t, i)})).s
 
@@ -52,6 +55,8 @@ fn wak_plan(s, did, now) =
 # What the helper runs (PowerShell as the LumeDesk service, which installs lumedesk.exe in Program Files).
 fn wak_command(mac, bcast) = "& (Join-Path $env:ProgramFiles 'LumeDesk\\lumedesk.exe') wol " + mac + " " + bcast + "; exit $LASTEXITCODE"
 
-law mac_length() = count(wak_mac("00:11:22:33:44:55")) == 12
+law wak_private_only(a1: int, a2: int) = if wak_private(a1, a2) then a1 == 10 or a1 == 172 or a1 == 192 else 1 == 1
+
+fn test_wak_mac_length() = count(wak_mac("00:11:22:33:44:55")) == 12
 
 fn test_wak_parts() = wak_mac("00:11:22:AA:bb:55") == "001122aabb55" and wak_mac("00-11-22-33-44") == "" and wak_mac("ff:ff:ff:ff:ff:ff") == "" and wak_net24("192.168.1.20/24") == "192.168.1" and wak_net24("10.0.5.7") == "10.0.5" and wak_net24("8.8.8.8") == "" and wak_net24("192.168.1.300") == "" and wak_command("001122334455", "192.168.1.255") == "& (Join-Path $env:ProgramFiles 'LumeDesk\\lumedesk.exe') wol 001122334455 192.168.1.255; exit $LASTEXITCODE"

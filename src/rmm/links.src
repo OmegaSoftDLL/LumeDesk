@@ -13,8 +13,8 @@
 #   - item 6: o estado guarda só o prefixo da pré-chave (o coordenador inscreve pelo prefixo) e não guarda o
 #     token do link: o MAC é recalculado a partir dos campos. Quem lê o arquivo não consegue inscrever nada.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/strings
 use ../codec/wire
@@ -34,7 +34,7 @@ fn links_new() = {links: map_new(), enrolled: map_new()}
 
 fn link_empty() = {link_id: "", tenant: "", site: "", expires: 0, max_usages: 0, usages: 0, prefix: ""}
 
-priv fn expiration(now, on_s)
+priv fn expiration(now: int, on_s: int)
   requires now >= 0 and on_s >= 0 and now <= 4611686018427387903 and on_s <= 4611686018427387903
   ensures result > now
 = if on_s == 0 then now + 604800 else now + on_s

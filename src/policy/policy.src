@@ -11,15 +11,17 @@
 # Diferença do Rust: de_grant com família de SO desconhecida ou CIDR
 # malformado vindo do coordenador nega o grant inteiro (falha fechada), em vez de descartar só o requisito.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/strings
 use ../codec/json
 use ../codec/hujson
 use ../codec/address
 use ../vpn/approvers
+use ../vpn/routes
 use consent_rules
 use ../quicksupport/permissions
+use ../vpn/doh_config
 
 # ---- Erros (§5.5)
 
@@ -141,6 +143,14 @@ priv fn destination(spec) =
                 else
                     {ok: true, err: "", sel: sel, from: p, until: p}
 
+# "tag:prod:22,80,8000-8100", as in a Tailscale policy: one destination for each port or range, at most 64.
+priv fn destinations(spec) =
+    let k = last_two_dots(spec, count(spec) - 1) in
+    let r = seq_fold(seq_range(k + 1, count(spec)), {xs: Nil, from: k + 1}, fn(acc, i) => if at(spec, i) == "," then {xs: Cons(slice(spec, acc.from, i), acc.xs), from: i + 1} else acc) in
+    let ps = seq_rev(Cons(slice(spec, r.from, count(spec)), r.xs)) in
+    let ds = if k <= 0 or r.xs == Nil then [destination(spec)] else if count(spec) > 1024 or count(ps) > 64 then [destination("")] else seq_map(ps, fn(x) => destination(slice(spec, 0, k) + ":" + strings.trim(x))) in
+    seq_map(ds, fn(d) => if d.ok then d else {d with err: e_dest(spec)})
+
 fn proto(obj, field) =
     let c = jsn_field(obj, "proto") in
     if not c.found then
@@ -170,7 +180,7 @@ fn acl(v, i) =
             let d = list_required(v, "dst", field) in
             if not d.ok then fail(d.err)
             else
-                let ds = seq_map(d.xs, fn(s) => destination(s)) in
+                let ds = seq_fold(d.xs, Nil, fn(acc, s) => seq_concat(acc, destinations(s))) in
                 let bad = seq_filter(ds, fn(x) => not x.ok) in
                 if bad != Nil then fail((seq_nth(bad, 0)).err)
                 else
@@ -285,7 +295,7 @@ fn cidr(t0) =
         if not ip.ok or p < 0 or p > 32 or (count(t) > k + 1 and at(t, k + 1) == "+") then {ok: false, network: 0, prefix: 0, text: t} else {ok: true, network: u32_of_ip4(ip.ip.b), prefix: p, text: slice(t, 0, k) + "/" + str(p)}
 
 # Bits de host de um prefixo IPv4 (0..31 para prefixo 1..32); a máscara é calculada com deslocamento.
-fn host_bits(p)
+fn host_bits(p: int)
   requires p >= 1 and p <= 32
   ensures result >= 0 and result <= 31
 = 32 - p
@@ -510,7 +520,7 @@ fn rule_session(v, i) =
 
 # ---- Documento (§4.2)
 
-fn empty() = {split_dns: Nil, resources: Nil, groups: Nil, owners: Nil, hosts: Nil, acls: Nil, ssh: Nil, sessions: Nil, auto: approvers.approvers_empty(), consent: consent_empty(), admins: Nil, tests: Nil}
+fn empty() = {has_shares: false, shares: Nil, secure_dns: "", dns_records: Nil, split_dns: Nil, resources: Nil, groups: Nil, owners: Nil, hosts: Nil, acls: Nil, ssh: Nil, sessions: Nil, auto: approvers.approvers_empty(), consent: consent_empty(), admins: Nil, tests: Nil}
 
 # 16 §7: "consent": {"default": mode, "groups": {"group:x": mode}, "tags": {"tag:x": mode}, "users": {"u@x": mode}},
 # mode = "none" | "notify" | "ask". The most specific layer wins (user, then the target machine's tags, then the
@@ -557,9 +567,12 @@ fn top(acc, pair) =
         else if k == "acls" then f(rules(v, "acls", acl), fn(xs) => {acc.p with acls: xs})
         else if k == "ssh" then f(rules(v, "ssh", rule_ssh), fn(xs) => {acc.p with ssh: xs})
         else if k == "sessions" then f(rules(v, "sessions", rule_session), fn(xs) => {acc.p with sessions: xs})
+        else if k == "shares" then f(rules(v, "shares", rule_share), fn(xs) => {acc.p with has_shares: true, shares: xs})
         else if k == "tests" then f(rules(v, "tests", policy_test), fn(xs) => {acc.p with tests: xs})
         else if k == "resources" then f(rules(v, "resources", resource), fn(xs) => {acc.p with resources: xs})
         else if k == "split_dns" then f(rules(v, "split_dns", split_dns_rule), fn(xs) => {acc.p with split_dns: xs})
+        else if k == "dns_records" then f(rules(v, "dns_records", dns_record_rule), fn(xs) => {acc.p with dns_records: xs})
+        else if k == "secure_dns" then (let d = secure_dns_rule(v) in if d.ok then {ok: true, err: "", p: {acc.p with secure_dns: d.text}} else {ok: false, err: d.err, p: acc.p})
         else if k == "roles" then (let r = roles_parse(v) in if r.ok then {ok: true, err: "", p: {acc.p with admins: r.admins}} else {ok: false, err: r.err, p: acc.p})
         else if k == "consent" then (let c = consent_parse(v) in if c.ok then {ok: true, err: "", p: {acc.p with consent: c.c}} else {ok: false, err: c.err, p: acc.p})
         else if k == "autoApprovers" then (let a = approvers.approvers_parse(v) in if a.ok then {ok: true, err: "", p: {acc.p with auto: a.a}} else {ok: false, err: a.err, p: acc.p})
@@ -581,7 +594,7 @@ fn first_undefined(p, sels) = seq_fold(sels, "", fn(acc, s) => if acc != "" then
 
 fn references(p) =
     let sels = seq_concat(seq_concat(seq_flatten(seq_map(p.owners, fn(d) => d.members)), seq_flatten(seq_map(p.acls, fn(a) => a.src))), seq_concat(seq_concat(seq_flatten(seq_map(p.acls, fn(a) => seq_map(a.dst, fn(d) => d.sel))), seq_flatten(seq_map(p.ssh, fn(r) => r.src))), seq_concat(seq_flatten(seq_map(p.ssh, fn(r) => r.dst)), seq_concat(seq_flatten(seq_map(p.sessions, fn(r) => r.src)), seq_flatten(seq_map(p.sessions, fn(r) => r.dst)))))) in
-    let g = first_undefined(p, seq_concat(p.admins, seq_concat(sels, seq_concat(p.auto.exit, seq_flatten(seq_map(p.auto.routes, fn(r) => r.sels)))))) in
+    let g = first_undefined(p, seq_concat(p.admins, seq_concat(seq_flatten(seq_map(p.shares, fn(r) => seq_concat(r.src, r.dst))), seq_concat(sels, seq_concat(p.auto.exit, seq_flatten(seq_map(p.auto.routes, fn(r) => r.sels))))))) in
     if g == "" then {ok: true, err: ""} else {ok: false, err: e_group(g)}
 
 # Item 68 (access by resource): "resources": [{"name": "ERP", "address": "10.0.0.5", "ports": "443", "src": ["group:fin"]}].
@@ -638,6 +651,59 @@ fn split_dns_rule(v, i) =
         else if count(s.xs) < 1 or count(s.xs) > 8 or seq_any(s.xs, fn(x) => not (address.read_ip(x)).ok) == 1 then fail(e_field(field + ": servers must be 1 to 8 IP addresses"))
         else {ok: true, err: "", r: {domain: d, servers: s.xs}}
 
+# 15 (T9): "dns_records": [{"name": "grafana.lume", "address": "100.64.0.9"}]: names the DNS of the network answers to
+# every machine, besides the machines themselves (which win over a record of the same name). A name outside .lume is
+# only that exact name. Several records of one name give several addresses. At most policy_max_records() records.
+fn policy_max_records() = 128
+
+fn policy_record_name_ok(d) =
+    let n = count(d) in
+    n <= 253 and (policy_split_domain_ok(d) or n > 5 and slice(d, n - 5, n) == ".lume" and policy_split_domain_ok(slice(d, 0, n - 5)))
+
+fn dns_record_rule(v, i) =
+    let field = "dns_records[" + str(i) + "]" in
+    let fail = fn(e) => {ok: false, err: e, r: {name: "", address: ""}} in
+    if not e_obj(v) then fail(e_field(field + ": expected an object"))
+    else
+        let u = keys_known(v, ["name", "address"], field) in
+        let d = strings.lowercase((jsn_into_text((jsn_field(v, "name")).v)).v) in
+        let a = (jsn_into_text((jsn_field(v, "address")).v)).v in
+        if not u.ok then fail(u.err)
+        else if i >= policy_max_records() then fail(e_field("dns_records: at most " + str(policy_max_records()) + " records"))
+        else if not policy_record_name_ok(d) then fail(e_field(field + ": name must be a DNS name"))
+        else if not (address.read_ip(a)).ok then fail(e_field(field + ": address must be an IP address"))
+        else {ok: true, err: "", r: {name: d, address: a}}
+
+# 15 (T10): "secure_dns": {"name": "cloudflare-dns.com", "path": "/dns-query", "servers": ["1.1.1.1", "1.0.0.1"],
+# "strict": false}: every Windows machine in the VPN asks that server over HTTPS (RFC 8484, HTTP/1.1) for all names
+# but *.lume, dns_records and split_dns. path defaults to /dns-query; 1 to 4 servers; strict never goes back to plain DNS.
+fn secure_dns_rule(v) =
+    let fail = fn(e) => {ok: false, err: e_field("secure_dns: " + e), text: ""} in
+    if not e_obj(v) then fail("expected an object")
+    else
+        let u = keys_known(v, ["name", "path", "servers", "strict"], "secure_dns") in
+        let n = strings.lowercase((jsn_into_text((jsn_field(v, "name")).v)).v) in
+        let p0 = (jsn_into_text((jsn_field(v, "path")).v)).v in
+        let p = if (jsn_field(v, "path")).found then p0 else "/dns-query" in
+        let s = list_required(v, "servers", "secure_dns") in
+        let st = read_bool(v, "strict", "secure_dns") in
+        if not u.ok then {ok: false, err: u.err, text: ""}
+        else if not s.ok then {ok: false, err: s.err, text: ""}
+        else if not st.ok then {ok: false, err: st.err, text: ""}
+        else
+            let text = n + "|" + p + "|" + seq_fold(s.xs, "", fn(acc, x) => if acc == "" then x else acc + "," + x) + "|" + (if st.b then "strict" else "") in
+            if not policy_split_domain_ok(n) or not (doh_parse(text)).ok then fail("name must be a DNS name, path like /dns-query, and servers 1 to 4 IP addresses") else {ok: true, err: "", text: text}
+
+fn test_pol_secure_dns() =
+    let one = fn(t) => policy_parse("{\"secure_dns\": " + t + "}") in
+    let p = one("{\"name\": \"Dns.Google\", \"servers\": [\"8.8.8.8\", \"8.8.4.4\"], \"strict\": true}") in
+    p.ok and p.p.secure_dns == "dns.google|/dns-query|8.8.8.8,8.8.4.4|strict" and not (one("{\"name\": \"dns.google\"}")).ok and not (one("{\"name\": \"dns.google\", \"servers\": [\"x\"]}")).ok and not (one("{\"name\": \"dns.google\", \"servers\": [\"8.8.8.8\"], \"path\": \"a|b\"}")).ok and not (one("[]")).ok
+
+fn test_pol_dns_records() =
+    let one = fn(n, a) => policy_parse("{\"dns_records\": [{\"name\": \"" + n + "\", \"address\": \"" + a + "\"}]}") in
+    let p = one("Grafana.lume", "100.64.0.9") in
+    p.ok and p.p.dns_records == [{name: "grafana.lume", address: "100.64.0.9"}] and (one("app.corp.com", "fd00::5")).ok and not (one("lume", "10.0.0.1")).ok and not (one("a..lume", "10.0.0.1")).ok and not (one("a b.lume", "10.0.0.1")).ok and not (one("x|y.lume", "10.0.0.1")).ok and not (one("x.lume", "host")).ok and not (one("", "10.0.0.1")).ok
+
 fn test_pol_split_dns() =
     let p = policy_parse("{\"split_dns\": [{\"domain\": \"corp.local\", \"servers\": [\"10.0.0.53\", \"10.0.0.54\"]}]}") in
     let bad1 = policy_parse("{\"split_dns\": [{\"domain\": \"x.lume\", \"servers\": [\"10.0.0.53\"]}]}") in
@@ -682,7 +748,14 @@ fn matches_sel(p, node, sel, self) =
             let ip = address.read_ip(sel) in
             if ip.ok then {ok: true, err: "", m: has_ip(node, ip.ip)} else {ok: true, err: "", m: no_tags and node.user == sel}
 
-fn same_owner(a, b) = a.tags == Nil and b.tags == Nil and a.user != "" and a.user == b.user
+# The tag of an account only says how the machine joined; any other tag makes it a server with no owner.
+priv fn personal(n) = n.tags == Nil or n.tags == ["tag:account"]
+
+fn same_owner(a, b) = personal(a) and personal(b) and a.user != "" and a.user == b.user
+
+fn test_pol_same_owner() =
+    let n = fn(user, tags) => {(alice()) with user: user, tags: tags} in
+    same_owner(n("a", Nil), n("a", ["tag:account"])) and same_owner(n("a", ["tag:account"]), n("a", ["tag:account"])) and not same_owner(n("a", ["tag:account"]), n("b", ["tag:account"])) and not same_owner(n("", ["tag:account"]), n("", ["tag:account"])) and not same_owner(n("a", ["tag:account", "tag:prod"]), n("a", Nil))
 
 # Algum seletor casa? Erro do seletor propaga (falha fechada).
 fn any_match(p, node, sels, self_of) = seq_fold(sels, {ok: true, err: "", m: false}, fn(acc, s) => if not acc.ok or acc.m then acc else matches_sel(p, node, s, self_of(s)))
@@ -718,6 +791,79 @@ fn evaluate_ssh(p, src, goal, user_name) =
     let order = seq_concat(seq_filter(p.ssh, fn(r) => r.action == "check"), seq_filter(p.ssh, fn(r) => r.action == "accept")) in
     seq_fold(order, {ok: true, err: "", has: false, action: "", period: 0, record: false}, fn(acc, r) => if not acc.ok or acc.has then acc else if not user_ok(r.users, user_name) then acc else let c = peer_matches(p, r.src, r.dst, src, goal) in if not c.ok then {ok: false, err: c.err, has: false, action: "", period: 0, record: false} else if c.m then {ok: true, err: "", has: true, action: r.action, period: r.period, record: r.record} else acc)
 
+# The ssh rules for one machine (T6), as NodeInfo field 210 carries them: "ip,ip|user,user|action|seconds|rec", in the
+# order evaluate_ssh uses ("check" first), at most 64 addresses each and policy_ssh_max() in all; what does not fit
+# is left out, so it is denied. An error in a selector leaves the machine with no rule at all.
+fn policy_ssh_max() = 256
+
+priv fn joined(xs) = seq_fold(xs, "", fn(acc, x) => if acc == "" then x else acc + "," + x)
+
+priv fn in_groups(xs, n) = if xs == Nil then Nil else Cons(seq_take(xs, n), in_groups(seq_drop(xs, n), n))
+
+priv fn plain_user(u) = count(u) >= 1 and count(u) <= 64 and seq_any(seq_range(0, count(u)), fn(i) => at(u, i) == "|" or at(u, i) == "," or ord(at(u, i)) < 32) == 0
+
+fn policy_ssh_for(p, goal, nodes) =
+    let order = seq_concat(seq_filter(p.ssh, fn(r) => r.action == "check"), seq_filter(p.ssh, fn(r) => r.action == "accept")) in
+    let r = seq_fold(order, {ok: true, err: "", xs: Nil}, fn(acc, r) =>
+        if not acc.ok then acc
+        else
+            let from = seq_fold(nodes, {ok: true, err: "", ips: Nil}, fn(a, n) => if not a.ok or n.id == goal.id then a else let c = peer_matches(p, r.src, r.dst, n, goal) in if not c.ok then {ok: false, err: c.err, ips: Nil} else if c.m then {a with ips: join_ips(a.ips, n.ips)} else a) in
+            let users = joined(seq_take(seq_filter(r.users, plain_user), 16)) in
+            if not from.ok then {ok: false, err: from.err, xs: Nil}
+            else if users == "" then acc
+            else {acc with xs: seq_concat(acc.xs, seq_map(in_groups(seq_filter(from.ips, fn(ip) => ip.v == 4), 64), fn(g) => joined(seq_map(g, fn(ip) => address.ip_text(ip))) + "|" + users + "|" + r.action + "|" + str(r.period) + "|" + (if r.record then "rec" else "")))}) in
+    {r with xs: seq_take(r.xs, policy_ssh_max())}
+
+# 16 (T5): "shares": [{"src": [...], "dst": [...], "names": ["docs"], "access": "rw"}]: who opens which shared folders of
+# which machines. Access is "r" unless it says "rw"; "*" is every name. Without "shares" a folder is open, as its owner
+# gave it, to the other machines of the same person; with "shares": [] to nobody.
+fn rule_share(v, i) =
+    let field = "shares[" + str(i) + "]" in
+    let fail = fn(e) => {ok: false, err: e, r: {src: Nil, dst: Nil, names: Nil, access: ""}} in
+    if not e_obj(v) then fail(e_field(field + ": expected an object"))
+    else
+        let u = keys_known(v, ["src", "dst", "names", "access"], field) in
+        let s = list_required(v, "src", field) in
+        let d = list_required(v, "dst", field) in
+        let n = list_required(v, "names", field) in
+        let af = jsn_field(v, "access") in
+        let a = if af.found then (jsn_into_text(af.v)).v else "r" in
+        if not u.ok then fail(u.err)
+        else if not s.ok then fail(s.err)
+        else if not d.ok then fail(d.err)
+        else if not n.ok then fail(n.err)
+        else if a != "r" and a != "rw" then fail(e_field(field + ": access must be \"r\" or \"rw\""))
+        else if count(n.xs) > 32 or seq_any(n.xs, fn(x) => not plain_user(x) or count(x) > 32) == 1 then fail(e_field(field + ": at most 32 names of 1 to 32 letters, or \"*\""))
+        else {ok: true, err: "", r: {src: s.xs, dst: d.xs, names: n.xs, access: a}}
+
+fn policy_shares_for(p, has, goal, nodes) =
+    let rules = if has and p.has_shares then p.shares else Nil in
+    let mine = not (has and p.has_shares) in
+    let line = fn(ips, names, access) => seq_map(in_groups(seq_filter(ips, fn(ip) => ip.v == 4), 64), fn(g) => joined(seq_map(g, fn(ip) => address.ip_text(ip))) + "|" + names + "|" + access) in
+    if mine then
+        {ok: true, err: "", xs: line(seq_fold(nodes, Nil, fn(acc, n) => if n.id != goal.id and same_owner(n, goal) then join_ips(acc, n.ips) else acc), "*", "rw")}
+    else
+        let r = seq_fold(rules, {ok: true, err: "", xs: Nil}, fn(acc, r) =>
+            if not acc.ok then acc
+            else
+                let from = seq_fold(nodes, {ok: true, err: "", ips: Nil}, fn(a, n) => if not a.ok or n.id == goal.id then a else let c = peer_matches(p, r.src, r.dst, n, goal) in if not c.ok then {ok: false, err: c.err, ips: Nil} else if c.m then {a with ips: join_ips(a.ips, n.ips)} else a) in
+                if from.ok then {acc with xs: seq_concat(acc.xs, line(from.ips, joined(r.names), r.access))} else {ok: false, err: from.err, xs: Nil}) in
+        {r with xs: seq_take(r.xs, policy_ssh_max())}
+
+fn test_pol_shares_for() =
+    let p = pol("{\"shares\":[{\"src\":[\"alice@x\"],\"dst\":[\"tag:prod\"],\"names\":[\"docs\",\"fotos\"],\"access\":\"rw\"},{\"src\":[\"*\"],\"dst\":[\"tag:prod\"],\"names\":[\"*\"]}]}") in
+    let all = [alice(), alice2(), bob(), policy_server()] in
+    let none = pol("{\"shares\":[]}") in
+    let one = fn(t) => (policy_parse("{\"shares\":[" + t + "]}")).ok in
+    (policy_shares_for(p, true, policy_server(), all)).xs == ["100.64.0.1,100.64.0.4|docs,fotos|rw", "100.64.0.1,100.64.0.4,100.64.0.2|*|r"] and (policy_shares_for(p, true, alice(), all)).xs == Nil and (policy_shares_for(pol("{}"), true, alice(), all)).xs == ["100.64.0.4|*|rw"] and (policy_shares_for(p, false, alice(), all)).xs == ["100.64.0.4|*|rw"] and (policy_shares_for(pol("{}"), true, policy_server(), all)).xs == Nil and (policy_shares_for(none, true, alice(), all)).xs == Nil and not one("{\"src\":[\"*\"],\"dst\":[\"*\"]}") and not one("{\"src\":[\"*\"],\"dst\":[\"*\"],\"names\":[\"a|b\"]}") and not one("{\"src\":[\"*\"],\"dst\":[\"*\"],\"names\":[\"a\"],\"access\":\"w\"}") and not one("{\"src\":[\"group:none\"],\"dst\":[\"*\"],\"names\":[\"a\"]}")
+
+fn test_pol_ssh_for() =
+    let p = pol("{\"groups\":{\"group:ops\":[\"alice@x\"]},\"ssh\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"tag:prod\"],\"users\":[\"autogroup:nonroot\"]},{\"action\":\"check\",\"src\":[\"group:ops\"],\"dst\":[\"tag:prod\"],\"users\":[\"ubuntu\",\"a|b\"],\"record\":true}]}") in
+    let r = policy_ssh_for(p, policy_server(), [alice(), policy_server()]) in
+    let none = policy_ssh_for(p, alice(), [alice(), policy_server()]) in
+    let ip = address.ip_text(seq_nth((alice()).ips, 0)) in
+    r.ok and r.xs == [ip + "|ubuntu|check|43200|rec", ip + "|autogroup:nonroot|accept|0|"] and none.ok and none.xs == Nil
+
 # ---- ACLs compiladas para um nó (§4.4) e visibilidade (§4.7)
 
 fn join_ips(xs, ys) = seq_fold(ys, xs, fn(acc, ip) => if seq_any(acc, fn(x) => same_ip(x, ip)) == 1 then acc else seq_concat(acc, [ip]))
@@ -736,8 +882,31 @@ fn resolve_selector(p, sel, goal, nodes, self) =
         else
             seq_fold(cand, {ok: true, err: "", ips: Nil}, fn(acc, n) => if not acc.ok then acc else let c = matches_sel(p, n, sel, false) in if not c.ok then {ok: false, err: c.err, ips: Nil} else if c.m then {ok: true, err: "", ips: join_ips(acc.ips, n.ips)} else acc)
 
-fn compile_to(p, goal, nodes) =
-    seq_fold(p.acls, {ok: true, err: "", rules: Nil}, fn(acc, r) => if not acc.ok then acc else seq_fold(r.dst, acc, fn(a2, d) => if not a2.ok then a2 else let self = d.sel == "autogroup:self" in let c = matches_sel(p, goal, d.sel, self) in if not c.ok then {ok: false, err: c.err, rules: Nil} else if not c.m then a2 else let ips = seq_fold(r.src, {ok: true, err: "", ips: Nil}, fn(a3, s) => if not a3.ok then a3 else let x = resolve_selector(p, s, goal, nodes, self) in if not x.ok then x else {ok: true, err: "", ips: join_ips(a3.ips, x.ips)}) in if not ips.ok then {ok: false, err: ips.err, rules: Nil} else if ips.ips == Nil then a2 else {ok: true, err: "", rules: seq_concat(a2.rules, [{src_ips: ips.ips, from: d.from, until: d.until, proto: r.proto}])}))
+# The networks behind this machine (its approved routes) that a destination names: "*" names them all, an address or a CIDR
+# names the part inside them, autogroup:internet the exit. A tag or a user names only the machine itself.
+priv fn nets_for(p, goal, sel) =
+    if goal.nets == Nil then Nil
+    else if sel == "*" then goal.nets
+    else if sel == "autogroup:internet" then seq_filter(goal.nets, fn(c) => routes.is_exit(c))
+    else
+        let a = alias(p, sel) in
+        let w = routes.cidr_parse(if a.has then address.ip_text(a.ip) else sel) in
+        if not w.ok then Nil else seq_flatten(seq_map(goal.nets, fn(c) => if routes.is_exit(c) and w.c.v == c.v then routes.routes_public_part(w.c) else routes.routes_common(w.c, c)))
+
+priv fn sources_of(p, r, goal, nodes, self) = seq_fold(r.src, {ok: true, err: "", ips: Nil}, fn(acc, s) => if not acc.ok then acc else let x = resolve_selector(p, s, goal, nodes, self) in if not x.ok then x else {ok: true, err: "", ips: join_ips(acc.ips, x.ips)})
+
+priv fn compile_one(p, goal, nodes, acc, r, d) =
+    let self = d.sel == "autogroup:self" in
+    let c = matches_sel(p, goal, d.sel, self) in
+    let nets = nets_for(p, goal, d.sel) in
+    if not c.ok then {ok: false, err: c.err, rules: Nil}
+    else if not c.m and nets == Nil then acc
+    else
+        let ips = sources_of(p, r, goal, nodes, self) in
+        if not ips.ok then {ok: false, err: ips.err, rules: Nil} else if ips.ips == Nil then acc else {ok: true, err: "", rules: seq_concat(acc.rules, [{src_ips: ips.ips, own: c.m, nets: nets, from: d.from, until: d.until, proto: r.proto}])}
+
+# own = the machine itself is a destination; nets = networks behind it.
+fn compile_to(p, goal, nodes) = seq_fold(p.acls, {ok: true, err: "", rules: Nil}, fn(acc, r) => seq_fold(r.dst, acc, fn(a2, d) => if a2.ok then compile_one(p, goal, nodes, a2, r, d) else a2))
 
 fn can_access(p, a, b, nodes) =
     let c = compile_to(p, b, nodes) in
@@ -773,7 +942,7 @@ law host_fits(p: int) = if p >= 1 and p <= 32 then 32 - p <= 31 else 1 == 1
 
 priv fn ip(t) = (address.read_ip(t)).ip
 
-priv fn policy_node(id, user, ips, tags) = {id: id, user: user, ips: seq_map(ips, fn(t) => ip(t)), tags: tags, country: ""}
+priv fn policy_node(id, user, ips, tags) = {id: id, user: user, ips: seq_map(ips, fn(t) => ip(t)), tags: tags, country: "", nets: Nil}
 
 fn alice() = policy_node("a", "alice@x", ["100.64.0.1", "fd7a:115c:a1e0::1"], Nil)
 
@@ -819,8 +988,8 @@ fn test_pol_check_expires() =
 fn test_pol_resources() =
     let p = policy_parse("{\"groups\": {\"group:fin\": [\"ana@x\"]}, \"resources\": [{\"name\": \"ERP\", \"address\": \"10.0.0.5\", \"ports\": \"443\", \"src\": [\"group:fin\"]}]}") in
     let bad = policy_parse("{\"resources\": [{\"name\": \"x\", \"address\": \"10.0.0.5\", \"ports\": \"99999\", \"src\": [\"*\"]}]}") in
-    let ana = {id: "a", user: "ana@x", ips: Nil, tags: Nil, country: ""} in
-    let bob = {id: "b", user: "bob@x", ips: Nil, tags: Nil, country: ""} in
+    let ana = {id: "a", user: "ana@x", ips: Nil, tags: Nil, country: "", nets: Nil} in
+    let bob = {id: "b", user: "bob@x", ips: Nil, tags: Nil, country: "", nets: Nil} in
     p.ok and count(p.p.resources) == 1 and count(p.p.acls) == 1 and count(policy_resources_for(p.p, ana)) == 1 and policy_resources_for(p.p, bob) == Nil and not bad.ok
 
 fn test_pol_why_session() =
@@ -858,6 +1027,14 @@ fn test_pol_dests() =
     let c = destination("fd7a::1:443") in
     let d = destination("tag:prod:161-162") in
     a.ok and a.sel == "tag:prod" and a.from == 22 and b.from == 1 and b.until == 65535 and c.sel == "fd7a::1" and c.from == 443 and d.from == 161 and d.until == 162 and not (destination("tag:prod")).ok and not (destination(":22")).ok and not (destination("x:0")).ok and not (destination("x:5-3")).ok and not (destination("x:70000")).ok
+
+# Several ports in one destination; one bad port refuses the whole destination, with its text in the message.
+fn test_pol_dest_lists() =
+    let a = policy_parse("{\"acls\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"tag:web:22,80, 8000-8010\",\"*:53\"]}]}") in
+    let b = policy_parse("{\"acls\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"tag:web:22,x\"]}]}") in
+    let ds = (seq_nth(a.p.acls, 0)).dst in
+    a.ok and seq_map(ds, fn(d) => d.sel) == ["tag:web", "tag:web", "tag:web", "*"] and seq_map(ds, fn(d) => d.from) == [22, 80, 8000, 53] and seq_map(ds, fn(d) => d.until) == [22, 80, 8010, 53]
+        and not b.ok and b.err == "invalid destination selector: tag:web:22,x" and not (seq_nth(destinations("tag:web:22,"), 1)).ok and not (seq_nth(destinations(",22"), 0)).ok
 
 # checkPeriod: número 0 aceito; "0s" recusado; unidades; accept ignora.
 fn test_pol_check_period() =
@@ -920,7 +1097,7 @@ fn test_pol_request_action() =
     let p = policy_parse("{\"sessions\":[{\"action\":\"request\",\"src\":[\"*\"],\"dst\":[\"*\"]}]}") in
     let both = policy_parse("{\"sessions\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"*\"]},{\"action\":\"request\",\"src\":[\"*\"],\"dst\":[\"*\"]}]}") in
     let bad = policy_parse("{\"sessions\":[{\"action\":\"maybe\",\"src\":[\"*\"],\"dst\":[\"*\"]}]}") in
-    let n = {id: "n1", user: "carol@example.com", ips: Nil, tags: Nil, country: ""} in
+    let n = {id: "n1", user: "carol@example.com", ips: Nil, tags: Nil, country: "", nets: Nil} in
     let d = (evaluate_session(p.p, n, n)).d in
     let e = (evaluate_session(both.p, n, n)).d in
     p.ok and not d.allowed and d.needs_request and not (to_grant(d)).allowed and not e.allowed and e.needs_request and not bad.ok and bad.err == "invalid policy field: sessions[0]: action must be \"accept\", \"check\" or \"request\"" and not (denied()).needs_request
@@ -930,8 +1107,8 @@ fn test_pol_request_action() =
 fn test_pol_consent() =
     let p = policy_parse("{\"groups\":{\"group:support\":[\"carol@example.com\"]},\"consent\":{\"default\":\"ask\",\"groups\":{\"group:support\":\"notify\"},\"tags\":{\"tag:kiosk\":\"none\"},\"users\":{\"dave@example.com\":\"ask\"}}}") in
     let bad = policy_parse("{\"consent\":{\"default\":\"maybe\"}}") in
-    let pc = fn(u, tags) => consent_for(p.p, {id: "a", user: u, ips: Nil, tags: Nil, country: ""}, {id: "b", user: "", ips: Nil, tags: tags, country: ""}) in
-    p.ok and pc("carol@example.com", Nil) == "notify" and pc("carol@example.com", ["tag:kiosk"]) == "none" and pc("eve@example.com", Nil) == "ask" and pc("dave@example.com", ["tag:kiosk"]) == "ask" and consent_for(empty(), {id: "a", user: "x", ips: Nil, tags: Nil, country: ""}, {id: "b", user: "", ips: Nil, tags: Nil, country: ""}) == "notify" and not bad.ok and bad.err == "invalid policy field: consent.default: mode must be \"none\", \"notify\" or \"ask\""
+    let pc = fn(u, tags) => consent_for(p.p, {id: "a", user: u, ips: Nil, tags: Nil, country: "", nets: Nil}, {id: "b", user: "", ips: Nil, tags: tags, country: "", nets: Nil}) in
+    p.ok and pc("carol@example.com", Nil) == "notify" and pc("carol@example.com", ["tag:kiosk"]) == "none" and pc("eve@example.com", Nil) == "ask" and pc("dave@example.com", ["tag:kiosk"]) == "ask" and consent_for(empty(), {id: "a", user: "x", ips: Nil, tags: Nil, country: "", nets: Nil}, {id: "b", user: "", ips: Nil, tags: Nil, country: "", nets: Nil}) == "notify" and not bad.ok and bad.err == "invalid policy field: consent.default: mode must be \"none\", \"notify\" or \"ask\""
 
 # 16 §2: "admin" is a named role; autogroup:admin matches only its members (directly or through a group); any other
 # role name and an undefined group are refused.
@@ -972,10 +1149,10 @@ fn policy_test(v, i) =
 priv fn test_node(p, sel) =
     let ip = address.read_ip(sel) in
     let a = alias(p, sel) in
-    if starts(sel, "tag:") then {id: sel, user: "", ips: Nil, tags: [sel], country: ""}
-    else if ip.ok then {id: sel, user: "", ips: [ip.ip], tags: Nil, country: ""}
-    else if a.has then {id: sel, user: "", ips: [a.ip], tags: Nil, country: ""}
-    else {id: sel, user: sel, ips: Nil, tags: Nil, country: ""}
+    if starts(sel, "tag:") then {id: sel, user: "", ips: Nil, tags: [sel], country: "", nets: Nil}
+    else if ip.ok then {id: sel, user: "", ips: [ip.ip], tags: Nil, country: "", nets: Nil}
+    else if a.has then {id: sel, user: "", ips: [a.ip], tags: Nil, country: "", nets: Nil}
+    else {id: sel, user: sel, ips: Nil, tags: Nil, country: "", nets: Nil}
 
 fn policy_test_allows(p, src, dest) =
     let d = destination(dest) in
@@ -999,3 +1176,12 @@ fn test_pol_tests() =
     let bad = policy_parse(base + "\"tests\":[{\"src\":\"bob@x\",\"accept\":[\"web:443\"]}]}") in
     let wrong = policy_parse(base + "\"tests\":[{\"src\":\"alice@x\",\"deny\":[\"web:443\"]}]}") in
     good.ok and count(good.p.tests) == 1 and not bad.ok and bad.err == "policy test failed: bob@x should reach web:443" and not wrong.ok and wrong.err == "policy test failed: alice@x should not reach web:443"
+
+# A machine with approved routes: each destination opens only what it names, and whoever reaches a network sees its gateway.
+fn test_pol_networks() =
+    let net = fn(x) => (routes.cidr_parse(x)).c in
+    let gw = {(policy_node("g", "", ["100.64.0.9"], ["tag:gw"])) with nets: [net("192.168.50.0/24"), net("0.0.0.0/0")]} in
+    let names = fn(dst) => (let c = compile_to(pol("{\"acls\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"" + dst + "\"]}]}"), gw, [alice(), gw]) in seq_map(c.rules, fn(r) => (if r.own then "own " else "") + seq_fold(r.nets, "", fn(acc, x) => acc + routes.cidr_text(x) + " "))) in
+    let p = pol("{\"acls\":[{\"action\":\"accept\",\"src\":[\"alice@x\"],\"dst\":[\"192.168.50.7:443\"]}]}") in
+    names("*:*") == ["own 192.168.50.0/24 0.0.0.0/0 "] and names("tag:gw:*") == ["own "] and names("autogroup:internet:*") == ["0.0.0.0/0 "] and names("192.168.0.0/16:*") == ["192.168.50.0/24 "] and names("192.168.50.7:443") == ["192.168.50.7/32 "] and names("8.8.8.8:53") == ["8.8.8.8/32 "] and names("10.0.0.0/8:*") == Nil and names("100.64.0.1:22") == Nil
+        and (can_access(p, alice(), gw, [alice(), bob(), gw])).m and not (can_access(p, bob(), gw, [alice(), bob(), gw])).m

@@ -19,17 +19,19 @@
 # Ports: coordinator 8080 (TCP), admin API 127.0.0.1:8081, relay 8443 (TCP, STUN on UDP 8443); a TCP firewall rule is
 # added for the program next to the UDP one of the installer.
 
-use seq
-use process
-use winsys
-use sysinfo
-use tun
+use std/seq
+use std/process
+use std/winsys
+use std/sysinfo
+use std/tun
 use ../crypto/crypto
 use ../codec/octets
 use ../codec/invite
+use ../codec/strings
 use ../quicksupport/password
 use ../service/agent_child
 use ../service/scm
+use ../service/linux_service
 use ../service/commands
 use ../service/conout
 use installer
@@ -37,6 +39,7 @@ use ../service/selfexe
 use ../panel/panel_auth
 use ../coordinator/backup
 use ../codec/dialer
+use ../codec/proxy
 
 fn net_coordinator_port() = 8080
 
@@ -46,7 +49,7 @@ fn net_relay_port() = 8443
 
 priv fn dir() = agent_child.child_dir()
 
-priv fn at_dir(name) = dir() + "\\" + name
+priv fn at_dir(name) = agent_child.child_path(name)
 
 # Like Tailscale (DERP on HTTPS 443, STUN on UDP 3478): the nodes reach the relay on TCP 443 inside TLS 1.3, the port no
 # network blocks (the client turns TLS on for :443, relay_connection_uses_tls), and STUN on UDP 3478. The plain
@@ -60,9 +63,11 @@ fn net_relay_spec(host, pub) = host + ":" + str(net_relay_tls_port()) + "=" + pu
 # The relay ticket secret goes as --ticket-secret-hex inside the role options (readable by SYSTEM and Administrators
 # only; the service's command line is not readable by other users): --ticket-secret-file insists on an owner-only file
 # (fs_is_private), and the file made for the service (SYSTEM + Administrators) does not pass it.
-fn net_relay_opts(d, secret) = ["--listen", "0.0.0.0:" + str(net_relay_port()), "--tls-listen", "0.0.0.0:" + str(net_relay_tls_port()), "--control-upstream", "127.0.0.1:" + str(net_coordinator_port()), "--stun-listen", "0.0.0.0:" + str(net_stun_port()), "--ticket-secret-hex", secret, "--key-file", d + "\\relay.key", "--replay-file", d + "\\relay-replay.txt", "--control-file", d + "\\relay-control.txt"]
+priv fn child_in(d, name) = d + (if os_platform() == "linux" then "/" else "\\") + name
 
-fn net_coordinator_opts(d, host, relay_pub, secret) = ["--listen", "0.0.0.0:" + str(net_coordinator_port()), "--ticket-secret-hex", secret, "--relay", net_relay_spec(host, relay_pub), "--key-file", d + "\\server.key", "--coordinator-state", d + "\\coordinator-state.json", "--admin-listen", net_admin_addr(), "--admin-token-file", d + "\\admin.token", "--state-file", d + "\\rmm-state.json", "--backup-dir", d + "\\backups", "--backup-from", d]
+fn net_relay_opts(d, secret) = ["--listen", "0.0.0.0:" + str(net_relay_port()), "--tls-listen", "0.0.0.0:" + str(net_relay_tls_port()), "--control-upstream", "127.0.0.1:" + str(net_coordinator_port()), "--stun-listen", "0.0.0.0:" + str(net_stun_port()), "--ticket-secret-hex", secret, "--key-file", child_in(d, "relay.key"), "--replay-file", child_in(d, "relay-replay.txt"), "--control-file", child_in(d, "relay-control.txt")]
+
+fn net_coordinator_opts(d, host, relay_pub, secret) = ["--listen", "0.0.0.0:" + str(net_coordinator_port()), "--ticket-secret-hex", secret, "--relay", net_relay_spec(host, relay_pub), "--key-file", child_in(d, "server.key"), "--coordinator-state", child_in(d, "coordinator-state.json"), "--admin-listen", net_admin_addr(), "--admin-token-file", child_in(d, "admin.token"), "--state-file", child_in(d, "rmm-state.json"), "--backup-dir", child_in(d, "backups"), "--backup-from", d]
 
 # The value after "key=" up to the next space or the end of the line.
 fn net_value(text, key) =
@@ -154,7 +159,20 @@ fn test_net_lan_pick() =
 
 priv fn opt(args, name) = seq_fold(seq_range(0, count(args)), "", fn(acc, i) => if seq_nth(args, i) == name and i + 1 < count(args) then seq_nth(args, i + 1) else acc)
 
-priv fn restart() = let a = scm.stop() in let b = scm.scm_begin() in b.ok
+priv fn service_stop() = if os_platform() == "linux" then linux_service.lsv_stop() else scm.stop()
+
+priv fn restart() =
+    let a = service_stop() in
+    let b = if os_platform() == "linux" then linux_service.lsv_begin() else scm.scm_begin() in
+    b.ok
+
+# The coordinator and the relay made here answer the other computers: their ports, and only them, on Linux (ufw).
+priv fn firewall() =
+    if os_platform() == "linux" then
+        installer.ins_linux_server_ports(["8443/tcp", "443/tcp", "8444/tcp", "3478/udp"])
+    else
+        let exe = (installer.ins_paths(installer.ins_env_here())).exe in
+        win_firewall_remove("LumeDesk TCP") + win_firewall_add("LumeDesk TCP", exe, "TCP", "domain,private,public") + win_firewall_remove("LumeDesk UDP") + win_firewall_add("LumeDesk UDP", exe, "UDP", "domain,private,public")
 
 # Asks the coordinator's admin API for a reusable enrollment key, trying for up to n seconds while it starts.
 # The answer is {key, last}: last = what the admin command wrote the last time (for setup.log, keys hidden).
@@ -220,7 +238,7 @@ priv fn fresh_keys() =
     else if not net_state_unused(fs_read_file(p)) then
         0
     else
-        let s = scm.stop() in
+        let s = service_stop() in
         let l = fs_remove(at_dir("coordinator.log")) in
         fs_remove(p)
 
@@ -231,8 +249,8 @@ fn net_create_main(args) =
     let srv = net_server_check(args) in
     let pw0 = if opt(args, "--password") != "" then opt(args, "--password") else installer.ins_load_access() in
     let pw = if pw0 != "" then pw0 else (let r = crypto.random(64) in let s = password.password_fresh(16, r.data_bytes) in s.g.password) in
-    if os_platform() != "windows" or win_is_elevated() != 1 then
-        (let e = say("error: `lumedesk network create` needs Windows and administrator rights") in 2)
+    if not installer.ins_admin() then
+        (let e = say("error: `lumedesk network create` needs administrator rights") in 2)
     else if not srv.ok then
         create_failed(srv.err)
     else if host == "" then
@@ -253,7 +271,7 @@ fn net_create_main(args) =
             let s1 = agent_child.child_role_save("relay", net_relay_opts(dir(), secret)) in
             let s2 = agent_child.child_role_save("coordinator", seq_concat(net_coordinator_opts(dir(), host, relay_pub, secret), net_panel_opts(args, dir(), host))) in
             let adm = first_admin(args) in
-            let fw = win_firewall_remove("LumeDesk TCP") + win_firewall_add("LumeDesk TCP", (installer.ins_paths(installer.ins_env_here())).exe, "TCP", "domain,private,public") + win_firewall_remove("LumeDesk UDP") + win_firewall_add("LumeDesk UDP", (installer.ins_paths(installer.ins_env_here())).exe, "UDP", "domain,private,public") in
+            let fw = firewall() in
             let up = restart() in
             let st = say("network create: host " + host + ", relay and coordinator saved (" + (if s1.ok and s2.ok then "ok" else s1.err + " " + s2.err) + "), service restarted: " + (if up then "yes" else "no") + "; asking the admin API for an enrollment key") in
             let ek = enroll_key(30) in
@@ -287,20 +305,106 @@ fn net_vpn_options(opts, on) =
     if on then
         seq_concat(base, ["--tun"])
     else
-        base
+        agent_child.child_no_vpn(base)
+
+# The options without "<name> <value>" (--exit-node without --tun is refused at start, so they leave together).
+priv fn drop_pair(xs, name) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h == name then drop_pair(seq_drop(t, 1), name) else Cons(h, drop_pair(t, name))
+
+# A computer's name on an elevated command line: letters, digits, "-" and ".", never an option.
+fn net_exit_name_ok(t) = count(t) >= 1 and count(t) <= 253 and at(t, 0) != "-" and at(t, 0) != "." and seq_all(seq_range(0, count(t)), fn(i) => let o = ord(at(t, i)) in (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 45 or o == 46) == 1
+
+fn net_exit_options(opts, name) =
+    if name == "" then
+        drop_pair(opts, "--exit-node")
+    else
+        seq_concat(drop_pair(net_vpn_options(opts, true), "--exit-node"), ["--exit-node", name])
+
+# `lumedesk network exit <computer>|off` (elevated, from the window): the internet of this computer goes through that
+# one, or straight out again. The service restarts; the VPN is turned on when it was off.
+fn net_exit_main(args) =
+    let name = if count(args) == 1 then seq_nth(args, 0) else "" in
+    let o = agent_child.child_options_load() in
+    if not net_exit_name_ok(name) then
+        (let e = say("usage: lumedesk network exit <computer>|off") in 2)
+    else if not installer.ins_admin() then
+        (let e = say("error: `lumedesk network exit` needs administrator rights") in 2)
+    else if not o.ok then
+        (let e = say("error: " + o.err) in 1)
+    else if name != "off" and seq_any(o.opts, fn(x) => x == "--join" or x == "--server") == 0 then
+        (let e = say("error: join or create a network first") in 1)
+    else
+        let s = agent_child.child_options_save(net_exit_options(o.opts, if name == "off" then "" else name)) in
+        let up = restart() in
+        let m = say(if not s.ok then "error: " + s.err else if not up then "saved, but the service did not restart" else if name == "off" then "the internet goes straight out again" else "internet through " + name) in
+        if s.ok and up then 0 else 1
+
+fn test_net_exit() =
+    let a = net_exit_options(["--join", "ldi_x"], "gw.lume") in
+    a == ["--join", "ldi_x", "--tun", "--exit-node", "gw.lume"] and net_exit_options(a, "b") == ["--join", "ldi_x", "--tun", "--exit-node", "b"] and net_exit_options(a, "") == ["--join", "ldi_x", "--tun"] and net_vpn_options(a, false) == ["--join", "ldi_x"] and net_exit_name_ok("gw-1.lume") and not net_exit_name_ok("--x") and not net_exit_name_ok("a b") and not net_exit_name_ok("") and not net_exit_name_ok("a\"b") and net_exit_main(["--x"]) == 2
+
+# 16 §29: `network vpn off` on a computer whose administrator keeps the VPN on. --reason is for a person at a console;
+# the window sends --reason-hex and --by-hex, so nothing the person typed is read as another word of the command line.
+priv fn arg_after(xs, name) = match xs
+    Nil        => ""
+    Cons(h, t) => if h == name and t != Nil then seq_nth(t, 0) else arg_after(t, name)
+
+fn net_user() = os_getenv(if os_platform() == "linux" then "USER" else "USERNAME")
+
+fn net_vpn_why(args) =
+    let hex = fn(name) => let x = arg_after(args, name) in let r = oct_of_hex(x) in if x != "" and count(x) <= 1024 and r.ok then r.v else "" in
+    let why = if hex("--reason-hex") != "" then hex("--reason-hex") else arg_after(args, "--reason") in
+    {reason: strings.trim(why), who: if hex("--by-hex") != "" then hex("--by-hex") else net_user()}
+
+# "" = allowed (with a reason when one is needed), else why not.
+fn net_vpn_off_refusal(managed, reason) =
+    if not agent_child.child_vpn_always(managed) then "" else if not agent_child.child_vpn_may_stop(managed) then "the administrator of this computer keeps the VPN on" else if count(reason) < 3 then "say why: lumedesk network vpn off --reason \"...\"" else ""
+
+fn net_vpn_off_words(reason, who) = "--reason-hex " + oct_to_hex(reason) + " --by-hex " + oct_to_hex(who)
+
+fn test_net_vpn_managed() =
+    let w = net_vpn_why(["off", "--reason-hex", oct_to_hex("bank \" --tun"), "--by-hex", oct_to_hex("ana")]) in
+    w.reason == "bank \" --tun" and w.who == "ana" and (net_vpn_why(["off", "--reason", " x y "])).reason == "x y" and (net_vpn_why(["off", "--reason-hex", "zz"])).reason == "" and (net_vpn_why(["off", "--reason"])).reason == "" and
+    net_vpn_off_refusal("", "") == "" and net_vpn_off_refusal("vpn=on", "because") != "" and net_vpn_off_refusal("vpn=on\nvpn_reason=on", "") != "" and net_vpn_off_refusal("vpn=on\nvpn_reason=on", "because") == "" and
+    net_managed_keys("vpn=on\nvpn_reason=on") == ["vpn", "vpn_reason"] and net_managed_keys("vpn=on") == ["vpn"] and net_managed_keys("vpn=off") == Nil and net_vpn_options(["--join", "i", "--tun", "--vnc"], false) == ["--join", "i"]
+
+# The managed VPN off for a while: the saved options stay, the service leaves the VPN out until the time is over.
+priv fn vpn_leave(managed, w) =
+    let now = os_unix_time() in
+    let s = agent_child.child_vpn_off_save({until: now + agent_child.child_vpn_off_hours(managed) * 3600, at: now, who: w.who, reason: w.reason, sent: false}) in
+    let up = s and restart() in
+    let m = say(if up then "VPN off for " + str(agent_child.child_vpn_off_hours(managed)) + " hours; the reason goes to the administrator" else "error: the VPN was not turned off") in
+    if up then 0 else 1
+
+# `network vpn on` ends a leave early; a reason not sent yet still goes to the coordinator.
+priv fn vpn_leave_end() =
+    let p = agent_child.child_vpn_off_load() in
+    if p.ok and p.until > 0 then
+        (let s = agent_child.child_vpn_off_save({p with until: 0}) in 0)
+    else
+        0
 
 fn net_vpn_main(args) =
     let on = args != Nil and seq_nth(args, 0) == "on" in
+    let managed = net_managed_text() in
+    let why = net_vpn_why(args) in
+    let no = if on then "" else net_vpn_off_refusal(managed, why.reason) in
     let o = agent_child.child_options_load() in
-    if os_platform() != "windows" or win_is_elevated() != 1 then
-        (let e = say("error: `lumedesk network vpn` needs Windows and administrator rights") in 2)
+    if not installer.ins_admin() then
+        (let e = say("error: `lumedesk network vpn` needs administrator rights") in 2)
     else if args == Nil or (seq_nth(args, 0) != "on" and seq_nth(args, 0) != "off") then
-        (let e = say("usage: lumedesk network vpn on|off") in 2)
+        (let e = say("usage: lumedesk network vpn on|off [--reason \"...\"]") in 2)
+    else if no != "" then
+        (let e = say("error: " + no) in 1)
+    else if not on and agent_child.child_vpn_always(managed) then
+        vpn_leave(managed, why)
     else if not o.ok then
         (let e = say("error: " + o.err) in 1)
     else if on and seq_any(o.opts, fn(x) => x == "--join" or x == "--server") == 0 then
         (let e = say("error: join or create a network first (the VPN runs on the mesh)") in 1)
     else
+        let l = if on then vpn_leave_end() else 0 in
         let s = agent_child.child_options_save(net_vpn_options(o.opts, on)) in
         let up = restart() in
         let m = say(if s.ok and up then "VPN " + (if on then "on" else "off") else "error: " + s.err) in
@@ -316,7 +420,7 @@ fn test_net_vpn_options() = net_vpn_options(["--join", "ldi_x"], true) == ["--jo
 # since the options file is for SYSTEM and Administrators only. autostart changes the service start type
 # (svc_set_start) and the icon at logon (installer.ins_autostart).
 
-fn net_settings_default() = {autostart: true, clipboard: true, files: true, record: false, consent: "none", paused: false, terminal: false, shields: false, lock: false}
+fn net_settings_default() = {autostart: true, clipboard: true, files: true, record: false, consent: "none", paused: false, terminal: false, shields: false, lock: false, oneway: false, findable: false, forward: false, proxy: "", term_admin: false, camera: false, drop: false, map_port: false}
 
 priv fn onoff(b) = if b then "on" else "off"
 
@@ -329,18 +433,34 @@ priv fn flag(text, key, dflt) =
     else
         dflt
 
+# The window's proxy: never with a password, since settings.txt is read by everyone who uses this computer (an
+# administrator puts one with a password in the node's own options, with --proxy).
+priv fn proxy_value(v) = let p = proxy.prx_parse(v) in if p.ok and p.on and p.user == "" then v else ""
+
 priv fn mode(v) = if v == "notify" or v == "ask" or v == "ask_allow" then v else "none"
 
 # The settings from "key=value" words or lines; unknown keys are ignored, missing ones keep the default.
 fn net_settings_parse(text) =
     let d = net_settings_default() in
-    {autostart: flag(text, "autostart", d.autostart), clipboard: flag(text, "clipboard", d.clipboard), files: flag(text, "files", d.files), record: flag(text, "record", d.record), consent: mode(net_value(text, "consent")), paused: flag(text, "paused", d.paused), terminal: flag(text, "terminal", d.terminal), shields: flag(text, "shields", d.shields), lock: flag(text, "lock", d.lock)}
+    {autostart: flag(text, "autostart", d.autostart), clipboard: flag(text, "clipboard", d.clipboard), files: flag(text, "files", d.files), record: flag(text, "record", d.record), consent: mode(net_value(text, "consent")), paused: flag(text, "paused", d.paused), terminal: flag(text, "terminal", d.terminal), shields: flag(text, "shields", d.shields), lock: flag(text, "lock", d.lock), oneway: flag(text, "oneway", d.oneway), findable: flag(text, "findable", d.findable), forward: flag(text, "forward", d.forward), proxy: proxy_value(net_value(text, "proxy")), term_admin: flag(text, "terminal_admin", d.term_admin), camera: flag(text, "camera", d.camera), drop: flag(text, "drop", d.drop), map_port: flag(text, "map_port", d.map_port)}
 
-fn net_settings_words(s) = ["autostart=" + onoff(s.autostart), "clipboard=" + onoff(s.clipboard), "files=" + onoff(s.files), "record=" + onoff(s.record), "consent=" + s.consent, "paused=" + onoff(s.paused), "terminal=" + onoff(s.terminal), "shields=" + onoff(s.shields), "lock=" + onoff(s.lock)]
+fn net_settings_words(s) = ["autostart=" + onoff(s.autostart), "clipboard=" + onoff(s.clipboard), "files=" + onoff(s.files), "record=" + onoff(s.record), "consent=" + s.consent, "paused=" + onoff(s.paused), "terminal=" + onoff(s.terminal), "shields=" + onoff(s.shields), "lock=" + onoff(s.lock), "oneway=" + onoff(s.oneway), "findable=" + onoff(s.findable), "forward=" + onoff(s.forward), "proxy=" + proxy_value(s.proxy), "terminal_admin=" + onoff(s.term_admin), "camera=" + onoff(s.camera), "map_port=" + onoff(s.map_port), "drop=" + onoff(s.drop)]
 
-priv fn managed_switch(o) = o == "--no-clipboard" or o == "--no-files" or o == "--paused" or o == "--allow-terminal" or o == "--shields-up" or o == "--lock-on-end"
+# Every choice of the window must reach the elevated step that saves it ("drop" once did not).
+fn test_net_settings_words_whole() =
+    let s = {autostart: false, clipboard: false, files: false, record: true, consent: "ask", paused: true, terminal: true, shields: true, lock: true, oneway: true, findable: true, forward: true, proxy: "http://10.0.0.1:3128", term_admin: true, camera: true, drop: true, map_port: true} in
+    let back = fn(x) => net_settings_parse(seq_fold(net_settings_words(x), "", fn(acc, w) => acc + w + chr(10))) in
+    back(s) == s and back(net_settings_default()) == net_settings_default()
 
-priv fn managed_pair(o) = o == "--recordings-dir" or o == "--consent"
+priv fn managed_switch(o) = o == "--no-clipboard" or o == "--no-files" or o == "--paused" or o == "--allow-terminal" or o == "--allow-admin-terminal" or o == "--allow-camera" or o == "--allow-drop" or o == "--map-port" or o == "--shields-up" or o == "--lock-on-end" or o == "--one-way-clipboard" or o == "--findable" or o == "--allow-forward"
+
+priv fn managed_pair(o) = o == "--recordings-dir" or o == "--consent" or o == "--proxy"
+
+# The proxy after the settings were saved: the window's, else one with a password an administrator gave.
+priv fn proxy_option(opts, mine) =
+    let k = seq_fold(seq_range(0, count(opts) - 1), 0 - 1, fn(acc, i) => if seq_nth(opts, i) == "--proxy" then i else acc) in
+    let old = if k < 0 then "" else seq_nth(opts, k + 1) in
+    if proxy_value(mine) != "" then ["--proxy", mine] else if old != "" and (proxy.prx_parse(old)).user != "" then ["--proxy", old] else Nil
 
 priv fn drop_managed(xs) = match xs
     Nil        => Nil
@@ -353,17 +473,16 @@ priv fn drop_managed(xs) = match xs
 
 fn net_settings_options(opts, s, recordings) =
     let a = drop_managed(opts) in
-    seq_concat(seq_concat(seq_concat(a, seq_concat(seq_concat(if s.clipboard then Nil else ["--no-clipboard"], if s.files then Nil else ["--no-files"]), seq_concat(seq_concat(if s.record then ["--recordings-dir", recordings] else Nil, if s.consent == "none" then Nil else ["--consent", s.consent]), seq_concat(if s.paused then ["--paused"] else Nil, if s.terminal then ["--allow-terminal"] else Nil)))), if s.shields then ["--shields-up"] else Nil), if s.lock then ["--lock-on-end"] else Nil)
+    seq_concat(seq_concat(seq_concat(a, seq_concat(seq_concat(if s.clipboard then Nil else ["--no-clipboard"], if s.files then Nil else ["--no-files"]), seq_concat(seq_concat(if s.record then ["--recordings-dir", recordings] else Nil, if s.consent == "none" then Nil else ["--consent", s.consent]), seq_concat(if s.paused then ["--paused"] else Nil, if s.terminal then ["--allow-terminal"] else Nil)))), if s.shields then ["--shields-up"] else Nil), seq_concat(if s.lock then ["--lock-on-end"] else Nil, seq_concat(if s.oneway then ["--one-way-clipboard"] else Nil, seq_concat(if s.findable then ["--findable"] else Nil, seq_concat(if s.forward then ["--allow-forward"] else Nil, seq_concat(if s.terminal and s.term_admin then ["--allow-admin-terminal"] else Nil, seq_concat(seq_concat(if s.camera then ["--allow-camera"] else Nil, if s.drop and s.files then ["--allow-drop"] else Nil), seq_concat(if s.map_port then ["--map-port"] else Nil, proxy_option(opts, s.proxy)))))))))
 
 fn net_recordings_dir() = at_dir("recordings")
 
 # The node's options at a (re)installation: the access password and name, the network it is in (with its virtual
 # adapter) and the saved settings, so a reinstall never drops the computer out of its network.
+# Request 143: the computer that holds the network keeps its --release-key when the options are rebuilt.
 fn net_node_args(pw, name, info, s) =
     let base = seq_concat(["--password", pw, "--name", name], if info.invite != "" then ["--join", info.invite, "--tun"] else Nil) in
-    # Request 143: the computer that holds the network keeps its --release-key when the options are rebuilt.
-    let rk = if info.coordinator and info.invite != "" and fs_path_exists(at_dir("release.key")) == 1 then net_release_args(net_value("s=" + fs_read_file(at_dir("release.key")), "s")) else Nil in
-    seq_concat(net_settings_options(base, s, net_recordings_dir()), rk)
+let rk = if info.coordinator and info.invite != "" and fs_path_exists(at_dir("release.key")) == 1 then net_release_args(net_value("s=" + fs_read_file(at_dir("release.key")), "s")) else Nil in seq_concat(net_settings_options(base, s, net_recordings_dir()), rk)
 
 fn test_net_node_args() =
     let fresh = net_node_args("pw", "pc", {joined: false, coordinator: false, invite: "", host: ""}, net_settings_default()) in
@@ -377,7 +496,7 @@ fn net_settings_load() = net_managed_apply(if fs_path_exists(net_settings_path()
 # Item 95 (policies by GPO): managed-settings.txt in %ProgramData%\LumeDesk (written by an administrator, or by a
 # Group Policy "Files" preference) uses the same key=value lines; every key it names wins over the person's choice,
 # both in the window and in what the elevated settings step writes. At most 64 KiB is read.
-fn net_managed_path() = dir() + "\\managed-settings.txt"
+fn net_managed_path() = at_dir("managed-settings.txt")
 
 fn net_managed_text() =
     if fs_path_exists(net_managed_path()) == 1 and fs_size(net_managed_path()) <= 65536 then
@@ -389,13 +508,13 @@ fn net_managed_apply(s, text) =
     if text == "" then
         s
     else
-        {autostart: flag(text, "autostart", s.autostart), clipboard: flag(text, "clipboard", s.clipboard), files: flag(text, "files", s.files), record: flag(text, "record", s.record), consent: if net_value(text, "consent") != "" then mode(net_value(text, "consent")) else s.consent, paused: flag(text, "paused", s.paused), terminal: flag(text, "terminal", s.terminal), shields: flag(text, "shields", s.shields), lock: flag(text, "lock", s.lock)}
+        {autostart: flag(text, "autostart", s.autostart), clipboard: flag(text, "clipboard", s.clipboard), files: flag(text, "files", s.files), record: flag(text, "record", s.record), consent: if net_value(text, "consent") != "" then mode(net_value(text, "consent")) else s.consent, paused: flag(text, "paused", s.paused), terminal: flag(text, "terminal", s.terminal), shields: flag(text, "shields", s.shields), lock: flag(text, "lock", s.lock), oneway: flag(text, "oneway", s.oneway), findable: flag(text, "findable", s.findable), forward: flag(text, "forward", s.forward), proxy: if net_value(text, "proxy") != "" then proxy_value(net_value(text, "proxy")) else s.proxy, term_admin: flag(text, "terminal_admin", s.term_admin), camera: flag(text, "camera", s.camera), drop: flag(text, "drop", s.drop), map_port: flag(text, "map_port", s.map_port)}
 
-fn net_managed_keys(text) = seq_filter(["autostart", "clipboard", "files", "record", "consent", "paused", "terminal", "shields", "lock"], fn(k) => net_value(text, k) != "")
+fn net_managed_keys(text) = seq_concat(seq_filter(["autostart", "clipboard", "files", "record", "consent", "paused", "terminal", "shields", "lock", "oneway", "findable", "forward", "proxy", "terminal_admin", "camera", "drop", "map_port"], fn(k) => net_value(text, k) != ""), if agent_child.child_vpn_may_stop(text) then ["vpn", "vpn_reason"] else if agent_child.child_vpn_always(text) then ["vpn"] else Nil)
 
 # Item 18 (own brand): brand.txt next to managed-settings.txt, line name=..., renames the window, the side bar and
 # the tray tip (at most 32 printable characters; otherwise LumeDesk). The product underneath stays the same.
-fn net_brand_path() = dir() + "\\brand.txt"
+fn net_brand_path() = at_dir("brand.txt")
 
 fn net_brand_of(text) =
     let t = chr(10) + text in
@@ -414,7 +533,16 @@ priv fn brand_value(text, key) =
     let e = if s < 0 then 0 - 1 else seq_fold(seq_range(s, count(t)), count(t), fn(acc, i) => if acc == count(t) and (at(t, i) == chr(10) or at(t, i) == chr(13)) then i else acc) in
     if s < 0 then "" else slice(t, s, e)
 
-priv fn hex_digit(c) = let o = ord(c) in if o >= 48 and o <= 57 then o - 48 else if o >= 97 and o <= 102 then o - 87 else if o >= 65 and o <= 70 then o - 55 else 0 - 1
+priv fn hex_digit(c) =
+    let o = ord(c) in
+    if o >= 48 and o <= 57 then
+        o - 48
+    else if o >= 97 and o <= 102 then
+        o - 87
+    else if o >= 65 and o <= 70 then
+        o - 55
+    else
+        0 - 1
 
 fn net_brand_color_of(text) =
     let v = brand_value(text, "color") in
@@ -454,14 +582,14 @@ fn test_net_managed() =
 fn net_settings_main(args) =
     let s = net_managed_apply(net_settings_parse(seq_fold(args, "", fn(acc, w) => acc + w + chr(10))), net_managed_text()) in
     let o = agent_child.child_options_load() in
-    if os_platform() != "windows" or win_is_elevated() != 1 then
-        (let e = say("error: `lumedesk network settings` needs Windows and administrator rights") in 2)
+    if not installer.ins_admin() then
+        (let e = say("error: `lumedesk network settings` needs administrator rights") in 2)
     else if not o.ok then
         (let e = say("error: " + o.err) in 1)
     else
         let w = agent_child.child_options_save(net_settings_options(o.opts, s, at_dir("recordings"))) in
         let k = installer.ins_user_write("settings.txt", seq_fold(net_settings_words(s), "", fn(acc, x) => acc + x + chr(10))) in
-        let t = svc_set_start(commands.display_name(), if s.autostart then 1 else 0) in
+        let t = if os_platform() == "linux" then (if (linux_service.lsv_enable(s.autostart)).ok then 1 else 0) else svc_set_start(commands.display_name(), if s.autostart then 1 else 0) in
         let rk = installer.ins_autostart((installer.ins_paths(installer.ins_env_here())).exe, s.autostart) in
         let up = w.ok and restart() in
         let z = say(if up then "settings saved" else "error: " + (if w.ok then "the service did not restart" else w.err)) in
@@ -472,6 +600,29 @@ fn test_net_settings() =
     let o = net_settings_options(["--join", "ldi_x", "--consent", "notify", "--no-clipboard", "--tun"], s, "D") in
     let back = net_settings_options(o, net_settings_default(), "D") in
     s.clipboard == false and s.files == false and s.record and s.consent == "ask" and s.paused and s.autostart and o == ["--join", "ldi_x", "--tun", "--no-clipboard", "--no-files", "--recordings-dir", "D", "--consent", "ask", "--paused", "--allow-terminal"] and back == ["--join", "ldi_x", "--tun"] and net_settings_parse(seq_fold(net_settings_words(s), "", fn(acc, x) => acc + x + chr(10))) == s and (net_settings_parse("consent=everyone")).consent == "none"
+
+fn test_net_settings_one_way() =
+    let s = net_settings_parse("oneway=on") in
+    let o = net_settings_options(["--tun"], s, "D") in
+    s.oneway and o == ["--tun", "--one-way-clipboard"] and net_settings_options(o, net_settings_default(), "D") == ["--tun"] and (net_managed_apply(net_settings_default(), "oneway=on")).oneway
+
+fn net_lan_ips() = seq_fold(seq_filter(net_interfaces(), fn(i) => iface_up(i) and not net_iface_virtual(i.name)), Nil, fn(acc, i) => seq_concat(acc, ipv4s_of(i)))
+
+fn test_net_settings_proxy() =
+    let s = net_settings_parse("proxy=http://10.0.0.1:3128\nforward=off") in
+    let d = net_settings_default() in
+    let op = fn(o, v) => net_settings_options(o, v, "D") in
+    s.proxy == "http://10.0.0.1:3128" and (net_settings_parse("proxy=http://a:b@p:1")).proxy == "" and (net_settings_parse("proxy=x")).proxy == "" and op(["--tun"], s) == ["--tun", "--proxy", "http://10.0.0.1:3128"] and op(["--proxy", "http://10.0.0.1:3128", "--tun"], d) == ["--tun"] and op(["--proxy", "http://a:b@p:1", "--tun"], d) == ["--tun", "--proxy", "http://a:b@p:1"] and (net_managed_apply(d, "proxy=http://p:1")).proxy == "http://p:1"
+
+fn test_net_settings_admin_terminal() =
+    let s = net_settings_parse("terminal=on\nterminal_admin=on") in
+    net_settings_options(["--allow-drop"], net_settings_default(), "D") == Nil and net_settings_options(Nil, net_settings_parse("drop=on"), "D") == ["--allow-drop"] and net_settings_options(Nil, net_settings_parse("drop=on\nfiles=off"), "D") == ["--no-files"] and net_settings_options(["--allow-camera"], net_settings_default(), "D") == Nil and net_settings_options(Nil, net_settings_parse("camera=on"), "D") == ["--allow-camera"] and net_settings_options(["--map-port"], net_settings_parse("map_port=on"), "D") == ["--map-port"] and net_settings_options(["--map-port"], net_settings_default(), "D") == Nil and
+    net_settings_options(["--tun"], s, "D") == ["--tun", "--allow-terminal", "--allow-admin-terminal"] and net_settings_options(["--allow-admin-terminal"], net_settings_default(), "D") == Nil and net_settings_options(Nil, {s with terminal: false}, "D") == Nil
+
+fn test_net_settings_findable() =
+    let s = net_settings_parse("findable=on") in
+    let f = net_settings_parse("forward=on") in
+    f.forward and net_settings_options(["--tun"], f, "D") == ["--tun", "--allow-forward"] and net_settings_options(["--tun", "--allow-forward"], net_settings_default(), "D") == ["--tun"] and s.findable and not (net_settings_default()).findable and net_settings_options(["--tun"], s, "D") == ["--tun", "--findable"] and net_settings_options(["--tun", "--findable"], net_settings_default(), "D") == ["--tun"]
 
 fn test_net_value() = net_value("2026 INFO lumedesk_relay: relay identity loaded; relay_public_key=abcd1234 x", "relay_public_key") == "abcd1234" and net_value("server_key=ff\r\n", "server_key") == "ff" and net_value("nothing", "k") == ""
 
@@ -512,7 +663,7 @@ fn net_panel_opts(args, d, host) =
     if not net_panel_on(args) then
         Nil
     else
-        seq_concat(["--panel-listen", "0.0.0.0:" + str(net_panel_port()), "--panel-users", d + "\\panel-users.txt", "--panel-host", host], if opt(args, "--cert") != "" then ["--panel-cert", opt(args, "--cert"), "--panel-key", opt(args, "--key")] else Nil)
+        seq_concat(["--panel-listen", "0.0.0.0:" + str(net_panel_port()), "--panel-users", child_in(d, "panel-users.txt"), "--panel-host", host], if opt(args, "--cert") != "" then ["--panel-cert", opt(args, "--cert"), "--panel-key", opt(args, "--key")] else Nil)
 
 # The first administrator: 20 random characters, Argon2id (the panel's own cost), written to the service-only users
 # file; an existing file is never overwritten (a re-run keeps the accounts already made).
@@ -558,17 +709,17 @@ fn net_setup_main(args) =
     net_create_main(seq_concat(args, net_setup_args(d, p, a, c, k)))
 
 fn test_net_setup() =
-    net_domain_ok("remote.example.com") and not net_domain_ok("localhost") and not net_domain_ok("-a.com") and not net_domain_ok("a..com") and not net_domain_ok("a_b.com") and net_setup_args("x.com", "y", "root", "", "") == ["--domain", "x.com", "--panel", "--admin-user", "root"] and net_setup_args("", "n", "", "", "") == Nil and net_panel_opts(["--panel"], "D", "h") == ["--panel-listen", "0.0.0.0:8444", "--panel-users", "D\\panel-users.txt", "--panel-host", "h"] and net_panel_opts(Nil, "D", "h") == Nil and not (net_server_check(["--cert", "a"])).ok and (net_server_check(["--domain", "x.com", "--admin-user", "ops"])).ok
+    net_domain_ok("remote.example.com") and not net_domain_ok("localhost") and not net_domain_ok("-a.com") and not net_domain_ok("a..com") and not net_domain_ok("a_b.com") and net_setup_args("x.com", "y", "root", "", "") == ["--domain", "x.com", "--panel", "--admin-user", "root"] and net_setup_args("", "n", "", "", "") == Nil and net_panel_opts(["--panel"], "D", "h") == ["--panel-listen", "0.0.0.0:8444", "--panel-users", child_in("D", "panel-users.txt"), "--panel-host", "h"] and net_panel_opts(Nil, "D", "h") == Nil and not (net_server_check(["--cert", "a"])).ok and (net_server_check(["--domain", "x.com", "--admin-user", "ops"])).ok
 
 # ---- Request 136: restore the server from its daily backup (backups\YYYY-MM-DD in the service folder). The service
 # stops, the files of that day go back, the service starts again. `lumedesk network restore [YYYY-MM-DD|latest]`;
 # the Network page offers "Restore the last backup".
 fn net_restore_main(args) =
     let day = if args == Nil then "latest" else seq_nth(args, 0) in
-    if os_platform() != "windows" or win_is_elevated() != 1 then
-        (let e = say("error: `lumedesk network restore` needs Windows and administrator rights") in 2)
+    if not installer.ins_admin() then
+        (let e = say("error: `lumedesk network restore` needs administrator rights") in 2)
     else
-        let s = scm.stop() in
+        let s = service_stop() in
         let r = backup.bku_restore(at_dir("backups"), day, dir()) in
         let up = restart() in
         if r.ok then
@@ -582,14 +733,18 @@ fn net_restore_main(args) =
 # stops the service, writes the files back and starts it again.
 priv fn stdin_line(acc) =
     let r = os_fd_read_some(0, 1) in
-    if r.n == 0 - 2 then (let z = os_sleep_ms(20) in stdin_line(acc))
-    else if r.n <= 0 or r.data == chr(10) or count(acc) > 200 then acc
-    else stdin_line(if r.data == chr(13) then acc else acc + r.data)
+    if r.n == 0 - 2 then
+        let z = os_sleep_ms(20) in
+        stdin_line(acc)
+    else if r.n <= 0 or r.data == chr(10) or count(acc) > 200 then
+        acc
+    else
+        stdin_line(if r.data == chr(13) then acc else acc + r.data)
 
 fn net_export_two_main(args) =
     let out = if count(args) == 1 then seq_nth(args, 0) else "" in
     if out == "" then (let e = say("usage: lumedesk network export-two <file>") in 2)
-    else if os_platform() != "windows" or win_is_elevated() != 1 then (let e = say("error: `lumedesk network export-two` needs Windows and administrator rights") in 2)
+    else if not installer.ins_admin() then (let e = say("error: `lumedesk network export-two` needs administrator rights") in 2)
     else
         let x = backup.bku_two_export(dir()) in
         if not x.ok then (let e = say("error: " + x.err) in 1)
@@ -599,7 +754,7 @@ fn net_export_two_main(args) =
 fn net_import_two_main(args) =
     let file = if count(args) == 1 then seq_nth(args, 0) else "" in
     if file == "" then (let e = say("usage: lumedesk network import-two <file>   (the two shares are asked on the keyboard)") in 2)
-    else if os_platform() != "windows" or win_is_elevated() != 1 then (let e = say("error: `lumedesk network import-two` needs Windows and administrator rights") in 2)
+    else if not installer.ins_admin() then (let e = say("error: `lumedesk network import-two` needs administrator rights") in 2)
     else if fs_path_exists(file) != 1 or fs_size(file) > backup.bku_two_max() then (let e = say("error: " + file + " not found or too large") in 1)
     else
         let p1 = os_fd_write(1, "Share 1: ") in
@@ -610,7 +765,7 @@ fn net_import_two_main(args) =
         let check = backup.bku_two_open(blob, a, b) in
         if not check.ok then (let e = say("error: " + check.err) in 1)
         else
-            let s = scm.stop() in
+            let s = service_stop() in
             let r = backup.bku_two_restore(blob, a, b, dir()) in
             let up = restart() in
             (let z = say("restored " + str(r.restored) + " files from the two-person copy; service restarted: " + (if up then "yes" else "no")) in if r.ok then 0 else 1)
@@ -623,6 +778,8 @@ fn net_test_ms() = 6000
 fn net_test_reason(err) =
     if count(err) >= 4 and slice(err, 0, 4) == "dns:" then
         "The server name was not found. Check the name in the invite and this computer's internet connection."
+    else if count(err) >= 5 and slice(err, 0, 5) == "proxy" then
+        "The proxy of the Settings page did not open the connection. Check its address, or clear it."
     else if err == "tempo_esgotado" then
         "The server did not answer in 6 seconds. It may be off, or a firewall blocks the port."
     else if err == "endereco_invalido" then
@@ -648,11 +805,11 @@ priv fn test_go(ab, until) =
     else if ab.phase == "resolvendo" then
         test_go(if test_wait(ab.rs.fd, epoll_in(), 100) then dialer.read_dns(ab, now) else dialer.dialer_tick(ab, now), until)
     else
-        test_go(if test_wait(ab.fd, epoll_out(), 100) then dialer.finish(ab) else dialer.dialer_tick(ab, now), until)
+        test_go(if test_wait(ab.fd, if ab.phase == "proxy" then epoll_in() else epoll_out(), 100) then dialer.finish(ab) else dialer.dialer_tick(ab, now), until)
 
 fn net_test_server(server) =
     let now = os_monotonic_ns() / 1000000 in
-    test_go(dialer.dialer_open(server, net_test_ms(), now), now + net_test_ms() + 2000)
+    test_go(dialer.dialer_open_by((net_settings_load()).proxy, server, net_test_ms(), now), now + net_test_ms() + 2000)
 
 fn net_test_invite(text) =
     let d = invite.invite_decode(text) in

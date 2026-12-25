@@ -8,11 +8,12 @@
 # file at once, refuses a blob older than elv_ttl_s(), and uses the same identity, so the technician reconnects to
 # the same ID. The first copy leaves as soon as UAC is accepted.
 
-use seq
-use sysinfo
+use std/seq
+use std/sysinfo
 use ../codec/octets
 use ../codec/wire
 use ../crypto/crypto
+use ../service/arg_file
 
 fn elv_ttl_s() = 120
 
@@ -44,8 +45,9 @@ fn elv_write(material, now_s) =
     let k = crypto.random(32) in
     let n = crypto.random(12) in
     let tag = crypto.random(8) in
-    let dir = if os_getenv("TEMP") != "" then os_getenv("TEMP") else "." in
-    let path = dir + "\\lumedesk-handoff-" + oct_to_hex(tag.data_bytes) + ".bin" in
+    let win = os_platform() == "windows" in
+    let dir = if not win then arg_file.arf_temp() else if os_getenv("TEMP") != "" then os_getenv("TEMP") else "." in
+    let path = dir + (if win then "\\" else "/") + "lumedesk-handoff-" + oct_to_hex(tag.data_bytes) + ".bin" in
     let s = elv_seal(material, k.data_bytes, n.data_bytes, now_s) in
     let w = if k.ok and n.ok and tag.ok and s.ok then fs_write_sync(path, s.blob) else 0 in
     {ok: w == 1, path: path, key_hex: if w == 1 then oct_to_hex(k.data_bytes) else ""}
@@ -69,6 +71,13 @@ priv fn quote_arg(a) =
 
 # prefix: "support" for the single app (lumedesk support ...), "" for the stand-alone lumedesk-quicksupport.
 fn elv_args(prefix, xs, path, key_hex) = seq_fold(xs, prefix, fn(acc, a) => (if acc == "" then "" else acc + " ") + quote_arg(a)) + " --handoff " + quote_arg(path) + " --handoff-key " + key_hex
+
+# Linux: the same words as a list. pkexec asks for the password and the copy runs in this same terminal; this one waits
+# and ends with it. true = it ran; false = the person said no (126, 127) or it could not start.
+fn elv_linux(exe, prefix, xs, path, key_hex) =
+    let c = os_run("/usr/bin/pkexec", seq_concat(Cons(exe, if prefix == "" then Nil else [prefix]), seq_concat(xs, ["--handoff", path, "--handoff-key", key_hex]))) in
+    let code = if c > 255 then c / 256 else c in
+    code >= 0 and code != 126 and code != 127
 
 fn elv_is_admin_line(line) = strings_low(line) == "/admin"
 

@@ -7,19 +7,19 @@
 #
 # Letters come from the Consolas font, one picture per character and colours, made once.
 
-use seq
-use utf8
-use winsys
+use std/seq
+use std/utf8
+use ../media/winui
 use ui_render
 use term_screen
-use map
+use std/map
 
 fn twin_font() = "Consolas"
 
 priv fn pt() = 11
 
 fn twin_new() =
-    let m = win_text_render("MMMMMMMMMM", twin_font(), pt(), tsc_fg()) in
+    let m = wui_text("MMMMMMMMMM", twin_font(), pt(), tsc_fg()) in
     {t: tsc_new(100, 30), cw: if m.w >= 10 then m.w / 10 else 8, ch: if m.h > 0 then m.h else 16, off: 0, glyphs: map_new(), dirty: true}
 
 fn twin_size(w, width, height) = {cols: if width / w.cw < 2 then 2 else width / w.cw, rows: if height / w.ch < 2 then 2 else height / w.ch}
@@ -54,7 +54,7 @@ priv fn glyph(w, cp, fg, bg) =
         {w: w, pic: map_get_or(w.glyphs, key, {w: 0, h: 0, buf: buf_new(0)})}
     else
         let c = uir_canvas(w.cw, w.ch, bg) in
-        let r = uir_text_pic(uir_new(), fn(text, font, size, color) => win_text_render(text, font, size, color), twin_font(), utf8_encode_cp(cp), pt(), fg, bg) in
+        let r = uir_text_pic(uir_new(), fn(text, font, size, color) => wui_text(text, font, size, color), twin_font(), utf8_encode_cp(cp), pt(), fg, bg) in
         let d = if cp == 32 then c else uir_blit(c, r.pic, if r.pic.w < w.cw then (w.cw - r.pic.w) / 2 else 0, 0, w.cw) in
         {w: {w with glyphs: map_put(if map_size(w.glyphs) > 2000 then map_new() else w.glyphs, key, d)}, pic: d}
 
@@ -65,12 +65,12 @@ fn twin_picture(w, width, height) =
     {w: {r with dirty: false}, c: c}
 
 fn twin_draw(w, hwnd) =
-    let size = win_window_client_size(hwnd) in
+    let size = wui_client_size(hwnd) in
     if size.width <= 0 or size.height <= 0 then
         w
     else
         let p = twin_picture(w, size.width, size.height) in
-        let z = win_window_draw_rect(hwnd, p.c.buf, size.width, size.height, 4 * size.width, 0, 0, size.width, size.height) in
+        let z = wui_draw_rect(hwnd, p.c.buf, size.width, size.height, 4 * size.width, 0, 0, size.width, size.height) in
         p.w
 
 law twin_two_cells(n: int) = (if n < 2 then 2 else n) >= 2

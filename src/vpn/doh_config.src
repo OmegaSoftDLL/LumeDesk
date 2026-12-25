@@ -1,0 +1,40 @@
+# doh_config.src — the text that tells a node which DNS over HTTPS server to use (15, item T10)
+#
+#   doh_parse(text) -> {ok, name, path, ips, strict}        text = "name|path|ip,ip|strict" (NodeInfo field 209)
+#
+# name is what the certificate is checked against, path goes into the HTTP request and ips is where the server is.
+
+use std/seq
+use ../codec/address
+
+law doh_text_bounded(n: int) = if n > 600 then n > doh_max_text() else 1 == 1
+
+fn doh_max_text() = 600
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, from: 0}, fn(acc, i) => if at(t, i) == sep then {xs: Cons(slice(t, acc.from, i), acc.xs), from: i + 1} else acc) in
+    seq_rev(Cons(slice(t, r.from, count(t)), r.xs))
+
+priv fn none() = {ok: false, name: "", path: "", ips: Nil, strict: false}
+
+priv fn name_char(o) = o >= 48 and o <= 57 or o >= 65 and o <= 90 or o >= 97 and o <= 122 or o == 45 or o == 46
+
+priv fn path_char(o) = name_char(o) or o == 47 or o == 95 or o == 126
+
+fn doh_name_ok(n) = count(n) >= 3 and count(n) <= 253 and seq_all(seq_range(0, count(n)), fn(i) => name_char(ord(at(n, i)))) == 1
+
+fn doh_path_ok(p) = count(p) >= 1 and count(p) <= 128 and at(p, 0) == "/" and seq_all(seq_range(0, count(p)), fn(i) => path_char(ord(at(p, i)))) == 1
+
+fn doh_parse(text) =
+    let f = cut(if count(text) > doh_max_text() then "" else text, "|") in
+    if count(f) != 4 then
+        none()
+    else
+        let ips = cut(seq_nth(f, 2), ",") in
+        if not doh_name_ok(seq_nth(f, 0)) or not doh_path_ok(seq_nth(f, 1)) or count(ips) > 4 or seq_any(ips, fn(x) => not (address.read_ip(x)).ok) == 1 then none() else {ok: true, name: seq_nth(f, 0), path: seq_nth(f, 1), ips: ips, strict: seq_nth(f, 3) == "strict"}
+
+# ---- Tests
+
+fn test_doh_parse() =
+    let c = doh_parse("cloudflare-dns.com|/dns-query|1.1.1.1,1.0.0.1|") in
+    c.ok and c.ips == ["1.1.1.1", "1.0.0.1"] and not c.strict and (doh_parse("dns.google|/dns-query|8.8.8.8|strict")).strict and not (doh_parse("a b|/x|1.1.1.1|")).ok and not (doh_parse("dns.google|x|8.8.8.8|")).ok and not (doh_parse("dns.google|/x|host|")).ok and not (doh_parse("dns.google|/x\r\nA: b|8.8.8.8|")).ok and not (doh_parse("")).ok

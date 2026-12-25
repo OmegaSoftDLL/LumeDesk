@@ -10,8 +10,8 @@
 #   tpm_seal(plain) -> {ok, err, data}        tpm_unseal(data) -> {ok, err, plain}
 #   tpm_available() -> bool
 
-use seq
-use winsys
+use std/seq
+use std/winsys
 
 fn tpm_magic() = "LDTPM1"
 
@@ -30,23 +30,23 @@ priv fn bad_keyset() = 2148073494
 priv fn provider_open() =
     let ph = buf_new(8) in
     let name = ws_wstr("Microsoft Platform Crypto Provider") in
-    let r = if os_platform() != "windows" then 0 - 1 else ws_call("ncrypt.dll", "NCryptOpenStorageProvider", ws_l3(buf_addr(ph), buf_addr(name), 0)) in
+    let r = if os_platform() != "windows" then 0 - 1 else (unsafe ws_call("ncrypt.dll", "NCryptOpenStorageProvider", ws_l3(buf_addr(ph), buf_addr(name), 0))) in
     let keep = buf_len(name) in
     {ok: r == 0, h: if r == 0 then ws_u64(ph, 0) else 0}
 
-priv fn free(h) = if h == 0 then 0 else ws_call("ncrypt.dll", "NCryptFreeObject", ws_l1(h))
+priv fn free(h) = if h == 0 then 0 else (unsafe ws_call("ncrypt.dll", "NCryptFreeObject", ws_l1(h)))
 
 # The key of LumeDesk in the TPM, created the first time.
 priv fn key_open(prov, create) =
     let pk = buf_new(8) in
     let kn = ws_wstr(tpm_key_name()) in
-    let r = ws_call("ncrypt.dll", "NCryptOpenKey", [prov, buf_addr(pk), buf_addr(kn), 0, machine_key()]) in
+    let r = (unsafe ws_call("ncrypt.dll", "NCryptOpenKey", [prov, buf_addr(pk), buf_addr(kn), 0, machine_key()])) in
     if r == 0 then (let keep = buf_len(kn) in {ok: true, h: ws_u64(pk, 0)})
     else if r != bad_keyset() or not create then {ok: false, h: 0}
     else
         let alg = ws_wstr("RSA") in
-        let c = ws_call("ncrypt.dll", "NCryptCreatePersistedKey", [prov, buf_addr(pk), buf_addr(alg), buf_addr(kn), 0, machine_key()]) in
-        let f = if c == 0 then ws_call("ncrypt.dll", "NCryptFinalizeKey", ws_l2(ws_u64(pk, 0), 0)) else 1 in
+        let c = (unsafe ws_call("ncrypt.dll", "NCryptCreatePersistedKey", [prov, buf_addr(pk), buf_addr(alg), buf_addr(kn), 0, machine_key()])) in
+        let f = if c == 0 then (unsafe ws_call("ncrypt.dll", "NCryptFinalizeKey", ws_l2(ws_u64(pk, 0), 0))) else 1 in
         let keep = buf_len(alg) + buf_len(kn) in
         if c == 0 and f == 0 then {ok: true, h: ws_u64(pk, 0)} else (let z = if c == 0 then free(ws_u64(pk, 0)) else 0 in {ok: false, h: 0})
 
@@ -64,7 +64,7 @@ priv fn crypt(fname, input, create) =
         let inb = buf_from_str(input) in
         let out = buf_new(512) in
         let got = buf_new(8) in
-        let r = ws_call("ncrypt.dll", fname, [k.h, buf_addr(inb), buf_len(inb), buf_addr(pad), buf_addr(out), 512, buf_addr(got), 4]) in
+        let r = (unsafe ws_call("ncrypt.dll", fname, [k.h, buf_addr(inb), buf_len(inb), buf_addr(pad), buf_addr(out), 512, buf_addr(got), 4])) in
         let n = ws_u32(got, 0) in
         let keep = buf_len(alg) + buf_len(pad) + buf_len(inb) in
         let z = free(k.h) + free(p.h) in
@@ -73,8 +73,11 @@ priv fn crypt(fname, input, create) =
 fn tpm_available() = let p = provider_open() in let z = free(p.h) in p.ok
 
 fn tpm_seal(plain) =
-    if count(plain) < 1 or count(plain) > tpm_plain_max() then {ok: false, err: "nothing to seal", data: ""}
-    else (let c = crypt("NCryptEncrypt", plain, true) in {ok: c.ok, err: c.err, data: if c.ok then tpm_magic() + c.out else ""})
+    if count(plain) < 1 or count(plain) > tpm_plain_max() then
+        {ok: false, err: "nothing to seal", data: ""}
+    else
+        let c = crypt("NCryptEncrypt", plain, true) in
+        {ok: c.ok, err: c.err, data: if c.ok then tpm_magic() + c.out else ""}
 
 fn tpm_unseal(d) =
     if not tpm_sealed(d) or count(d) > count(tpm_magic()) + 512 then {ok: false, err: "not sealed by a TPM", plain: ""}

@@ -17,7 +17,7 @@
 # Back-off de reconexão: 1 s, dobra até 30 s; volta a 1 s quando a sessão
 # durou mais de 30 s.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../crypto/crypto
 use relay_frame
@@ -37,7 +37,7 @@ fn session_long_ms() = 30000
 
 # ---- Contratos
 
-fn next_backoff(b)
+fn next_backoff(b: int)
   requires b >= 1000 and b <= 30000
   ensures result >= 1000 and result <= 30000
 = if b > 15000 then 30000 else b * 2

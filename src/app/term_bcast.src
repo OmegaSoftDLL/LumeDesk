@@ -17,10 +17,10 @@
 #   tbc_send(b, typed, now_ms) -> b          typed bytes to the other windows
 #   tbc_recv(b, now_ms) -> {b, typed}        bytes the other windows typed, for this window's shell
 
-use sysinfo
-use netctl
-use seq
-use map
+use std/sysinfo
+use std/netctl
+use std/seq
+use std/map
 use ../codec/octets
 use ../crypto/crypto
 

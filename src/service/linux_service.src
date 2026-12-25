@@ -1,0 +1,100 @@
+# linux_service.src — LumeDesk as a Linux service (systemd), the counterpart of scm.src
+#
+#   lsv_unit(exe) -> text of the unit; it runs `<exe> service run` as root at every start of the computer
+#   lsv_install(exe) / lsv_uninstall() / lsv_begin() / lsv_stop() -> {ok, err}
+#   lsv_run(exe) -> {ok, err}     the service itself: keeps the agent (and the network's own roles) alive with the same
+#                                 supervisor as on Windows (agent_child.src): saved options, log, growing pauses, and the
+#                                 undoing of an update that does not start. Does not return while there is something to run
+#
+# systemd ends the agent together with the service (the whole group of processes) and starts the service again when it
+# falls; the agent takes the VPN off when it is asked to stop.
+
+use std/seq
+use std/process
+use agent_child
+use linux_seat
+use linux_desktop
+
+fn lsv_name() = "lumedesk.service"
+
+fn lsv_unit_path() = "/etc/systemd/system/" + lsv_name()
+
+priv fn systemctl() = "/usr/bin/systemctl"
+
+# The key and the network map stay in the data folder (root only); /run/lumedesk is the status everyone can read.
+fn lsv_unit(exe) =
+    "[Unit]\nDescription=LumeDesk remote access and private network\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nExecStart=" + exe + " service run\nEnvironment=HOME=/root XDG_CONFIG_HOME=" + agent_child.child_dir() + "/config\nRuntimeDirectory=lumedesk\nRuntimeDirectoryMode=0755\nUMask=0022\nRestart=always\nRestartSec=5\nTimeoutStopSec=15\n\n[Install]\nWantedBy=multi-user.target\n"
+
+priv fn ctl(args) =
+    if not lst_root() then
+        {ok: false, err: "administrator rights are needed: run it with sudo"}
+    else if fs_path_exists(systemctl()) != 1 then
+        {ok: false, err: "this Linux has no systemd; start `lumedesk service run` from its own service manager"}
+    else
+        let r = os_run_capture_limit(systemctl(), args, 4096, 60000) in
+        if r.exit_code == 0 then {ok: true, err: ""} else {ok: false, err: "systemctl " + seq_nth(args, 0) + ": " + r.err}
+
+priv fn next_ok(a, f) = if a.ok then f(0) else a
+
+fn lsv_install(exe) =
+    if not lst_root() then
+        ctl(Nil)
+    else if at(exe, 0) != "/" then
+        {ok: false, err: "the service needs the full path of the program"}
+    else if fs_write_sync(lsv_unit_path(), lsv_unit(exe)) != 1 then
+        {ok: false, err: "cannot write " + lsv_unit_path()}
+    else
+        next_ok(ctl(["daemon-reload"]), fn(z) => ctl(["enable", lsv_name()]))
+
+# Whether it starts with the computer.
+fn lsv_enable(on) = ctl([if on then "enable" else "disable", lsv_name()])
+
+# "" = not installed, "running", "stopped"; anybody may ask.
+fn lsv_state() =
+    if fs_path_exists(lsv_unit_path()) != 1 then
+        ""
+    else
+        let r = os_run_capture_limit(systemctl(), ["is-active", lsv_name()], 4096, 5000) in
+        if slice(r.out, 0, 6) == "active" then "running" else "stopped"
+
+fn lsv_begin() = ctl(["restart", lsv_name()])
+
+fn lsv_stop() = ctl(["stop", lsv_name()])
+
+fn lsv_uninstall() =
+    if fs_path_exists(lsv_unit_path()) != 1 then
+        (if lst_root() then {ok: true, err: ""} else ctl(Nil))
+    else
+        let a = ctl(["disable", "--now", lsv_name()]) in
+        next_ok(a, fn(z) => let r = fs_remove(lsv_unit_path()) in ctl(["daemon-reload"]))
+
+priv fn now_ms() = os_monotonic_ns() / 1000000
+
+priv fn loop(kids) =
+    let k = seq_map(kids, fn(c) => agent_child.child_turn(c, now_ms())) in
+    let z = os_sleep_ms(100) in
+    loop(k)
+
+# An update that came by itself brings the menu entry and the icons of the new version; whether the icon next to the
+# clock starts at login stays as the person left it.
+priv fn menu(exe) =
+    if lst_root() and ldt_stale(exe) then
+        let fresh = fs_path_exists(ldt_entry_path()) != 1 in
+        ldt_install(exe, fresh or fs_path_exists(ldt_autostart_path()) == 1)
+    else
+        true
+
+fn lsv_run(exe) =
+    let m = menu(exe) in
+    let o = agent_child.child_options_load() in
+    let roles = seq_map(seq_filter(seq_map(agent_child.child_roles(), fn(r) => agent_child.child_role_new(exe, r, now_ms())), fn(k) => k.on), fn(k) => k.c) in
+    let all = if o.ok then Cons(agent_child.child_agent(exe, o.opts, now_ms()), roles) else roles in
+    if all == Nil then {ok: false, err: "nothing to run: use `sudo lumedesk install` first"} else loop(all)
+
+law service_poll_positive(x: int) = 100 > 0
+
+fn test_lsv_unit() =
+    let u = lsv_unit("/opt/lumedesk/lumedesk") in
+    lst_value(u, "ExecStart") == "/opt/lumedesk/lumedesk service run" and lst_value(u, "Restart") == "always" and lst_value(u, "WantedBy") == "multi-user.target" and lst_value(u, "RuntimeDirectory") == "lumedesk"
+
+fn test_lsv_refusals() = os_platform() == "linux" and lst_root() or (not (lsv_install("/x")).ok and not (lsv_stop()).ok)

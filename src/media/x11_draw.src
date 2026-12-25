@@ -1,0 +1,128 @@
+# x11_draw.src: the windows of a Linux desktop, and strokes drawn over its screen (X11)
+#
+#   xdr_windows() -> [{id, title, x, y, w, h}]     the ones the person sees, the first the one on top
+#   xdr_rect(c, id) -> {ok, c, x, y, w, h}         where a window is now, without its frame
+#   xdr_open(x, y, w, h) -> d                      a surface over that part of the screen; d.ok
+#   xdr_rects(d, color, rects) -> d                rects = [{x, y, w, h}] in the surface, color = 0xRRGGBB
+#   xdr_close(d) -> xdr_none()
+#
+# The surface is one window cut in the shape of what was drawn (SHAPE extension): the rest of the screen stays visible
+# and clickable without a compositor, and the clicks on a stroke go through it too.
+
+use std/seq
+use std/utf8
+use ../codec/octets
+use x11
+
+priv fn u16(n) = oct_le(bit_and(n, 65535), 2)
+
+priv fn u32(n) = oct_le(bit_and(n, 4294967295), 4)
+
+priv fn rd16(s, i) = oct_read_le(s, i, 2)
+
+priv fn rd32(s, i) = oct_read_le(s, i, 4)
+
+priv fn signed(v) = if v >= 32768 then v - 65536 else v
+
+priv fn atom(c, name) =
+    let r = x11_ask(c, "\x10\x01" + u16(2 + (count(name) + 3) / 4) + u16(count(name)) + "\0\0" + name + oct_repeat(0, (4 - count(name) % 4) % 4)) in
+    {c: r.c, v: if r.ok then rd32(r.head, 8) else 0}
+
+# Up to 4000 bytes of a property; "" when it is not there.
+priv fn property(c, win, prop) =
+    let r = x11_ask(c, "\x14\0" + u16(6) + u32(win) + u32(prop) + u32(0) + u32(0) + u32(1000)) in
+    let n = if r.ok then rd32(r.head, 16) * (ord(at(r.head, 1)) / 8) else 0 in
+    {c: r.c, s: if n > 0 and n <= count(r.data) then slice(r.data, 0, n) else ""}
+
+# The third state of a window (2) is "seen": neither hidden nor inside something hidden.
+fn xdr_rect(c, id) =
+    let g = x11_ask(c, "\x0e\0" + u16(2) + u32(id)) in
+    let t = if g.ok then x11_ask(g.c, "\x28\0" + u16(4) + u32(id) + u32(c.root) + u32(0)) else g in
+    let a = if g.ok then x11_ask(t.c, "\x03\0" + u16(2) + u32(id)) else t in
+    if not g.ok or not t.ok or not a.ok then
+        {ok: false, c: a.c, x: 0, y: 0, w: 0, h: 0}
+    else
+        {ok: ord(at(a.head, 26)) == 2, c: a.c, x: signed(rd16(t.head, 12)), y: signed(rd16(t.head, 14)), w: rd16(g.head, 16), h: rd16(g.head, 18)}
+
+fn xdr_ids(s) = seq_map(seq_range(0, if count(s) / 4 > 200 then 200 else count(s) / 4), fn(i) => rd32(s, 4 * i))
+
+priv fn plain(t) =
+    if utf8_valid(t) then
+        utf8_slice(seq_fold(seq_range(0, 32), t, fn(acc, i) => replace(acc, chr(i), if i == 0 then "" else " ")), 0, 120)
+    else
+        ""
+
+fn xdr_windows() =
+    let c0 = x11_open() in
+    if not c0.ok then
+        Nil
+    else
+        let l = atom(c0, "_NET_CLIENT_LIST_STACKING") in
+        let n = atom(l.c, "_NET_WM_NAME") in
+        let top = property(n.c, c0.root, l.v) in
+        # A desktop that does not tell the order still tells the windows.
+        let o = if top.s == "" then atom(top.c, "_NET_CLIENT_LIST") else {c: top.c, v: 0} in
+        let list = if top.s == "" then property(o.c, c0.root, o.v) else top in
+        let r = seq_fold(xdr_ids(list.s), {c: list.c, xs: Nil}, fn(acc, id) =>
+            let p = xdr_rect(acc.c, id) in
+            let t = if p.ok then property(p.c, id, n.v) else {c: p.c, s: ""} in
+            let old = if p.ok and t.s == "" then property(t.c, id, 39) else t in
+            let title = plain(old.s) in
+            {c: old.c, xs: if p.ok and title != "" then Cons({id: id, title: title, x: p.x, y: p.y, w: p.w, h: p.h}, acc.xs) else acc.xs}) in
+        let z = x11_close(r.c) in
+        r.xs
+
+# ---- Strokes
+
+fn xdr_none() = {ok: false, c: x11_none(), win: 0, gc: 0, shape: 0, color: 0 - 1}
+
+fn xdr_shape_request(major, op, kind, win, rects) = chr(major) + "\x01" + u16(4 + 2 * count(rects)) + chr(op) + chr(kind) + "\0\0" + u32(win) + u16(0) + u16(0) + packed(rects)
+
+priv fn packed(rects) = seq_fold(rects, "", fn(acc, r) => acc + u16(r.x) + u16(r.y) + u16(r.w) + u16(r.h))
+
+# No window manager (override-redirect) and no background of its own.
+fn xdr_open(x, y, w, h) =
+    let c0 = x11_open() in
+    let e = if c0.ok then x11_extension(c0, "SHAPE") else {c: c0, major: 0, ev: 0} in
+    if e.major == 0 or w < 1 or h < 1 or w > x11_max_side() or h > x11_max_side() then
+        let z = x11_close(e.c) in
+        xdr_none()
+    else
+        let win = e.c.base + 1 in
+        let gc = e.c.base + 2 in
+        let c1 = x11_tell(e.c, "\x01\0" + u16(10) + u32(win) + u32(e.c.root) + u16(x) + u16(y) + u16(w) + u16(h) + u16(0) + u16(1) + u32(0) + u32(513) + u32(0) + u32(1)) in
+        let c2 = x11_tell(c1, "\x37\0" + u16(4) + u32(gc) + u32(win) + u32(0)) in
+        let c3 = x11_tell(x11_tell(c2, xdr_shape_request(e.major, 0, 0, win, Nil)), xdr_shape_request(e.major, 0, 2, win, Nil)) in
+        let c4 = x11_tell(c3, "\x08\0" + u16(2) + u32(win)) in
+        if c4.ok then
+            {ok: true, c: c4, win: win, gc: gc, shape: e.major, color: 0 - 1}
+        else
+            xdr_none()
+
+# The shape grows first and the new part is painted next; the surface goes back on top of what opened meanwhile.
+fn xdr_rects(d, color, rects) =
+    if not d.ok or rects == Nil then
+        d
+    else if count(rects) > 4000 then
+        xdr_rects(xdr_rects(d, color, seq_take(rects, 4000)), color, seq_drop(rects, 4000))
+    else
+        let c0 = x11_poll(d.c) in
+        let c1 = if color == d.color then c0 else x11_tell(c0, "\x38\0" + u16(4) + u32(d.gc) + u32(4) + u32(color)) in
+        let c2 = x11_tell(c1, xdr_shape_request(d.shape, 1, 0, d.win, rects)) in
+        let c3 = x11_tell(c2, "\x46\0" + u16(3 + 2 * count(rects)) + u32(d.win) + u32(d.gc) + packed(rects)) in
+        let c4 = x11_tell(c3, "\x0c\0" + u16(4) + u32(d.win) + u32(64) + u32(0)) in
+        {d with c: c4, ok: c4.ok, color: color}
+
+fn xdr_close(d) = let z = if d.c.ok then x11_close(d.c) else 0 in xdr_none()
+
+law xdr_request_fits(n: int) = if n >= 0 and n <= 4000 then 4 + 2 * n <= 65535 else 1 == 1
+
+fn test_xdr_requests() =
+    let r = xdr_shape_request(129, 1, 0, 7, [{x: 1, y: 2, w: 3, h: 4}, {x: 0 - 1, y: 0, w: 3, h: 3}]) in
+    count(r) == 32 and rd16(r, 2) == 8 and slice(r, 16, 24) == "\x01\0\x02\0\x03\0\x04\0" and slice(r, 24, 26) == "\xff\xff" and count(xdr_shape_request(1, 0, 2, 7, Nil)) == 16
+
+fn test_xdr_ids() = xdr_ids("\x01\0\0\0\x02\x01\0\0\x09") == [1, 258] and count(xdr_ids(oct_repeat(1, 4000))) == 200 and plain("a\nb\0") == "a b" and plain("\xff") == ""
+
+fn test_xdr_closed() =
+    let d = xdr_rects(xdr_none(), 1, [{x: 0, y: 0, w: 1, h: 1}]) in
+    not d.ok and not (xdr_close(d)).ok

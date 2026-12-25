@@ -1,0 +1,120 @@
+# evdev.src: the keyboards and mice of a Linux computer, held while the remote person asks for it (BlockInput of Windows)
+#
+#   evd_none() -> k                 nothing held
+#   evd_block(now_ms) -> k          every keyboard, mouse and touch pad is held by this process; k.on = at least one was
+#   evd_turn(k, now_ms) -> k        reads what they send (it goes nowhere), holds a new one just plugged in; k.on becomes
+#                                   false when somebody here presses Ctrl+Alt+Del, as on Windows
+#   evd_free(k) -> evd_none()
+#
+# The kernel gives the events of a held device (EVIOCGRAB) to its holder alone, in X11 and in Wayland, and lets it go by
+# itself when this process ends. What LumeDesk injects does not pass by these devices. Only root opens them.
+
+use std/seq
+use ../codec/octets
+
+fn evd_none() = {on: false, devs: Nil, next: 0, ctrl: false, alt: false}
+
+priv fn max_devices() = 64
+
+law evd_event_size(n: int) = 24 * 64 <= 1536
+
+priv fn call(fd, req, arg) = (unsafe sys_call(16, fd, req, arg, 0, 0))
+
+priv fn has_bit(b, n) = bit_and(bit_shr(buf_get(b, n / 8), n % 8), 1) == 1
+
+# The keys a device has (EVIOCGBIT of EV_KEY) or, held = true, the ones that are down now (EVIOCGKEY).
+priv fn keys(fd, held) =
+    let b = buf_new(96) in
+    let r = call(fd, if held then 2153792792 else 2153792801, buf_addr(b)) in
+    if r > 0 then
+        b
+    else
+        buf_new(96)
+
+# The letter A, the left button or a finger: a power button or a lid is left alone.
+fn evd_is_input(b) = has_bit(b, 30) or has_bit(b, 272) or has_bit(b, 330)
+
+priv fn any_down(b) = seq_loop(0, 96, false, fn(i, acc) => acc or buf_get(b, i) != 0)
+
+# A key that is down when its device is taken would stay down for the desktop: up to 300 ms are given to let it go.
+priv fn rested(fd, tries) =
+    if not any_down(keys(fd, true)) then
+        true
+    else if tries <= 0 then
+        false
+    else
+        let z = os_sleep_ms(20) in
+        rested(fd, tries - 1)
+
+priv fn hold(name, tries) =
+    let path = buf_from_str("/dev/input/" + name + "\0") in
+    let fd = (unsafe sys_call(2, buf_addr(path), 526336, 0, 0, 0)) in
+    if fd < 0 or buf_len(path) < 2 then
+        0 - 1
+    else if evd_is_input(keys(fd, false)) and rested(fd, tries) and call(fd, 1074021776, 1) == 0 then
+        fd
+    else
+        let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in
+        0 - 1
+
+fn evd_name_ok(n) = count(n) > 5 and count(n) < 10 and slice(n, 0, 5) == "event" and seq_all(seq_range(5, count(n)), fn(i) => at(n, i) >= "0" and at(n, i) <= "9") == 1
+
+priv fn look(k, tries, now) =
+    let names = seq_take(seq_filter(split(fs_read_dir("/dev/input"), chr(10)), evd_name_ok), max_devices()) in
+    let devs = seq_fold(names, k.devs, fn(acc, n) => if seq_any(acc, fn(d) => d.name == n) == 1 then acc else let fd = hold(n, tries) in if fd < 0 then acc else Cons({name: n, fd: fd}, acc)) in
+    {k with devs: devs, next: now + 2000, on: devs != Nil}
+
+fn evd_block(now) = if os_platform() != "linux" then evd_none() else look(evd_none(), 15, now)
+
+fn evd_free(k) =
+    let z = seq_fold(k.devs, 0, fn(acc, d) => let u = call(d.fd, 1074021776, 0) in (unsafe sys_call(3, d.fd, 0, 0, 0, 0))) in
+    evd_none()
+
+# Events of 24 bytes: 16 of time, kind, code, value (1 = down, 0 = up, 2 = repeated).
+fn evd_events(k, s, i) =
+    if i + 24 > count(s) then
+        k
+    else
+        let code = oct_read_le(s, i + 18, 2) in
+        let down = oct_read_le(s, i + 20, 4) != 0 in
+        let k1 = if oct_read_le(s, i + 16, 2) != 1 then k else if code == 29 or code == 97 then {k with ctrl: down} else if code == 56 or code == 100 then {k with alt: down} else if code == 111 and down and k.ctrl and k.alt then {k with on: false} else k in
+        evd_events(k1, s, i + 24)
+
+# {k, ok}: ok = false when the device is gone.
+priv fn read_one(k, fd, left) =
+    let b = buf_new(1536) in
+    let n = (unsafe sys_call(0, fd, buf_addr(b), 1536, 0, 0)) in
+    if n > 0 and buf_len(b) == 1536 then
+        let k1 = evd_events(k, buf_to_str(b, 0, n), 0) in
+        if n == 1536 and left > 0 then
+            read_one(k1, fd, left - 1)
+        else
+            {k: k1, ok: true}
+    else
+        {k: k, ok: n == 0 - 11}
+
+fn evd_turn(k0, now) =
+    if not k0.on then
+        k0
+    else
+        let r = seq_fold(k0.devs, {k: {k0 with devs: Nil}, devs: Nil}, fn(acc, d) => let x = read_one(acc.k, d.fd, 8) in if x.ok then {k: x.k, devs: Cons(d, acc.devs)} else (let z = (unsafe sys_call(3, d.fd, 0, 0, 0, 0)) in {acc with k: x.k})) in
+        let k = {r.k with devs: r.devs} in
+        if not k.on then
+            evd_free(k)
+        else if now >= k.next then
+            look(k, 0, now)
+        else
+            k
+
+priv fn t_event(kind, code, value) = oct_repeat(0, 16) + oct_le(kind, 2) + oct_le(code, 2) + oct_le(value, 4)
+
+fn test_evd_escape() =
+    let k = {(evd_none()) with on: true} in
+    let run = fn(xs) => evd_events(k, seq_fold(xs, "", fn(acc, x) => acc + x), 0) in
+    not (run([t_event(1, 29, 1), t_event(1, 56, 1), t_event(1, 111, 1)])).on and (run([t_event(1, 29, 1), t_event(1, 29, 0), t_event(1, 56, 1), t_event(1, 111, 1)])).on and (run([t_event(2, 29, 1), t_event(1, 100, 1), t_event(1, 111, 1)])).on and not (run([t_event(1, 97, 1), t_event(1, 100, 1), t_event(1, 100, 2), t_event(1, 111, 1)])).on
+
+fn test_evd_is_input() =
+    let of = fn(n) => buf_set(buf_new(96), n / 8, bit_shl(1, n % 8)) in
+    evd_is_input(of(30)) and evd_is_input(of(272)) and evd_is_input(of(330)) and not evd_is_input(of(116)) and evd_name_ok("event12") and not evd_name_ok("mouse0") and not evd_name_ok("event") and not evd_name_ok("event1/x")
+
+fn test_evd_nothing() = let k = evd_turn(evd_none(), 5) in not k.on and not (evd_free(k)).on

@@ -1,0 +1,163 @@
+# lock_app.src — "lumedesk lock": the owner's side of the network lock (16 §31)
+#
+#   lock keygen --out <file>                     a new lock key (private file); run it twice and keep the second apart
+#   lock machines                                name and signing key of the computers this one knows (status.txt)
+#   lock sign --key-file K --network N --machines F [--key HEX] --out D      the first signed list (version 1)
+#   lock add | remove <name or key> --key-file K --lock D     the next version of the list D, written in place
+#   lock on | off --key-file K --lock D
+#   lock show --lock D
+#
+# Nothing here touches the network: the file D (hex) is what the coordinator reads with --lock-file. The key stays
+# with the owner. The list of "lock machines" comes from the coordinator, so it is read by a person before signing.
+
+use std/seq
+use std/sysinfo
+use ../codec/octets
+use ../codec/strings
+use ../crypto/crypto
+use ../identity/netlock
+use ../service/conout
+use netdiag
+
+priv fn lines(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, from: 0}, fn(acc, i) => if at(t, i) == chr(10) then {xs: Cons(slice(t, acc.from, i), acc.xs), from: i + 1} else acc) in
+    seq_filter(seq_map(seq_rev(Cons(slice(t, r.from, count(t)), r.xs)), fn(l) => strings.trim(l)), fn(l) => l != "")
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, from: 0}, fn(acc, i) => if at(t, i) == sep then {xs: Cons(slice(t, acc.from, i), acc.xs), from: i + 1} else acc) in
+    seq_rev(Cons(slice(t, r.from, count(t)), r.xs))
+
+priv fn field(xs, i) = if i < count(xs) then seq_nth(xs, i) else ""
+
+priv fn key_of(t) = let h = oct_of_hex(t) in if count(t) == 64 and h.ok then h.v else ""
+
+# The "machine|name|key|why" and "lock|state|version|code|network" lines of status.txt.
+fn lka_status(t) =
+    let rows = seq_map(lines(t), fn(l) => cut(l, "|")) in
+    let l = seq_filter(rows, fn(r) => field(r, 0) == "lock") in
+    {network: if l == Nil then "" else field(seq_nth(l, 0), 4), machines: seq_filter(seq_map(seq_filter(rows, fn(r) => field(r, 0) == "machine"), fn(r) => {name: field(r, 1), key: key_of(field(r, 2)), why: field(r, 3)}), fn(m) => m.key != "")}
+
+# One key per line, the rest of the line is for people; "#" starts a comment. bad = the first line that is not a key.
+fn lka_list(t) =
+    seq_fold(seq_filter(lines(t), fn(l) => at(l, 0) != "#"), {keys: Nil, bad: ""}, fn(acc, l) => let k = key_of(field(cut(l, " "), 0)) in if k == "" then {acc with bad: if acc.bad == "" then l else acc.bad} else if seq_any(acc.keys, fn(x) => x == k) == 1 then acc else {acc with keys: seq_concat(acc.keys, [k])})
+
+# who = a key, or the name (whole, or its first label) of exactly one computer.
+fn lka_find(machines, who) =
+    if key_of(who) != "" then
+        {ok: true, err: "", key: key_of(who)}
+    else
+        let ms = seq_filter(machines, fn(m) => m.name == who or field(cut(m.name, "."), 0) == who) in
+        if ms == Nil then {ok: false, err: "no computer called " + who + " here (see: lumedesk lock machines)", key: ""}
+        else if count(ms) > 1 then {ok: false, err: "more than one computer is called " + who + ": use its key", key: ""}
+        else {ok: true, err: "", key: (seq_nth(ms, 0)).key}
+
+# The next document. d = the current one; what = add | remove | on | off.
+fn lka_next(d, what, key) =
+    let there = seq_any(d.machines, fn(m) => m == key) == 1 in
+    let n = {d with version: d.version + 1, reason: what} in
+    if what == "add" and there then {ok: false, err: "it is already in the list", doc: d}
+    else if what == "remove" and not there then {ok: false, err: "it is not in the list", doc: d}
+    else if what == "add" then {ok: true, err: "", doc: {n with machines: seq_concat(d.machines, [key])}}
+    else if what == "remove" then {ok: true, err: "", doc: {n with machines: seq_filter(d.machines, fn(m) => m != key)}}
+    else {ok: true, err: "", doc: {n with on: what == "on"}}
+
+priv fn opts(args, name) = seq_fold(seq_range(0, count(args)), Nil, fn(acc, i) => if seq_nth(args, i) == name and i + 1 < count(args) then seq_concat(acc, [seq_nth(args, i + 1)]) else acc)
+
+priv fn opt(args, name) = let xs = opts(args, name) in if xs == Nil then "" else seq_nth(xs, 0)
+
+priv fn fail(t) = let e = con_out("error: " + t + chr(10)) in 1
+
+priv fn done(t) = let o = con_out(t) in 0
+
+priv fn small_file(p, top) = if p != "" and fs_path_exists(p) == 1 and fs_size(p) <= top then fs_read_file(p) else ""
+
+priv fn read_seed(p) =
+    if p != "" and fs_path_exists(p) == 1 and fs_is_private(p) == 1 then
+        key_of(strings.trim(small_file(p, 1024)))
+    else
+        ""
+
+priv fn read_doc(p) =
+    let h = oct_of_hex(strings.trim(small_file(p, nlk_max_bytes() * 2 + 4))) in
+    nlk_read(if h.ok then h.v else "")
+
+# Written beside and renamed over, so a full disk never leaves half a list.
+priv fn write_doc(p, data) = fs_write_sync(p + ".new", oct_to_hex(data) + chr(10)) == 1 and fs_rename(p + ".new", p) == 1
+
+priv fn sign_to(p, seed, d, said) =
+    let pub = (crypto.ed25519_public(seed)).key in
+    let s = nlk_sign(seed, d) in
+    if seq_any(d.keys, fn(k) => k == pub) == 0 then fail("this key is not one of the keys of the list")
+    else if d.on and d.machines == Nil then fail("the list is empty: no computer could reach another")
+    else if not s.ok then fail(s.err)
+    else if not write_doc(p, s.data) then fail("cannot write " + p)
+    else done(said + chr(10) + "version " + str(d.version) + ", " + str(count(d.machines)) + " machines, " + (if d.on then "on" else "off") + chr(10) + "copy " + p + " to the server, to the file of --lock-file" + chr(10))
+
+priv fn usage() =
+    let e = con_out("usage: lumedesk lock keygen --out <file>" + chr(10) + "       lumedesk lock machines" + chr(10) + "       lumedesk lock sign --key-file <file> --machines <file> --out <list> [--network <name>] [--key <64 hex>]" + chr(10) + "       lumedesk lock add | remove <computer> --key-file <file> --lock <list>" + chr(10) + "       lumedesk lock on | off --key-file <file> --lock <list>" + chr(10) + "       lumedesk lock show --lock <list>" + chr(10)) in
+    2
+
+priv fn keygen(out) =
+    let s = crypto.random(32) in
+    let k = (crypto.ed25519_public(s.data_bytes)).key in
+    if not s.ok then fail("no entropy")
+    else if fs_path_exists(out) == 1 then fail(out + " already exists (never overwritten)")
+    else if fs_write_private(out, oct_to_hex(s.data_bytes) + chr(10)) != 1 then fail("cannot write " + out)
+    else done("lock public key: " + oct_to_hex(k) + chr(10) + "code: " + nlk_code(k) + chr(10) + "Keep the file away from the server. Make a second key and keep it somewhere else: with every key lost, the lock can only be removed by hand on each computer." + chr(10))
+
+priv fn sign_first(args, st) =
+    let seed = read_seed(opt(args, "--key-file")) in
+    let l = lka_list(small_file(opt(args, "--machines"), 1048576)) in
+    let more = seq_map(opts(args, "--key"), fn(t) => key_of(t)) in
+    let net = if opt(args, "--network") != "" then opt(args, "--network") else st.network in
+    if seed == "" then fail("--key-file must be a private file made by: lumedesk lock keygen")
+    else if l.bad != "" then fail("not a machine key: " + l.bad)
+    else if seq_any(more, fn(k) => k == "") == 1 then fail("--key takes the 64 hex digits of another lock public key")
+    else if net == "" then fail("--network <name> is needed (this computer is not in a network)")
+    else if fs_path_exists(opt(args, "--out")) == 1 then fail(opt(args, "--out") + " already exists: use add, remove, on or off to change it")
+    else sign_to(opt(args, "--out"), seed, {tenant: net, version: 1, on: true, keys: Cons((crypto.ed25519_public(seed)).key, more), machines: l.keys, reason: "start"}, "the list is signed")
+
+priv fn change(args, what, who, st) =
+    let seed = read_seed(opt(args, "--key-file")) in
+    let d = read_doc(opt(args, "--lock")) in
+    let f = if what == "on" or what == "off" then {ok: true, err: "", key: ""} else lka_find(st.machines, who) in
+    let n = if d.ok and f.ok then lka_next(d.doc, what, f.key) else {ok: false, err: if not d.ok then "--lock: " + d.err else f.err, doc: d.doc} in
+    if seed == "" then fail("--key-file must be a private file made by: lumedesk lock keygen")
+    else if not n.ok then fail(n.err)
+    else sign_to(opt(args, "--lock"), seed, n.doc, what + (if f.key == "" then "" else " " + oct_to_hex(f.key)))
+
+priv fn name_of(st, k) = seq_fold(st.machines, "", fn(acc, m) => if m.key == k then "  " + m.name else acc)
+
+fn lka_show(d, st) = "network " + d.tenant + ", version " + str(d.version) + ", " + (if d.on then "on" else "off") + chr(10) + seq_fold(d.keys, "", fn(acc, k) => acc + "key " + nlk_code(k) + "  " + oct_to_hex(k) + chr(10)) + seq_fold(d.machines, "", fn(acc, m) => acc + oct_to_hex(m) + name_of(st, m) + chr(10))
+
+fn lka_main(args) =
+    let cmd = field(args, 0) in
+    let st = lka_status(small_file(ndg_file("status.txt"), 1048576)) in
+    if cmd == "keygen" and opt(args, "--out") != "" then keygen(opt(args, "--out"))
+    else if cmd == "machines" then
+        (if st.machines == Nil then fail("this computer is not in a network yet (or the LumeDesk service is not running)") else done("# network " + st.network + ": check every line before signing" + chr(10) + seq_fold(st.machines, "", fn(acc, m) => acc + oct_to_hex(m.key) + "  " + m.name + (if m.why == "" then "" else "  (refused: " + m.why + ")") + chr(10))))
+    else if cmd == "sign" and opt(args, "--machines") != "" and opt(args, "--out") != "" then sign_first(args, st)
+    else if (cmd == "on" or cmd == "off") and opt(args, "--lock") != "" then change(args, cmd, "", st)
+    else if (cmd == "add" or cmd == "remove") and opt(args, "--lock") != "" and field(args, 1) != "" and slice(field(args, 1), 0, 1) != "-" then change(args, cmd, field(args, 1), st)
+    else if cmd == "show" and opt(args, "--lock") != "" then (let d = read_doc(opt(args, "--lock")) in if not d.ok then fail(d.err) else done(lka_show(d.doc, st)))
+    else usage()
+
+law lka_version_grows(v: int) = if v >= 0 and v < 1000 then v + 1 > v else 1 == 1
+
+# ---- Tests
+
+priv fn hexes(n) = oct_to_hex(oct_repeat(n, 32))
+
+fn test_lka_status() =
+    let s = lka_status("me|pc.lume\nlock|off|0||acme\nmachine|pc.lume|" + hexes(1) + "|\nmachine|nas.lume|" + hexes(2) + "|the owner did not sign this computer\nmachine|bad|12|\n") in
+    s.network == "acme" and count(s.machines) == 2 and (lka_find(s.machines, "nas")).key == oct_repeat(2, 32) and (lka_find(s.machines, "pc.lume")).ok and not (lka_find(s.machines, "x")).ok and (lka_find(Nil, hexes(3))).key == oct_repeat(3, 32) and not (lka_find(Cons({name: "nas.lume", key: oct_repeat(9, 32), why: ""}, s.machines), "nas")).ok
+
+fn test_lka_list() =
+    let l = lka_list("# network acme\n" + hexes(1) + "  pc.lume\r\n" + hexes(2) + "\n\n" + hexes(1) + " again\n") in
+    l.keys == [oct_repeat(1, 32), oct_repeat(2, 32)] and l.bad == "" and (lka_list("pc.lume\n")).bad == "pc.lume"
+
+fn test_lka_next() =
+    let d = {tenant: "acme", version: 4, on: true, keys: [oct_repeat(8, 32)], machines: [oct_repeat(1, 32)], reason: ""} in
+    let a = lka_next(d, "add", oct_repeat(2, 32)) in
+    let r = lka_next(a.doc, "remove", oct_repeat(1, 32)) in
+    a.ok and a.doc.version == 5 and count(a.doc.machines) == 2 and r.doc.machines == [oct_repeat(2, 32)] and r.doc.version == 6 and not (lka_next(d, "add", oct_repeat(1, 32))).ok and not (lka_next(d, "remove", oct_repeat(2, 32))).ok and not (lka_next(d, "off", "")).doc.on and (lka_next(d, "on", "")).doc.version == 5

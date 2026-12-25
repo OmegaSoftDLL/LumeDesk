@@ -7,7 +7,7 @@
 #   exi_dec_novo() / exi_dec_quadro(d, seq, chave, agora) / exi_dec_erro(d, agora) / exi_dec_fila_cheia(d, agora)
 #   exi_ack(seq, capturado_us, decode_us, fila) -> registro do FrameAck (codec/sessao.src)
 
-use seq
+use std/seq
 
 fn dsp_min(a, b) = if a < b then a else b
 

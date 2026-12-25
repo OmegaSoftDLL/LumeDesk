@@ -12,11 +12,11 @@
 # TLS (tls_web.src) com aleatoriedade própria; sem aleatoriedade do sistema a conexão é recusada (falha fechada).
 # O Origin do WebSocket tem de ser https:// (não há proxy nem X-Forwarded-Proto: o TLS termina aqui).
 
-use sysinfo
-use seq
-use map
-use fs
-use netctl
+use std/sysinfo
+use std/seq
+use std/map
+use std/fs
+use std/netctl
 use ../codec/octets
 use http1
 use http_security
@@ -446,7 +446,7 @@ fn fluxo_web(p) =
 # (connected, video-config, quadro, pong), senha errada e agente inexistente.
 fn test_srv_web_end_point_a_end_point() =
     let p = port(1) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => server_test(p, 9000)))
     else

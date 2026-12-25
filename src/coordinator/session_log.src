@@ -16,7 +16,7 @@
 # before anything is kept; at most slog_rate_per_min() events per node per minute (the rest is dropped and counted),
 # slog_max_live() live sessions per node and slog_max_history() events in all.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/protobuf
 use ../codec/control
@@ -36,6 +36,9 @@ fn slog_guest_joined() = 3
 fn slog_guest_left() = 4
 
 fn slog_recording_ready() = 5
+
+# 16 §29: the person turned the managed VPN off; operator = who, reason = why. Not a session: the live list is untouched.
+fn slog_vpn_off() = 6
 
 fn slog_max_id() = 64
 
@@ -69,7 +72,7 @@ fn slog_e_event(e) = pb_msg_of([pb_e_str(1, e.id), pb_e_enum(2, e.kind), pb_e_st
 # The checks of the proposal, on a decoded or a locally built event: "" when it may be kept.
 fn slog_event_error(e) =
     if count(e.id) < 1 or count(e.id) > slog_max_id() then "bad session id"
-    else if e.kind < slog_started() or e.kind > slog_recording_ready() then "unknown event kind"
+    else if e.kind < slog_started() or e.kind > slog_vpn_off() then "unknown event kind"
     else if count(e.operator) > slog_max_operator() then "operator too long"
     else if count(e.operator_device) != 0 and count(e.operator_device) != 20 then "bad operator device"
     else if seq_any(slog_transports(), fn(t) => t == e.transport) == 0 then "unknown transport"
@@ -109,6 +112,8 @@ priv fn kind_name(k) =
         "guest_joined"
     else if k == 4 then
         "guest_left"
+    else if k == 6 then
+        "vpn_off"
     else
         "recording_ready"
 
@@ -186,6 +191,11 @@ fn slog_recordings(st, limit) = seq_take(newest_first(seq_filter(st.history, fn(
 # ---- Tests (the ones the proposal lists)
 
 priv fn ev(id, kind) = {slog_event_empty() with id: id, kind: kind, operator: "alice@acme", transport: "mesh", at: 100}
+
+# 16 §29: the VPN turned off with a reason is audited and never becomes a live session; kind 7 does not exist.
+fn test_slog_vpn_off() =
+    let r = slog_ingest(slog_new(), "d1", {ev("vpn-100", slog_vpn_off()) with reason: "bank site"}, 100) in
+    r.ok and slog_live(r.st) == Nil and (seq_nth(r.audit, 0)).kind == "vpn_off" and not (slog_ingest(slog_new(), "d1", ev("x", 7), 100)).ok
 
 fn test_slog_wire_round_trip() =
     let e = {ev("a1b2", slog_recording_ready()) with operator_device: oct_repeat(7, 20), permissions: 5, recording_name: "s.ldrec", recording_size: 4096, recording_sha256: oct_repeat(9, 32)} in

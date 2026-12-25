@@ -13,7 +13,7 @@
 # past the announced size (update.download_chunk); a stalled download is asked again after retry_ms(), and after
 # max_retries() silent retries it is dropped. Swapping the binary and restarting are the caller's I/O.
 
-use seq
+use std/seq
 use update
 
 priv fn product() = "lumedesk-agent"
@@ -30,13 +30,18 @@ priv fn ask(version, offset) = {has: true, version: version, offset: offset}
 
 priv fn manifest_of(o) = {product: o.product, platform: o.platform, version: o.version, size: o.size, sha256: o.sha256}
 
-fn au_new(key, version, platform) = {key: key, version: version, platform: platform, phase: "idle", m: manifest_of({product: "", platform: "", version: "", size: 0, sha256: ""}), d: update.download_new(manifest_of({product: "", platform: "", version: "", size: 0, sha256: ""})), last: 0, retries: 0}
+fn au_new(key, version, platform) = {hold: "", key: key, version: version, platform: platform, phase: "idle", m: manifest_of({product: "", platform: "", version: "", size: 0, sha256: ""}), d: update.download_new(manifest_of({product: "", platform: "", version: "", size: 0, sha256: ""})), last: 0, retries: 0}
 
 fn au_offer(u, o, now) =
     if u.key == "" then
         {u: u, start: false, request: no_request(), log: Nil}
     else if o.product != product() or o.platform != u.platform then
         {u: u, start: false, request: no_request(), log: Nil}
+    else if o.version == u.version then
+        # The server offers the published version at every enrollment: the one already running is no news for the log.
+        {u: u, start: false, request: no_request(), log: Nil}
+    else if u.hold != "" and u.hold == o.version then
+        {u: u, start: false, request: no_request(), log: ["update " + o.version + " waits: it was undone a short time ago"]}
     else if u.phase == "downloading" and u.m.version == o.version then
         {u: u, start: false, request: no_request(), log: Nil}
     else
@@ -101,7 +106,9 @@ fn test_au_refusals() =
     let o = au_offer(u0, offer_of("2.0.0", "abc"), 0) in
     let gap = au_chunk(o.u, {version: "2.0.0", offset: 1, data: "b"}, 1) in
     let bad = au_finish((au_chunk(o.u, {version: "2.0.0", offset: 0, data: "abd"}, 1)).u, update.update_digest("abd")) in
-    not old.start and not other.start and not forged.start and not off.start and gap.u.phase == "idle" and not bad.ok
+    let same = au_offer(u0, offer_of("1.1.0", "x"), 0) in
+    let held = au_offer({u0 with hold: "2.0.0"}, offer_of("2.0.0", "abc"), 0) in
+    not same.start and same.log == Nil and old.log != Nil and not held.start and not old.start and not other.start and not forged.start and not off.start and gap.u.phase == "idle" and not bad.ok
 
 fn test_au_retry() =
     let key = update.update_public(seed()) in

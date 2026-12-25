@@ -1,0 +1,137 @@
+# linux_seat.src — who is at the screen of a Linux computer, for the agent that runs as a service (root)
+#
+#   lst_root() -> bool            Linux and this process is root: it acts for the person logged in, as SYSTEM does on Windows
+#   lst_person() -> p             the person logged in at the first seat: {ok, err, user, uid, gid, home, shell}; the login
+#                                 screen (class "greeter") and root are nobody
+#   lst_xserver() -> {ok, n, auth, vt}   the X server of the visible terminal: display number and its -auth file
+#   lst_vt() -> "tty7"            the visible virtual terminal: it changes when another person's session is shown
+#   lst_command(p, cmd) -> the command line of a shell of that person, with their folder and a clean environment
+#   lst_give(path) -> 0/1         a file the agent received becomes the property of the person logged in
+#
+# systemd-logind keeps /run/systemd/seats/seat0 (ACTIVE=, ACTIVE_UID=) and /run/systemd/sessions/<id> (CLASS=); without
+# logind nobody is found and nothing opens (never as root). Everything read is cut to max_file() bytes.
+
+use std/seq
+
+priv fn max_file() = 65536
+
+law seat_file_bounded(x: int) = max_file() <= 65536
+
+priv fn text_of(p) =
+    if fs_path_exists(p) != 1 then
+        ""
+    else
+        let t = fs_read_file(p) in
+        if count(t) > max_file() then
+            ""
+        else
+            t
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {from: 0, xs: Nil}, fn(acc, i) => if at(t, i) == sep then {from: i + 1, xs: Cons(slice(t, acc.from, i), acc.xs)} else acc) in
+    seq_fold(Cons(slice(t, r.from, count(t)), r.xs), Nil, fn(acc, x) => Cons(x, acc))
+
+priv fn starts(t, p) = count(t) >= count(p) and slice(t, 0, count(p)) == p
+
+fn lst_value(text, key) = seq_fold(cut(text, "\n"), "", fn(acc, l) => if acc == "" and starts(l, key + "=") then slice(l, count(key) + 1, count(l)) else acc)
+
+priv fn digits(t) = count(t) > 0 and count(t) <= 9 and seq_all(seq_range(0, count(t)), fn(i) => let o = ord(at(t, i)) in o >= 48 and o <= 57) == 1
+
+# The id of a session names a file: letters and digits only.
+priv fn id_ok(t) = count(t) > 0 and count(t) <= 32 and seq_all(seq_range(0, count(t)), fn(i) => let o = ord(at(t, i)) in (o >= 48 and o <= 57) or (o >= 97 and o <= 122) or (o >= 65 and o <= 90)) == 1
+
+fn lst_root() = os_platform() == "linux" and (unsafe sys_call(107, 0, 0, 0, 0, 0)) == 0
+
+priv fn nobody(e) = {ok: false, err: e, user: "", uid: 0, gid: 0, home: "", shell: ""}
+
+# passwd = the text of /etc/passwd (name:x:uid:gid:gecos:home:shell).
+fn lst_account(passwd, uid) =
+    if not digits(uid) or toint(uid) == 0 then
+        nobody("nobody is logged in to this computer")
+    else
+        seq_fold(cut(passwd, "\n"), nobody("the user logged in has no account on this computer"), fn(acc, l) => let f = cut(l, ":") in
+            if acc.ok or count(f) != 7 or seq_nth(f, 2) != uid or not digits(seq_nth(f, 3)) then acc
+            else {ok: true, err: "", user: seq_nth(f, 0), uid: toint(uid), gid: toint(seq_nth(f, 3)), home: seq_nth(f, 5), shell: if starts(seq_nth(f, 6), "/") then seq_nth(f, 6) else "/bin/sh"})
+
+fn lst_person_of(seat, session, passwd) =
+    if lst_value(session, "CLASS") != "user" then
+        nobody("nobody is logged in to this computer")
+    else
+        lst_account(passwd, lst_value(seat, "ACTIVE_UID"))
+
+fn lst_person() =
+    let seat = text_of("/run/systemd/seats/seat0") in
+    let id = lst_value(seat, "ACTIVE") in
+    lst_person_of(seat, if id_ok(id) then text_of("/run/systemd/sessions/" + id) else "", text_of("/etc/passwd"))
+
+fn lst_vt() =
+    let t = text_of("/sys/class/tty/tty0/active") in
+    if count(t) > 0 and at(t, count(t) - 1) == "\n" then
+        slice(t, 0, count(t) - 1)
+    else
+        t
+
+# f() with that person's rights, for a service that is root (setresgid, setresuid with root kept to come back); no = the
+# answer when the system does not allow it.
+fn lst_as(p, f, no) =
+    if not p.ok or p.uid <= 0 then
+        no
+    else
+        let g = (unsafe sys_call(119, 0 - 1, p.gid, 0 - 1, 0, 0)) in
+        let u = (unsafe sys_call(117, 0 - 1, p.uid, 0 - 1, 0, 0)) in
+        let r = if g == 0 and u == 0 then f() else no in
+        let b = (unsafe sys_call(117, 0 - 1, 0, 0 - 1, 0, 0)) in
+        let c = (unsafe sys_call(119, 0 - 1, 0, 0 - 1, 0, 0)) in
+        r
+
+# The command line of an X server (the arguments end in a zero byte): the display is the first ":N", the file follows
+# "-auth", the terminal is "vtN".
+fn lst_xserver_of(cmdline) =
+    let r = seq_fold(cut(cmdline, "\0"), {n: "", auth: "", vt: "", last: ""}, fn(acc, a) =>
+        let b = {acc with last: a} in
+        if acc.last == "-auth" then {b with auth: a}
+        else if acc.n == "" and starts(a, ":") and digits(slice(a, 1, count(a))) then {b with n: slice(a, 1, count(a))}
+        else if starts(a, "vt") and digits(slice(a, 2, count(a))) then {b with vt: "tty" + slice(a, 2, count(a))}
+        else b) in
+    {ok: r.n != "", n: if r.n == "" then 0 else toint(r.n), auth: r.auth, vt: r.vt}
+
+fn lst_xserver() =
+    let vt = lst_vt() in
+    let none = {ok: false, n: 0, auth: "", vt: ""} in
+    seq_fold(cut(fs_read_dir("/proc"), "\n"), none, fn(acc, p) =>
+        if (acc.ok and acc.vt == vt) or not digits(p) then acc
+        else
+            let c = text_of("/proc/" + p + "/comm") in
+            if c != "Xorg\n" and c != "X\n" then acc
+            else let x = lst_xserver_of(text_of("/proc/" + p + "/cmdline")) in if x.ok and (not acc.ok or x.vt == vt) then x else acc)
+
+priv fn quoted(t) = "'" + seq_fold(seq_range(0, count(t)), "", fn(acc, i) => acc + (if at(t, i) == "'" then "'\\''" else at(t, i))) + "'"
+
+# Nothing of the agent's environment goes along: it is the service's, not the person's.
+fn lst_command(p, cmd) =
+    let run = "/run/user/" + str(p.uid) in
+    "cd " + quoted(p.home) + " 2>/dev/null || cd /; exec /usr/bin/env -i HOME=" + quoted(p.home) + " USER=" + quoted(p.user) + " LOGNAME=" + quoted(p.user) + " SHELL=" + quoted(p.shell) + " LANG=C.UTF-8 XDG_RUNTIME_DIR=" + run + " DBUS_SESSION_BUS_ADDRESS=unix:path=" + run + "/bus PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin TERM=xterm-256color " + quoted(p.shell) + (if cmd == "" then " -l" else " -c " + quoted(cmd))
+
+# lchown (94): a link is never followed, so nothing outside is given away.
+fn lst_give(path) =
+    if not lst_root() then
+        0
+    else
+        let p = lst_person() in
+        let b = buf_from_str(path + "\0") in
+        if p.ok and count(path) > 0 and (unsafe sys_call(94, buf_addr(b), p.uid, p.gid, 0, 0)) == 0 and buf_len(b) > 1 then 1 else 0
+
+priv fn passwd_t() = "root:x:0:0:root:/root:/bin/bash\nlightdm:x:126:130::/var/lib/lightdm:/bin/false\nana:x:1000:1001:Ana,,,:/home/ana:/bin/zsh\n"
+
+fn test_lst_person() =
+    let seat = "# private\nIS_SEAT0=1\nACTIVE=c2\nACTIVE_UID=1000\n" in
+    let a = lst_person_of(seat, "UID=1000\nCLASS=user\n", passwd_t()) in
+    a.ok and a.user == "ana" and a.gid == 1001 and a.shell == "/bin/zsh" and not (lst_person_of(seat, "CLASS=greeter\n", passwd_t())).ok and not (lst_person_of("ACTIVE_UID=0\n", "CLASS=user\n", passwd_t())).ok and not (lst_person_of("", "", passwd_t())).ok and not (lst_account(passwd_t(), "77")).ok
+
+fn test_lst_xserver() =
+    let a = lst_xserver_of("/usr/lib/xorg/Xorg\0-core\0:0\0-seat\0seat0\0-auth\0/var/run/lightdm/root/:0\0-nolisten\0tcp\0vt7\0-novtswitch\0") in
+    a.ok and a.n == 0 and a.auth == "/var/run/lightdm/root/:0" and a.vt == "tty7" and not (lst_xserver_of("")).ok and not (lst_xserver_of("Xorg\0-auth\0:0\0")).ok
+
+fn test_lst_command() =
+    let c = lst_command({user: "ana", uid: 1000, home: "/home/a'b", shell: "/bin/zsh"}, "") in
+    starts(c, "cd '/home/a'\\''b' ") and slice(c, count(c) - 13, count(c)) == "'/bin/zsh' -l" and not id_ok("../x") and id_ok("c2")

@@ -5,7 +5,7 @@
 #       uma requisição por conexão; a moldura da resposta é checada pelos 4 bytes do prefixo (≤ 4 MiB) antes de
 #       esperar o corpo; erro: "admin request failed: <motivo>" (resposta AdminError incluída)
 
-use netctl
+use std/netctl
 use ../codec/octets
 use ../codec/address
 use ../codec/protobuf
@@ -18,7 +18,7 @@ priv fn now_ms() = os_monotonic_ns() / 1000000
 
 priv fn fail(m) = {ok: false, err: "admin request failed: " + m, n: 0, msg_body: ""}
 
-priv fn non_negative(ms)
+priv fn non_negative(ms: int)
   ensures result >= 0
 = if ms < 0 then 0 else ms
 

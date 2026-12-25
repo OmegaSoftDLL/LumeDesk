@@ -1,5 +1,5 @@
 # lumedesk-player: this role alone; the same code runs inside the single LumeDesk app (src/bin/lumedesk.src).
-use seq
+use std/seq
 use ../app/player_app
 
 print str(os_exit(player_app.player_app_main(seq_map(seq_range(1, os_arg_count()), fn(i) => os_arg_at(i)))))

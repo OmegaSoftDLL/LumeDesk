@@ -9,9 +9,9 @@
 #
 # Diferença do Rust (anotada na spec): --token-file, para o token não aparecer na linha de comando nem no histórico.
 
-use seq
-use map
-use fs
+use std/seq
+use std/map
+use std/fs
 use ../codec/octets
 use ../codec/strings
 use ../codec/protobuf
@@ -143,7 +143,7 @@ fn r_devices(l, now) =
     if l.devices == Nil then
         "no devices enrolled\n"
     else
-        (table_data(["HOSTNAME", "TENANT", "SITE", "STATUS", "LAST SEEN", "CPU", "MEM", "DISK", "ALERTS", "USER", "OS", "DEVICE ID"], seq_map(l.devices, fn(d) => [if d.alias == "" then d.hostname else d.hostname + " (" + d.alias + ")", d.tenant, d.site_id, name_status(d.status), age(now, d.last_seen_unix_secs), str(d.cpu_pct) + "%", str(d.memory_pct) + "%", str(d.storage_pct) + "%", str(d.open_alerts), d.current_user, d.os_description, d.device_id])) + cli_sites_summary(l.devices))
+        (table_data(["HOSTNAME", "TENANT", "SITE", "STATUS", "LAST SEEN", "CPU", "MEM", "DISK", "ALERTS", "USER", "OS", "VERSION", "DEVICE ID"], seq_map(l.devices, fn(d) => [if d.alias == "" then d.hostname else d.hostname + " (" + d.alias + ")", d.tenant, d.site_id, name_status(d.status), age(now, d.last_seen_unix_secs), str(d.cpu_pct) + "%", str(d.memory_pct) + "%", str(d.storage_pct) + "%", str(d.open_alerts), d.current_user, d.os_description, if d.agent_version == "" then "-" else d.agent_version, d.device_id])) + cli_sites_summary(l.devices))
 
 # Item 118 (where the machines are): with two or more sites, a summary per site after the table: how many machines,
 # how many online and how many with open alerts. The site of a machine is set with "device update --site".
@@ -603,6 +603,20 @@ fn m_routes(p) =
     else
         rejects("usage: admin routes list | approve <node> <cidr> | revoke <node> <cidr>")
 
+# 16 §35: a machine of one network shown to another network of this server.
+fn m_lend(p) =
+    let sub = cell(p.pos, 1) in
+    let dev = val(p, "--device", "") in
+    let to = val(p, "--tenant", "") in
+    let e = if sub == "add" then do_check(p, ["--device", "--tenant", "--ports"], Nil) else do_check(p, Nil, Nil) in
+    if e != "" then rejects(e)
+    else if sub == "list" and count(p.pos) == 2 then request(ctl_req_list_loans(), "")
+    else if sub == "add" and count(p.pos) == 2 and dev != "" and to != "" then request(ctl_req_lend_device(), ctl_e_lend_req(dev, to, val(p, "--ports", "")))
+    else if sub == "remove" and count(p.pos) == 3 then request(ctl_req_unlend_device(), ctl_e_text1(cell(p.pos, 2)))
+    else rejects("usage: admin lend add --device <device> --tenant <network> [--ports 443,22] | lend list | lend remove <number>")
+
+fn test_cli_lend() = (assemble(["lend", "add", "--device", "nas", "--tenant", "t2"])).n == ctl_req_lend_device() and (assemble(["lend", "list"])).n == ctl_req_list_loans() and (assemble(["lend", "remove", "1"])).n == ctl_req_unlend_device() and not (assemble(["lend", "add", "--device", "nas"])).ok
+
 fn assemble(args) =
     let p = read_args(args, args_empty()) in
     let c = cell(p.pos, 0) in
@@ -619,6 +633,7 @@ fn assemble(args) =
     else if c == "links" then m_links(p)
     else if c == "preauth" then m_preauth(p)
     else if c == "routes" then m_routes(p)
+    else if c == "lend" then m_lend(p)
     else if c == "update" then m_update(p)
     else if c == "requests" then m_requests(p)
     else if c == "sessions" then m_sessions(p)
@@ -689,7 +704,7 @@ fn test_cli_render() =
 fn test_cli_devices() =
     let d = {device_id: "abcd", tenant: "acme", site_id: "hq", hostname: "web01", alias: "caixa", platform: "Linux", os_description: "Ubuntu", status: 1, last_seen_unix_secs: 90, cpu_pct: 10, memory_pct: 50, storage_pct: 95, open_alerts: 1, agent_version: "1", current_user: "ana"} in
     let t = render(ctl_resp_devices(), ctl_e_device_list({devices: [d]}), 100) in
-    t == "HOSTNAME       TENANT  SITE  STATUS  LAST SEEN  CPU  MEM  DISK  ALERTS  USER  OS      DEVICE ID\nweb01 (caixa)  acme    hq    online  10s        10%  50%  95%   1       ana   Ubuntu  abcd\n" and render(ctl_resp_devices(), ctl_e_device_list({devices: Nil}), 0) == "no devices enrolled\n"
+    t == "HOSTNAME       TENANT  SITE  STATUS  LAST SEEN  CPU  MEM  DISK  ALERTS  USER  OS      VERSION  DEVICE ID\nweb01 (caixa)  acme    hq    online  10s        10%  50%  95%   1       ana   Ubuntu  1        abcd\n" and render(ctl_resp_devices(), ctl_e_device_list({devices: Nil}), 0) == "no devices enrolled\n"
 
 fn test_cli_no_token() = (cli_admin_execute(["devices"], 0)).output == "error: the following required arguments were not provided: --token\n" or os_getenv("LUMEDESK_ADMIN_TOKEN") != ""
 

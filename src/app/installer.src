@@ -15,16 +15,16 @@
 # Security (17 §4): the program is copied under %ProgramFiles% (only administrators write there) and the service runs
 # that copy, never a file in a user's folder; every command line puts the path in quotes (unquoted service path).
 
-use seq
+use std/seq
 use bundled
-use process
-use winsys
+use std/process
+use std/winsys
 use ../service/commands
 use ../service/scm
 use ../service/recovery
 use ../service/conout
 use ../service/agent_child
-use sysinfo
+use std/sysinfo
 use ../crypto/crypto
 use ../quicksupport/password
 use ../codec/octets
@@ -32,6 +32,12 @@ use ../codec/version
 use ../service/selfexe
 use ../identity/storage
 use ../codec/wire
+use ../vpn/doh
+use ../service/linux_seat
+use ../service/linux_service
+use ../service/linux_desktop
+use ../session/agent_args
+use ../codec/strings
 
 fn ins_product() = "LumeDesk"
 
@@ -108,6 +114,7 @@ priv fn end_rounds(n) =
 
 priv fn end_leftovers(exe) =
     let left = end_rounds(5) in
+    let zd = doh.doh_clean() in
     let z = if exe == "" then 0 else seq_fold(seq_range(1, 10), 0, fn(acc, i) => acc + (if fs_path_exists(old_name(exe, i)) == 1 then fs_remove(old_name(exe, i)) else 0)) in
     if left == Nil then
         ok()
@@ -173,7 +180,9 @@ priv fn run_key() = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
 fn ins_run_value(exe) = ins_quoted(exe) + " tray"
 
 fn ins_autostart(exe, on) =
-    if on then
+    if os_platform() == "linux" then
+        ldt_autostart(ins_linux_dir() + "/lumedesk", on)
+    else if on then
         reg_set_string("HKLM", run_key(), ins_product(), ins_run_value(exe)) == 1
     else
         let z = reg_delete_value("HKLM", run_key(), ins_product()) in
@@ -264,9 +273,142 @@ priv fn report(r, what) =
     let e = con_out(msg + chr(10)) in
     if r.ok then 0 else 1
 
+# ---- Linux: the same steps with systemd (linux_service.src). `sudo lumedesk install` asks for the invite and the
+# password, which are not shown and are never on the command line; the options may also be given, as on Windows.
+
+fn ins_linux_dir() = "/opt/lumedesk"
+
+# Where files sent to this computer stay; each one belongs to the person logged in (linux_seat.lst_give).
+fn ins_linux_files() = "/srv/lumedesk"
+
+priv fn run_ok(exe, xs) =
+    let r = os_run_capture_limit(exe, xs, 65536, 60000) in
+    {ok: r.exit_code == 0, out: r.out, err: if r.err != "" then r.err else r.out}
+
+priv fn opt_of(xs, name) = seq_fold(seq_range(0, count(xs)), "", fn(acc, i) => if seq_nth(xs, i) == name and i + 1 < count(xs) then seq_nth(xs, i + 1) else acc)
+
+# old = the options already saved (an update keeps them); given = the ones of this command.
+fn ins_linux_options(old, given, host) =
+    let base = if given != Nil then given else old in
+    let a = if has_flag(base, "--name") then base else seq_concat(base, ["--name", host]) in
+    let b = if has_flag(a, "--receive-dir") then a else seq_concat(a, ["--receive-dir", ins_linux_files()]) in
+    if given == Nil and old != Nil or has_flag(b, "--tun") or opt_of(b, "--join") == "" then b else seq_concat(b, ["--tun"])
+
+# ufw, when it is on: direct paths of the network (UDP 7070) and SSH from the network only; the rest of the firewall is
+# the person's. on = false takes the rules away.
+fn ins_linux_ufw(on) =
+    let act = if on then Nil else ["delete"] in
+    [seq_concat(act, ["allow", "proto", "udp", "to", "any", "port", "7070"]), seq_concat(act, ["allow", "in", "on", "lumedesk0", "proto", "tcp", "from", "198.19.0.0/16", "to", "any", "port", "22"])]
+
+# Its own file says whether it is on; the text of `ufw status` changes with the language of the computer.
+fn ins_ufw_on(conf) = seq_any(split(conf, chr(10)), fn(l) => strings.trim(l) == "ENABLED=yes") == 1
+
+fn test_ins_ufw_on() = ins_ufw_on("# x\nENABLED=yes\nLOGLEVEL=low\n") and not ins_ufw_on("#ENABLED=yes\nENABLED=no\n") and not ins_ufw_on("")
+
+priv fn lin_firewall(on) =
+    let exe = "/usr/sbin/ufw" in
+    if fs_path_exists(exe) != 1 or not ins_ufw_on(if fs_path_exists("/etc/ufw/ufw.conf") == 1 then fs_read_file("/etc/ufw/ufw.conf") else "") then "" else if seq_all(ins_linux_ufw(on), fn(r) => (run_ok(exe, r)).ok) == 1 then "" else "the firewall (ufw) did not take the rules; direct connections may use the relay"
+
+# A network made on this computer: ufw, when on, lets the others reach it.
+fn ins_linux_server_ports(ports) =
+    if fs_path_exists("/usr/sbin/ufw") == 1 and ins_ufw_on(if fs_path_exists("/etc/ufw/ufw.conf") == 1 then fs_read_file("/etc/ufw/ufw.conf") else "") then
+        seq_fold(ports, 0, fn(acc, p) => acc + (if (run_ok("/usr/sbin/ufw", ["allow", p])).ok then 1 else 0))
+    else
+        0
+
+priv fn secret_line(q) =
+    let a = con_out(q + " ") in
+    let off = con_echo_unix(false) in
+    let t = strings.trim(read_line("")) in
+    let on = con_echo_unix(true) in
+    let n = con_out(chr(10)) in
+    t
+
+priv fn lin_ask() =
+    let inv = secret_line("Invite of your network (ldi_..., it is not shown):") in
+    let p0 = secret_line("Access password of this computer, 8 characters or more (Enter = make one):") in
+    let made = p0 == "" in
+    let pw = if made then strong_password() else p0 in
+    let z = if made and pw != "" then con_out("Access password (write it down, it is shown only now): " + pw + chr(10)) else 0 in
+    ["--join", inv, "--password", pw]
+
+priv fn lin_say(e) = let z = con_out("error: " + e + chr(10)) in 1
+
+# What the window adds to the options of the node; none of them is an option of the node.
+priv fn lin_flags() = ["--quiet", "--no-autostart", "--no-desktop", "--firewall-public", ins_leave_flag()]
+
+priv fn lin_install(args) =
+    if not linux_seat.lst_root() then
+        lin_say("run it with sudo")
+    else
+        let words = seq_filter(args, fn(a) => seq_any(lin_flags(), fn(f) => f == a) == 0) in
+        let left = if has_flag(args, ins_leave_flag()) then ins_leave_local_network() else 0 in
+        let old = agent_child.child_options_load() in
+        let given = if words != Nil then words else if old.ok then Nil else lin_ask() in
+        let r = ins_linux_apply(ins_linux_options(old.opts, given, str(os_uname_field(1))), not has_flag(args, "--no-autostart"), fn(n, what) => 0) in
+        let w = seq_fold(r.warn, 0, fn(acc, x) => con_out("warning: " + x + chr(10))) in
+        if r.ok then (let m = con_out("LumeDesk " + version.ver_text() + " is installed and starts with this computer." + chr(10)) in 0) else lin_say(r.err)
+
+# The installation itself, for the command and for the window: opts = all the options of the node; told(n, what) hears
+# each of the 6 steps. The window of the person who asked gets the access password and the invite, as on Windows.
+fn ins_linux_apply(opts, autostart, told) =
+    let v = agent_args.read_agent_args(opts, fn(n) => "") in
+    if not v.ok then
+        {ok: false, err: v.err, warn: Nil}
+    else if v.c.sub != Nil or v.c.help then
+        {ok: false, err: "these are not options of the installation", warn: Nil}
+    else
+        let exe = ins_linux_dir() + "/lumedesk" in
+        let tool = "/usr/bin/install" in
+        let t1 = told(1, "Copying LumeDesk") in
+        let d = run_ok(tool, ["-d", "-m", "755", ins_linux_dir(), ins_linux_files()]) in
+        let same = selfexe.sxe_path() == exe in
+        let c = if d.ok and not same then run_ok(tool, ["-m", "755", selfexe.sxe_linux_source(), exe]) else d in
+        let zr = fs_remove(exe + ".rollback") in
+        let t2 = told(2, "Saving the settings") in
+        let s = if c.ok then agent_child.child_options_save(opts) else {ok: false, err: "cannot copy the program: " + c.err} in
+        let i = if s.ok then linux_service.lsv_install(exe) else s in
+        let l = if i.ok then run_ok("/usr/bin/ln", ["-sfn", exe, "/usr/local/bin/lumedesk"]) else {ok: true, out: "", err: ""} in
+        let t3 = told(3, "Creating the shortcuts") in
+        let k = if i.ok then ldt_install(exe, autostart) else true in
+        let t4 = told(4, "Opening the firewall for LumeDesk") in
+        let w = if i.ok then lin_firewall(true) else "" in
+        let t5 = told(5, "Starting the LumeDesk service") in
+        let b = if i.ok then linux_service.lsv_begin() else i in
+        let p = if b.ok and password_of(opts) != "" then ins_save_access(password_of(opts)) else true in
+        let n = if b.ok then lin_save_network(opt_of(opts, "--join")) else true in
+        let t6 = told(6, "Finishing") in
+        {ok: b.ok, err: b.err, warn: seq_concat(if k then Nil else ["the menu entry could not be created"], if w == "" then Nil else [w])}
+
+# The network of the options, for the window (netsetup.net_info_load); what the window already knows of it stays.
+priv fn lin_save_network(inv) =
+    if inv == "" or str_has(ins_user_read("network.txt"), "invite=" + inv + chr(10)) then
+        true
+    else
+        ins_user_write("network.txt", "coordinator=0" + chr(10) + "host=" + chr(10) + "invite=" + inv + chr(10))
+
+priv fn lin_uninstall(args) =
+    if not linux_seat.lst_root() then
+        lin_say("run it with sudo")
+    else
+        let u = linux_service.lsv_uninstall() in
+        let w = lin_firewall(false) in
+        let r = run_ok("/usr/bin/rm", ["-rf", ins_linux_dir(), "/usr/local/bin/lumedesk"]) in
+        let k = ldt_remove() in
+        # The identity, the options and the log; the received files are the person's and stay.
+        let p = if has_flag(args, "--purge") then run_ok("/usr/bin/rm", ["-rf", agent_child.child_dir()]) else r in
+        if u.ok and r.ok and p.ok then (let m = con_out("LumeDesk was removed." + chr(10)) in 0) else lin_say(if u.ok then r.err + p.err else u.err)
+
+fn test_ins_linux() =
+    let a = ins_linux_options(Nil, ["--join", "ldi_x", "--password", "p"], "pc") in
+    let kept = ["--join", "ldi_x", "--name", "a", "--receive-dir", "/d"] in
+    a == ["--join", "ldi_x", "--password", "p", "--name", "pc", "--receive-dir", "/srv/lumedesk", "--tun"] and ins_linux_options(kept, Nil, "pc") == kept and not has_flag(ins_linux_options(Nil, ["--listen", "0.0.0.0:7070"], "pc"), "--tun") and count(ins_linux_ufw(true)) == 2 and seq_nth(seq_nth(ins_linux_ufw(false), 0), 0) == "delete"
+
 fn ins_install_main(args) =
-    if os_platform() != "windows" then
-        (let e = con_out("error: `lumedesk install` is for Windows" + chr(10)) in 2)
+    if os_platform() == "linux" then
+        lin_install(args)
+    else if os_platform() != "windows" then
+        (let e = con_out("error: `lumedesk install` is for Windows and Linux" + chr(10)) in 2)
     else
         let p = ins_paths(ins_env_here()) in
         let src = selfexe.sxe_path() in
@@ -306,8 +448,10 @@ fn ins_purge_as_system(exe) =
     if mk.exit_code == 0 and rn.exit_code == 0 then ok() else fail("could not forget the identity of this computer (schtasks)")
 
 fn ins_uninstall_main(args) =
-    if os_platform() != "windows" then
-        let e = con_out("error: `lumedesk uninstall` is for Windows" + chr(10)) in
+    if os_platform() == "linux" then
+        lin_uninstall(args)
+    else if os_platform() != "windows" then
+        let e = con_out("error: `lumedesk uninstall` is for Windows and Linux" + chr(10)) in
         2
     else
         report(ins_run(ins_uninstall_plan(ins_paths(ins_env_here()), has_flag(args, "--purge")), ins_real_ops()), "uninstall")
@@ -397,12 +541,65 @@ fn ins_user_dir_ok(p) =
 
 priv fn override_dir() = let o = os_getenv(ins_user_dir_env()) in if o != "" and ins_user_dir_ok(o) then o else ""
 
-fn ins_user_dir() = if override_dir() != "" then override_dir() else join(os_getenv("LOCALAPPDATA"), ins_product())
+fn ins_user_dir() =
+    if os_platform() == "linux" then
+        lin_user_dir((lin_person()).home)
+    else if override_dir() != "" then
+        override_dir()
+    else
+        join(os_getenv("LOCALAPPDATA"), ins_product())
 
-fn ins_user_path(name) = join(ins_user_dir(), name)
+fn ins_user_path(name) = if os_platform() == "linux" then ins_user_dir() + "/" + name else join(ins_user_dir(), name)
+
+# Linux: ~/.local/share/LumeDesk of the person at the window. What runs as root was asked by that person through pkexec
+# or sudo, which say who it is (PKEXEC_UID, SUDO_UID); nobody else's folder is ever used.
+fn lin_user_dir(home) =
+    if home == "" or at(home, 0) != "/" then
+        ""
+    else
+        (if home == "/" then "" else home) + "/.local/share/LumeDesk"
+
+priv fn lin_person() =
+    if not linux_seat.lst_root() then
+        {ok: os_getenv("HOME") != "", home: os_getenv("HOME"), uid: 0, gid: 0}
+    else
+        let u = if os_getenv("PKEXEC_UID") != "" then os_getenv("PKEXEC_UID") else os_getenv("SUDO_UID") in
+        let a = lst_account(if u == "" then "" else fs_read_file("/etc/passwd"), u) in
+        {ok: a.ok, home: a.home, uid: a.uid, gid: a.gid}
+
+# Files of the person are touched with the person's own rights (setfsgid, setfsuid): a link put there can never lead
+# root to another file.
+priv fn as_person(p, f) =
+    if p.uid == 0 then
+        f(0)
+    else
+        let a = (unsafe sys_call(123, p.gid, 0, 0, 0, 0)) in
+        let b = (unsafe sys_call(122, p.uid, 0, 0, 0, 0)) in
+        let same = (unsafe sys_call(122, 0 - 1, 0, 0, 0, 0)) == p.uid in
+        let r = if same then f(0) else 0 in
+        let c = (unsafe sys_call(122, 0, 0, 0, 0, 0)) in
+        let d = (unsafe sys_call(123, 0, 0, 0, 0, 0)) in
+        r
+
+priv fn make_dirs(home, dir) =
+    let one = fn(d) => if fs_path_exists(d) == 1 then 1 else fs_mkdir(d) in
+    let a = one(home + "/.local") + one(home + "/.local/share") in
+    let b = one(dir) in
+    let z = buf_from_str(dir + "\0") in
+    let m = (unsafe sys_call(90, buf_addr(z), 448, 0, 0, 0)) in
+    if m == 0 and buf_len(z) > 0 then b else 0
+
+priv fn lin_write(name, data) =
+    let p = lin_person() in
+    let dir = lin_user_dir(p.home) in
+    p.ok and dir != "" and as_person(p, fn(z) => if make_dirs(p.home, dir) == 1 then fs_write_sync(dir + "/" + name, data) else 0) == 1
+
+fn test_lin_user_dir() = lin_user_dir("/home/ana") == "/home/ana/.local/share/LumeDesk" and lin_user_dir("") == "" and lin_user_dir("rel") == ""
 
 fn ins_user_write(name, data) =
-    if override_dir() != "" then
+    if os_platform() == "linux" then
+        lin_write(name, data)
+    else if override_dir() != "" then
         let m = if fs_path_exists(override_dir()) == 1 then 1 else fs_mkdir(override_dir()) in
         fs_write_sync(ins_user_path(name), data) == 1
     else if os_getenv("LOCALAPPDATA") == "" then
@@ -419,8 +616,19 @@ fn ins_share_dir() =
         let r = os_run_capture_limit(system32("icacls.exe"), [d, "/reset", "/T", "/C", "/Q"], 65536, 15000) in
         if r.timed_out == 0 and r.exit_code == 0 then 1 else 0
 
+# This process may change the computer: elevated on Windows, root on Linux.
+fn ins_admin() =
+    if os_platform() == "linux" then
+        linux_seat.lst_root()
+    else
+        os_platform() == "windows" and win_is_elevated() == 1
+
 # An earlier version is installed: this run updates it.
-fn ins_installed() = os_platform() == "windows" and fs_path_exists((ins_paths(ins_env_here())).exe) == 1
+fn ins_installed() =
+    if os_platform() == "linux" then
+        fs_path_exists(ins_linux_dir() + "/lumedesk") == 1
+    else
+        os_platform() == "windows" and fs_path_exists((ins_paths(ins_env_here())).exe) == 1
 
 # What each step does, for the progress bar.
 fn ins_step_label(kind, update) =
@@ -482,7 +690,9 @@ fn ins_take_user_dir(xs) =
         seq_concat(seq_take(xs, i), seq_drop(xs, i + 2))
 
 # The argument the window adds to every elevated command (quoted only when the folder has a space).
-fn ins_user_dir_arg() =
+fn ins_user_dir_arg() = if os_platform() == "linux" then "" else user_dir_arg()
+
+priv fn user_dir_arg() =
     let d = join(os_getenv("LOCALAPPDATA"), ins_product()) in
     " --asker " + str(os_getpid()) + " --user-dir " + (if seq_any(seq_range(0, count(d)), fn(i) => at(d, i) == " ") == 1 then chr(34) + d + chr(34) else d)
 
@@ -527,7 +737,11 @@ fn ins_load_access() = ins_user_read("access.txt")
 # An update keeps the access password this computer already has: a new one at every update made the password saved on
 # the other computers wrong (11/12/2026). The file is the person's, so only a plain password (12 to 64 letters and
 # digits, what password.src makes) is taken into the service's command line.
-fn ins_access_keep(old) = if count(old) >= 12 and count(old) <= 64 and seq_all(seq_range(0, count(old)), fn(i) => let o = ord(at(old, i)) in o >= 48 and o <= 57 or o >= 97 and o <= 122) == 1 then old else ""
+fn ins_access_keep(old) =
+    if count(old) >= 12 and count(old) <= 64 and seq_all(seq_range(0, count(old)), fn(i) => let o = ord(at(old, i)) in o >= 48 and o <= 57 or o >= 97 and o <= 122) == 1 then
+        old
+    else
+        ""
 
 fn test_ins_access_keep() = ins_access_keep("abcdefgh23456789") == "abcdefgh23456789" and ins_access_keep("") == "" and ins_access_keep("short2") == "" and ins_access_keep("abcdefgh2345 --x") == "" and ins_access_keep("abcdefgh\"23456") == ""
 
@@ -549,7 +763,11 @@ fn ins_outside(exe, dir) =
     let d = lower(dir) + "\\" in
     count(e) < count(d) or slice(e, 0, count(d)) != d
 
-fn ins_double_click(args) = args == Nil and os_platform() == "windows" and ins_outside(selfexe.sxe_path(), (ins_paths(ins_env_here())).dir)
+fn ins_double_click(args) =
+    if os_platform() == "linux" then
+        args == Nil and os_getenv("DISPLAY") != "" and not linux_seat.lst_root() and not ins_installed()
+    else
+        args == Nil and os_platform() == "windows" and ins_outside(selfexe.sxe_path(), (ins_paths(ins_env_here())).dir)
 
 priv fn read_line(acc) =
     let r = os_fd_read_some(0, 1) in

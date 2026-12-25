@@ -10,8 +10,9 @@
 # (TOTP, audit log, recordings), endpoint, access password, virtual display, then the session loop (one session
 # at a time; capture and input through `use winsys`).
 
-use seq
-use sysinfo
+use std/seq
+use std/sysinfo
+use std/text
 use ../codec/address
 use ../identity/identity
 use ../identity/storage
@@ -25,23 +26,32 @@ use ../quic/x509
 use ../crypto/crypto
 use ../policy/totp
 use ../policy/journal
+use ../policy/audit
 use ../service/commands
 use ../service/scm
 use ../service/recovery
 use ../service/conout
 use ../service/agent_child
 use ../quicksupport/password
+use ../session/lan_find
 use ../media/screen
 use ../media/injector
 use ../media/virtual_monitor
 use ../session/agent_args
 use ../session/agent_host
 use ../session/consent_ask
+use ../media/camera
+use netdiag
+use ../mesh/portmap_io
+use ../relay/region
+use ../relay/relay_client
 use ../session/srp_flow
 use ../session/transfer_io
 use ../rmm/agent_task
 use ../rmm/agent
 use ../rmm/update
+use ../rmm/swap
+use installer
 use ../codec/octets
 use ../codec/json
 use ../codec/base64
@@ -51,14 +61,26 @@ use ../codec/control
 use ../mesh/socket
 use ../vpn/routes
 use ../vpn/vpn_io
+use ../vpn/doh
 use ../session/vnc_server
-use winsys
+use ../session/ssh_server
+use ../session/ssh_wire
+use std/winsys
 use ../coordinator/session_log
 use ../identity/node_key
+use ../identity/netlock
 use node_rotation
+use node_cert
+use ../session/share_server
+use ../session/share_fs
+use ../gateway/certificate
 use node_names
 use ../service/selfexe
+use ../service/linux_service
+use ../media/wallpaper
+use ../service/arg_file
 use ../codec/version
+use ../service/dbus
 
 # The native path (C:\...) for the SCM and the worker (selfexe.src).
 priv fn exe() = selfexe.sxe_path()
@@ -68,12 +90,16 @@ priv fn log(level, msg) = emit(level + " lumedesk_agent: " + msg + chr(10))
 # `service install <agent options>`: the options (the same as for a console agent, e.g. --listen, --password or
 # --server/--preauth-key) are checked like a normal start and saved owner-only for the worker, which runs the agent
 # with them in the user's session (09 §9 item 1).
+priv fn svc_install_here() = if linux() then lsv_install(exe()) else scm_install(exe())
+
+priv fn linux() = os_platform() == "linux"
+
 priv fn install_with(opts) =
     let a = agent_args.read_agent_args(opts, fn(n) => "") in
-    if opts == Nil then scm_install(exe())
+    if opts == Nil then svc_install_here()
     else if not a.ok then {ok: false, err: "invalid agent options for the service: " + a.err}
     else if a.c.sub != Nil or a.c.help then {ok: false, err: "the service options cannot hold another command"}
-    else (let s = agent_child.child_options_save(opts) in if not s.ok then s else scm_install(exe()))
+    else (let s = agent_child.child_options_save(opts) in if not s.ok then s else svc_install_here())
 
 priv fn service_command(xs) =
     if count(xs) == 2 and seq_nth(xs, 1) == "recovery" then (let r = recovery.rcv_run(exe()) in if r.ok then 0 else (let z = con_out("error: " + r.err + chr(10)) in 1)) else
@@ -81,10 +107,10 @@ priv fn service_command(xs) =
     let c = commands.commands_parse(if installing then ["install"] else seq_drop(xs, 1)) in
     let r = if not c.ok then {ok: false, err: c.err}
         else if c.action == "install" then install_with(seq_drop(xs, 2))
-        else if c.action == "uninstall" then (let q = recovery.rcv_uninstall() in scm.uninstall())
-        else if c.action == "start" then (let q = fs_remove(recovery.rcv_stopped_path()) in scm.scm_begin())
-        else if c.action == "stop" then (let q = fs_write_service(recovery.rcv_stopped_path(), "stopped by the operator\n") in scm.stop())
-        else if c.action == "run" then scm.run_service(exe())
+        else if c.action == "uninstall" then (if linux() then lsv_uninstall() else let q = recovery.rcv_uninstall() in scm.uninstall())
+        else if c.action == "start" then (if linux() then lsv_begin() else let q = fs_remove(recovery.rcv_stopped_path()) in scm.scm_begin())
+        else if c.action == "stop" then (if linux() then lsv_stop() else let q = fs_write_service(recovery.rcv_stopped_path(), "stopped by the operator\n") in scm.stop())
+        else if c.action == "run" then (if linux() then lsv_run(exe()) else scm.run_service(exe()))
         else scm.run_worker(c.worker, exe()) in
     if r.ok then 0 else (let z = con_out("error: " + r.err + chr(10)) in 1)
 
@@ -151,7 +177,7 @@ priv fn srp_record(pw) =
     else
         srp_flow.srp_off()
 
-priv fn session_cfg(c, pw, acc) = {name: c.name, password: pw, input: not c.no_input, terminal: c.allow_terminal, bitrate_bps: agent_args.bitrate_bps(c.bitrate_mbps), max_fps: fps_int(c.fps), preferred: c.display, source: screen.source(), totp: acc.totp, recordings_dir: c.recordings_dir, audit: acc.audit, receive_dir: if c.no_files then "" else receive_dir(c.receive_dir), send_files: if c.no_files then Nil else c.send_files, srp: srp_record(pw), clipboard: not c.no_clipboard, consent: c.consent, paused: c.paused, lock_on_end: c.lock_on_end, hide_wallpaper: c.hide_wallpaper, record_parts: c.record_parts, idle_minutes: agent_args.agent_minutes(c.idle_minutes), max_minutes: agent_args.agent_minutes(c.max_minutes)}
+priv fn session_cfg(c, pw, acc) = {name: c.name, password: pw, input: not c.no_input, terminal: c.allow_terminal, terminal_admin: c.allow_terminal and c.allow_admin_terminal, bitrate_bps: agent_args.bitrate_bps(c.bitrate_mbps), max_fps: fps_int(c.fps), preferred: c.display, source: screen.screen_source_with(c.allow_camera), totp: acc.totp, recordings_dir: c.recordings_dir, audit: acc.audit, receive_dir: if c.no_files then "" else receive_dir(c.receive_dir), drop: c.allow_drop and not c.no_files, send_files: if c.no_files then Nil else c.send_files, srp: srp_record(pw), clipboard: not c.no_clipboard, one_way: c.one_way_clipboard, forward: c.forward, consent: c.consent, paused: c.paused, lock_on_end: c.lock_on_end, hide_wallpaper: c.hide_wallpaper, record_parts: c.record_parts, idle_minutes: agent_args.agent_minutes(c.idle_minutes), max_minutes: agent_args.agent_minutes(c.max_minutes)}
 
 # --virtual-display: a bad value is fatal; a missing driver only warns (11 §4.4).
 priv fn virtual_display(c) =
@@ -171,14 +197,28 @@ priv fn rmm_turn(st) =
     let e = node.events_app(st.h.t.node) in
     let now = os_monotonic_ns() / 1000000 in
     let h1 = seq_fold(seq_filter(e.xs, fn(x) => x.type_tag == "session_terminate"), {st.h with t: {st.h.t with node: e.node}}, fn(acc, x) => agent_host.agent_host_terminate(acc, x.key, x.cause, now)) in
-    let um = seq_fold(seq_filter(e.xs, fn(x) => x.type_tag == "user_message"), 0, fn(acc, x) => let w = log("INFO", "message from the operator shown (" + str(count(x.cause)) + " bytes)") in let n = if node_is_call(x.cause) then node_call_note(x.cause) else win_notify("LumeDesk", node_message_text(x.cause)) in acc + 1) in
-    let k = nkr_turn(st.nk, send_sessions(h1), e.xs, os_unix_time()) in
+    let um = seq_fold(seq_filter(e.xs, fn(x) => x.type_tag == "user_message"), 0, fn(acc, x) => let w = log("INFO", "message from the operator shown (" + str(count(x.cause)) + " bytes)") in let n = if node_is_call(x.cause) then node_call_note(x.cause) else dbus_tell("LumeDesk", node_message_text(x.cause)) in acc + 1) in
+    let nl = seq_fold(seq_filter(e.xs, fn(x) => x.type_tag == "netlock_log"), 0, fn(acc, x) => let w = log("WARN", "network lock: " + node_clean_line(x.cause)) in acc + 1) in
+    let v = send_vpn_off(send_sessions(h1), st.voff) in
+    let k = nkr_turn(st.nk, v.h, e.xs, os_unix_time()) in
     let zk = seq_fold(k.log, 0, fn(acc, t) => let w = log("INFO", t) in acc) in
-    let h2 = k.h in
+    let ct = ndc_turn(st.crt, k.h.t.node, e.xs, os_unix_time()) in
+    let zc = seq_fold(ct.log, 0, fn(acc, t) => let w = log("INFO", t) in acc) in
+    let h2 = {k.h with t: {k.h.t with node: ct.node}} in
     let r = agent_task.turn(st.rmm, agent_task.ops_node(), h2.t.node, e.xs) in
     let g = agent_task.take_update_log(r.t) in
     let z = seq_fold(g.xs, 0, fn(acc, t) => let w = log("INFO", t) in acc) in
-    update_turn({st with h: {h2 with t: {h2.t with node: r.l}}, rmm: g.t, nk: k.r})
+    update_turn({st with h: {h2 with t: {h2.t with node: r.l}}, rmm: g.t, nk: k.r, crt: ct.r, voff: v.p})
+
+# 16 §29: the reason someone gave to turn the managed VPN off goes to the coordinator's audit once, when the control
+# session is up; vpn-off.txt remembers that it went.
+priv fn send_vpn_off(h, p) =
+    if p.sent or not node.node_control_ready(h.t.node) then
+        {h: h, p: p}
+    else
+        let ev = {slog_event_empty() with id: "vpn-" + str(p.at), kind: slog_vpn_off(), operator: p.who, transport: "mesh", at: p.at, reason: p.reason} in
+        let z = agent_child.child_vpn_off_save({p with sent: true}) in
+        {h: {h with t: {h.t with node: (node.node_control(h.t.node, fn(est) => client.send_session_event(est, ev))).node}}, p: {p with sent: true}}
 
 priv fn send_sessions(h) =
     if not node.node_control_ready(h.t.node) then
@@ -195,39 +235,72 @@ priv fn platform_tag() = os_platform() + "-x86_64"
 priv fn rmm_task(c) =
     let t = agent_task.fresh(minutes(c.inventory_minutes), scripts_dir(), os_monotonic_ns() / 1000000) in
     let rk = if c.release_key != "" then c.release_key else version.ver_release_key() in
-    if rk == "" or c.server == "" then t else agent_task.with_update(t, (oct_of_hex(rk)).v, agent.version_agent(), platform_tag(), exe() + ".update")
+    if rk == "" or c.server == "" then t else agent_task.task_update_hold(agent_task.with_update(t, (oct_of_hex(rk)).v, agent.version_agent(), platform_tag(), exe() + ".update"), swap.swp_held(exe(), os_unix_time()))
 
-priv fn rollback_new() = {pending: fs_path_exists(exe() + ".rollback") == 1, started: os_monotonic_ns() / 1000000}
+priv fn rollback_new() = {pending: swap.swp_pending(exe()), started: os_monotonic_ns() / 1000000}
 
-# A verified download replaces the running binary by renames (the old one stays as .old) and the process exits with
-# 75 so the supervisor or systemd starts the new one; the .rollback marker makes that start prove itself.
+# A verified download takes the place of the running program (rmm/swap.src) once nobody is connected, and the process
+# exits with 75 so the supervisor or systemd starts the new one, which has to prove itself.
 priv fn apply_update(st) =
     let x = exe() in
-    let a = fs_rename(x, x + ".old") in
-    let b = if a == 1 then fs_rename(x + ".update", x) else 0 in
-    if b != 1 then
-        (let back = if a == 1 then fs_rename(x + ".old", x) else 0 in let w = log("WARN", "update not applied: cannot replace " + x) in {st with rmm: {st.rmm with upd_ready: false}})
+    let v = st.rmm.upd.m.version in
+    let f = update.upd_file_version(fs_read_file(x + ".update")) in
+    if not update.upd_version_fits(fs_read_file(x + ".update"), platform_tag(), v) then
+        (let z = fs_remove(x + ".update") in let n = swap.swp_refuse(x, v, os_unix_time()) in let w = log("WARN", "update " + v + " refused: the file is version " + f + ", not " + v) in {st with rmm: {st.rmm with upd_ready: false, upd: {st.rmm.upd with hold: v, phase: "idle"}}})
+    else if not swap.swp_apply(x, st.rmm.upd.m.version, os_unix_time()) then
+        (let w = log("WARN", "update not applied: cannot replace " + x) in {st with rmm: {st.rmm with upd_ready: false}})
     else
-        let m = fs_make_executable(x) + fs_write_sync(x + ".rollback", str(os_unix_time())) in
         let w = log("INFO", "update applied; restarting into the new version") in
         let q = os_exit(75) in
         st
 
-# After an update: enrolling with the coordinator commits it (the .old copy and the marker go); no enrollment within
-# update.rollback_ms() puts the old binary back and exits, so the supervisor starts it again.
+# The program in Windows' list of programs is this one. A Linux node, and a copy that runs from another folder, have
+# no entry there and no recovery service of their own.
+priv fn is_installed() = os_platform() == "windows" and reg_get_string("HKLM", installer.ins_uninstall_key(), "DisplayIcon") == exe()
+
+# After a good update of the installed program: Windows' list shows the version that is running now, and the recovery
+# service has this one as the copy to put back.
+priv fn update_kept() =
+    if is_installed() then
+        (let g = recovery.rcv_keep_good(exe()) in reg_set_string("HKLM", installer.ins_uninstall_key(), "DisplayVersion", version.ver_text()))
+    else
+        0
+
+# After an update: enrolling with the coordinator commits it; no enrollment within update.rollback_ms() puts the
+# previous program back and exits, so the supervisor starts it again. That version is not taken again for some hours.
+# A new program that enrolls but is not the version that was published is undone the same way (found 20/12/2026: a
+# 0.4.8 file published as 0.4.9 was committed, then offered and taken again at every start).
 priv fn rollback_turn(st) =
     if not st.rb.pending then
         st
+    else if node.node_control_ready(st.h.t.node) and swap.swp_mismatch(exe(), version.ver_text()) then
+        (let a = swap.swp_undo(exe(), os_unix_time()) in let w = log("WARN", "update rolled back: the new program is version " + version.ver_text() + ", not the version that was published") in let q = os_exit(75) in st)
     else if node.node_control_ready(st.h.t.node) then
-        (let a = fs_remove(exe() + ".old") + fs_remove(exe() + ".rollback") in let g = recovery.rcv_keep_good(exe()) in let w = log("INFO", "update committed: enrolled with the new version") in {st with rb: {st.rb with pending: false}})
+        (let a = swap.swp_commit(exe()) in let g = update_kept() in let w = log("INFO", "update committed: enrolled with the new version") in {st with rb: {st.rb with pending: false}})
     else if update.rollback_due(st.rb.started, false, os_monotonic_ns() / 1000000) then
-        (let a = fs_rename(exe() + ".old", exe()) in let b = fs_remove(exe() + ".rollback") in let w = log("WARN", "update rolled back: the new version did not enroll in time") in let q = os_exit(75) in st)
+        (let a = swap.swp_undo(exe(), os_unix_time()) in let w = log("WARN", if a then "update rolled back: the new version did not enroll in time" else "update not rolled back: the previous program is missing") in let q = os_exit(75) in st)
     else
         st
 
-priv fn update_turn(st) = let s = rollback_turn(st) in if s.rmm.upd_ready then apply_update(s) else s
+priv fn update_turn(st) =
+    let s = rollback_turn(st) in
+    if s.rmm.upd_ready and seq_any(s.h.conns, fn(x) => x.phase == "session" or x.phase == "drop") == 0 then
+        apply_update(s)
+    else
+        s
 
-priv fn turn(st) =
+# Linux: the X server may start after the service, end and come back, or change its monitors (screen.screen_tick).
+priv fn follow_screen(st) =
+    let s = screen.screen_tick(st.h.source, now_ms()) in
+    let h = {st.h with source: s} in
+    if s.gen == st.h.source.gen then {st with h: h}
+    else
+        let ds = screen.screen_displays(s) in
+        let w = if ds == Nil then 0 else log("INFO", "screen: " + seq_fold(ds, "", fn(acc, d) => acc + (if acc == "" then "" else ", ") + d.name + " " + str(d.width) + "x" + str(d.height))) in
+        {st with h: agent_host.agent_with_displays(h, ds), catalog: ds}
+
+priv fn turn(st0) =
+    let st = follow_screen({st0 with find: lan_find.lfd_turn(st0.find, os_monotonic_ns() / 1000000)}) in
     let h1 = agent_host.agent_step(st.h, 20) in
     let o = agent_host.agent_output(h1) in
     let z = seq_fold(o.xs, 0, fn(acc, t) => let w = log("INFO", t) in acc) in
@@ -292,6 +365,12 @@ fn test_node_watch() =
 
 fn node_status_text(me, peers) = "me|" + me.fqdn + "|" + address.ip_text(me.ipv4) + "|" + qs_field(me) + chr(10) + seq_fold(peers, "", fn(acc, p) => acc + "peer|" + p.fqdn + "|" + address.ip_text(p.ipv4) + "|" + (if p.direct then "1" else "0") + "|" + qs_field(p) + "|" + (if p.online then "1" else "0") + "|" + str(if p.rtt >= 0 then p.rtt else 0 - 1) + chr(10))
 
+# 16 §31: what "lumedesk lock machines" and the status show. "machine|name|signing key|why it is refused".
+priv fn lock_lines(n) =
+    let l = n.lock in
+    let row = fn(name, sgn, why) => "machine|" + node_clean(name) + "|" + oct_to_hex(sgn) + "|" + why + chr(10) in
+    "lock|" + (if l.held.has and l.held.doc.on then "on" else if not l.held.has and l.pin != "" then "waiting" else "off") + "|" + str(l.held.doc.version) + "|" + (if l.held.has then nlk_code((nlk_read(l.held.data)).key) else "") + "|" + node_clean(n.ms.me.tenant) + chr(10) + row(n.ms.me.fqdn, n.ms.me.pub.sgn, "") + seq_fold(n.ms.mesh_peers, "", fn(acc, p) => acc + row(p.fqdn, p.pub.sgn, "")) + seq_fold(l.refused, "", fn(acc, r) => acc + row(r.name, r.sgn, r.why))
+
 # Item 68: a resource line from the coordinator, without line breaks (its "|" are the field separators).
 fn node_clean_line(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => if ord(at(t, i)) < 32 then acc else acc + at(t, i))
 
@@ -318,16 +397,20 @@ fn node_status_report(t, as_json) =
         let h = if health == "" then "" else "health: " + health + chr(10) in
         let ps = seq_fold(peers, "", fn(acc, p) => acc + f(p, 2) + "  " + f(p, 1) + "  " + (if f(p, 5) != "1" then "offline" else if f(p, 3) == "1" then "direct" else "relay") + (if f(p, 6) != "" and toint(f(p, 6)) >= 0 and f(p, 5) == "1" then "  " + f(p, 6) + " ms" else "") + chr(10)) in
         let rs = if res == Nil then "" else "resources:" + chr(10) + seq_fold(res, "", fn(acc, r) => acc + "  " + f(r, 1) + "  " + f(r, 2) + (if f(r, 3) == "*" then "" else ":" + f(r, 3)) + chr(10)) in
-        head + h + ps + rs
+        let xs = seq_fold(seq_filter(rows, fn(x) => f(x, 0) == "exit"), "", fn(acc, x) => "internet: " + (if f(x, 2) == "1" then "through " + f(x, 1) else "blocked, " + f(x, 1) + " is not available") + chr(10)) in
+        let lk = seq_fold(seq_filter(rows, fn(x) => f(x, 0) == "lock" and f(x, 1) != "off"), "", fn(acc, x) => "network lock: " + (if f(x, 1) == "on" then "on (version " + f(x, 2) + ", key " + f(x, 3) + ")" else "waiting for the signed list") + chr(10)) in
+        let no = seq_fold(seq_filter(rows, fn(x) => f(x, 0) == "machine" and f(x, 3) != ""), "", fn(acc, x) => acc + "refused: " + f(x, 1) + ", " + f(x, 3) + chr(10)) in
+        let dn = seq_fold(seq_filter(rows, fn(x) => f(x, 0) == "dns"), "", fn(acc, x) => if f(x, 1) == "1" then "DNS: encrypted" + chr(10) else "DNS: not encrypted now, although the network asks for it" + chr(10)) in
+        head + h + xs + dn + lk + ps + no + rs
 
 fn test_node_status_report() =
     let t = "me|pc.lume|100.64.0.1|123456789\npeer|acer.lume|100.64.0.2|1|000000007|1|12\npeer|dell.lume|100.64.0.3|0||0|-1\nhealth|relay\nres|ERP|10.0.0.5|443\n" in
     let txt = node_status_report(t, false) in
     let js = node_status_report(t, true) in
-    txt == "100.64.0.1  pc.lume  (this computer)  ID 123456789\nhealth: relay\n100.64.0.2  acer.lume  direct  12 ms\n100.64.0.3  dell.lume  offline\nresources:\n  ERP  10.0.0.5:443\n" and js == "{\"name\": \"pc.lume\", \"ip\": \"100.64.0.1\", \"id\": \"123456789\", \"health\": \"relay\", \"peers\": [{\"name\": \"acer.lume\", \"ip\": \"100.64.0.2\", \"direct\": true, \"id\": \"000000007\", \"online\": true, \"rtt_ms\": 12}, {\"name\": \"dell.lume\", \"ip\": \"100.64.0.3\", \"direct\": false, \"id\": \"\", \"online\": false, \"rtt_ms\": -1}], \"resources\": [{\"name\": \"ERP\", \"address\": \"10.0.0.5\", \"ports\": \"443\"}]}\n" and node_status_report("", false) == "This computer is not in a network yet (or the LumeDesk service is not running).\n"
+    node_status_report("me|pc.lume|100.64.0.1|1\nexits|gw.lume\nexit|gw.lume|1\n", false) == "100.64.0.1  pc.lume  (this computer)  ID 1\ninternet: through gw.lume\n" and txt == "100.64.0.1  pc.lume  (this computer)  ID 123456789\nhealth: relay\n100.64.0.2  acer.lume  direct  12 ms\n100.64.0.3  dell.lume  offline\nresources:\n  ERP  10.0.0.5:443\n" and js == "{\"name\": \"pc.lume\", \"ip\": \"100.64.0.1\", \"id\": \"123456789\", \"health\": \"relay\", \"peers\": [{\"name\": \"acer.lume\", \"ip\": \"100.64.0.2\", \"direct\": true, \"id\": \"000000007\", \"online\": true, \"rtt_ms\": 12}, {\"name\": \"dell.lume\", \"ip\": \"100.64.0.3\", \"direct\": false, \"id\": \"\", \"online\": false, \"rtt_ms\": -1}], \"resources\": [{\"name\": \"ERP\", \"address\": \"10.0.0.5\", \"ports\": \"443\"}]}\n" and node_status_report("", false) == "This computer is not in a network yet (or the LumeDesk service is not running).\n"
 
 fn node_status_main(args) =
-    let p = node_status_dir() + "\\status.txt" in
+    let p = netdiag.ndg_file("status.txt") in
     let t = if fs_path_exists(p) == 1 and fs_size(p) <= 1048576 then fs_read_file(p) else "" in
     let o = con_out(node_status_report(t, args == ["--json"])) in
     if t == "" then 1 else 0
@@ -395,7 +478,7 @@ fn test_node_phone_helpers() =
     let t = "ana|" + b64_encode(oct_repeat(1, 32)) + "|10.211.0.2\nbia|" + b64_encode(oct_repeat(2, 32)) + "|10.211.0.4\n" in
     node_phone_next_ip(t) == "10.211.0.3" and node_phone_next_ip("") == "10.211.0.2" and node_phone_remove_line(t, "ana") == "bia|" + b64_encode(oct_repeat(2, 32)) + "|10.211.0.4\n"
 
-fn node_status_dir() = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDeskStatus"
+fn node_status_dir() = netdiag.ndg_dir()
 
 # Request 2: what is wrong, as short codes for the window (which says it in plain words and what to do):
 #   coordinator = the network server does not answer; relay = no relay reachable (only direct paths work);
@@ -425,35 +508,52 @@ fn node_session_hooks(prog, pids, came, left) =
     if prog == "" then alive
     else seq_fold(seq_concat(seq_map(came, fn(x) => ["start", x]), seq_map(left, fn(x) => ["end", x])), alive, fn(acc, a) => if count(acc) >= node_hook_max() then acc else (let p = os_spawn_capture(prog, a, "", "") in if p > 0 then seq_concat(acc, [p]) else acc))
 
-priv fn status_turn(st) =
+# 16 §21: limits.req (left by "Limit" in the window) takes permissions away from the open sessions; looked at twice a
+# second, so taking the control back is quick. It only reduces, so who wrote it does not matter; it goes away with the
+# last session, so the next one starts with what the settings allow.
+priv fn limits_turn(st) =
     let now = os_monotonic_ns() / 1000000 in
-    if os_platform() != "windows" or now < st.status_at then
+    if now < st.limits_at then
         st
     else
-        let at = attended(st) in
+        let r = netdiag.ndg_peek("limits.req", 512) in
+        let has = r.has in
+        let open = agent_host.agent_host_people(st.h) != Nil in
+        let z = if has and not open then fs_remove(netdiag.ndg_ask_file("limits.req")) else 0 in
+        let t = if has and open then r.text else "" in
+        {st with limits_at: now + 500, h: agent_host.agent_host_voice(agent_host.agent_host_limit(st.h, agent_host.agent_limit_parse(t)), agent_host.agent_limit_voice(t))}
+
+priv fn status_turn(st0) =
+    let st = limits_turn(st0) in
+    let now = os_monotonic_ns() / 1000000 in
+    if now < st.status_at then
+        st
+    else
+        let at = if os_platform() == "windows" then attended(st) else st in
         let n = st.h.t.node in
         let peers = seq_map(n.ms.mesh_peers, fn(p) => {fqdn: p.fqdn, online: seq_any(p.vpn.capabilities, fn(x) => x == "offline/1") == 0, ipv4: p.ipv4, direct: (socket.path(n.ms, p.id)).direct, rtt: (socket.path(n.ms, p.id)).rtt, has_qs: p.has_qs, qs: p.qs}) in
         let d = node_status_dir() in
         let m = if fs_path_exists(d) == 1 then 1 else fs_mkdir(d) in
         let people = seq_map(agent_host.agent_host_people(st.h), fn(x) => node_clean(x)) in
-        let health_now = node_health_captive(node_health(n.ctl.phase == "ativo", seq_len(seq_filter(n.relays, fn(r) => r.ok)), seq_len(n.relays), seq_len(n.ms.m.lan), os_unix_time(), false), n.ctl.phase == "ativo", n.ctl.last_err) in
+        let health_now = node_health_captive(node_health(n.ctl.phase == "ativo", seq_len(seq_filter(n.relays, fn(r) => r.ok)), seq_len(n.relays), seq_len(n.ms.m.lan), os_unix_time(), st.rmm.upd_ready), n.ctl.phase == "ativo", n.ctl.last_err) in
         let shown = seq_filter(peers, fn(p) => p.online and not nnm_is_client(p.fqdn)) in
         let watch = watch_turn_full(st.watch, people, seq_map(shown, fn(p) => node_clean(p.fqdn)), seq_map(shown, fn(p) => node_clean(p.fqdn) + (if p.direct then "=1" else "=0")), health_now, os_unix_time()) in
         let hooked = node_session_hooks(st.hook, st.hook_pids, minus(people, st.watch.people), minus(st.watch.people, people)) in
         # An old file of that name goes first: it could be a link someone left there.
-        let old = fs_remove(d + "\\status.tmp") in
-        let w = fs_write_sync(d + "\\status.tmp", node_status_text(n.ms.me, peers) + "key|" + str(st.nk.expires) + chr(10) + "health|" + node_health_captive(node_health(n.ctl.phase == "ativo", seq_len(seq_filter(n.relays, fn(r) => r.ok)), seq_len(n.relays), seq_len(n.ms.m.lan), os_unix_time(), st.rmm.upd_ready), n.ctl.phase == "ativo", n.ctl.last_err) + chr(10) + seq_fold(n.ms.me.vpn.resources, "", fn(acc, r) => acc + "res|" + node_clean_line(r) + chr(10)) + node_watch_text(watch)) in
-        let r = if w == 1 then fs_rename(d + "\\status.tmp", d + "\\status.txt") else 0 in
+        let old = fs_remove(netdiag.ndg_file("status.tmp")) in
+        let w = fs_write_sync(netdiag.ndg_file("status.tmp"), node_status_text(n.ms.me, peers) + "key|" + str(st.nk.expires) + chr(10) + lock_lines(n) + (if n.ms.me.vpn.secure_dns != "" then "dns|" + (if doh.doh_on() then "1" else "0") + chr(10) else "") + "health|" + node_health_captive(node_health(n.ctl.phase == "ativo", seq_len(seq_filter(n.relays, fn(r) => r.ok)), seq_len(n.relays), seq_len(n.ms.m.lan), os_unix_time(), st.rmm.upd_ready), n.ctl.phase == "ativo", n.ctl.last_err) + chr(10) + seq_fold(n.ms.me.vpn.resources, "", fn(acc, r) => acc + "res|" + node_clean_line(r) + chr(10)) + exit_lines(n, st.exit) + diag_lines(n) + node_watch_text(watch)) in
+        let r = if w == 1 then fs_rename(netdiag.ndg_file("status.tmp"), netdiag.ndg_file("status.txt")) else 0 in
         # Request 24: end.req (left by the window's End button) ends every remote session; only its presence counts,
         # nothing in it is read, and it is removed first so it acts once.
-        let ask_end = fs_path_exists(d + "\\end.req") == 1 and fs_remove(d + "\\end.req") >= 0 in
+        let ask_dir = netdiag.ndg_ask_open() in
+        let ask_end = (netdiag.ndg_take("end.req", 16)).has in
         let h2 = if ask_end and people != Nil then agent_host.agent_host_end_all(st.h, now) else st.h in
         let l = if ask_end and people != Nil then log("INFO", "the person at this computer ended the remote sessions") else 0 in
         # Request 5: help.req (left by the window's "Ask for help") goes to the coordinator as a help request; at most
         # 512 bytes of it are read, and it is removed so it acts once.
-        let ask_help = fs_path_exists(d + "\\help.req") == 1 in
-        let ht = if ask_help then node_message_text(if fs_size(d + "\\help.req") <= 4096 then fs_read_file(d + "\\help.req") else "") else "" in
-        let hr = if ask_help then fs_remove(d + "\\help.req") else 0 in
+        let hq = netdiag.ndg_take("help.req", 4096) in
+        let ask_help = hq.has in
+        let ht = if ask_help then node_message_text(hq.text) else "" in
         let hs = if ask_help and node.node_control_ready(h2.t.node) then node.node_control(h2.t.node, fn(est) => client.send_help(est, if ht == "" then "help requested" else ht)) else {ok: false, node: h2.t.node} in
         let lh = if ask_help then log(if hs.ok then "INFO" else "WARN", if hs.ok then "help request sent to the coordinator" else "help request not sent: the coordinator is not connected") else 0 in
         {st with status_at: now + 3000, watch: watch, hook_pids: hooked, h: {h2 with t: {h2.t with node: hs.node}}}
@@ -463,7 +563,8 @@ fn test_node_status_text() =
     let ps = [{fqdn: "acer.lume", online: true, ipv4: address.ipv4_of(100, 64, 0, 2), direct: true, rtt: 12, has_qs: true, qs: 7}, {fqdn: "dell.lume", online: false, ipv4: address.ipv4_of(100, 64, 0, 3), direct: false, rtt: 0 - 1, has_qs: false, qs: 0}] in
     node_status_text(me, ps) == "me|pc.lume|100.64.0.1|123456789\npeer|acer.lume|100.64.0.2|1|000000007|1|12\npeer|dell.lume|100.64.0.3|0||0|-1\n"
 
-# The agent the service started ends with it (agent_child.src).
+# The agent the service started ends with it (agent_child.src). Every loop asks: until 21/12/2026 only the LAN one did,
+# and after a standby two agents with the same identity took the connection from each other once a second.
 priv fn attended(st) =
     if agent_child.child_is_orphan() then
         (let l = log("WARN", "the service that started this agent is gone; ending") in let q = os_exit(0) in st)
@@ -472,7 +573,21 @@ priv fn attended(st) =
 
 priv fn serve(st) = serve(attended(turn(st)))
 
-priv fn serve_mesh(st) = serve_mesh(status_turn(rmm_turn(turn(st))))
+# --map-port (15, item T3): what the router opened becomes one more public address of this node.
+priv fn portmap_turn(st) =
+    if not st.pm.on then
+        st
+    else
+        let now = os_monotonic_ns() / 1000000 in
+        let r = portmap_io.pmi_turn(st.pm, st.h.t.node.port, now) in
+        let seen = if r.has then r.ip + ":" + str(r.port) else "" in
+        if seen == st.pm_seen then
+            {st with pm: r.x}
+        else
+            let l = log("INFO", if r.has then "the router opened UDP " + seen + " for direct paths" else "the router no longer keeps the port open") in
+            {st with pm: r.x, pm_seen: seen, h: {st.h with t: {st.h.t with node: node.node_mapped(st.h.t.node, r.has, r.ip, r.port, now)}}}
+
+priv fn serve_mesh(st) = serve_mesh(attended(portmap_turn(status_turn(rmm_turn(turn(st))))))
 
 # Private folder for the RMM script files: <config>/<product folder>/rmm-scripts.
 priv fn scripts_dir() =
@@ -486,6 +601,7 @@ priv fn scripts_dir() =
 priv fn minutes(t) = let n = toint(t) in if n < 1 then 15 else n
 
 priv fn lan_endpoint(c, id, cfg) =
+    let zd = doh.doh_clean() in
     let der = x509.x509_certificate(id) in
     let b = address.read_socket(c.listen) in
     let s = if der.ok then lan.lan_server(connection.cfg_server(id, der.der), b.sock) else {ok: false, err: "no entropy for the certificate", srv: 0} in
@@ -496,7 +612,14 @@ priv fn lan_endpoint(c, id, cfg) =
         let l2 = log("INFO", "certificate fingerprint: " + x509.fingerprint(der.der)) in
         let l3 = log("INFO", node_password_line(c.password, cfg.password)) in
         let v = virtual_display(c) in
-        if not v.ok then (let e = emit("Error: " + v.err + chr(10)) in 1) else serve({h: agent_host.agent_with_encoder(agent_host.agent_new(cfg, s.srv, agent_host.ops_lan(), id, 0), c.encoder), inj: injector.injector_new(), catalog: cfg.source.displays})
+        if not v.ok then (let e = emit("Error: " + v.err + chr(10)) in 1) else serve({h: agent_host.agent_with_encoder(agent_host.agent_new(cfg, s.srv, agent_host.ops_lan(), id, 0), c.encoder), inj: injector.injector_new(), catalog: cfg.source.displays, find: find_open(c, "")})
+
+# 16 §23: --findable. The port may be taken by another LumeDesk of this computer: then this one is just not found.
+priv fn find_open(c, id) =
+    let b = address.read_socket(c.listen) in
+    let h = lan_find.lfd_open(c.findable, c.name, id, if b.ok then b.sock.port else 7070) in
+    let z = if c.findable then log(if h.on then "INFO" else "WARN", if h.on then "computers of the local network can find this one (UDP " + str(lan_find.lfd_port()) + ")" else "UDP " + str(lan_find.lfd_port()) + " is taken: this computer is not found on the local network") else 0 in
+    h
 
 # Request 66: the last network map, beside the identity file, or in the configuration folder (private file).
 priv fn netmap_cache(store) =
@@ -506,7 +629,32 @@ priv fn netmap_cache(store) =
         let b = storage.base_config() in
         if b.ok then storage.join_path(storage.join_path(b.base, wire.dir_config()), "netmap.cache") else ""
 
+# 16 §31: the signed list of machines, beside the last network map. An environment without a place for it has no lock.
+priv fn lock_file(store) = let p = netmap_cache(store) in if p == "" then "" else p + ".netlock"
+
+# 16 §36: with an identity token a refusal may pass by itself (the provider keys are still being loaded, the token file
+# is about to be replaced): up to 12 tries, 10 s apart. A rule that does not let this machine in ends at once.
+fn node_join_tries() = 12
+
+priv fn join_again(joiner, by_token, n) =
+    let m = joiner(0) in
+    if m.ok or not by_token or n >= node_join_tries() or m.code != ctl_error_internal() and m.code != 0 then m
+    else
+        let z = log("WARN", "not in the network yet: " + (if m.message != "" then m.message else m.err) + "; trying again in 10 s") in
+        let w = os_sleep_ms(10000) in
+        join_again(joiner, by_token, n + 1)
+
+# The window reads it in plain words (gui_app.gui_health_text); the first status of a node that joined replaces it.
+priv fn refused_note() =
+    let d = node_status_dir() in
+    let m = if fs_path_exists(d) == 1 then 1 else fs_mkdir(d) in
+    let old = fs_remove(netdiag.ndg_file("status.tmp")) in
+    let w = fs_write_sync(netdiag.ndg_file("status.tmp"), "health|invite" + chr(10)) in
+    let r = if w == 1 then fs_rename(netdiag.ndg_file("status.tmp"), netdiag.ndg_file("status.txt")) else 0 in
+    agent_child.child_refused_code()
+
 priv fn mesh_endpoint(c, id, cfg, store) =
+    let zd = doh.doh_clean() in
     let k = client.key_server(c.server_key) in
     let b = address.read_socket(c.listen) in
     let adv = routes.advertised_check(seq_concat(c.advertise_routes, if c.advertise_exit then ["0.0.0.0/0", "::/0"] else Nil)) in
@@ -517,18 +665,18 @@ priv fn mesh_endpoint(c, id, cfg, store) =
     else if seq_any(c.no_advertise, fn(t) => not (routes.cidr_parse(t)).ok) == 1 then
         (let e = emit("Error: invalid --no-advertise (networks like 192.168.77.0/24)" + chr(10)) in 2)
     else
-        let ccfg = {(client.config(c.credential, c.name, Nil)) with has_qs: true, qs: quicksupport.proposal(identity.device_id((identity.public(id)).sgn)), caps: seq_concat(["session/2", slog_cap(), nodekey_cap(), ctl_message_cap()], seq_concat(if c.tun or c.socks5 != "" or c.expose != "" then [ctl_cap_vpn()] else Nil, if c.tun then [wire.cap_tcp_proxy()] else Nil)), routes: seq_map(adv.routes, fn(r) => routes.cidr_text(r))} in
-        let m = node.open_mesh_cached(id, k.pub, c.server, ccfg, b.sock, c.relay_only, netmap_cache(store)) in
+        let ccfg = {(client.config(c.credential, c.name, Nil)) with proxy: if c.proxy != "" then c.proxy else os_getenv("LUMEDESK_PROXY"), key_seq: nkr_sequence(os_unix_time()), lock_path: lock_file(store), lock_pin: (oct_of_hex(c.lock_key)).v, has_qs: true, qs: quicksupport.proposal(identity.device_id((identity.public(id)).sgn)), caps: seq_concat(["session/2", slog_cap(), nodekey_cap(), ctl_message_cap()], seq_concat(if c.tun or c.socks5 != "" or c.expose != "" then [ctl_cap_vpn(), ctl_cap_lend()] else Nil, if c.tun then [wire.cap_tcp_proxy()] else Nil)), routes: seq_map(adv.routes, fn(r) => routes.cidr_text(r))} in
+        let m = join_again(fn(z) => node.open_mesh_cached(id, k.pub, c.server, ccfg, b.sock, c.relay_only, netmap_cache(store)), c.identity_token != "", 1) in
         let lc = if m.ok and m.cached then log("WARN", "the coordinator did not answer (" + m.err + "); starting from the last network map of this network and trying again in the background") else 0 in
         if not m.ok then
-            (let e = emit("Error: failed to join the mesh: " + m.err + (if m.message != "" then " (" + m.message + ")" else "") + chr(10)) in 1)
+            (let e = emit("Error: failed to join the mesh: " + m.err + (if m.message != "" then " (" + m.message + ")" else "") + chr(10)) in if m.code == ctl_error_invalid_preauth_key() or m.code == ctl_error_invalid_deployment_token() then refused_note() else 1)
         else
             let q = over_mesh.over_mesh_new(id) in
             let me = m.node.ms.me in
             let l1 = log("INFO", "mesh address: " + me.fqdn + " (" + address.ip_text(me.ipv4) + "); clients connect with `lumedesk-client " + me.fqdn + "`") in
             let l3 = log("INFO", node_password_line(c.password, cfg.password)) in
             let v = virtual_display(c) in
-            let st = {h: agent_host.agent_with_encoder(agent_host.agent_new(cfg, {qm: q.qm, node: node.node_with_links(node.node_with_skip(m.node, seq_map(c.no_advertise, fn(t) => (routes.cidr_parse(t)).c)), c.links)}, agent_host.ops_mesh(), id, 0), c.encoder), inj: injector.injector_new(), catalog: cfg.source.displays, rmm: rmm_task(c), rb: rollback_new(), nk: nkr_new(store, {server_pub: k.pub, server: c.server, ccfg: ccfg, sock: b.sock, relay_only: c.relay_only, vpn: c.tun}, os_unix_time()), status_at: 0, watch: watch_new(), hook: c.on_session, hook_pids: Nil} in
+            let st = {h: agent_host.agent_with_encoder(agent_host.agent_new(cfg, {qm: q.qm, node: node.node_with_links(node.node_with_skip(m.node, seq_map(c.no_advertise, fn(t) => (routes.cidr_parse(t)).c)), c.links)}, agent_host.ops_mesh(), id, 0), c.encoder), inj: injector.injector_new(), catalog: cfg.source.displays, rmm: rmm_task(c), rb: rollback_new(), nk: nkr_new(store, {server_pub: k.pub, server: c.server, ccfg: ccfg, sock: b.sock, relay_only: c.relay_only, vpn: c.tun}, os_unix_time()), crt: ndc_new(share_cert_dir(c)), status_at: 0, limits_at: 0, voff: agent_child.child_vpn_off_load(), find: find_open(c, qs_field(me)), watch: watch_new(), hook: c.on_session, hook_pids: Nil, exit: c.exit_node, exit_at: 0, pm: portmap_io.pmi_new(c.map_port and not c.relay_only), pm_seen: ""} in
             if not v.ok then
                 (let e = emit("Error: " + v.err + chr(10)) in 1)
             else if not c.tun and c.socks5 == "" and c.expose == "" then
@@ -540,38 +688,72 @@ priv fn mesh_endpoint(c, id, cfg, store) =
                 (let e = emit("Error: invalid --expose (like 8443=web.lume:443,2222=nas.lume:22; at most 8)" + chr(10)) in 2)
             else
                 let x = exit_key(m.node, c.exit_node) in
+                let lx = if x.ok then 0 else log("WARN", x.err + ": the internet stays blocked until it is back or --exit-node is removed (remote access goes on)") in
                 let o = if c.tun then vpn_io.vpn_open(me, x.key) else vpn_io.vpn_open_userspace(me, x.key) in
-                if not x.ok then
-                    (let e = emit("Error: " + x.err + chr(10)) in 1)
-                else if not o.ok and c.exit_node != "" then
+                if not o.ok and c.exit_node != "" then
                     (let e = emit("Error: " + o.err + chr(10)) in 1)
                 else if not o.ok then
                     (let w = log("WARN", "the VPN is off: " + o.err + " (remote access goes on without it)") in serve_mesh(st))
                 else
-                    let l6 = if o.warn != "" then log("WARN", "no IPv6 on " + vpn_io.tun_name() + ": " + o.warn) else 0 in
+                    let l6 = if o.warn != "" then log("WARN", (if at(o.warn, 0) == "*" then "" else "no IPv6 on " + vpn_io.tun_name() + ": ") + o.warn) else 0 in
                     let l4 = log("INFO", (if c.tun then "VPN up on " + vpn_io.tun_name() else "VPN up without an adapter") + " (" + address.ip_text(me.ipv4) + "/16)" + (if c.exit_node != "" then "; internet through " + c.exit_node else "") + (if c.socks5 != "" then "; SOCKS5 on 127.0.0.1:" + c.socks5 + (if c.socks5_open then " without a password" else " (user and password in socks5.txt)") else "")) in
                     let d0 = if cfg.source.displays == Nil then {width: 1920, height: 1080} else seq_nth(cfg.source.displays, 0) in
                     let vo = if c.vnc then vnc_server.vnc_open(address.ip_text(me.ipv4), 5900, c.name, cfg.source.st, d0.width, d0.height) else vnc_server.vnc_open("", 0 - 1, "", cfg.source.st, 1, 1) in
                     let l5 = if c.vnc and vo.ok then log("INFO", "VNC server on " + address.ip_text(me.ipv4) + ":5900 (mesh only)") else if c.vnc then log("WARN", "VNC server: " + vo.err) else 0 in
-                    let ex = vpn_io.vio_with_expose(vpn_io.vio_with_tcp_proxy(vpn_io.vio_with_socks(vpn_io.vio_with_wireguard(vpn_io.vio_broadcast(vpn_io.vio_with_capture(vpn_io.vio_with_flows(vpn_io.vio_shields(o.io, c.shields), c.flow_log), c.capture), c.forward_broadcast), c.wg_listen, node_wg_path("wireguard.key"), node_wg_path("phones.txt")), c.socks5, c.socks5_open, node_wg_path("socks5.txt")), c.tcp_proxy), c.expose) in
+                    let ex = vpn_io.vio_with_expose(vpn_io.vio_with_tcp_proxy(vpn_io.vio_with_socks(vpn_io.vio_with_wireguard(vpn_io.vio_broadcast(vpn_io.vio_with_capture(vpn_io.vio_with_flows(vpn_io.vio_shields(vpn_io.vio_with_fw_note(vpn_io.vio_with_snat(o.io, not c.no_snat), let nc = netmap_cache(store) in if nc == "" then "" else nc + ".forward"), c.shields), c.flow_log), c.capture), c.forward_broadcast), c.wg_listen, node_wg_path("wireguard.key"), node_wg_path("phones.txt")), c.socks5, c.socks5_open, node_wg_path("socks5.txt")), c.tcp_proxy), c.expose) in
                     let l7 = if ex.err != "" then log("WARN", ex.err) else if c.expose != "" then log("INFO", "exposed on this computer: " + c.expose) else 0 in
-                    serve_vpn({st with h: {st.h with t: {st.h.t with node: node.node_vpn(st.h.t.node, true)}}}, ex.io, {on: c.vnc and vo.ok, v: vo.v}, cfg.source)
+                    let sseed = crypto.hkdf_expand(crypto.hkdf_extract(wire.ssh_host_label(), id.seed), "", 32) in
+                    let so = if c.ssh then sshd_open(address.ip_text(me.ipv4), sshd_port(), sseed) else {ok: false, err: "", v: 0} in
+                    let l8 = if so.ok then log("INFO", "SSH server on " + address.ip_text(me.ipv4) + ":22 (this network only, rules \"ssh\" of the policy); host key " + ssh_fingerprint(ssh_host_key(sseed))) else if c.ssh then log("WARN", "SSH server: " + so.err) else 0 in
+                    let sc = if os_platform() == "linux" then os_stop_catch() + wallpaper.wpl_restore() else 0 in
+                    serve_vpn({st with h: {st.h with t: {st.h.t with node: node.node_vpn(st.h.t.node, true)}}}, ex.io, {on: c.vnc and vo.ok, v: vo.v, ssh: {on: so.ok, v: so.v, rules: Nil}, shr: share_start(c, address.ip_text(me.ipv4))}, cfg.source)
 
-# --exit-node: the chosen exit node's mesh IPv4 (the data plane's key); it must be a peer that offers it. An unknown
-# name is fatal: falling back to the local internet would leak what the user asked to send through the exit node.
+# --exit-node: the chosen exit node's mesh IPv4 (the data plane's key); it must be a peer that offers it. When it is
+# not there the key is vio_exit_waiting(): the internet stays blocked, never through the local network (15 §7).
 priv fn exit_key(n, name) =
     if name == "" then
         {ok: true, err: "", key: ""}
     else
         let f = socket.resolve_peer(n.ms, name) in
         if not f.found then
-            {ok: false, err: "--exit-node " + name + " is not in the netmap", key: ""}
+            {ok: false, err: "--exit-node " + name + " is not in the netmap", key: vpn_io.vio_exit_waiting()}
         else if seq_any(f.mesh_peer.vpn.primary_routes, fn(t) => t == "0.0.0.0/0") == 0 then
-            {ok: false, err: "--exit-node " + name + " is not an approved exit node", key: ""}
+            {ok: false, err: "--exit-node " + name + " is not an approved exit node", key: vpn_io.vio_exit_waiting()}
         else
             {ok: true, err: "", key: address.ip_text(f.mesh_peer.ipv4)}
 
-priv fn vpn_turn_of(st, io) =
+# The computers of the network whose internet connection this one may use, and the one it uses now, for status.txt:
+# "exits|<name>" for each, then "exit|<name>|1 (working) or 0 (blocked, waiting for it)".
+priv fn exit_lines(n, name) =
+    let offers = seq_filter(n.ms.mesh_peers, fn(p) => seq_any(p.vpn.primary_routes, fn(t) => t == "0.0.0.0/0") == 1) in
+    let x = exit_key(n, name) in
+    let up = x.ok and seq_any(offers, fn(p) => address.ip_text(p.ipv4) == x.key and seq_any(p.vpn.capabilities, fn(c) => c == "offline/1") == 0) == 1 in
+    seq_fold(seq_take(offers, 64), "", fn(acc, p) => acc + "exits|" + node_clean(p.fqdn) + chr(10)) + (if name == "" then "" else "exit|" + node_clean(name) + "|" + (if up then "1" else "0") + chr(10))
+
+# For `lumedesk ping`, `whois` and `netcheck` (netdiag.src): the address of each direct path, whose each computer is,
+# and what this network lets the mesh do.
+priv fn diag_lines(n) =
+    let ps = seq_take(n.ms.mesh_peers, 1024) in
+    let paths = seq_fold(ps, "", fn(acc, p) => let w = socket.path(n.ms, p.id) in if not w.direct then acc else acc + "path|" + node_clean(p.fqdn) + "|" + address.ip_text(w.remote.ip) + ":" + str(w.remote.port) + chr(10)) in
+    let whos = seq_fold(Cons(n.ms.me, ps), "", fn(acc, p) => if p.user == "" and p.tags == Nil then acc else acc + "who|" + node_clean(p.fqdn) + "|" + node_clean(ctl_person(p.user)) + "|" + node_clean(seq_fold(p.tags, "", fn(a, t) => if a == "" then t else a + ", " + t)) + chr(10)) in
+    let pub = seq_fold(n.ms.m.reflexive, "", fn(acc, r) => (if acc == "" then "" else acc + ",") + address.ip_text(r.end.ip) + ":" + str(r.end.port)) in
+    let home = region.region_preferred(n.home) in
+    let rs = seq_fold(n.relays, "", fn(acc, r) => acc + "relay|" + node_clean(r.grant.host_port) + "|" + (if r.ok then "1" else "0") + "|" + str(if r.ok then relay_client.relay_client_rtt(r.cr.c) else 0 - 1) + "|" + (if home.has and home.id == r.i then "1" else "0") + chr(10)) in
+    paths + whos + "net|" + (if n.ctl.phase == "ativo" then "1" else "0") + "|" + str(count(n.ms.m.lan)) + "|" + pub + chr(10) + rs
+
+priv fn exit_turn(st, io) =
+    let now = os_monotonic_ns() / 1000000 in
+    if st.exit == "" or now < st.exit_at then
+        {st: st, io: io}
+    else
+        let x = exit_key(st.h.t.node, st.exit) in
+        let l = if x.key == io.exit_key then 0 else if x.ok then log("INFO", "internet through " + st.exit) else log("WARN", x.err + ": the internet stays blocked until it is back") in
+        {st: {st with exit_at: now + 1000}, io: vpn_io.vio_with_exit(io, x.key)}
+
+priv fn vpn_turn_of(st0, io0) =
+    let xt = exit_turn(st0, io0) in
+    let st = xt.st in
+    let io = xt.io in
     let r = vpn_io.vpn_turn(io, st.h.t.node, os_monotonic_ns() / 1000000) in
     let z = seq_fold(r.log, 0, fn(acc, t) => let w = log("WARN", t) in acc) in
     {st: {st with h: {st.h with t: {st.h.t with node: r.node}}}, io: r.io}
@@ -585,10 +767,66 @@ priv fn vnc_turn_of(st, vn, src) =
         let z = seq_fold(r.log, 0, fn(acc, t) => let w = log("INFO", t) in acc) in
         {st: inject(st, r.inputs), vn: {vn with v: r.v}}
 
+# --ssh (16, T6): the rules come with the network map; when they change, who lost the right is put out. Every entry,
+# refusal and command goes to the log and to the --audit-log.
+priv fn who_at(n, ip) = seq_fold(n.ms.mesh_peers, "", fn(acc, p) => if acc != "" or address.ip_text(p.ipv4) != ip then acc else node_clean(if ctl_person(p.user) != "" then p.user + " on " + p.fqdn else p.fqdn))
+
+priv fn ssh_turn_of(st, vn) =
+    if not vn.ssh.on then
+        {st: st, vn: vn}
+    else
+        let n = st.h.t.node in
+        let rules = n.ms.me.vpn.ssh_rules in
+        let who = fn(ip) => who_at(n, ip) in
+        let env = {rules: rules, who: who, totp: st.h.cfg.totp, rec_dir: st.h.cfg.recordings_dir, g: st.h.amb.g, vf: st.h.amb.v, ops: sshd_ops(), now: os_monotonic_ns() / 1000000, unix_ms: os_unix_time() * 1000} in
+        let c = if rules == vn.ssh.rules then {v: vn.ssh.v, g: env.g, vf: env.vf, log: Nil} else sshd_recheck(vn.ssh.v, env) in
+        let r = sshd_turn(c.v, env) in
+        let lines = seq_concat(c.log, r.log) in
+        let z = seq_fold(lines, 0, fn(acc, t) => let w = log("INFO", t) in acc) in
+        let au = st.h.cfg.audit in
+        let d = if au.has then seq_fold(lines, au.d, fn(acc, t) => journal.journal_register(acc, audit.with_detail(audit.event(env.unix_ms, "agent", "ssh", if str_find(t, " refused", 0) >= 0 or str_find(t, " did not enter", 0) >= 0 then "denied" else "ok"), t))) else au.d in
+        {st: {st with h: {st.h with amb: {st.h.amb with g: r.g, v: r.vf}, cfg: if lines == Nil then st.h.cfg else {st.h.cfg with audit: {au with d: d}}}}, vn: {vn with ssh: {vn.ssh with v: r.v, rules: rules}}}
+
+# --share (16 §34, T5): folders over HTTPS with the certificate of this computer's name; without --cert-dir it is kept
+# in the folder of LumeDesk. Nobody is heard before there is one.
+priv fn share_cert_dir(c) = if c.cert_dir != "" or c.shares == Nil then c.cert_dir else node_wg_path("certificates")
+
+priv fn share_start(c, ip) =
+    let xs = seq_map(c.shares, fn(t) => (shf_parse(t)).s) in
+    let o = if xs == Nil then {ok: false, err: "", v: 0} else shr_open(ip, shr_port(), xs) in
+    let l = if o.ok then log("INFO", "shared folders on " + ip + ":" + str(shr_port()) + " (this network only): " + seq_fold(xs, "", fn(acc, s) => (if acc == "" then "" else acc + ", ") + s.name + (if s.rw then " (read and write)" else " (read only)"))) else if xs != Nil then log("WARN", "shared folders: " + o.err) else 0 in
+    {on: o.ok, v: o.v, until: 0, chain: Nil, p256: ""}
+
+priv fn share_turn_of(st, vn) =
+    if not vn.shr.on then
+        {st: st, vn: vn}
+    else
+        let s = if st.crt.until == vn.shr.until then vn.shr else (let p = st.crt.dir + (if os_platform() == "windows" then "\\" else "/") + st.crt.name in let k = certificate.load_operator(p + ".crt", p + ".key") in {vn.shr with until: st.crt.until, chain: if k.ok then k.chain else Nil, p256: if k.ok then k.p256 else ""}) in
+        let n = st.h.t.node in
+        let r = shr_turn(s.v, {rules: n.ms.me.vpn.share_rules, who: fn(ip) => who_at(n, ip), chain: s.chain, p256: s.p256, ops: shr_ops(), now: os_monotonic_ns() / 1000000, unix: os_unix_time()}) in
+        let z = seq_fold(r.log, 0, fn(acc, t) => let w = log("INFO", t) in acc) in
+        let au = st.h.cfg.audit in
+        let st2 = if r.log == Nil or not au.has then st else {st with h: {st.h with cfg: {st.h.cfg with audit: {au with d: seq_fold(r.log, au.d, fn(acc, t) => journal.journal_register(acc, audit.with_detail(audit.event(os_unix_time() * 1000, "agent", "share", if str_find(t, " refused", 0) >= 0 then "denied" else "ok"), t)))}}}} in
+        {st: st2, vn: {vn with shr: {s with v: r.v}}}
+
+# On Linux a stop request (systemd, Ctrl-C) ends the loop between two turns: the routes, the forwarding and the address
+# translation go back as they were before this node.
+priv fn stop_asked(io) =
+    if os_platform() != "linux" or os_stop_asked() == 0 then
+        0
+    else
+        let w = log("INFO", "asked to stop; taking the VPN off this computer") in
+        let z = vpn_io.vpn_close(io) in
+        os_exit(0)
+
 priv fn serve_vpn(st, io, vn, src) =
-    let r = vpn_turn_of(status_turn(rmm_turn(turn(st))), io) in
+    let e = stop_asked(io) in
+    let gone = if agent_child.child_is_orphan() then vpn_io.vpn_close(io) else 0 in
+    let r = vpn_turn_of(portmap_turn(status_turn(rmm_turn(turn(attended(st))))), io) in
     let v = vnc_turn_of(r.st, vn, src) in
-    serve_vpn(v.st, r.io, v.vn, src)
+    let s = ssh_turn_of(v.st, v.vn) in
+    let f = share_turn_of(s.st, s.vn) in
+    serve_vpn(f.st, r.io, f.vn, src)
 
 priv fn run_agent(c) =
     let pw = access_password(c) in
@@ -613,8 +851,11 @@ priv fn run_agent(c) =
 fn node_app_main(xs) =
     if xs != Nil and seq_nth(xs, 0) == consent_ask.cas_arg() then
         consent_ask.cas_child_main(seq_drop(xs, 1))
+    else if xs != Nil and seq_nth(xs, 0) == camera.cam_arg() then
+        camera.cam_child_main(seq_drop(xs, 1))
     else
-        node_app_run(xs)
+        let t = arg_file.arf_take(xs) in
+        if not t.ok then (let e = emit("Error: " + t.err + chr(10)) in 2) else node_app_run(t.xs)
 
 # The "ask" consent's child (consent_ask.src) is this same program started with __consent-ask; everything else is the node.
 priv fn node_app_run(xs) =
@@ -641,10 +882,10 @@ fn node_is_call(t) = count(t) > 7 and slice(t, 0, 7) == "LDCALL|"
 
 priv fn node_call_note(t) =
     let clean = node_message_text(t) in
-    let w = fs_write_sync(node_status_dir() + "\\call.txt", clean) in
+    let w = netdiag.ndg_give("call.txt", clean) in
     let parts = seq_fold(seq_range(0, count(clean)), {xs: Nil, cur: ""}, fn(acc, i) => if at(clean, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(clean, i)}) in
     let who = if count(parts.xs) >= 2 then seq_nth(parts.xs, 1) else "a computer" in
-    win_notify("LumeDesk", who + " is calling you for help. Open LumeDesk to connect.")
+    dbus_tell("LumeDesk", who + " is calling you for help. Open LumeDesk to connect.")
 
 fn node_message_text(t) = seq_fold(seq_range(0, if count(t) > 512 then 512 else count(t)), "", fn(acc, i) => let c = ord(at(t, i)) in acc + (if c < 32 or c == 127 then " " else at(t, i)))
 

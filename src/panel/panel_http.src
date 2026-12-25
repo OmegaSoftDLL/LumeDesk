@@ -13,8 +13,8 @@
 # the session's CSRF token; the session cookie is __Host- prefixed, Secure, HttpOnly, SameSite=Strict; the CSP is
 # default-src 'none' (no script, no style, no frame); every answer carries the security headers, errors included.
 
-use seq
-use sysinfo
+use std/seq
+use std/sysinfo
 use ../codec/octets
 use ../codec/strings
 use ../codec/control
@@ -27,7 +27,7 @@ use panel_pages
 use oidc
 use oidc_idp
 use plugins
-use map
+use std/map
 use ../codec/json
 use ../codec/base64
 use ../rmm/service
@@ -388,6 +388,20 @@ priv fn notes_form(st, csrf, dev) =
 # Item 108: maintenance mode for N hours (0 ends it); alerts then go only to the journal.
 priv fn maint_form(csrf, dev) = "<h2>Maintenance mode</h2><form method=\"post\" action=\"/device/maintenance\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\">Hours (0 ends it, at most 720): <input name=\"hours\" size=\"4\" maxlength=\"3\" value=\"2\"> <button>Apply</button></form>"
 
+# T12: whether the machine's network key may expire; the button changes it.
+priv fn key_form(st, csrf, dev) =
+    let rs = service.resolve_ref(st.rmm, dev) in
+    let on = rs.ok and coordinator.coordinator_key_kept(st.c, rs.did) in
+    "<h2>Network key</h2><p>" + (if on then "The key of this computer does not expire." else "The key of this computer expires when it is not renewed in time.") + "</p><form method=\"post\" action=\"/device/key\">" + panel_pages.hidden_csrf(csrf) + "<input type=\"hidden\" name=\"device\" value=\"" + panel_pages.html_esc(dev) + "\"><input type=\"hidden\" name=\"keep\" value=\"" + (if on then "0" else "1") + "\"><button>" + (if on then "Let the key expire" else "Never expire") + "</button></form>"
+
+priv fn key_keep_page(ps, st, s, dev, keep) =
+    let rs = service.resolve_ref(st.rmm, dev) in
+    let m = if rs.ok and (keep == "0" or keep == "1") then coordinator.coordinator_key_keep(st.c, rs.did, keep == "1") else {ok: false, c: st.c} in
+    if not m.ok then
+        out(ps, st, view("Network key", s.user, s.csrf, panel_pages.notice("Unknown device.")), false, Nil)
+    else
+        out(ps, {st with c: m.c}, view("Network key", s.user, s.csrf, panel_pages.notice(if keep == "1" then "The key of this computer no longer expires." else "The key of this computer expires again.") + "<p><a href=\"/\">Back</a></p>"), true, [{kind: "node_key_keep", outcome: "ok", detail: s.user + ": " + rs.did + " keep=" + keep}])
+
 fn phttp_hours(t) =
     if count(t) >= 1 and count(t) <= 3 and seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) >= 48 and ord(at(t, i)) <= 57) == 1 and toint(t) <= 720 then
         toint(t)
@@ -705,7 +719,7 @@ priv fn signed(ps, st, r, s, now, random) =
     else if r.method == "GET" and r.path == "/" then
         listing(ps, st, s, "Devices", ["devices"], help_section(st, s.csrf) + notice_all_form(s.csrf) + panel_pages.form("/device", s.csrf, [field_def("device", "Device", "text")], "Show"), now, random)
     else if r.path == "/device" then
-        listing(ps, st, s, "Device", ["device", "show", if r.method == "POST" then g("device") else q("device")], panel_pages.form("/run", s.csrf, [field_def("device", "Devices (one or more, separated by commas)", "text"), field_def("script", "Saved script", "text")], "Run script") + panel_pages.form("/device/remove", s.csrf, [field_def("device", "Device", "text")], "Remove this machine from the network") + "<p><a href=\"/device/tasks?device=" + phttp_url(if r.method == "POST" then g("device") else q("device")) + "\">Processes and services</a></p>" + sysinfo_forms(s.csrf, if r.method == "POST" then g("device") else q("device")) + plugins.plg_forms(ps.plugins, s.user, panel_pages.hidden_csrf(s.csrf), if r.method == "POST" then g("device") else q("device"), fn(x) => panel_pages.html_esc(x)) + session_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + safeboot_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + wake_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + program_forms(s.csrf, if r.method == "POST" then g("device") else q("device")) + message_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + maint_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + presence_html(st, if r.method == "POST" then g("device") else q("device")) + lan_html(st, if r.method == "POST" then g("device") else q("device")) + notes_form(st, s.csrf, if r.method == "POST" then g("device") else q("device")) + laps_form(s.csrf, if r.method == "POST" then g("device") else q("device")), now, random)
+        listing(ps, st, s, "Device", ["device", "show", if r.method == "POST" then g("device") else q("device")], panel_pages.form("/run", s.csrf, [field_def("device", "Devices (one or more, separated by commas)", "text"), field_def("script", "Saved script", "text")], "Run script") + panel_pages.form("/device/remove", s.csrf, [field_def("device", "Device", "text")], "Remove this machine from the network") + "<p><a href=\"/device/tasks?device=" + phttp_url(if r.method == "POST" then g("device") else q("device")) + "\">Processes and services</a></p>" + sysinfo_forms(s.csrf, if r.method == "POST" then g("device") else q("device")) + plugins.plg_forms(ps.plugins, s.user, panel_pages.hidden_csrf(s.csrf), if r.method == "POST" then g("device") else q("device"), fn(x) => panel_pages.html_esc(x)) + session_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + safeboot_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + wake_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + program_forms(s.csrf, if r.method == "POST" then g("device") else q("device")) + message_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + maint_form(s.csrf, if r.method == "POST" then g("device") else q("device")) + key_form(st, s.csrf, if r.method == "POST" then g("device") else q("device")) + presence_html(st, if r.method == "POST" then g("device") else q("device")) + lan_html(st, if r.method == "POST" then g("device") else q("device")) + notes_form(st, s.csrf, if r.method == "POST" then g("device") else q("device")) + laps_form(s.csrf, if r.method == "POST" then g("device") else q("device")), now, random)
     else if r.method == "GET" and r.path == "/map" then
         out(ps, st, view("Map", s.user, s.csrf, phttp_map(st.c)), false, Nil)
     else if r.method == "GET" and r.path == "/alerts" then
@@ -797,6 +811,8 @@ priv fn signed(ps, st, r, s, now, random) =
         (let rs = service.resolve_ref(st.rmm, g("device")) in let n = if rs.ok then service.service_set_notes(st.rmm, rs.did, g("notes")) else {ok: false, s: st.rmm} in if not n.ok then out(ps, st, view("Notes", s.user, s.csrf, panel_pages.notice("Unknown device or notes longer than 4096 bytes.")), false, Nil) else out(ps, {st with rmm: n.s}, view("Notes", s.user, s.csrf, panel_pages.notice("Notes saved.") + "<p><a href=\"/device?device=" + phttp_url(g("device")) + "\">Back</a></p>"), true, [{kind: "device_notes", outcome: "ok", detail: s.user + ": " + rs.did + " bytes=" + str(count(g("notes")))}]))
     else if r.method == "POST" and r.path == "/device/maintenance" then
         (if count(phttp_targets(g("device"))) > 1 then maint_many(ps, st, s, phttp_targets(g("device")), phttp_hours(strings.trim(g("hours"))), now) else let rs = service.resolve_ref(st.rmm, g("device")) in let h = phttp_hours(strings.trim(g("hours"))) in let m = if rs.ok and h >= 0 then coordinator.coordinator_maint_set(st.c, rs.did, now / 1000 + h * 3600, now / 1000) else {ok: false, c: st.c} in if not m.ok then out(ps, st, view("Maintenance mode", s.user, s.csrf, panel_pages.notice("Unknown device or invalid number of hours.")), false, Nil) else out(ps, {st with c: m.c}, view("Maintenance mode", s.user, s.csrf, panel_pages.notice(if h == 0 then "Maintenance mode ended." else "Maintenance mode for " + str(h) + " hours: alerts go only to the audit journal.") + "<p><a href=\"/\">Back</a></p>"), true, [{kind: "maintenance_mode", outcome: "ok", detail: s.user + ": " + rs.did + " hours=" + str(h)}]))
+    else if r.method == "POST" and r.path == "/device/key" then
+        key_keep_page(ps, st, s, g("device"), g("keep"))
     else if r.method == "POST" and r.path == "/help/clear" then
         out(ps, {st with c: coordinator.coordinator_help_clear(st.c, g("did"))}, view("Help requests", s.user, s.csrf, panel_pages.notice("Marked as handled.") + "<p><a href=\"/\">Back</a></p>"), true, [{kind: "help_handled", outcome: "ok", detail: s.user + ": " + g("did")}])
     else if r.method == "GET" and r.path == "/policy" then

@@ -7,7 +7,7 @@
 # Every page is generated here, in Lume; there is no JavaScript at all, and the CSP the server sends forbids it
 # (default-src 'none'), so an injected tag cannot run. Every value from the coordinator passes through html_esc().
 
-use seq
+use std/seq
 
 fn html_esc(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let c = at(t, i) in let o = ord(c) in acc + (if c == "&" then "&amp;" else if c == "<" then "&lt;" else if c == ">" then "&gt;" else if c == "\"" then "&quot;" else if c == "'" then "&#39;" else if o < 32 and o != 10 and o != 9 then "" else c))
 

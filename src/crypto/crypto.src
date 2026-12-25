@@ -24,8 +24,8 @@
 #
 # Uso: use ../cripto/cripto e cripto.sha256(x).
 
-use seq
-use lcrypto_tls
+use std/seq
+use std/lcrypto_tls
 use ../codec/octets
 use rfc
 
@@ -95,24 +95,20 @@ fn hkdf_expand_label(key_material, label, context, n) = hkdf_expand(key_material
 
 # ---- PBKDF2-HMAC-SHA256 (RFC 8018 §5.2; vetores do RFC 7914 §11)
 
-# XOR de duas strings do mesmo tamanho.
-priv fn xor_bytes(a, b) =
-    let n = count(a) in
-    if n == 0 then
-        ""
+# The library works on the states of the two key pads, two compressions a round. Until 21/12/2026 each round here was a
+# whole HMAC over strings: 100000 rounds took 5.5 s, at the first start and at each connection, on a processor without
+# the SHA instructions.
+priv fn pb_block(password, salt, iter, i) =
+    if i == 1 then
+        lcs_pbkdf2_sha256(password, salt, iter)
     else
-        buf_to_str(seq_loop(0, n, buf_new(n), fn(i, bf) => buf_set(bf, i, bit_xor(ord_at(a, i), ord_at(b, i)))), 0, n)
-
-fn pb_iter(password, u, t, k) =
-    if k <= 0 then
-        t
-    else
-        let u2 = crypto_hmac_sha256(password, u) in
-        pb_iter(password, u2, xor_bytes(t, u2), k - 1)
-
-fn pb_block(password, salt, iter, i) =
-    let u1 = crypto_hmac_sha256(password, salt + oct_u32be(i)) in
-    pb_iter(password, u1, u1, iter - 1)
+        # The library's function is the first block only; the others differ in the first HMAC.
+        let k = if count(password) > 64 then crypto_sha256(password) else password in
+        let pad = fn(x) => crypto_sha256_blocks(lcs_s256_iv(), buf_to_str(lcs_xorpad(k, 0, x, buf_new(64)), 0, 64), 0, 64) in
+        let u1 = crypto_hmac_sha256(password, salt + oct_u32be(i)) in
+        let blk = buf_new(64) in
+        let z = lcs_pb_block(blk, u1) in
+        lcs_pb_go(pad(54), pad(92), blk, buf_from_str(u1), buf_new(32), iter - 1)
 
 fn pb_blocks(password, salt, iter, i, nb, acc) =
     if i > nb then
@@ -121,7 +117,7 @@ fn pb_blocks(password, salt, iter, i, nb, acc) =
         pb_blocks(password, salt, iter, i + 1, nb, acc + pb_block(password, salt, iter, i))
 
 # Quantos blocos de 32 bytes cobrem n bytes.
-fn pb_num_blocks(n)
+fn pb_num_blocks(n: int)
   requires n >= 1 and n <= 1024
   ensures result >= 1 and result <= 32 and 32 * result >= n
 = (n + 31) / 32
@@ -143,7 +139,7 @@ priv fn max_data() = 16777216
 fn size_ok_aead(key, nonce, aad, n) = count(key) == 32 and count(nonce) == 12 and count(aad) <= max_data() and n >= 0 and n <= max_data()
 
 # Tamanho selado: texto + tag.
-fn size_sealed(n)
+fn size_sealed(n: int)
   requires n >= 0 and n <= 16777216
   ensures result == n + 16 and result > n
 = n + 16
@@ -440,6 +436,14 @@ fn test_pbkdf2_rfc7914_2_80000() =
     let l = rfc.chains(7914, 638, 638) in
     let r = crypto_pbkdf2_sha256(seq_nth(l, 0), seq_nth(l, 1), 80000, 64) in
     r.ok and r.key == rfc.hex(7914, 640, 643)
+
+# The same as HMAC by hand, with a password longer than one block and an empty one.
+fn test_pbkdf2_against_hmac() =
+    seq_all(["", "pw", oct_repeat(200, 64), oct_repeat(65, 65), oct_repeat(1, 200)], fn(p) =>
+        let u1 = crypto_hmac_sha256(p, "salt" + oct_u32be(1)) in
+        let u2 = crypto_hmac_sha256(p, u1) in
+        let u3 = crypto_hmac_sha256(p, u2) in
+        (crypto_pbkdf2_sha256(p, "salt", 3, 32)).key == crypto_bytes(seq_map(seq_range(0, 32), fn(i) => bit_xor(bit_xor(ord_at(u1, i), ord_at(u2, i)), ord_at(u3, i))))) == 1
 
 fn test_pbkdf2_invalid_params() = not (crypto_pbkdf2_sha256("p", "s", 0, 32)).ok and not (crypto_pbkdf2_sha256("p", "s", 1, 0)).ok and not (crypto_pbkdf2_sha256("p", "s", 1, 1025)).ok and count((crypto_pbkdf2_sha256("p", "s", 2, 33)).key) == 33
 

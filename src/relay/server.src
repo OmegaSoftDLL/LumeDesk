@@ -26,8 +26,8 @@
 # STUN: para cada binding request válido, responde XOR-MAPPED-ADDRESS com a
 # origem do datagrama; pedidos inválidos são ignorados.
 
-use seq
-use netctl
+use std/seq
+use std/netctl
 use ../codec/octets
 use ../codec/address
 use ../crypto/crypto
@@ -37,7 +37,7 @@ use ticketing
 use router
 use ../gateway/web_tls
 use ../codec/test_ports
-use map
+use std/map
 use ../codec/conn_limit
 use ../codec/wire
 use ctl_proxy
@@ -52,7 +52,7 @@ priv fn size_udp() = 1500
 
 # ---- Contratos
 
-fn relay_srv_wait(max_allowed, deadline, now)
+fn relay_srv_wait(max_allowed: int, deadline: int, now: int)
   requires max_allowed >= 0
   ensures result >= 0 and result <= max_allowed
 = if deadline - now < 0 then 0 else if deadline - now < max_allowed then deadline - now else max_allowed

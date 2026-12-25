@@ -1,0 +1,40 @@
+# dns_policy.src — the Windows DNS rules (NRPT) of this program, put into effect at once
+#
+#   dnp_set(rule, suffix, servers) -> "" or why     writes the rule when it is not there yet ("." = every name)
+#   dnp_del(rule) -> "" or why                      removes it when it is there
+#   dnp_on(rule) -> bool
+#
+# The rules are kept in the policy key, the only one Windows reads when any program (Tailscale, a company policy) uses
+# it. Windows reads that key again only when the policies are applied, which may take over an hour, so each change asks
+# for it (RefreshPolicyEx of userenv.dll). Found on 19/12/2026 on a real machine: without this a new rule was ignored,
+# and a removed one would have gone on being used.
+
+use std/tun
+use std/winsys
+
+priv fn rp_force() = 1
+
+law dnp_force_is_one(x: int) = rp_force() == 1
+
+priv fn refresh() = if os_platform() != "windows" then 0 else (unsafe ws_call("userenv.dll", "RefreshPolicyEx", ws_l2(1, rp_force())))
+
+fn dnp_set(rule, suffix, servers) =
+    let g = tun_nrpt_get_named(rule) in
+    if g.ok == 1 and g.suffix == suffix and g.servers == tun_nrpt_servers(servers) then
+        ""
+    else
+        let e = tun_nrpt_add_named(rule, suffix, servers) in
+        let z = if e == "" then refresh() else 0 in
+        e
+
+fn dnp_on(rule) = os_platform() == "windows" and (tun_nrpt_get_named(rule)).ok == 1
+
+fn dnp_del(rule) =
+    if not dnp_on(rule) then
+        ""
+    else
+        let e = tun_nrpt_del_named(rule) in
+        let z = if e == "" then refresh() else 0 in
+        e
+
+fn test_dnp_missing_rule() = dnp_del("lumedesk-test-missing") == "" and not dnp_on("lumedesk-test-missing")

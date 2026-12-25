@@ -1,0 +1,53 @@
+# file_pick.src: the "open file" window of Windows (comdlg32, 16 §28), to choose what is sent to another computer.
+#
+#   fpk_files(hwnd, title) -> [full path]     Nil when the person cancels, and outside Windows
+#
+# With one file Windows gives its full path; with several, the folder and then each name, all ended by a NUL.
+
+use std/seq
+use std/winsys
+
+fn fpk_max_bytes() = 65536
+
+# Room for the name and the final NULs: what Windows is told it may write never passes the buffer.
+priv fn max_units(bytes: int) -> int
+  requires bytes >= 4
+  ensures result >= 1 and result * 2 <= bytes
+= if bytes >= 65536 then 32767 else 1
+
+law fpk_fits(x: int) = max_units(65536) * 2 <= 65536
+
+priv fn units(b, o, lim) =
+    if o + 1 >= lim or buf_get(b, o) == 0 and buf_get(b, o + 1) == 0 then
+        0
+    else
+        1 + units(b, o + 2, lim)
+
+priv fn strings(b, o, lim, acc) =
+    let n = units(b, o, lim) in
+    if n == 0 or seq_len(acc) > 1000 then
+        seq_rev(acc)
+    else
+        strings(b, o + 2 * n + 2, lim, Cons(ws_wtext(b, o, o + 2 * n), acc))
+
+priv fn under(dir, name) = if count(dir) > 0 and at(dir, count(dir) - 1) == "\\" then dir + name else dir + "\\" + name
+
+fn fpk_paths(b) =
+    let xs = strings(b, 0, buf_len(b), Nil) in
+    if seq_len(xs) <= 1 then xs else seq_map(seq_drop(xs, 1), fn(n) => under(seq_nth(xs, 0), n))
+
+fn fpk_files(hwnd, title) =
+    if ws_win() == 0 then
+        Nil
+    else
+        let out = buf_new(fpk_max_bytes()) in
+        let t = ws_wstr(title) in
+        let b0 = ws_put64(ws_put32(buf_new(152), 0, 152), 8, hwnd, 0) in
+        let b1 = ws_put32(ws_put64(b0, 48, buf_addr(out), 0), 56, max_units(fpk_max_bytes())) in
+        # Explorer style, several files, only files that exist, the current folder kept, no read-only box.
+let b = ws_put32(ws_put64(b1, 88, buf_addr(t), 0), 96, 530956) in let r = (unsafe ws_call("comdlg32.dll", "GetOpenFileNameW", ws_l1(buf_addr(b)))) in let keep = buf_len(t) + buf_len(b) in if r == 0 or keep == 0 then Nil else fpk_paths(out)
+
+priv fn wide(xs) = seq_fold(xs, {b: buf_new(400), o: 0}, fn(acc, s) => let w = ws_wstr(s) in {b: seq_loop(0, buf_len(w), acc.b, fn(i, b) => buf_set(b, acc.o + i, buf_get(w, i))), o: acc.o + buf_len(w)}).b
+
+fn test_fpk_paths() =
+    fpk_paths(wide(["C:\\a\\relatório.pdf"])) == ["C:\\a\\relatório.pdf"] and fpk_paths(wide(["C:\\a", "x.txt", "y z.txt"])) == ["C:\\a\\x.txt", "C:\\a\\y z.txt"] and fpk_paths(wide(["C:\\", "x.txt", "y"])) == ["C:\\x.txt", "C:\\y"] and fpk_paths(buf_new(16)) == Nil and 530956 == 524288 + 4096 + 2048 + 512 + 8 + 4

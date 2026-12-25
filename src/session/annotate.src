@@ -10,8 +10,9 @@
 #   ann_apply(a, d, msg, now) -> a          d = the catalog entry of the display shown ({origin_x, origin_y, width, height})
 #   ann_flush(a, now) -> a,  ann_close(a) -> a
 
-use seq
-use winsys
+use std/seq
+use std/winsys
+use ../media/x11_draw
 
 fn ann_points_max() = 512
 
@@ -19,7 +20,7 @@ fn ann_canvas_max() = 8294400
 
 law ann_limits() = ann_points_max() * 4 <= 2048 and ann_canvas_max() == 3840 * 2160
 
-fn ann_off() = {on: false, hwnd: 0, canvas: buf_new(0), w: 0, h: 0, x: 0, y: 0, dirty: false, at: 0}
+fn ann_off() = {on: false, hwnd: 0, canvas: buf_new(0), w: 0, h: 0, x: 0, y: 0, dirty: false, at: 0, lin: xdr_none(), rects: Nil, color: 0}
 
 fn ann_points(b) =
     let n = count(b) / 4 in
@@ -27,15 +28,25 @@ fn ann_points(b) =
 
 fn ann_e_points(ps) = seq_fold(ps, "", fn(acc, p) => acc + chr(p.x / 256 % 256) + chr(p.x % 256) + chr(p.y / 256 % 256) + chr(p.y % 256))
 
-fn ann_close(a) = let z = if a.hwnd != 0 then win_overlay_close(a.hwnd) else 0 in ann_off()
+fn ann_close(a) =
+    let x = if a.lin.ok then xdr_close(a.lin) else a.lin in
+    let z = if a.hwnd != 0 then win_overlay_close(a.hwnd) else 0 in
+    ann_off()
 
 priv fn open_on(d) =
     let pixels = d.width * d.height in
-    if d.width <= 0 or d.height <= 0 or pixels > ann_canvas_max() then ann_off()
+    if d.width <= 0 or d.height <= 0 or pixels > ann_canvas_max() then
+        ann_off()
+    else if os_platform() == "linux" then
+        let x = xdr_open(d.origin_x, d.origin_y, d.width, d.height) in
+        if x.ok then {(ann_off()) with on: true, lin: x, w: d.width, h: d.height, x: d.origin_x, y: d.origin_y} else ann_off()
     else
         let o = win_overlay_open() in
-        if o.ok != 1 then ann_off()
-        else (let m = win_overlay_move(o.hwnd, d.origin_x, d.origin_y) in {on: true, hwnd: o.hwnd, canvas: buf_new(4 * pixels), w: d.width, h: d.height, x: d.origin_x, y: d.origin_y, dirty: false, at: 0})
+        if o.ok != 1 then
+            ann_off()
+        else
+            let m = win_overlay_move(o.hwnd, d.origin_x, d.origin_y) in
+            {on: true, hwnd: o.hwnd, canvas: buf_new(4 * pixels), w: d.width, h: d.height, x: d.origin_x, y: d.origin_y, dirty: false, at: 0, lin: xdr_none(), rects: Nil, color: 0}
 
 # msg = {points, color, clear}
 fn ann_apply(a0, d, msg, now) =
@@ -44,6 +55,11 @@ fn ann_apply(a0, d, msg, now) =
     else
         let b = if a.on then a else open_on(d) in
         if not b.on then b
+        else if b.lin.ok then
+            let ps = seq_map(ann_points(msg.points), fn(p) => {x: p.x * b.w / 65536, y: p.y * b.h / 65536}) in
+            let c = if msg.color == 0 then 16711680 else bit_and(msg.color, 16777215) in
+            let kept = if c == b.color or b.rects == Nil then b else {b with lin: xdr_rects(b.lin, b.color, b.rects), rects: Nil} in
+            {kept with color: c, rects: seq_concat(kept.rects, ann_marks(ps, b.w, b.h)), dirty: true}
         else
             let ps = seq_map(ann_points(msg.points), fn(p) => {x: p.x * b.w / 65536, y: p.y * b.h / 65536}) in
             let c = if msg.color == 0 then 4294901760 else msg.color in
@@ -53,6 +69,7 @@ fn ann_apply(a0, d, msg, now) =
 
 fn ann_flush(a, now) =
     if not a.on or not a.dirty or now - a.at < 66 then a
+    else if os_platform() == "linux" then (let x = xdr_rects(a.lin, a.color, a.rects) in if x.ok then {a with lin: x, rects: Nil, dirty: false, at: now} else ann_close(a))
     else (let z = win_overlay_draw(a.hwnd, a.canvas, a.w, a.h, 4 * a.w) in {a with dirty: false, at: now})
 
 # A 3 x 3 dot of color c (0xAARRGGBB) at (x, y).
@@ -65,6 +82,19 @@ priv fn line(a, p, q, c) =
     let n0 = if (if dx < 0 then 0 - dx else dx) > (if dy < 0 then 0 - dy else dy) then (if dx < 0 then 0 - dx else dx) else (if dy < 0 then 0 - dy else dy) in
     let n = if n0 > 8192 then 8192 else n0 in
     seq_fold(seq_range(0, n + 1), 0, fn(acc, i) => acc + dot(a, p.x + (if n == 0 then 0 else dx * i / n), p.y + (if n == 0 then 0 else dy * i / n), c))
+
+# The same stroke as squares of 3 x 3, one every 2 points of the screen; outside the screen nothing.
+fn ann_marks(ps, w, h) =
+    let one = fn(x, y) => if x < 1 or y < 1 or x + 2 > w or y + 2 > h then Nil else [{x: x - 1, y: y - 1, w: 3, h: 3}] in
+    let far = fn(p, q) => let dx = if q.x < p.x then p.x - q.x else q.x - p.x in let dy = if q.y < p.y then p.y - q.y else q.y - p.y in if dx > dy then dx else dy in
+    if count(ps) == 1 then
+        one((seq_nth(ps, 0)).x, (seq_nth(ps, 0)).y)
+    else
+        seq_rev(seq_fold(seq_range(1, count(ps)), Nil, fn(acc, i) => let p = seq_nth(ps, i - 1) in let q = seq_nth(ps, i) in let d = far(p, q) in let n = if d > 8192 then 4096 else (d + 1) / 2 in seq_fold(seq_range(0, n + 1), acc, fn(a, k) => let m = one(if n == 0 then p.x else p.x + (q.x - p.x) * k / n, if n == 0 then p.y else p.y + (q.y - p.y) * k / n) in if m == Nil then a else Cons(seq_nth(m, 0), a))))
+
+fn test_ann_marks() =
+    let a = ann_marks([{x: 10, y: 10}, {x: 20, y: 10}], 100, 100) in
+    count(a) == 6 and (seq_nth(a, 0)).x == 9 and (seq_nth(a, 5)).x == 19 and ann_marks([{x: 0, y: 5}], 100, 100) == Nil and count(ann_marks([{x: 50, y: 50}], 100, 100)) == 1 and ann_marks(Nil, 100, 100) == Nil
 
 fn test_ann_points() =
     let ps = [{x: 0, y: 65535}, {x: 300, y: 7}] in

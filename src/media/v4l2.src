@@ -1,0 +1,167 @@
+# v4l2.src: a camera of a Linux computer (Video4Linux 2)
+#
+#   v4l_names() -> [{path, name}]        the devices that give pictures, in the order of their numbers
+#   v4l_none() -> s ; v4l_open(path) -> s        s.ok ; 1280 x 720 or the nearest the camera has
+#   v4l_frame(s) -> {s, has, bgra, w, h}         never waits; s.ok turns false when the camera went away
+#   v4l_close(s) -> v4l_none()
+#
+# The pictures are asked for as YUYV, which nearly every USB camera gives. The driver fills memory of this process (user
+# pointers, taken from the system and not from the language, so it never moves); each picture is copied from there
+# through a memory file, because the language does not read outside its own buffers.
+
+use std/seq
+use ../codec/octets
+
+priv fn max_frame() = 8294400
+
+priv fn yuyv() = 1448695129
+
+fn v4l_none() = {ok: false, fd: 0 - 1, mem: 0 - 1, w: 0, h: 0, line: 0, bufs: Nil, base: 0, all: 0}
+
+priv fn ioctl(fd, req, b) = let r = (unsafe sys_call(16, fd, req, buf_addr(b), 0, 0)) in if buf_len(b) > 0 then r else 0 - 1
+
+priv fn rd32(b, i) = oct_read_le(buf_to_str(b, i, 4), 0, 4)
+
+priv fn wr32(b, i, v) = buf_copy(b, i, oct_le(v, 4), 0, 4)
+
+priv fn open_path(path) =
+    let p = buf_from_str(path + "\0") in
+    let fd = (unsafe sys_call(2, buf_addr(p), 526338, 0, 0, 0)) in
+    if buf_len(p) > 1 then
+        fd
+    else
+        0 - 1
+
+priv fn shut(fd) = if fd >= 0 then (unsafe sys_call(3, fd, 0, 0, 0, 0)) else 0
+
+priv fn text_at(b, i, n) = let t = buf_to_str(b, i, n) in seq_nth(split(t, "\0"), 0)
+
+# A camera also announces a second device without pictures (its settings): bit 1 = pictures, bit 26 = streaming.
+fn v4l_gives(caps) = bit_and(caps, 1) == 1 and bit_and(caps, 67108864) != 0
+
+priv fn name_of(path) =
+    let fd = open_path(path) in
+    if fd < 0 then
+        ""
+    else
+        let b = buf_new(104) in
+        let r = ioctl(fd, 2154321408, b) in
+        let z = shut(fd) in
+        let all = rd32(b, 84) in
+        let caps = if bit_and(all, 2147483648) != 0 then rd32(b, 88) else all in
+        if r == 0 and v4l_gives(caps) then
+            text_at(b, 16, 32)
+        else
+            ""
+
+fn v4l_names() =
+    if os_platform() != "linux" then
+        Nil
+    else
+        seq_filter(seq_map(seq_filter(seq_range(0, 32), fn(i) => fs_path_exists("/dev/video" + str(i)) == 1), fn(i) => let p = "/dev/video" + str(i) in {path: p, name: name_of(p)}), fn(x) => x.name != "")
+
+fn v4l_size_ok(w, h, line, size) = w >= 16 and h >= 16 and w <= 1920 and h <= 1080 and w % 2 == 0 and h % 2 == 0 and line >= 2 * w and line <= 8192 and line * h <= size and size <= max_frame()
+
+# How the driver is given (and gives back) buffer number i, len bytes at x.
+priv fn buffer_of(i, x, len) =
+    let b = wr32(wr32(wr32(wr32(buf_new(88), 0, i), 4, 1), 60, 2), 72, len) in
+    buf_copy(b, 64, oct_le(x, 8), 0, 8)
+
+priv fn page_up(n) = (n + 4095) / 4096 * 4096
+
+priv fn lend(fd, i, x, len) = {at: if x > 0 and ioctl(fd, 3227014671, buffer_of(i, x, len)) == 0 then x else 0, len: len}
+
+fn v4l_open(path) =
+    let fd = if os_platform() == "linux" then open_path(path) else 0 - 1 in
+    if fd < 0 then
+        v4l_none()
+    else
+        let f = wr32(wr32(wr32(wr32(wr32(buf_new(208), 0, 1), 8, 1280), 12, 720), 16, yuyv()), 20, 1) in
+        let r = ioctl(fd, 3234878981, f) in
+        let w = rd32(f, 8) in
+        let h = rd32(f, 12) in
+        let good = r == 0 and rd32(f, 16) == yuyv() and v4l_size_ok(w, h, rd32(f, 24), rd32(f, 28)) in
+        let q = wr32(wr32(wr32(buf_new(20), 0, 4), 4, 1), 8, 2) in
+        let n = if good and ioctl(fd, 3222558216, q) == 0 then rd32(q, 0) else 0 in
+        let each = page_up(rd32(f, 28)) in
+        let base = if n < 1 or n > 16 then 0 else (unsafe sys_call(9, 0, n * each, 3, 34, 0 - 1)) in
+        let bufs = if base <= 0 then Nil else seq_map(seq_range(0, n), fn(i) => lend(fd, i, base + i * each, each)) in
+        let name = buf_from_str("lumedesk-camera\0") in
+        let mem = if bufs == Nil then 0 - 1 else (unsafe sys_call(319, buf_addr(name), 1, 0, 0, 0)) in
+        let on = if mem >= 0 and buf_len(name) > 1 and seq_all(bufs, fn(b) => b.at > 0) == 1 then ioctl(fd, 1074026002, wr32(buf_new(4), 0, 1)) else 1 in
+        let s = {ok: on == 0, fd: fd, mem: mem, w: w, h: h, line: rd32(f, 24), bufs: bufs, base: if base > 0 then base else 0, all: n * each} in
+        if s.ok then s else v4l_close(s)
+
+fn v4l_close(s) =
+    let a = if s.fd >= 0 then ioctl(s.fd, 1074026003, wr32(buf_new(4), 0, 1)) else 0 in
+    let c = shut(s.fd) + shut(s.mem) in
+    let b = if s.base > 0 then (unsafe sys_call(11, s.base, s.all, 0, 0, 0)) else 0 in
+    v4l_none()
+
+# The driver's memory -> the memory file -> a buffer.
+priv fn taken(s, x, n) =
+    let b = buf_new(n) in
+    let k = (unsafe sys_call(18, s.mem, x.at, n, 0, 0)) in
+    let r = if k == n then (unsafe sys_call(17, s.mem, buf_addr(b), n, 0, 0)) else 0 in
+    if r == n then
+        b
+    else
+        buf_new(0)
+
+fn v4l_frame(s) =
+    let no = {s: s, has: false, bgra: "", w: 0, h: 0} in
+    if not s.ok then
+        no
+    else
+        let b = buffer_of(0, 0, 0) in
+        let r = ioctl(s.fd, 3227014673, b) in
+        let i = rd32(b, 0) in
+        if r == 0 - 11 then
+            no
+        else if r != 0 or i >= count(s.bufs) then
+            {no with s: v4l_close(s)}
+        else
+            let x = seq_nth(s.bufs, i) in
+            let n = s.line * s.h in
+            let used = rd32(b, 8) in
+            let p = if n <= x.len and used >= n and bit_and(rd32(b, 12), 64) == 0 then taken(s, x, n) else buf_new(0) in
+            let q = ioctl(s.fd, 3227014671, buffer_of(i, x.at, x.len)) in
+            if q != 0 then
+                {no with s: v4l_close(s)}
+            else if buf_len(p) != n then
+                no
+            else
+                {s: s, has: true, bgra: v4l_bgra(p, s.w, s.h, s.line), w: s.w, h: s.h}
+
+priv fn byte(v) = let x = bit_shr(v, 10) in if v < 0 then 0 else if x > 255 then 255 else x
+
+# YUYV (two points in four bytes, BT.601, 16..235) to 32-bit pictures.
+fn v4l_bgra(p, w, h, line) =
+    let out = buf_new(4 * w * h) in
+    let z = seq_loop(0, w / 2 * h, 0, fn(k, acc) =>
+        let row = k / (w / 2) in
+        let s = row * line + 4 * (k - row * (w / 2)) in
+        let u = buf_get(p, s + 1) - 128 in
+        let v = buf_get(p, s + 3) - 128 in
+        let y1 = 1192 * (buf_get(p, s) - 16) in
+        let y2 = 1192 * (buf_get(p, s + 2) - 16) in
+        let r = 1634 * v in
+        let g = 0 - 401 * u - 833 * v in
+        let b = 2065 * u in
+        let o = 8 * k in
+        let a1 = buf_set(buf_set(buf_set(buf_set(out, o, byte(y1 + b)), o + 1, byte(y1 + g)), o + 2, byte(y1 + r)), o + 3, 255) in
+        let a2 = buf_set(buf_set(buf_set(buf_set(out, o + 4, byte(y2 + b)), o + 5, byte(y2 + g)), o + 6, byte(y2 + r)), o + 7, 255) in
+        0) in
+    buf_to_str(out, 0, 4 * w * h)
+
+law v4l_frame_fits(x: int) = 2 * 1920 * 1080 <= 8294400 and 4 * 1920 * 1080 == 8294400
+
+# White, black, and the red of the colour bars.
+fn test_v4l_bgra() =
+    let of = fn(y, u, v) => slice(v4l_bgra(buf_from_str(chr(y) + chr(u) + chr(y) + chr(v)), 2, 1, 4), 0, 4) in
+    let red = of(81, 90, 240) in
+    of(235, 128, 128) == "\xfe\xfe\xfe\xff" and of(16, 128, 128) == "\0\0\0\xff" and ord(at(red, 2)) > 250 and ord(at(red, 0)) < 4 and ord(at(red, 1)) < 4 and count(v4l_bgra(buf_new(2 * 8 * 4 + 3 * 4), 6, 4, 16)) == 96
+
+fn test_v4l_checks() = v4l_gives(77594625) and not v4l_gives(77594624) and v4l_size_ok(1280, 720, 2560, 1843200) and not v4l_size_ok(1280, 720, 2560, 1843199) and not v4l_size_ok(1281, 720, 4096, 8000000) and not v4l_size_ok(0, 0, 0, 0)
+
+fn test_v4l_absent() = not (v4l_open("/dev/null")).ok and not (v4l_frame(v4l_none())).has and not (v4l_close(v4l_none())).ok

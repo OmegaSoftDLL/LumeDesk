@@ -20,7 +20,7 @@
 # no papel de servidor; o resto é descartado. Datagrama vindo de um IP que não
 # está no netmap já foi recusado pelo socket mágico (05 §4.4).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../identity/identity
@@ -49,7 +49,13 @@ priv fn with_ev(qm, e) = {qm with event_list: socket.snoc(qm.event_list, e)}
 
 fn over_mesh_event_list(qm) = {xs: qm.event_list, qm: {qm with event_list: Nil}}
 
-priv fn find(qm, key) = seq_fold(qm.conns, {found: false, x: {key: "", remote: address.sock_empty(), c: connection.connection_new("", connection.cfg_client("", ""), "", "", "", 0)}}, fn(acc, x) => if not acc.found and x.key == key then {found: true, x: x} else acc)
+# A connection that ended left the table in the same step (collect), so a key that is not there answers a closed one: as an
+# open one it hid the end from whoever was waiting, and a session or a file stayed stuck for ever (20/12/2026).
+priv fn gone() = {(connection.connection_new("", connection.cfg_client("", ""), "", "", "", 0)) with closed: true}
+
+fn test_om_gone_is_closed() = (cxn({id: "", cfg_srv: "", conns: Nil, event_list: Nil}, "k")).closed
+
+priv fn find(qm, key) = seq_fold(qm.conns, {found: false, x: {key: "", remote: address.sock_empty(), c: gone()}}, fn(acc, x) => if not acc.found and x.key == key then {found: true, x: x} else acc)
 
 fn cxn(qm, key) = (find(qm, key)).x.c
 
@@ -198,11 +204,11 @@ fn three_processes_quic(f) = three_processes_quic_on(10, f)
 
 fn three_processes_quic_on(d, f) =
     let p = test_ports.range(d) in
-    let pr = os_fork() in
+    let pr = (unsafe os_fork()) in
     if pr == 0 then
         os_exit(test_ports.guarded(fn() => node.relay_alive(p, 9000)))
     else
-        let pbid = os_fork() in
+        let pbid = (unsafe os_fork()) in
         if pbid == 0 then
             os_exit(test_ports.guarded(fn() => node_b_quic(p, 8000)))
         else

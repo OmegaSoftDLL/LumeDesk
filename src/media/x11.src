@@ -1,0 +1,680 @@
+# x11.src — screen capture and input on Linux through the X11 protocol, over the X server's Unix socket
+#
+# No library: the socket is opened with sys_call (Linux x86-64 numbers: read 0, write 1, close 3, socket 41,
+# connect 42, setsockopt 54), and the X11 core protocol (X Window System Protocol, X Consortium Standard, X11R7.7) and
+# the XTEST extension (XTEST Extension Protocol 2.2) are written here. It works with Xorg and with XWayland: GNOME, KDE
+# and WSLg run X programs through it. On a Wayland desktop XWayland shows only the X windows, so there the picture is
+# partial until a portal path exists.
+#
+# Security: every length the server sends is checked before allocating: the setup reply at most x11_max_setup()
+# bytes, an image exactly the 4 * w * h bytes asked for. A socket read or write waits at most x11_timeout_s() seconds,
+# so a stuck server never blocks the agent. Only a local display (":N") is used, never TCP; the MIT-MAGIC-COOKIE-1 of
+# $XAUTHORITY (or ~/.Xauthority) goes only to that local socket.
+#
+#   x11_display(text) -> {ok, n}                 ":0", ":0.0" -> 0; a host name or TCP display is refused
+#   x11_open() -> c                              c.ok false (c.err) without a server; $DISPLAY, default ":0"
+#   x11_open_screen() -> c                       the same with DAMAGE and RANDR ready, when the server has them
+#   x11_capture(c) -> {ok, err, c, bgra, w, h}   the whole root window as BGRA (depth 24 or 32, 32 bits per pixel)
+#   x11_capture_at(c, x, y, w, h)                the same for one rectangle (one monitor)
+#   x11_poll(c) -> c                             takes the waiting events; c.rev grows when the screen changed
+#   x11_layout(c) -> {ok, c, w, h, mons: [{x, y, w, h, primary, name}]}   the root size and the monitors now
+#   x11_text(c, cp) -> c                         types one character, whatever the keyboard layout is
+#   x11_motion_rel(c, dx, dy) -> c               moves the pointer by (dx, dy)
+#   x11_open_input() -> c                        a connection with XTEST; c.ok false without it
+#   x11_key(c, keycode, down), x11_button(c, b, down), x11_motion(c, x, y), x11_wheel(c, delta, horizontal) -> c
+#   x11_keycode(scan, ext) -> X keycode          PC set-1 scan code (as session/input.src gives) -> evdev + 8; 0 = none
+#   x11_button_of(b) -> X button                 1 left, 2 right, 3 middle, 4 back, 5 forward -> 1, 3, 2, 8, 9
+#   x11_locks(c) -> {c, caps, num}
+#   x11_close(c) -> 0
+#   x11_none() -> c                              closed (c.ok false)
+
+use ../service/linux_seat
+use std/seq
+use std/sysinfo
+use ../codec/octets
+
+fn x11_max_setup() = 1048576
+
+fn x11_timeout_s() = 2
+
+fn x11_max_side() = 16384
+
+law x11_limits() = x11_max_setup() <= 1048576 and x11_timeout_s() > 0 and x11_timeout_s() <= 2 and x11_max_side() <= 16384
+
+# An image reply is accepted only when its length is exactly what was asked: w x h pixels of 4 bytes.
+fn x11_image_len(w: int, h: int)
+  requires w >= 0 and w <= 16384 and h >= 0 and h <= 16384
+  ensures result >= 0
+= 4 * w * h
+
+# ---- Socket (sys_call)
+
+priv fn sys_read() = 0
+
+priv fn sys_write() = 1
+
+priv fn sys_close() = 3
+
+priv fn sys_socket() = 41
+
+priv fn sys_connect() = 42
+
+priv fn sys_setsockopt() = 54
+
+# AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC; SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO.
+priv fn af_unix() = 1
+
+priv fn stream_cloexec() = 524289
+
+priv fn sol_socket() = 1
+
+priv fn so_rcvtimeo() = 20
+
+priv fn so_sndtimeo() = 21
+
+fn x11_display(t) =
+    if count(t) < 2 or at(t, 0) != ":" then
+        {ok: false, n: 0}
+    else
+        let dot = seq_fold(seq_range(1, count(t)), count(t), fn(acc, i) => if acc == count(t) and at(t, i) == "." then i else acc) in
+        let num = slice(t, 1, dot) in
+        let digits = count(num) > 0 and count(num) <= 4 and seq_all(seq_range(0, count(num)), fn(i) => let o = ord(at(num, i)) in o >= 48 and o <= 57) == 1 in
+        if digits then {ok: true, n: toint(num)} else {ok: false, n: 0}
+
+priv fn sock_path(n) = "/tmp/.X11-unix/X" + str(n)
+
+priv fn unix_connect(path) =
+    let fd = (unsafe sys_call(sys_socket(), af_unix(), stream_cloexec(), 0, 0, 0)) in
+    if fd < 0 then
+        0 - 1
+    else
+        let a = buf_new(110) in
+        let f = buf_set(a, 0, af_unix()) in
+        let p = buf_copy(a, 2, path, 0, count(path)) in
+        let tv = buf_new(16) in
+        let s = buf_set(tv, 0, x11_timeout_s()) in
+        let r1 = (unsafe sys_call(sys_setsockopt(), fd, sol_socket(), so_rcvtimeo(), buf_addr(tv), 16)) in
+        let r2 = (unsafe sys_call(sys_setsockopt(), fd, sol_socket(), so_sndtimeo(), buf_addr(tv), 16)) in
+        let r = (unsafe sys_call(sys_connect(), fd, buf_addr(a), 3 + count(path), 0, 0)) in
+        if r < 0 or r1 < 0 or r2 < 0 or buf_len(a) != 110 or buf_len(tv) != 16 or count(path) > 100 then
+            let z = (unsafe sys_call(sys_close(), fd, 0, 0, 0, 0)) in
+            0 - 1
+        else
+            fd
+
+priv fn write_from(fd, b, off, n) =
+    if off >= n then
+        true
+    else
+        let k = (unsafe sys_call(sys_write(), fd, buf_addr(b) + off, n - off, 0, 0)) in
+        if k <= 0 then
+            false
+        else
+            write_from(fd, b, off + k, n)
+
+priv fn send(fd, s) = let b = buf_from_str(s) in let ok = write_from(fd, b, 0, count(s)) in ok and buf_len(b) == count(s)
+
+priv fn read_into(fd, b, off, n) =
+    if off >= n then
+        true
+    else
+        let k = (unsafe sys_call(sys_read(), fd, buf_addr(b) + off, n - off, 0, 0)) in
+        if k <= 0 then
+            false
+        else
+            read_into(fd, b, off + k, n)
+
+# n bytes, or {ok: false} on a timeout, a closed socket or an n beyond the limit given.
+priv fn recv(fd, n, limit) =
+    if n < 0 or n > limit then
+        {ok: false, data: ""}
+    else if n == 0 then
+        {ok: true, data: ""}
+    else
+        let b = buf_new(n) in
+        if read_into(fd, b, 0, n) then
+            {ok: true, data: buf_to_str(b, 0, n)}
+        else
+            {ok: false, data: ""}
+
+# ---- Bytes
+
+priv fn u16(v) = oct_le(v, 2)
+
+priv fn u32(v) = oct_le(v, 4)
+
+priv fn pad4(n) = (4 - n % 4) % 4
+
+priv fn padded(s) = s + oct_repeat(0, pad4(count(s)))
+
+priv fn rd16(s, i) = oct_read_le(s, i, 2)
+
+priv fn rd32(s, i) = oct_read_le(s, i, 4)
+
+priv fn rd8(s, i) = ord(at(s, i))
+
+# ---- Connection setup (X11 protocol, "Connection Setup")
+
+fn x11_setup_request(name, data) = "l\0" + u16(11) + u16(0) + u16(count(name)) + u16(count(data)) + "\0\0" + padded(name) + padded(data)
+
+# damage / damage_ev = the DAMAGE extension's opcode and event number (0 = not there), damage_id = our region; rev = how
+# many times the screen is known to have changed; randr = its opcode; typed = keycodes this program gave a character to.
+fn x11_none() = {ok: false, err: "", fd: 0 - 1, root: 0, w: 0, h: 0, seq: 0, xtest: 0, at: 0, base: 0, key_lo: 8, key_hi: 255, damage: 0, damage_ev: 0, damage_id: 0, armed: false, rev: 1, randr: 0, typed: Nil, vt: ""}
+
+priv fn none(err) = {(x11_none()) with err: err}
+
+# The additional data of a successful setup reply: the first screen's root window and size, and the image format of
+# its depth (32 bits per pixel, least significant byte first, so the bytes are B, G, R, X).
+fn x11_parse_setup(s) =
+    if count(s) < 32 then
+        {ok: false, err: "setup reply too short", root: 0, w: 0, h: 0, base: 0, key_lo: 8, key_hi: 255}
+    else
+        let vlen = rd16(s, 16) in
+        let screens = rd8(s, 20) in
+        let nfmt = rd8(s, 21) in
+        let order = rd8(s, 22) in
+        let fmt_at = 32 + vlen + pad4(vlen) in
+        let scr = fmt_at + 8 * nfmt in
+        if screens < 1 or count(s) < scr + 40 then
+            {ok: false, err: "setup reply without a screen", root: 0, w: 0, h: 0, base: 0, key_lo: 8, key_hi: 255}
+        else
+            let depth = rd8(s, scr + 38) in
+            let bpp = seq_fold(seq_range(0, nfmt), 0, fn(acc, i) => if rd8(s, fmt_at + 8 * i) == depth then rd8(s, fmt_at + 8 * i + 1) else acc) in
+            let w = rd16(s, scr + 20) in
+            let h = rd16(s, scr + 22) in
+            if order != 0 then
+                {ok: false, err: "the X server sends images most significant byte first", root: 0, w: 0, h: 0, base: 0, key_lo: 8, key_hi: 255}
+            else if bpp != 32 or (depth != 24 and depth != 32) then
+                {ok: false, err: "the screen is not 24 or 32 bits deep with 32 bits per pixel", root: 0, w: 0, h: 0, base: 0, key_lo: 8, key_hi: 255}
+            else if w < 2 or h < 2 or w > x11_max_side() or h > x11_max_side() then
+                {ok: false, err: "screen size outside the limits", root: 0, w: 0, h: 0, base: 0, key_lo: 8, key_hi: 255}
+            else
+                {ok: true, err: "", root: rd32(s, scr), w: w, h: h, base: rd32(s, 4), key_lo: rd8(s, 26), key_hi: rd8(s, 27)}
+
+# ---- ~/.Xauthority: family u16, address, number, name, data (each a big-endian u16 length and the bytes)
+
+priv fn xa_field(t, i) =
+    if i + 2 > count(t) then
+        {ok: false, v: "", next: i}
+    else
+        let n = oct_read_be(t, i, 2) in
+        if i + 2 + n > count(t) then
+            {ok: false, v: "", next: i}
+        else
+            {ok: true, v: slice(t, i + 2, i + 2 + n), next: i + 2 + n}
+
+# The cookie for display n: an entry with that number (or none) and name MIT-MAGIC-COOKIE-1, local (256) or any
+# (65535) family. At most 64 entries are read.
+fn x11_cookie(t, n) = xa_go(t, 0, str(n), 0)
+
+priv fn xa_go(t, i, num, k) =
+    if k >= 64 or i + 2 > count(t) then
+        ""
+    else
+        let fam = oct_read_be(t, i, 2) in
+        let a = xa_field(t, i + 2) in
+        let b = if a.ok then xa_field(t, a.next) else a in
+        let c = if b.ok then xa_field(t, b.next) else b in
+        let d = if c.ok then xa_field(t, c.next) else c in
+        if not d.ok then
+            ""
+        else if (fam == 256 or fam == 65535) and (b.v == num or b.v == "") and c.v == "MIT-MAGIC-COOKIE-1" and count(d.v) == 16 then
+            d.v
+        else
+            xa_go(t, d.next, num, k + 1)
+
+priv fn xauth_file() =
+    let e = os_getenv("XAUTHORITY") in
+    if e != "" then
+        e
+    else
+        let h = os_getenv("HOME") in
+        if h == "" then
+            ""
+        else
+            h + "/.Xauthority"
+
+priv fn cookie_for(n, auth) =
+    let p = if auth != "" then auth else xauth_file() in
+    if p == "" or fs_path_exists(p) != 1 or fs_size(p) > 65536 then
+        ""
+    else
+        x11_cookie(fs_read_file(p), n)
+
+fn x11_open() =
+    if os_platform() != "linux" then
+        none("not_linux")
+    else
+        let dv = os_getenv("DISPLAY") in
+        # The service is not in anybody's session: it takes the server of the visible terminal and that server's file.
+        let sv = if dv == "" and lst_root() then lst_xserver() else {ok: false, n: 0, auth: "", vt: ""} in
+        let vt = if sv.ok then lst_vt() else "" in
+        let d = if sv.ok then {ok: true, n: sv.n} else x11_display(if dv == "" then ":0" else dv) in
+        if not d.ok then
+            none("only a local X display (:N) is used")
+        else
+            let fd = unix_connect(sock_path(d.n)) in
+            if fd < 0 then
+                none("no X server on " + sock_path(d.n))
+            else
+                let ck = cookie_for(d.n, sv.auth) in
+                let sent = send(fd, x11_setup_request(if ck == "" then "" else "MIT-MAGIC-COOKIE-1", ck)) in
+                let hd = if sent then recv(fd, 8, 8) else {ok: false, data: ""} in
+                let more = if hd.ok then recv(fd, 4 * rd16(hd.data, 6), x11_max_setup()) else {ok: false, data: ""} in
+                if not hd.ok or not more.ok then
+                    fail_close(fd, "the X server did not answer the setup")
+                else if rd8(hd.data, 0) != 1 then
+                    fail_close(fd, "the X server refused the connection: " + slice(more.data, 0, rd8(hd.data, 1)))
+                else
+                    let p = x11_parse_setup(more.data) in
+                    if not p.ok then fail_close(fd, p.err) else {(x11_none()) with ok: true, fd: fd, root: p.root, w: p.w, h: p.h, base: p.base, key_lo: p.key_lo, key_hi: p.key_hi, vt: vt}
+
+# Another person's session (or the login screen) is being shown now: this server is not the visible one any more.
+fn x11_moved(c) = c.ok and c.vt != "" and lst_vt() != c.vt
+
+priv fn fail_close(fd, err) = let z = (unsafe sys_call(sys_close(), fd, 0, 0, 0, 0)) in none(err)
+
+fn x11_close(c) = if c.fd >= 0 then let z = (unsafe sys_call(sys_close(), c.fd, 0, 0, 0, 0)) in 0 else 0
+
+# ---- Replies: events are skipped; an error for this request fails it, one for an earlier request is skipped
+
+# A DamageNotify that comes in between is counted in c.rev: it would not be sent again until the region is emptied.
+priv fn wait_reply(c, want, n) =
+    if n >= 4096 then
+        {ok: false, err: "no reply from the X server", head: "", c: {c with ok: false}}
+    else
+        let r = recv(c.fd, 32, 32) in
+        if not r.ok then
+            {ok: false, err: "the X server stopped answering", head: "", c: {c with ok: false}}
+        else
+            let kind = rd8(r.data, 0) in
+            let sq = rd16(r.data, 2) in
+            if kind == 1 and sq == want then
+                {ok: true, err: "", head: r.data, c: c}
+            else if kind == 0 and sq == want then
+                {ok: false, err: "X error " + str(rd8(r.data, 1)), head: "", c: c}
+            else if kind == 1 or bit_and(kind, 127) == 35 then
+                # A reply to an earlier request (or a generic event) carries extra data that must be read away.
+                let x = recv(c.fd, 4 * rd32(r.data, 4), x11_max_setup()) in
+                if x.ok then wait_reply(c, want, n + 1) else {ok: false, err: "reply too long", head: "", c: {c with ok: false}}
+            else
+                wait_reply(seen_event(c, kind), want, n + 1)
+
+priv fn seen_event(c, kind) =
+    if c.damage_ev > 0 and bit_and(kind, 127) == c.damage_ev then
+        {c with rev: c.rev + 1, armed: false}
+    else
+        c
+
+# A request that has a reply: {ok, err, c, head, data}; the data after the head is at most limit bytes.
+priv fn ask(c0, req, limit) =
+    let c = next(c0) in
+    if not c0.ok or not send(c.fd, req) then
+        {ok: false, err: "the X server stopped answering", c: {c with ok: false}, head: "", data: ""}
+    else
+        let r = wait_reply(c, c.seq, 0) in
+        if not r.ok then
+            {ok: false, err: r.err, c: r.c, head: "", data: ""}
+        else
+            let d = recv(c.fd, 4 * rd32(r.head, 4), limit) in
+            if d.ok then {ok: true, err: "", c: r.c, head: r.head, data: d.data} else {ok: false, err: "the reply did not arrive", c: {r.c with ok: false}, head: "", data: ""}
+
+# A request without a reply.
+priv fn tell(c0, req) =
+    let c = next(c0) in
+    if c0.ok and send(c.fd, req) then
+        c
+    else
+        {c with ok: false, err: "the X server stopped answering"}
+
+# For x11_clip.src: a request with a small reply, one without, and the next event or reply that already arrived.
+fn x11_ask(c, req) = ask(c, req, 4096)
+
+fn x11_tell(c, req) = tell(c, req)
+
+fn x11_event(c) =
+    if not c.ok or not readable(c.fd) then
+        {has: false, c: c, head: "", data: ""}
+    else
+        let r = recv(c.fd, 32, 32) in
+        let kind = if r.ok then rd8(r.data, 0) else 0 in
+        let x = if r.ok and (kind == 1 or bit_and(kind, 127) == 35) then recv(c.fd, 4 * rd32(r.data, 4), x11_max_setup()) else {ok: r.ok, data: ""} in
+        {has: x.ok, c: if x.ok then c else {c with ok: false, err: "the X server stopped answering"}, head: r.data, data: x.data}
+
+fn x11_extension(c, name) = extension(c, name)
+
+priv fn next(c) = {c with seq: (c.seq + 1) % 65536}
+
+# ---- GetImage (opcode 73), ZPixmap of the whole root window
+
+fn x11_get_image_request(root, w, h) = "\x49\x02" + u16(5) + u32(root) + u16(0) + u16(0) + u16(w) + u16(h) + "\xff\xff\xff\xff"
+
+fn x11_get_image_at_request(root, x, y, w, h) = "\x49\x02" + u16(5) + u32(root) + u16(x) + u16(y) + u16(w) + u16(h) + "\xff\xff\xff\xff"
+
+fn x11_capture(c) = x11_capture_at(c, 0, 0, c.w, c.h)
+
+# The region is emptied before the picture is taken: what changes after that is announced again, so nothing is lost.
+fn x11_capture_at(c0, x, y, w, h) =
+    if not c0.ok or x < 0 or y < 0 or w < 1 or h < 1 or w > x11_max_side() or h > x11_max_side() then
+        {ok: false, err: "closed", c: c0, bgra: "", w: 0, h: 0}
+    else
+        let c = if c0.damage_id > 0 and not c0.armed then {(tell(c0, x11_damage_subtract_request(c0.damage, c0.damage_id))) with armed: true} else c0 in
+        let r = ask(c, x11_get_image_at_request(c.root, x, y, w, h), x11_image_len(w, h)) in
+        if not r.ok then
+            {ok: false, err: r.err, c: r.c, bgra: "", w: 0, h: 0}
+        else if count(r.data) != x11_image_len(w, h) then
+            {ok: false, err: "image of an unexpected size", c: r.c, bgra: "", w: 0, h: 0}
+        else
+            {ok: true, err: "", c: r.c, bgra: r.data, w: w, h: h}
+
+# ---- DAMAGE (Damage Extension 1.1): the server says when something on the screen changed, so a still screen costs no
+# picture. RANDR 1.5 (GetMonitors): where each monitor is.
+
+priv fn extension(c, name) =
+    let r = ask(c, x11_query_extension_request(name), 0) in
+    if r.ok and rd8(r.head, 8) == 1 then
+        {c: r.c, major: rd8(r.head, 9), ev: rd8(r.head, 10)}
+    else
+        {c: r.c, major: 0, ev: 0}
+
+fn x11_version_request(major, a, b) = chr(major) + "\0" + u16(3) + u32(a) + u32(b)
+
+# DamageCreate, level 3 (NonEmpty): one event when the empty region gets something.
+fn x11_damage_create_request(major, id, root) = chr(major) + "\x01" + u16(4) + u32(id) + u32(root) + "\x03\0\0\0"
+
+# DamageSubtract is 3 (2 destroys, with another length): with 2 the server refused it and never told of a change again.
+fn x11_damage_subtract_request(major, id) = chr(major) + "\x03" + u16(4) + u32(id) + u32(0) + u32(0)
+
+fn x11_open_screen() =
+    let c0 = x11_open() in
+    if not c0.ok then
+        c0
+    else
+        let d = extension(c0, "DAMAGE") in
+        let v = if d.major > 0 then ask(d.c, x11_version_request(d.major, 1, 1), 0) else {ok: false, err: "", c: d.c, head: "", data: ""} in
+        let c1 = if v.ok then {(tell(v.c, x11_damage_create_request(d.major, v.c.base, v.c.root))) with damage: d.major, damage_ev: d.ev, damage_id: v.c.base} else v.c in
+        let m = extension(c1, "RANDR") in
+        let w = if m.major > 0 then ask(m.c, x11_version_request(m.major, 1, 5), 0) else {ok: false, err: "", c: m.c, head: "", data: ""} in
+        let five = w.ok and (rd32(w.head, 8) > 1 or (rd32(w.head, 8) == 1 and rd32(w.head, 12) >= 5)) in
+        let c2 = {w.c with randr: if five then m.major else 0} in
+        if c2.ok then c2 else (let z = x11_close(c2) in none("the X server stopped answering"))
+
+# poll(2) with no wait: is there something to read?
+priv fn readable(fd) =
+    let p = buf_new(8) in
+    let a = buf_copy(p, 0, u32(fd) + u16(1) + u16(0), 0, 8) in
+    let r = (unsafe sys_call(7, buf_addr(p), 1, 0, 0, 0)) in
+    r > 0 and buf_len(p) == 8
+
+fn x11_poll(c) = poll_go(c, 0)
+
+priv fn poll_go(c, n) =
+    if not c.ok or n >= 4096 or not readable(c.fd) then
+        c
+    else
+        let r = recv(c.fd, 32, 32) in
+        if not r.ok then
+            {c with ok: false, err: "the X server stopped answering"}
+        else
+            let kind = rd8(r.data, 0) in
+            let x = if kind == 1 or bit_and(kind, 127) == 35 then recv(c.fd, 4 * rd32(r.data, 4), x11_max_setup()) else {ok: true, data: ""} in
+            if x.ok then poll_go(seen_event(c, kind), n + 1) else {c with ok: false, err: "the X server sent too much"}
+
+fn x11_max_monitors() = 16
+
+# Without RANDR 1.5 the whole root window is one monitor.
+fn x11_layout(c0) =
+    let g = ask(c0, "\x0e\0" + u16(2) + u32(c0.root), 0) in
+    if not g.ok then
+        {ok: false, c: g.c, w: 0, h: 0, mons: Nil}
+    else
+        let w = rd16(g.head, 16) in
+        let h = rd16(g.head, 18) in
+        let one = [{x: 0, y: 0, w: w, h: h, primary: true, name: "X11 display"}] in
+        if w < 2 or h < 2 or w > x11_max_side() or h > x11_max_side() then
+            {ok: false, c: g.c, w: 0, h: 0, mons: Nil}
+        else if g.c.randr == 0 then
+            {ok: true, c: g.c, w: w, h: h, mons: one}
+        else
+            let r = ask(g.c, chr(g.c.randr) + "\x2a" + u16(3) + u32(g.c.root) + "\x01\0\0\0", 65536) in
+            let ms = if r.ok then x11_parse_monitors(r.head, r.data, w, h) else Nil in
+            let nm = seq_fold(ms, {c: r.c, xs: Nil}, fn(acc, m) => let a = ask(acc.c, "\x11\0" + u16(2) + u32(m.atom), 1024) in {c: a.c, xs: Cons({x: m.x, y: m.y, w: m.w, h: m.h, primary: m.primary, name: if a.ok and rd16(a.head, 8) <= count(a.data) then x11_plain(slice(a.data, 0, rd16(a.head, 8))) else "X11 display"}, acc.xs)}) in
+            {ok: nm.c.ok, c: nm.c, w: w, h: h, mons: if ms == Nil then one else seq_rev(nm.xs)}
+
+# A monitor's name comes from the server: printable ASCII, at most 40 characters.
+fn x11_plain(t) = seq_fold(seq_range(0, if count(t) > 40 then 40 else count(t)), "", fn(acc, i) => let o = ord(at(t, i)) in acc + (if o >= 32 and o < 127 then at(t, i) else "?"))
+
+# Each entry has 24 bytes and 4 per output. Monitors outside the root window are left out; sizes are made even.
+fn x11_parse_monitors(head, data, w, h) =
+    let n = rd32(head, 12) in
+    let r = seq_fold(seq_range(0, if n > x11_max_monitors() then x11_max_monitors() else n), {i: 0, xs: Nil}, fn(acc, k) =>
+        if acc.i + 24 > count(data) then acc
+        else
+            let m = {atom: rd32(data, acc.i), primary: rd8(data, acc.i + 4) != 0, x: rd16(data, acc.i + 8), y: rd16(data, acc.i + 10), w: rd16(data, acc.i + 12) / 2 * 2, h: rd16(data, acc.i + 14) / 2 * 2} in
+            {i: acc.i + 24 + 4 * rd16(data, acc.i + 6), xs: if m.w < 16 or m.h < 16 or m.x + m.w > w or m.y + m.h > h then acc.xs else Cons(m, acc.xs)}) in
+    let xs = seq_rev(r.xs) in
+    if xs == Nil or seq_any(xs, fn(m) => m.primary) == 1 then xs else Cons({(seq_nth(xs, 0)) with primary: true}, seq_drop(xs, 1))
+
+# ---- XTEST
+
+fn x11_query_extension_request(name) = "\x62\0" + u16(2 + (count(name) + pad4(count(name))) / 4) + u16(count(name)) + "\0\0" + padded(name)
+
+fn x11_open_input() =
+    let c0 = x11_open() in
+    if not c0.ok then
+        c0
+    else
+        let x = extension(c0, "XTEST") in
+        if x.major == 0 then (let z = x11_close(x.c) in none("the X server has no XTEST extension")) else {x.c with xtest: x.major}
+
+# xXTestFakeInputReq (36 bytes): type 2/3 key press/release, 4/5 button press/release, 6 motion (detail 0 = absolute).
+fn x11_fake_input_request(major, kind, detail, root, x, y) = chr(major) + "\x02" + u16(9) + chr(kind) + chr(detail) + "\0\0" + u32(0) + u32(root) + oct_repeat(0, 8) + u16(x) + u16(y) + oct_repeat(0, 8)
+
+priv fn fake(c, kind, detail, x, y) =
+    if not c.ok or c.xtest == 0 or detail < 0 or detail > 255 then
+        c
+    else
+        let c1 = next(c) in
+        if send(c1.fd, x11_fake_input_request(c1.xtest, kind, detail, c1.root, x, y)) then c1 else {c1 with ok: false, err: "the X server stopped answering"}
+
+fn x11_key(c, keycode, down) = if keycode < 8 then c else fake(c, if down then 2 else 3, keycode, 0, 0)
+
+fn x11_button(c, b, down) = fake(c, if down then 4 else 5, b, 0, 0)
+
+priv fn clamp(v, hi) = if v < 0 then 0 else if v > hi then hi else v
+
+fn x11_motion(c, x, y) = fake(c, 6, 0, clamp(x, c.w - 1), clamp(y, c.h - 1))
+
+# Motion with detail 1 is relative; the server keeps the pointer on the screen.
+fn x11_motion_rel(c, dx, dy) = fake(c, 6, 1, bit_and(dx, 65535), bit_and(dy, 65535))
+
+fn x11_button_of(b) = if b == 1 then 1 else if b == 2 then 3 else if b == 3 then 2 else if b == 4 then 8 else 9
+
+# One press and release per notch of 120 (WHEEL_DELTA); up is 4, down 5, left 6, right 7. At most 20 notches.
+fn x11_wheel_button(delta, horizontal) = if horizontal then (if delta > 0 then 7 else 6) else if delta > 0 then 4 else 5
+
+fn x11_notches(delta) =
+    let a = if delta < 0 then 0 - delta else delta in
+    let n = a / 120 in
+    if n < 1 then
+        1
+    else if n > 20 then
+        20
+    else
+        n
+
+fn x11_wheel(c, delta, horizontal) =
+    if delta == 0 then
+        c
+    else
+        let b = x11_wheel_button(delta, horizontal) in
+        seq_fold(seq_range(0, x11_notches(delta)), c, fn(acc, i) => x11_button(x11_button(acc, b, true), b, false))
+
+# GetKeyboardControl (opcode 103): led-mask bit 0 is Caps Lock, bit 1 Num Lock.
+fn x11_locks(c0) =
+    if not c0.ok then
+        {c: c0, caps: false, num: false}
+    else
+        let r = ask(c0, "\x67\0" + u16(1), 64) in
+        if not r.ok then
+            {c: r.c, caps: false, num: false}
+        else
+            let leds = rd32(r.head, 8) in
+            {c: r.c, caps: bit_and(leds, 1) != 0, num: bit_and(leds, 2) != 0}
+
+# ---- One typed character (paste as typing, text of the MCP tools)
+#
+# As SendInput with KEYEVENTF_UNICODE on Windows, the result does not depend on the keyboard layout: when the layout has
+# the character on a key, alone or with Shift, that key is pressed; otherwise a keycode no key uses gets the character
+# (ChangeKeyboardMapping) and is pressed. Such keycodes are kept and used again in turn, and x11_untype empties them.
+
+# The X keysym of a Unicode character: itself in Latin-1, 0x01000000 + code point beyond it.
+fn x11_keysym(cp) =
+    if cp == 10 or cp == 13 then
+        65293
+    else if cp == 9 then
+        65289
+    else if cp >= 32 and cp < 127 or cp >= 160 and cp < 256 then
+        cp
+    else if cp < 32 or cp > 1114111 or cp >= 127 and cp < 160 then
+        0
+    else
+        16777216 + cp
+
+priv fn letter(cp) = cp >= 65 and cp <= 90 or cp >= 97 and cp <= 122 or cp >= 192 and cp <= 254 and cp != 215 and cp != 247 and cp != 223
+
+# map = the keysyms of the keycodes from lo, per of them each. Where sym is in the keyboard group in use: {code, shift}
+# (code 0 = nowhere on the first two levels), and a keycode with nothing on it (0 = none left).
+fn x11_find_key(map, lo, per, group, sym) =
+    let n = if per < 1 then 0 else count(map) / 4 / per in
+    let base = if per >= 2 * group + 2 then 2 * group else 0 in
+    seq_fold(seq_range(0, n), {code: 0, shift: false, free: 0}, fn(acc, i) =>
+        let v = fn(j) => if j < per then rd32(map, 4 * (i * per + j)) else 0 in
+        if v(0) == 0 and seq_all(seq_range(0, per), fn(j) => v(j) == 0) == 1 then {acc with free: lo + i}
+        else if acc.code == 0 and v(base) == sym then {acc with code: lo + i, shift: false}
+        else if acc.code == 0 and v(base + 1) == sym then {acc with code: lo + i, shift: true}
+        else acc)
+
+# The keycodes that hold a character typed by this program: beyond the main keys, the same character on both levels, as
+# x11_change_key_request writes it. There are only about twenty free ones, and a node that was killed gave none back: the
+# next one could not type anything new (21/12/2026). They are used again, and given back when a session ends.
+fn x11_borrowed(map, lo, per) =
+    let n = if per < 2 then 0 else count(map) / 4 / per in
+    seq_filter(seq_map(seq_range(0, n), fn(i) => let a = rd32(map, 4 * i * per) in if lo + i >= 93 and a == rd32(map, 4 * i * per + 4) and ((a > 32 and a < 256) or (a > 16777216 and a <= 16777216 + 1114111)) then lo + i else 0), fn(c) => c > 0)
+
+fn test_x11_borrowed() =
+    let u = 16777216 + 8364 in
+    let m = u32(97) + u32(97) + u32(u) + u32(u) + u32(187) + u32(0) + u32(65421) + u32(65421) + u32(64) + u32(64) + u32(0) + u32(0) in
+    x11_borrowed(m, 92, 2) == [93, 96] and x11_borrowed(m, 20, 2) == Nil and x11_borrowed(m, 92, 1) == Nil
+
+fn x11_change_key_request(code, sym) = "\x64\x01" + u16(4) + chr(code) + "\x02\0\0" + u32(sym) + u32(sym)
+
+priv fn shift_code() = 50
+
+fn x11_text(c0, cp) =
+    let sym = x11_keysym(cp) in
+    if sym == 0 or not c0.ok or c0.key_hi < c0.key_lo then
+        c0
+    else
+        let q = ask(c0, "\x26\0" + u16(2) + u32(c0.root), 0) in
+        let state = if q.ok then rd16(q.head, 24) else 0 in
+        let m0 = ask(q.c, "\x65\0" + u16(2) + chr(c0.key_lo) + chr(c0.key_hi - c0.key_lo + 1) + "\0\0", 65536) in
+        let m = if m0.ok and c0.typed == Nil then {m0 with c: {m0.c with typed: x11_borrowed(m0.data, c0.key_lo, rd8(m0.head, 1))}} else m0 in
+        if not m.ok then
+            m.c
+        else
+            let k = x11_find_key(m.data, c0.key_lo, rd8(m.head, 1), bit_and(bit_shr(state, 13), 3), sym) in
+            # Caps Lock turns the letters of the layout; Shift, Ctrl or Alt held by the viewer would change the key too.
+            let caps = bit_and(state, 2) != 0 and letter(cp) in
+            if k.code > 0 and bit_and(state, 77) == 0 then
+                tap(m.c, k.code, k.shift != caps)
+            else
+                let f = if k.free > 0 then {code: k.free, c: m.c} else if m.c.typed == Nil then {code: 0, c: m.c} else (let w = os_sleep_ms(60) in {code: seq_nth(m.c.typed, 0), c: {m.c with typed: seq_drop(m.c.typed, 1)}}) in
+                if f.code == 0 then
+                    f.c
+                else
+                    let c1 = tell({f.c with typed: seq_concat(f.c.typed, [f.code])}, x11_change_key_request(f.code, sym)) in
+                    # One round trip and a short wait: the program in front has to read the new keyboard map first.
+let y = ask(c1, "\x26\0" + u16(2) + u32(c1.root), 0) in let w = os_sleep_ms(15) in tap(y.c, f.code, false)
+
+priv fn tap(c, code, shift) =
+    let a = if shift then x11_key(c, shift_code(), true) else c in
+    let b = x11_key(x11_key(a, code, true), code, false) in
+    if shift then
+        x11_key(b, shift_code(), false)
+    else
+        b
+
+fn x11_untype(c) = {(seq_fold(c.typed, c, fn(acc, k) => tell(acc, x11_change_key_request(k, 0)))) with typed: Nil}
+
+# ---- Keys: PC set-1 scan code -> Linux evdev code (equal for the plain keys up to 88) -> X keycode (evdev + 8)
+
+priv fn ext_table() = [{s: 28, e: 96}, {s: 29, e: 97}, {s: 53, e: 98}, {s: 55, e: 99}, {s: 56, e: 100}, {s: 71, e: 102}, {s: 72, e: 103}, {s: 73, e: 104}, {s: 75, e: 105}, {s: 77, e: 106}, {s: 79, e: 107}, {s: 80, e: 108}, {s: 81, e: 109}, {s: 82, e: 110}, {s: 83, e: 111}, {s: 91, e: 125}, {s: 92, e: 126}, {s: 93, e: 127}, {s: 16, e: 165}, {s: 25, e: 163}, {s: 32, e: 113}, {s: 34, e: 164}, {s: 36, e: 166}, {s: 46, e: 114}, {s: 48, e: 115}]
+
+# The plain codes above F12: the "/ ?" key and the keypad dot of Brazilian keyboards, the Japanese keys and F13 to F24.
+priv fn high_table() = [{s: 89, e: 117}, {s: 112, e: 93}, {s: 115, e: 89}, {s: 121, e: 92}, {s: 123, e: 94}, {s: 125, e: 124}, {s: 126, e: 121}, {s: 118, e: 194}]
+
+fn x11_keycode(scan, ext) =
+    if not ext then
+        (if scan >= 1 and scan <= 88 then scan + 8 else if scan >= 100 and scan <= 110 then scan + 91 else seq_fold(high_table(), 0, fn(acc, p) => if p.s == scan then p.e + 8 else acc))
+    else
+        seq_fold(ext_table(), 0, fn(acc, p) => if acc == 0 and p.s == scan then p.e + 8 else acc)
+
+# ---- Tests (pure: bytes on the wire and parsing; the real server is tried by hand on a Linux desktop)
+
+fn test_x11_display() =
+    (x11_display(":0")).ok and (x11_display(":0")).n == 0 and (x11_display(":12.0")).n == 12 and not (x11_display("host:0")).ok and not (x11_display(":")).ok and not (x11_display(":0a")).ok and not (x11_display("")).ok
+
+fn test_x11_setup_request() =
+    let r = x11_setup_request("MIT-MAGIC-COOKIE-1", oct_repeat(7, 16)) in
+    count(r) == 12 + 20 + 16 and slice(r, 0, 2) == "l\0" and rd16(r, 2) == 11 and rd16(r, 6) == 18 and rd16(r, 8) == 16 and slice(r, 12, 30) == "MIT-MAGIC-COOKIE-1" and count(x11_setup_request("", "")) == 12
+
+# A setup reply (additional data) with vendor "WSLg", two formats (1 and 24 bits) and one 1920 x 1080 screen.
+priv fn setup_t(order, bpp24, w) =
+    let head = u32(12101004) + u32(2097152) + u32(2097151) + u32(256) + u16(4) + u16(65535) + chr(1) + chr(2) + chr(order) + chr(0) + chr(32) + chr(32) + chr(8) + chr(255) + u32(0) in
+    let fmts = chr(1) + chr(1) + chr(32) + oct_repeat(0, 5) + chr(24) + chr(bpp24) + chr(32) + oct_repeat(0, 5) in
+    let scr = u32(1234) + u32(33) + u32(16777215) + u32(0) + u32(0) + u16(w) + u16(1080) + u16(508) + u16(286) + u16(1) + u16(1) + u32(71) + chr(0) + chr(0) + chr(24) + chr(0) in
+    head + "WSLg" + fmts + scr
+
+fn test_x11_parse_setup() =
+    let p = x11_parse_setup(setup_t(0, 32, 1920)) in
+    p.ok and p.root == 1234 and p.w == 1920 and p.h == 1080 and not (x11_parse_setup(setup_t(1, 32, 1920))).ok and not (x11_parse_setup(setup_t(0, 24, 1920))).ok and not (x11_parse_setup(setup_t(0, 32, 20000))).ok and not (x11_parse_setup("short")).ok and not (x11_parse_setup(slice(setup_t(0, 32, 1920), 0, 60))).ok
+
+fn test_x11_requests() =
+    let g = x11_get_image_request(1234, 1920, 1080) in
+    let q = x11_query_extension_request("XTEST") in
+    let f = x11_fake_input_request(132, 6, 0, 1234, 100, 200) in
+    count(g) == 20 and ord(at(g, 0)) == 73 and ord(at(g, 1)) == 2 and rd16(g, 2) == 5 and rd32(g, 4) == 1234 and rd16(g, 12) == 1920 and rd16(g, 14) == 1080 and count(q) == 16 and rd16(q, 2) == 4 and rd16(q, 4) == 5 and slice(q, 8, 13) == "XTEST" and count(f) == 36 and ord(at(f, 0)) == 132 and ord(at(f, 1)) == 2 and rd16(f, 2) == 9 and ord(at(f, 4)) == 6 and rd32(f, 12) == 1234 and rd16(f, 24) == 100 and rd16(f, 26) == 200 and x11_image_len(1920, 1080) == 8294400
+
+fn test_x11_cookie() =
+    let entry = fn(fam, num, name, data) => oct_u16be(fam) + oct_u16be(4) + "host" + oct_u16be(count(num)) + num + oct_u16be(count(name)) + name + oct_u16be(count(data)) + data in
+    let t = entry(256, "1", "MIT-MAGIC-COOKIE-1", oct_repeat(1, 16)) + entry(0, "0", "MIT-MAGIC-COOKIE-1", oct_repeat(2, 16)) + entry(256, "0", "MIT-MAGIC-COOKIE-1", oct_repeat(3, 16)) in
+    x11_cookie(t, 0) == oct_repeat(3, 16) and x11_cookie(t, 1) == oct_repeat(1, 16) and x11_cookie(t, 5) == "" and x11_cookie(slice(t, 0, 20), 1) == "" and x11_cookie("", 0) == ""
+
+# a (30) -> 38, Enter 28 -> 36, right Ctrl (E0 1D) -> 105, Up (E0 48) -> 111, Delete (E0 53) -> 119, left Windows
+# (E0 5B) -> 133, F12 (88) -> 96; unknown codes give 0.
+fn test_x11_keycode() = x11_keycode(30, false) == 38 and x11_keycode(28, false) == 36 and x11_keycode(29, true) == 105 and x11_keycode(72, true) == 111 and x11_keycode(83, true) == 119 and x11_keycode(91, true) == 133 and x11_keycode(88, false) == 96 and x11_keycode(200, false) == 0 and x11_keycode(1, true) == 0
+
+fn test_x11_buttons_and_wheel() = x11_button_of(1) == 1 and x11_button_of(2) == 3 and x11_button_of(3) == 2 and x11_button_of(4) == 8 and x11_button_of(5) == 9 and x11_wheel_button(120, false) == 4 and x11_wheel_button(0 - 120, false) == 5 and x11_wheel_button(120, true) == 7 and x11_wheel_button(0 - 240, true) == 6 and x11_notches(240) == 2 and x11_notches(30) == 1 and x11_notches(0 - 100000) == 20 and (x11_wheel(x11_none(), 120, false)).ok == false
+
+fn test_x11_not_linux() = os_platform() == "linux" or (x11_open()).err == "not_linux"
+
+# The keys a Brazilian keyboard has and an American one has not, and F13.
+fn test_x11_keycode_high() = x11_keycode(115, false) == 97 and x11_keycode(126, false) == 129 and x11_keycode(86, false) == 94 and x11_keycode(100, false) == 191 and x11_keycode(110, false) == 201 and x11_keycode(32, true) == 121
+
+fn test_x11_keysym() = x11_keysym(97) == 97 and x11_keysym(233) == 233 and x11_keysym(8364) == 16777216 + 8364 and x11_keysym(10) == 65293 and x11_keysym(7) == 0 and x11_keysym(127) == 0 and x11_keysym(1114112) == 0
+
+# Keycodes 8 to 11, four keysyms each: nothing, "a A", "2 quotedbl" with "at" on a third level, nothing.
+fn test_x11_find_key() =
+    let k = fn(a, b, c, d) => u32(a) + u32(b) + u32(c) + u32(d) in
+    let m = k(0, 0, 0, 0) + k(97, 65, 97, 65) + k(50, 34, 64, 0) + k(0, 0, 0, 0) in
+    x11_find_key(m, 8, 4, 0, 97) == {code: 9, shift: false, free: 11} and x11_find_key(m, 8, 4, 0, 34) == {code: 10, shift: true, free: 11} and x11_find_key(m, 8, 4, 0, 64) == {code: 0, shift: false, free: 11} and x11_find_key(m, 8, 4, 1, 65) == {code: 9, shift: true, free: 11} and x11_find_key("", 8, 0, 0, 97) == {code: 0, shift: false, free: 0}
+
+# Two monitors side by side, the second the primary one, and one outside the root window.
+fn test_x11_parse_monitors() =
+    let e = fn(p, x, w) => u32(300) + chr(p) + chr(1) + u16(1) + u16(x) + u16(0) + u16(w) + u16(1080) + u32(500) + u32(300) + u32(77) in
+    let head = oct_repeat(0, 12) + u32(3) + oct_repeat(0, 16) in
+    let ms = x11_parse_monitors(head, e(0, 0, 1921) + e(1, 1921, 1280) + e(0, 3000, 1920), 3201, 1080) in
+    count(ms) == 2 and (seq_nth(ms, 0)).w == 1920 and not (seq_nth(ms, 0)).primary and (seq_nth(ms, 1)).x == 1921 and (seq_nth(ms, 1)).primary and x11_parse_monitors(head, "short", 100, 100) == Nil and (seq_nth(x11_parse_monitors(head, e(0, 0, 640), 3201, 1080), 0)).primary
+
+fn test_x11_damage_requests() = slice(x11_damage_create_request(143, 9, 1), 0, 2) == "\x8f\x01" and slice(x11_damage_subtract_request(143, 9), 0, 2) == "\x8f\x03" and count(x11_damage_create_request(143, 9, 1)) == 16 and count(x11_damage_subtract_request(143, 9)) == 16 and count(x11_version_request(143, 1, 1)) == 12 and count(x11_change_key_request(97, 64)) == 16 and (seen_event({(x11_none()) with damage_ev: 91, armed: true}, 91)).rev == 2 and (seen_event({(x11_none()) with damage_ev: 91}, 34)).rev == 1

@@ -14,8 +14,8 @@
 # when full, first drops the expired flows and then the oldest one. A non-first IPv4 fragment enters only when the
 # first fragment of the same datagram (id, source, destination, protocol) entered in the last 30 s.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/address
 use routes
@@ -146,7 +146,7 @@ fn filter_out(f, p, now) =
 
 priv fn live(m, k, now) = map_get_or(m, k, 0) > now
 
-priv fn admitted(f, p, now) = (not f.shields and seq_any(f.rules, fn(r) => rule_matches(r, p)) == 1) or ((p.proto == proto_tcp() or p.proto == proto_udp()) and live(f.flows, key_in(p), now)) or (is_echo_rep(p) and live(f.flows, key_in(p), now))
+priv fn admitted(f, p, now) = ((p.proto == proto_tcp() or p.proto == proto_udp() or is_echo_rep(p)) and live(f.flows, key_in(p), now)) or (not f.shields and seq_any(f.rules, fn(r) => rule_matches(r, p)) == 1)
 
 fn filter_in(f, p, now) =
     if p.v == 4 and not p.frag.first then

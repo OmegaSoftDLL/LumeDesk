@@ -1,8 +1,11 @@
 # agent_host_e2e.src — end-to-end test of the agent's sessions, kept apart from
 # agent_host.src so the agent binary does not carry the client (viewer, viewer_io).
 
-use seq
+use std/seq
+use std/netctl
+use std/process
 use ../codec/octets
+use ../codec/control
 use ../codec/address
 use ../identity/identity
 use ../quic/connection
@@ -13,6 +16,7 @@ use agent_host
 use viewer
 use viewer_io
 use srp_flow
+use ../quicksupport/permissions
 
 priv fn now_ms() = os_monotonic_ns() / 1000000
 
@@ -29,7 +33,7 @@ priv fn test_frame(st, monitor, now) =
     let z = seq_loop(0, 64 * 48, 0, fn(i, acc) => let o = 4 * i in let a = buf_set(b, o, bit_and(i + st, 255)) in let c = buf_set(b, o + 1, bit_and(i / 64 * 5, 255)) in let d = buf_set(b, o + 2, 128) in let e = buf_set(b, o + 3, 255) in acc) in
     {st: st + 1, has: true, bgra: buf_to_str(b, 0, buf_len(b)), w: 64, h: 48, stride_px: 64}
 
-priv fn cfg_test() = {name: "Office PC", password: "correct-horse", input: true, terminal: false, bitrate_bps: 1000000, max_fps: 30, preferred: 0, source: {st: 0, displays: Nil, frame: test_frame, windows: fn() => Nil}, totp: {has: false, key: ""}, recordings_dir: "", audit: {has: false, d: {path: "", failures: 0, written: 0}}, receive_dir: "", send_files: Nil, srp: srp_flow.srp_off(), clipboard: false, consent: "", paused: false, lock_on_end: false, hide_wallpaper: false, record_parts: "all", idle_minutes: 0, max_minutes: 0}
+priv fn cfg_test() = {name: "Office PC", password: "correct-horse", input: true, terminal: false, terminal_admin: false, bitrate_bps: 1000000, max_fps: 30, preferred: 0, source: {st: 0, displays: Nil, frame: test_frame, windows: fn() => Nil, cameras: fn() => Nil}, totp: {has: false, key: ""}, recordings_dir: "", audit: {has: false, d: {path: "", failures: 0, written: 0}}, receive_dir: "", drop: false, send_files: Nil, srp: srp_flow.srp_off(), clipboard: false, one_way: false, forward: "off", consent: "", paused: false, lock_on_end: false, hide_wallpaper: false, record_parts: "all", idle_minutes: 0, max_minutes: 0}
 
 priv fn serve_until(h, deadline) =
     if now_ms() >= deadline then
@@ -75,7 +79,7 @@ priv fn attempt(p, fp, pw) =
 fn test_agent_lan_end_to_end() =
     let p = test_ports.range(2) in
     let der = x509.certificate_with(id_agent(), oct_repeat(170, 16)) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => agent_proc(p, der, 16000)))
     else
@@ -96,7 +100,7 @@ fn agent_paused_proc(p, der, ms) =
 fn test_agent_lan_paused() =
     let p = test_ports.range(2) + 5 in
     let der = x509.certificate_with(id_agent(), oct_repeat(171, 16)) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => agent_paused_proc(p, der, 6000)))
     else
@@ -111,6 +115,49 @@ fn test_agent_lan_paused() =
 priv fn fdir() = ".tmp/t_ahfiles_" + str(os_getpid())
 
 priv fn pattern(n, k) = buf_to_str(seq_loop(0, n, buf_new(n), fn(i, b) => buf_set(b, i, bit_and(i * 11 + k, 255))), 0, n)
+
+# 16 §28: files with no session and no password. The peer of the network is played by fixed operations, because the
+# identity it proves (node key and user) comes from the mesh.
+priv fn ops_same_user(mine) = {(agent_host.ops_lan()) with mode: "mesh", me: fn(t) => mine, peer: fn(t, remote) => {has: true, signing_key: (identity.public(id_client())).sgn, fqdn: "pc.lume", id: "x", user: "ana", has_session: false, grant: ctl_grant_empty()}}
+
+priv fn agent_drop_proc(p, der, d, mine, ms) =
+    let s = lan.lan_server(connection.cfg_server(id_agent(), der), (address.read_socket("127.0.0.1:" + str(p))).sock) in
+    let cfg = {(cfg_test()) with receive_dir: d + "/in", drop: true, send_files: [d + "/never.bin"]} in
+    if not s.ok then 9 else let h = serve_until(agent_host.agent_new(cfg, s.srv, ops_same_user(mine), id_agent(), now_ms()), now_ms() + ms) in let z = agent_host.agent_close(h) in if h.sessions == 0 then 0 else 6
+
+priv fn run_drop(s, deadline, got) =
+    if starts(got.logs, "sent ") or starts(got.logs, "failed ") or got.ended != "" or now_ms() >= deadline then
+        {s: s, got: got}
+    else
+        let t = viewer_io.io_turn(s, viewer_io.io_ops_lan(), 10, now_ms(), clock_us()) in
+        run_drop(t.s, deadline, seq_fold(t.ev, got, fn(acc, e) => note_log(acc, e)))
+
+priv fn drop_once(p, mine, body) =
+    let d = fdir() + "_drop" + str(p) in
+    let z0 = fs_mkdir_private(".tmp") + fs_mkdir_private(d) + fs_mkdir(d + "/in") in
+    let w = fs_write_sync(d + "/report.bin", body) + fs_write_sync(d + "/never.bin", "x") in
+    let der = x509.certificate_with(id_agent(), oct_repeat(171, 16)) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let q = os_exit(test_ports.guarded(fn() => agent_drop_proc(p, der, d, mine, 5000))) in {got: {logs: Nil, ended: ""}, data: "", exit: 9})
+    else
+        let s = os_sleep_ms(300) in
+        let o = viewer_io.io_open_lan((address.read_socket("127.0.0.1:" + str(p))).sock, crypto_fp(der), now_ms()) in
+        let st = viewer_io.io_start(o.t, viewer_io.io_ops_lan(), viewer.viewer_with_drop(viewer.viewer_new(view_cfg(""), now_ms()))) in
+        let r = run_drop(viewer_io.io_files(st.s, d, [d + "/report.bin"]), now_ms() + 4000, {logs: Nil, ended: ""}) in
+        let c = viewer_io.io_close(r.s, viewer_io.io_ops_lan()) in
+        let code = os_waitpid_status(pid) in
+        let data = if fs_path_exists(d + "/in/report.bin") == 1 then fs_read_file(d + "/in/report.bin") else "" in
+        {got: r.got, data: data, exit: code}
+
+fn test_agent_drop_same_user() =
+    let body = pattern(200000, 5) in
+    let r = drop_once(test_ports.range(2) + 8, "ana", body) in
+    starts(r.got.logs, "sent report.bin") and not starts(r.got.logs, "received ") and r.data == body and r.exit == 0
+
+fn test_agent_drop_other_user() =
+    let r = drop_once(test_ports.range(2) + 10, "bia", "abc") in
+    r.got.ended == "agent rejected session: this computer does not take files without a session from this device" and r.data == "" and r.exit == 0
 
 priv fn agent_files_proc(p, der, d, ms) =
     let s = lan.lan_server(connection.cfg_server(id_agent(), der), (address.read_socket("127.0.0.1:" + str(p))).sock) in
@@ -146,7 +193,7 @@ fn test_agent_lan_files_both_ways() =
     let w1 = fs_write_sync(d + "/from_agent.bin", a) in
     let w2 = fs_write_sync(d + "/to_agent.bin", b) in
     let der = x509.certificate_with(id_agent(), oct_repeat(171, 16)) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => agent_files_proc(p, der, d, 9000)))
     else
@@ -157,6 +204,54 @@ fn test_agent_lan_files_both_ways() =
         let c = viewer_io.io_close(r.s, viewer_io.io_ops_lan()) in
         let w = os_waitpid_status(pid) in
         o.ok and fs_read_file(d + "/client_in/from_agent.bin") == a and fs_read_file(d + "/agent_in/to_agent.bin") == b and starts(r.got.logs, "sent to_agent.bin (170000 bytes)") and w == 0
+
+# ---- 16 §21: the permissions of an open session, over the real connection. The viewer gives up a way of the clipboard
+# and the files (a file sent then is refused), asks for everything and gets no more than the ceiling (the terminal is
+# off here), and the person at the computer takes the control away.
+
+priv fn agent_live_proc(p, der, d, ms) =
+    let s = lan.lan_server(connection.cfg_server(id_agent(), der), (address.read_socket("127.0.0.1:" + str(p))).sock) in
+    let cfg = {(cfg_test()) with clipboard: true, receive_dir: d + "/agent_in"} in
+    if not s.ok then
+        9
+    else
+        let h = serve_until(agent_host.agent_new(cfg, s.srv, agent_host.ops_lan(), id_agent(), now_ms()), now_ms() + 6000) in
+        let z = agent_host.agent_close(serve_until(agent_host.agent_host_limit(h, agent_host.agent_limit_parse("input=off")), now_ms() + ms)) in
+        0
+
+priv fn pump_vw(s, deadline, got, done) =
+    if done(s.vw, got) or got.ended != "" or now_ms() >= deadline then
+        {s: s, got: got, ok: done(s.vw, got)}
+    else
+        let t = viewer_io.io_turn(s, viewer_io.io_ops_lan(), 10, now_ms(), clock_us()) in
+        pump_vw(t.s, deadline, seq_fold(t.ev, got, fn(acc, e) => note_log(acc, e)), done)
+
+fn live_outcome() =
+    let p = test_ports.range(2) + 11 in
+    let d = fdir() + "_live" in
+    let z0 = fs_mkdir_private(".tmp") + fs_mkdir_private(d) + fs_mkdir(d + "/agent_in") + fs_write_sync(d + "/late.txt", "late") in
+    let der = x509.certificate_with(id_agent(), oct_repeat(174, 16)) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => agent_live_proc(p, der, d, 6000)))
+    else
+        let s = os_sleep_ms(300) in
+        let ops = viewer_io.io_ops_lan() in
+        let no = fn(v, b) => bit_and(v.sctl.perms, b) == 0 in
+        let op = open_view(p, crypto_fp(der), {(view_cfg("correct-horse")) with clipboard: true}) in
+        let a = pump_vw(op.s, now_ms() + 4000, {logs: Nil, ended: ""}, fn(v, g) => v.sctl.kind != 0) in
+        let granted = a.s.vw.sctl.granted in
+        let b = pump_vw(viewer_io.io_input(a.s, ops, viewer.viewer_wish(a.s.vw, bit_or(permissions.clipboard_set(), permissions.file_upload()), false)), now_ms() + 2000, a.got, fn(v, g) => no(v, permissions.clipboard_set()) and no(v, permissions.file_upload())) in
+        let c = pump_vw(viewer_io.io_send_file(b.s, d + "/late.txt"), now_ms() + 2000, b.got, fn(v, g) => starts(g.logs, "failed to send late.txt")) in
+        let e = pump_vw(viewer_io.io_input(c.s, ops, viewer.viewer_wish(c.s.vw, permissions.everything(), true)), now_ms() + 2000, c.got, fn(v, g) => v.sctl.perms == granted) in
+        let f = pump_vw(e.s, now_ms() + 8000, e.got, fn(v, g) => no(v, permissions.every_inputs())) in
+        let zc = viewer_io.io_close(f.s, ops) in
+        let w = os_waitpid_status(pid) in
+        {state: a.ok, granted: granted, gave_up: b.ok, refused: c.ok, back: e.ok, limited: f.ok, file: fs_path_exists(d + "/agent_in/late.txt"), w: w, ended: f.got.ended}
+
+fn test_agent_lan_live_permissions() =
+    let r = live_outcome() in
+    r.state and bit_and(r.granted, permissions.server_cmd()) == 0 and bit_and(r.granted, permissions.every_inputs()) != 0 and r.gave_up and r.refused and r.back and r.limited and r.file == 0 and r.w == 0 and r.ended == ""
 
 # ---- Protocol v2 (16 §1): an agent with an SRP record. A v2 client gets in with the right password and is refused
 # with the wrong one, and the password never travels; a v1 client (Rust) still gets in with the same agent.
@@ -193,7 +288,7 @@ fn srp_v2_outcome() =
     let p = test_ports.range(2) + 7 in
     let der = x509.certificate_with(id_agent(), oct_repeat(172, 16)) in
     let record = srp_flow.record_new("correct-horse", oct_repeat(6, 16), srp_flow.srp_min_iterations()) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => srp_agent_proc(p, der, record, 30000)))
     else
@@ -246,7 +341,7 @@ priv fn share_text(t) =
 fn guest_outcome() =
     let p = test_ports.range(2) + 9 in
     let der = x509.certificate_with(id_agent(), oct_repeat(173, 16)) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => agent_proc(p, der, 25000)))
     else
@@ -272,3 +367,66 @@ fn guest_outcome() =
 fn test_agent_lan_guest_share() =
     let r = guest_outcome() in
     r.op.picture == 64 and count(r.share) > 9 and r.bad.picture == 0 and r.bad.ended == "agent rejected session: share: invalid code" and r.guest.picture == 64 and r.after.ended != ""
+
+# ---- 16 §24: a TCP port of the agent's side through the session. 300,000 bytes go to a server there and come back
+# the same, the end of one way does not cut the other; without the control the open connection is cut and a new one
+# gets nothing.
+
+priv fn agent_forward_proc(p, der, ms) =
+    let s = lan.lan_server(connection.cfg_server(id_agent(), der), (address.read_socket("127.0.0.1:" + str(p))).sock) in
+    if not s.ok then 9 else let z = agent_host.agent_close(serve_until(agent_host.agent_new({(cfg_test()) with forward: "local"}, s.srv, agent_host.ops_lan(), id_agent(), now_ms()), now_ms() + ms)) in 0
+
+# One client and one server around the session: {cl, out (to send), back, sv (accepted), hold (to echo), eof}. The
+# server answers only after the client's end, so a half-closed connection is tried too.
+priv fn echo_step(w, lfd) =
+    let sv = if w.sv >= 0 then w.sv else (let a = net_tcp_accept_now(lfd) in if a >= 0 then (let n = net_set_nonblocking(a, 1) in a) else 0 - 1) in
+    let k = if w.out == "" then 0 else net_send_some(w.cl, w.out) in
+    let out = if k > 0 then slice(w.out, k, count(w.out)) else w.out in
+    let sent = if out == "" and w.out != "" and w.half then net_shutdown_write(w.cl) else 0 in
+    let r = if sv < 0 or w.eof then {n: 0 - 2, data: ""} else net_recv_some(sv, 65536) in
+    let hold = w.hold + (if r.n > 0 then r.data else "") in
+    let eof = w.eof or r.n == 0 in
+    let j = if sv >= 0 and hold != "" and (eof or not w.half) then net_send_some(sv, hold) else 0 in
+    let hold2 = if j > 0 then slice(hold, j, count(hold)) else hold in
+    let fin = if eof and hold2 == "" and hold != "" then net_shutdown_write(sv) else 0 in
+    let b = net_recv_some(w.cl, 65536) in
+    {w with sv: sv, out: out, hold: hold2, eof: eof, back: w.back + (if b.n > 0 then b.data else ""), over: w.over or b.n == 0 or b.n == 0 - 1}
+
+priv fn echo_go(s, w, lfd, deadline, done) =
+    if done(w) or now_ms() >= deadline then
+        {s: s, w: w, ok: done(w)}
+    else
+        let t = viewer_io.io_turn(s, viewer_io.io_ops_lan(), 5, now_ms(), clock_us()) in
+        echo_go(t.s, echo_step(w, lfd), lfd, deadline, done)
+
+priv fn echo_client(port, data, half) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 1000) in
+    let n = net_set_nonblocking(fd, 1) in
+    {cl: fd, out: data, half: half, back: "", sv: 0 - 1, hold: "", eof: false, over: false}
+
+fn forward_outcome() =
+    let p = test_ports.range(3) + 14 in
+    let der = x509.certificate_with(id_agent(), oct_repeat(175, 16)) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        os_exit(test_ports.guarded(fn() => agent_forward_proc(p, der, 14000)))
+    else
+        let s = os_sleep_ms(300) in
+        let ops = viewer_io.io_ops_lan() in
+        let lfd = net_tcp_listen_addr("127.0.0.1", p + 1) in
+        let n = net_set_nonblocking(lfd, 1) in
+        let op = open_view(p, crypto_fp(der), view_cfg("correct-horse")) in
+        let a = pump_vw(op.s, now_ms() + 4000, {logs: Nil, ended: ""}, fn(v, g) => v.sctl.kind != 0) in
+        let s1 = viewer_io.io_forward(a.s, str(p + 2) + "=" + str(p + 1)) in
+        let data = pattern(300000, 5) in
+        let b = echo_go(s1, echo_client(p + 2, data, true), lfd, now_ms() + 5000, fn(w) => w.over) in
+        let c = echo_go(b.s, echo_client(p + 2, "hello", false), lfd, now_ms() + 2000, fn(w) => w.back == "hello") in
+        let s2 = viewer_io.io_input(c.s, ops, viewer.viewer_wish(c.s.vw, permissions.every_inputs(), false)) in
+        let d = echo_go(s2, c.w, lfd, now_ms() + 2000, fn(w) => w.over) in
+        let e = echo_go(d.s, echo_client(p + 2, "again", false), lfd, now_ms() + 2000, fn(w) => w.over) in
+        let left = e.s.pf.ts == Nil in
+        let zc = viewer_io.io_close(e.s, ops) in
+        let w = os_waitpid_status(pid) in
+        {session: a.ok, whole: b.ok and b.w.back == data, small: c.ok, cut: d.ok, refused: e.ok and e.w.back == "" and e.w.sv < 0, left: left, w: w}
+
+fn test_agent_lan_port_forward() = forward_outcome() == {session: true, whole: true, small: true, cut: true, refused: true, left: true, w: 0}

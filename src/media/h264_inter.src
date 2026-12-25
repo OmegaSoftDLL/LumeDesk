@@ -20,16 +20,17 @@ fn it_off(mb, b4, c) = 64 * mb + 4 * b4 + 2 * c
 
 fn mv_comp(fig, mb, b4, c) =
     let o = it_off(mb, b4, c) in
-    let u = buf_get(fig.mv, o) * 256 + buf_get(fig.mv, o + 1) in
+    let u = buf_get(fig.mv, o) + 256 * buf_get(fig.mv, o + 1) in
     if u >= 32768 then
         u - 65536
     else
         u
 
+# Little endian, as buf_h264_deblock_mb reads them: h264_filter copies the vectors instead of turning each one.
 fn it_writes_comp(fig, o, v) =
     let u = bit_and(v, 65535) in
-    let q = buf_set(fig.mv, o, bit_shr(u, 8)) in
-    buf_set(fig.mv, o + 1, bit_and(u, 255))
+    let q = buf_set(fig.mv, o, bit_and(u, 255)) in
+    buf_set(fig.mv, o + 1, bit_shr(u, 8))
 
 fn mv_range(v) = v >= 0 - 32768 and v <= 32767
 
@@ -295,32 +296,32 @@ fn fig_viz(kinds) = {mbw: 3, mbh: 2, type_tag: buf_from_str(kinds), mv: buf_new(
 fn test_inter_prediction() =
     let f = fig_viz("\x02\x02\x02\x02\x02\x02") in
     let fc = {fig: f, first: 0} in
-    let q0 = mv_writes(f, 3, 0, 0, 16, 16, 4, 0) in
-    let q1 = mv_writes(f, 1, 0, 0, 16, 16, 8, 4) in
-    let q2 = mv_writes(f, 2, 0, 0, 16, 16, 0 - 4, 12) in
-    let q3 = mv_writes(f, 0, 0, 0, 16, 16, 6, 0 - 2) in
+    let q0 = mv_writes(fc.fig, 3, 0, 0, 16, 16, 4, 0) in
+    let q1 = mv_writes(fc.fig, 1, 0, 0, 16, 16, 8, 4) in
+    let q2 = mv_writes(fc.fig, 2, 0, 0, 16, 16, 0 - 4, 12) in
+    let q3 = mv_writes(fc.fig, 0, 0, 0, 16, 16, 6, 0 - 2) in
     let med = mv_predicted(fc, 4, 0, 0, 16, 16) in
     let top = mv_predicted(fc, 4, 0, 0, 16, 8) in
     let left = mv_predicted(fc, 4, 0, 0, 8, 16) in
     let dir = mv_predicted(fc, 4, 8, 0, 8, 16) in
-    let q5 = mv_writes(f, 4, 0, 0, 16, 16, 2, 2) in
+    let q5 = mv_writes(fc.fig, 4, 0, 0, 16, 16, 2, 2) in
     let semc = mv_predicted(fc, 5, 0, 0, 16, 16) in
     let only_a = mv_predicted(fc, 1, 0, 0, 16, 16) in
     let g = fig_viz("\x01\x01\x02\x01\x02\x02") in
     let gc = {fig: g, first: 0} in
-    let q4 = mv_writes(g, 2, 0, 0, 16, 16, 0 - 4, 12) in
+    let q4 = mv_writes(gc.fig, 2, 0, 0, 16, 16, 0 - 4, 12) in
     let one = mv_predicted(gc, 4, 0, 0, 16, 16) in
-    let other_slice_part = mv_predicted({fig: f, first: 4}, 4, 0, 0, 16, 16) in
+    let other_slice_part = mv_predicted({fc with first: 4}, 4, 0, 0, 16, 16) in
     med == {mx: 4, my: 4} and top == {mx: 8, my: 4} and left == {mx: 4, my: 0} and dir == {mx: 0 - 4, my: 12} and semc == {mx: 2, my: 4} and only_a == {mx: 6, my: 0 - 2} and one == {mx: 0 - 4, my: 12} and other_slice_part == {mx: 0, my: 0}
 
 # P_Skip: B inexistente (linha de cima) -> 0; A inter com vetor 0 -> 0; vizinhos com vetor -> previsão 16x16.
 fn test_inter_skipped() =
     let f = fig_viz("\x02\x02\x02\x02\x02\x02") in
     let fc = {fig: f, first: 0} in
-    let q0 = mv_writes(f, 3, 0, 0, 16, 16, 4, 0) in
-    let q1 = mv_writes(f, 1, 0, 0, 16, 16, 8, 4) in
-    let q2 = mv_writes(f, 2, 0, 0, 16, 16, 0 - 4, 12) in
+    let q0 = mv_writes(fc.fig, 3, 0, 0, 16, 16, 4, 0) in
+    let q1 = mv_writes(fc.fig, 1, 0, 0, 16, 16, 8, 4) in
+    let q2 = mv_writes(fc.fig, 2, 0, 0, 16, 16, 0 - 4, 12) in
     let a = mv_skipped(fc, 4) in
     let b = mv_skipped(fc, 1) in
-    let q3 = mv_writes(f, 3, 0, 0, 16, 16, 0, 0) in
+    let q3 = mv_writes(fc.fig, 3, 0, 0, 16, 16, 0, 0) in
     a == {mx: 4, my: 4} and b == {mx: 0, my: 0} and mv_skipped(fc, 4) == {mx: 0, my: 0}

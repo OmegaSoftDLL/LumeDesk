@@ -9,7 +9,7 @@
 # (Content-Length > 0 ou Transfer-Encoding = 400: sem request smuggling); obs-fold, nome com espaço antes de ':',
 # caracteres de controle e Host duplicado ou ausente (HTTP/1.1) = 400.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/strings
 use http_security

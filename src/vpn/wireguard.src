@@ -16,14 +16,14 @@
 # (REJECT_AFTER_TIME) and a session used for sending only after the phone's first transport message (key
 # confirmation). A decrypted packet whose source is not the phone's own address is dropped (cryptokey routing).
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/base64
 use ../codec/address
 use ../crypto/crypto
 use ../crypto/blake2s
-use text
+use std/text
 
 fn wg_construction() = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
 
@@ -69,9 +69,13 @@ priv fn h0() = hsh(c0() + wg_identifier())
 
 fn wg_key_of(b64) = let d = b64_decode(b64) in if d.ok and count(d.data_bytes) == 32 then d.data_bytes else ""
 
-priv fn bar_split(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+priv fn bar_split(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == "|" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
 
-priv fn line_split(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+priv fn line_split(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else if at(t, i) == chr(13) then acc else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
 
 fn wg_name_ok(n) = count(n) >= 1 and count(n) <= 40 and seq_all(seq_range(0, count(n)), fn(i) => let o = ord(at(n, i)) in (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 45 or o == 95) == 1
 
@@ -98,17 +102,21 @@ fn wg_is_phone(st, ip4) = seq_any(st.peers, fn(p) => p.ip == ip4) == 1
 # 198.19.0.0/16, which holds the DNS address of *.lume names; PersistentKeepalive keeps the NAT of the phone's network open.
 fn wg_phone_config(phone_priv, phone_ip, gateway_pub, endpoint, dns_ip) = "[Interface]\nPrivateKey = " + b64_encode(phone_priv) + "\nAddress = " + phone_ip + "/32\nDNS = " + dns_ip + "\n\n[Peer]\nPublicKey = " + b64_encode(gateway_pub) + "\nEndpoint = " + endpoint + "\nAllowedIPs = 198.19.0.0/16\nPersistentKeepalive = 25\n"
 
-fn test_wg_phone_config() = let c = wg_phone_config(oct_repeat(1, 32), "10.211.0.2", oct_repeat(2, 32), "vpn.example.com:51820", "198.19.0.53") in count(c) > 100 and str_find(c, "Address = 10.211.0.2/32", 0) >= 0
+fn test_wg_phone_config() =
+    let c = wg_phone_config(oct_repeat(1, 32), "10.211.0.2", oct_repeat(2, 32), "vpn.example.com:51820", "198.19.0.53") in
+    count(c) > 100 and str_find(c, "Address = 10.211.0.2/32", 0) >= 0
 
 # ---- Anti-replay window (RFC 6479 style, 64 messages)
 
 priv fn shr(bits, n) = if n == 0 then bits else oct_lsr(bits, n)
 
-fn wg_replay_ok(r, c) = c >= 0 and c < wg_reject_after_messages() and (c > r.top or (r.top - c < wg_window() and bit_and(shr(r.bits, r.top - c), 1) == 0))
+fn wg_replay_ok(r, c) = c >= 0 and c < wg_reject_after_messages() and (c > r.top or r.top - c < wg_window() and bit_and(shr(r.bits, r.top - c), 1) == 0)
 
 fn wg_replay_mark(r, c) =
-    if c > r.top then {top: c, bits: if c - r.top >= wg_window() then 1 else bit_or(bit_shl(r.bits, c - r.top), 1)}
-    else {top: r.top, bits: bit_or(r.bits, bit_shl(1, r.top - c))}
+    if c > r.top then
+        {top: c, bits: if c - r.top >= wg_window() then 1 else bit_or(bit_shl(r.bits, c - r.top), 1)}
+    else
+        {top: r.top, bits: bit_or(r.bits, bit_shl(1, r.top - c))}
 
 fn test_wg_replay() =
     let r0 = {top: 0 - 1, bits: 0} in
@@ -124,7 +132,7 @@ priv fn none(st, why) = {st: st, reply: "", packets: Nil, why: why}
 priv fn ts_newer(p, ts) =
     let s = oct_read_be(ts, 0, 8) in
     let n = oct_read_be(ts, 8, 4) in
-    s > p.ts_s or (s == p.ts_s and n > p.ts_n)
+    s > p.ts_s or s == p.ts_s and n > p.ts_n
 
 # Handshake initiation (type 1, 148 bytes) -> response (type 2, 92 bytes) and a new, unconfirmed session.
 priv fn initiation(st0, m, ep, now, rnd) =
@@ -181,7 +189,15 @@ priv fn respond(st1, p, ei, sender, hh3, ck, ts, ep, now, rnd) =
 priv fn prune(st, now) = {st with sess: map_fold(st.sess, map_new(), fn(acc, k, s) => if now - s.born > 3 * wg_reject_after_ms() then acc else map_put(acc, k, s))}
 
 # An IPv4 packet without the padding (its total length), or "" when it is not IPv4.
-priv fn unpad(t) = if count(t) < 20 or bit_shr(ord(at(t, 0)), 4) != 4 then "" else (let n = oct_read_be(t, 2, 2) in if n < 20 or n > count(t) then "" else slice(t, 0, n))
+priv fn unpad(t) =
+    if count(t) < 20 or bit_shr(ord(at(t, 0)), 4) != 4 then
+        ""
+    else
+        let n = oct_read_be(t, 2, 2) in
+        if n < 20 or n > count(t) then
+            ""
+        else
+            slice(t, 0, n)
 
 priv fn transport(st, m, ep, now) =
     let k = str(le32(m, 4)) in
@@ -205,10 +221,14 @@ priv fn transport(st, m, ep, now) =
                     else {st: st2, reply: "", packets: [pkt], why: ""}
 
 fn wg_receive(st, m, ep, now, rnd) =
-    if count(m) < 4 or slice(m, 1, 4) != "\0\0\0" then none(st, "malformed")
-    else if ord(at(m, 0)) == 1 and count(m) == 148 then initiation(st, m, ep, now, rnd)
-    else if ord(at(m, 0)) == 4 and count(m) >= 32 then transport(st, m, ep, now)
-    else none(st, "malformed")
+    if count(m) < 4 or slice(m, 1, 4) != "\0\0\0" then
+        none(st, "malformed")
+    else if ord(at(m, 0)) == 1 and count(m) == 148 then
+        initiation(st, m, ep, now, rnd)
+    else if ord(at(m, 0)) == 4 and count(m) >= 32 then
+        transport(st, m, ep, now)
+    else
+        none(st, "malformed")
 
 fn wg_send(st, pkt, now) =
     let fail = fn(why) => {st: st, ok: false, ep: {ip: "", port: 0}, data: "", why: why} in

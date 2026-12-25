@@ -7,7 +7,7 @@
 #   terminal(id, cols, linhas); term_redimensionar(t, r) -> t; term_dados(t, bytes) -> TerminalData
 #   perfil_opus(nome) -> {canais, bitrate}; quadro_audio(perfil, seq, quando_us, opus) -> AudioFrame
 
-use seq
+use std/seq
 
 fn max_history() = 1000
 

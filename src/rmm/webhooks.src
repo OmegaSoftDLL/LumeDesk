@@ -11,7 +11,7 @@
 # between tries) and given up after 24 h; the queue keeps at most max_queue() items and drops the oldest first, with
 # the count of dropped items kept for the audit. Only https:// targets are accepted (no plain HTTP).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/json
 use ../crypto/crypto

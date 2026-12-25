@@ -1,0 +1,336 @@
+# ssh_server.src — SSH into this computer from the private network (16, item T6), over ssh_wire.src
+#
+#   sshd_open(ip, port, host_seed) -> {ok, err, v}   listens on the machine's mesh IPv4 only, never on 0.0.0.0
+#   sshd_turn(v, env) -> {v, g, vf, log}      one turn: accept, read, answer, move what the programs say; never waits
+#       env = {rules, who: fn(ip) -> text, totp {has, key}, rec_dir, g, vf (the agent's MFA state), ops, now (ms),
+#              unix_ms}
+#   sshd_decide(rules, ip, user) -> {ok, action, period, record}
+#   sshd_ops() -> ops                         the real accounts and programs; the tests pass fakes
+#   sshd_close(v) -> 0
+#
+# Who enters is decided by the "ssh" rules of the policy, which the coordinator turns into this machine's list
+# (NodeInfo field 210, "ip,ip|user,user|accept or check|seconds|rec"). The address is the proof of who is asking: a
+# packet only arrives with it through the tunnel of the computer that owns it (filter.source_ok). No password and no key
+# is asked; "check" asks for the 6 digits of --totp-secret, with the same guard against guessing as the remote sessions.
+# Without a rule, or with a list that cannot be read, nobody enters.
+#
+# The account is the one asked for and allowed: on Linux an agent running as root drops to it, and root itself is never
+# given (owner's decision of 28/11/2026, 16 §3.1); on Windows it is the person logged in, never SYSTEM. A rule with
+# "record" writes an asciicast next to the session recordings, and without a folder for them the entry is refused.
+
+use std/seq
+use std/map
+use std/text
+use std/netctl
+use std/pty
+use std/process
+use std/winsys
+use ../codec/octets
+use ../codec/strings
+use ../codec/session
+use ../crypto/crypto
+use ../policy/mfa
+use ../policy/asciicast
+use ../service/pipe_proc
+use ssh_wire
+use terminal
+
+fn sshd_port() = 22
+
+priv fn max_conns() = 16
+
+priv fn max_per_ip() = 8
+
+fn sshd_entry_ms() = 120000
+
+priv fn max_pend() = 1048576
+
+priv fn turn_chunks() = 8
+
+law sshd_entry_limited(t: int) = if t > 120000 then t > sshd_entry_ms() else 1 == 1
+
+# ---- The rules
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, from: 0}, fn(acc, i) => if at(t, i) == sep then {xs: Cons(slice(t, acc.from, i), acc.xs), from: i + 1} else acc) in
+    seq_rev(Cons(slice(t, r.from, count(t)), r.xs))
+
+priv fn has(xs, x) = seq_any(xs, fn(y) => y == x) == 1
+
+priv fn number(t) =
+    if count(t) < 1 or count(t) > 9 then
+        0
+    else
+        seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => let o = oct_on(t, i) in if o < 48 or o > 57 then acc else acc * 10 + o - 48)
+
+priv fn denied() = {ok: false, action: "", period: 0, record: false}
+
+fn sshd_decide(rules, ip, user) =
+    seq_fold(rules, denied(), fn(acc, r) =>
+        if acc.ok then acc
+        else
+            let f = cut(r, "|") in
+            if count(f) != 5 then acc
+            else
+                let us = cut(seq_nth(f, 1), ",") in
+                let a = seq_nth(f, 2) in
+                let fits = has(us, "*") or has(us, user) or has(us, "autogroup:nonroot") and user != "root" in
+                if user != "" and user != "autogroup:nonroot" and user != "*" and has(cut(seq_nth(f, 0), ","), ip) and fits and (a == "accept" or a == "check") then {ok: true, action: a, period: number(seq_nth(f, 3)), record: seq_nth(f, 4) == "rec"} else acc)
+
+# ---- Accounts
+
+priv fn no_account(e) = {ok: false, err: e, user: "", uid: 0, gid: 0, home: "", shell: "", change: false, sid: 0 - 1}
+
+# A line of /etc/passwd: name:x:uid:gid:gecos:home:shell. euid = who the agent is.
+fn sshd_passwd(text, user, euid) =
+    let l = seq_filter(cut(text, "\n"), fn(x) => slice(x, 0, count(user) + 1) == user + ":") in
+    let f = if l == Nil or oct_on(user, 0) < 0 or str_find(user, ":", 0) >= 0 then Nil else cut(seq_nth(l, 0), ":") in
+    if count(f) != 7 then
+        no_account("there is no user " + user + " on this computer")
+    else
+        let uid = number(seq_nth(f, 2)) in
+        let sh = if seq_nth(f, 6) == "" then "/bin/sh" else seq_nth(f, 6) in
+        if uid == 0 then no_account("nobody enters as root; enter with your own user and use sudo")
+        else if euid != 0 and euid != uid then no_account("the agent runs as another user, so only that user can be entered")
+        else if at(sh, 0) != "/" or str_find(sh, "nologin", 0) >= 0 or str_find(sh, "/false", 0) >= 0 then no_account("the user " + user + " has no shell")
+        else {ok: true, err: "", user: user, uid: uid, gid: number(seq_nth(f, 3)), home: seq_nth(f, 5), shell: sh, change: euid == 0, sid: 0 - 1}
+
+priv fn account(user) =
+    if os_platform() == "windows" then
+        let direct = trm_direct_ok(os_getenv("USERPROFILE"), os_getenv("USERNAME")) in
+        let sid = if direct or user == "" then 0 - 1 else ppr_session(user) in
+        let n = if direct then os_getenv("USERNAME") else if sid >= 0 then (wts_session_user(sid)).user else "" in
+        if n == "" or strings.lowercase(n) != strings.lowercase(user) then no_account("on Windows only the person logged in can be entered, and that is not " + user)
+        else {ok: true, err: "", user: n, uid: 0, gid: 0, home: "", shell: trm_shell("windows", os_getenv("COMSPEC"), ""), change: not direct, sid: sid}
+    else
+        sshd_passwd(fs_read_file("/etc/passwd"), user, (unsafe sys_call(107, 0, 0, 0, 0, 0)))
+
+priv fn quoted(t) = "'" + seq_fold(seq_range(0, count(t)), "", fn(acc, i) => acc + (if at(t, i) == "'" then "'\\''" else at(t, i))) + "'"
+
+# Nothing of the agent's environment goes along: it is the service's, not the user's.
+fn sshd_command(a, cmd, pty) = "cd " + quoted(a.home) + " 2>/dev/null || cd /; exec /usr/bin/env -i HOME=" + quoted(a.home) + " USER=" + quoted(a.user) + " LOGNAME=" + quoted(a.user) + " SHELL=" + quoted(a.shell) + " LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin" + (if pty then " TERM=xterm-256color" else "") + " " + quoted(a.shell) + (if cmd == "" then " -l" else " -c " + quoted(cmd))
+
+priv fn start_pty(a, cmd, cols, rows) =
+    if os_platform() == "windows" then
+        (let line = if cmd == "" then a.shell else a.shell + " /d /s /c \"" + cmd + "\"" in if a.change then trm_spawn_session(a.sid, line, cols, rows) else ((trm_pty_ops()).spawn)(line, cols, rows))
+    else
+        let line = sshd_command(a, cmd, true) in
+        let p = if a.change then pty_run_as(line, cols, rows, a.uid, a.gid) else pty_run(line, cols, rows) in
+        {ok: p.ok == 1, err: if p.ok == 1 then "" else "the terminal could not be opened", p: p}
+
+priv fn start_pipe(a, cmd) = ppr_start(if os_platform() == "windows" then a.shell + " /d /s /c \"" + cmd + "\"" else sshd_command(a, cmd, false), {uid: a.uid, gid: a.gid, change: a.change, sid: a.sid})
+
+fn sshd_ops() =
+    {account: account, start_pty: start_pty, start_pipe: start_pipe, pty_write: pty_write, pty_read: pty_read_max, pty_resize: pty_resize, pty_wait: fn(p) => let w = pty_wait(p) in {done: w.done == 1, code: w.code}, pty_close: pty_close, write: ppr_write, close_in: ppr_close_in, read: ppr_read, wait: ppr_wait, close: ppr_close}
+
+# ---- The server
+
+fn sshd_open(ip, port, host_seed) =
+    let l = net_tcp_listen_addr(ip, port) in
+    let z = if l >= 0 then net_set_nonblocking(l, 1) else 0 in
+    {ok: l >= 0, err: if l >= 0 then "" else "cannot listen on " + ip + ":" + str(port) + " (another SSH server may have it)", v: {l: l, seed: host_seed, conns: map_new(), passed: map_new()}}
+
+priv fn conn_new(fd, ip, s, now) = {fd: fd, ip: ip, s: s, pend: "", since: now, m: mfa.st_empty(), asking: false, rule: denied(), acc: no_account(""), procs: Nil, in_ok: false}
+
+priv fn rnd(n) = (crypto.random(n)).data_bytes
+
+priv fn accept(v, env, k, log) =
+    let fd = if k >= 4 then 0 - 1 else net_tcp_accept_now(v.l) in
+    if fd < 0 then
+        {v: v, log: log}
+    else
+        let ip = (net_peer_addr(fd)).ip in
+        let same = map_fold(v.conns, 0, fn(acc, f, c) => if c.ip == ip then acc + 1 else acc) in
+        if map_size(v.conns) >= max_conns() or same >= max_per_ip() then
+            (let z = net_close(fd) in accept(v, env, k + 1, seq_concat(log, ["SSH: " + ip + " refused: too many connections"])))
+        else
+            let z = net_set_nonblocking(fd, 1) + net_tcp_nodelay(fd, 1) in
+            accept({v with conns: map_put(v.conns, fd, conn_new(fd, ip, ssh_new(v.seed, rnd), env.now))}, env, k + 1, log)
+
+# w = {c, v, g, vf, log}: a connection being served, with what outlives it.
+priv fn note(w, env, t) = {w with log: seq_concat(w.log, ["SSH: " + (env.who)(w.c.ip) + " (" + w.c.ip + ") " + t])}
+
+priv fn pass_key(c, user) = c.ip + "|" + user
+
+priv fn enter(w, env, user) =
+    let w1 = {w with c: {w.c with s: ssh_auth_yes(w.c.s), in_ok: true, asking: false}} in
+    note(w1, env, "entered as " + user)
+
+priv fn refuse(w, env, user, why, again) = note({w with c: {w.c with s: ssh_auth_no(w.c.s, "LumeDesk: " + why, again), asking: false}}, env, "refused as " + user + ": " + why)
+
+priv fn clean(t) = seq_fold(seq_range(0, count(t)), "", fn(acc, i) => let o = oct_on(t, i) in acc + (if o < 32 or o == 127 then "?" else at(t, i)))
+
+priv fn ask(w, env, user) =
+    let m = mfa.mfa_begin({subj: w.c.ip, goal: "ssh", has_key_material: env.totp.has}, w.g, w.vf, env.unix_ms, oct_to_hex(rnd(16))) in
+    let w1 = {w with g: m.g, vf: m.v, c: {w.c with m: m.st}} in
+    if m.end != "" then refuse(w1, env, user, m.error_info.message, false) else {w1 with c: {w1.c with s: ssh_auth_ask(w1.c.s, "LumeDesk", "6-digit code of this computer: "), asking: true}}
+
+priv fn on_auth(w, env, user, method) =
+    let d = sshd_decide(env.rules, w.c.ip, user) in
+    let a = if d.ok then (env.ops.account)(user) else no_account("the policy of this network does not let you in as " + user) in
+    let w1 = {w with c: {w.c with rule: d, acc: a}} in
+    let passed = map_get_or(w.v.passed, pass_key(w.c, user), 0) > env.now in
+    if not a.ok then refuse(w1, env, clean(user), clean(a.err), false)
+    else if d.record and env.rec_dir == "" then refuse(w1, env, user, "this entry has to be recorded and the computer has no folder for recordings (--recordings-dir)", false)
+    # The client asks first what it needs ("none"); it is told, and comes back with the method that brings the code.
+    else if d.action == "check" and not passed then (if method == "none" then {w1 with c: {w1.c with s: ssh_auth_no(w1.c.s, "", true)}} else ask(w1, env, user))
+    else enter(w1, env, user)
+
+priv fn on_code(w, env, user, code) =
+    if not w.c.asking then
+        refuse(w, env, user, "no code was asked for", false)
+    else
+        let m = mfa.respond(w.c.m, w.g, w.vf, session.ses_mfa_response(), {challenge_id: w.c.m.id, code: strings.trim(code)}, env.totp.key, env.unix_ms) in
+        let w1 = {w with g: m.g, vf: m.v, c: {w.c with m: m.st}} in
+        if m.end == "ok" then
+            (let v1 = if w.c.rule.period > 0 then {w1.v with passed: map_put(seq_fold(map_keys(w1.v.passed), w1.v.passed, fn(acc, k) => if map_get_or(acc, k, 0) <= env.now then map_remove(acc, k) else acc), pass_key(w.c, user), env.now + w.c.rule.period * 1000)} else w1.v in enter({w1 with v: v1}, env, user))
+        else if m.end != "" then refuse(w1, env, user, m.error_info.message, false)
+        else {w1 with c: {w1.c with s: ssh_auth_ask(w1.c.s, "LumeDesk: wrong code", "6-digit code of this computer: ")}}
+
+priv fn cast_add(p, now, kind, data) =
+    if p.file == "" or data == "" then
+        p
+    else
+        let r = asciicast.cast_event(p.cast, now, kind, data) in
+        let w = if r.line != "" then fs_append_sync(p.file, r.line) else 1 in
+        {p with cast: r.c}
+
+priv fn on_start(w, env, e) =
+    let c = w.c in
+    let pty = e.pty or e.data == "" in
+    let r = if pty then (env.ops.start_pty)(c.acc, e.data, e.cols, e.rows) else (env.ops.start_pipe)(c.acc, e.data) in
+    let cast = asciicast.cast_new(e.cols, e.rows, env.unix_ms / 1000, "SSH " + c.acc.user + " from " + c.ip + (if e.data == "" then "" else ": " + e.data)) in
+    let file = if c.rule.record then env.rec_dir + "/" + str(env.unix_ms) + "-ssh-" + c.ip + "-" + oct_to_hex(rnd(8)) + ".cast" else "" in
+    let kept = if not r.ok or file == "" then 1 else fs_write_private(file, asciicast.cast_header(cast)) in
+    if not r.ok or kept != 1 then
+        let z = if not r.ok then 0 else if pty then (env.ops.pty_close)(r.p) else (env.ops.close)(r.p) in
+        note({w with c: {c with s: ssh_started(c.s, e.ch, false)}}, env, "could not start: " + (if r.ok then "the recording cannot be written" else r.err))
+    else
+        let p = {ch: e.ch, pty: pty, p: r.p, inq: "", eof: false, done_at: 0 - 1, code: 0, cast: cast, file: file} in
+        note({w with c: {c with s: ssh_started(c.s, e.ch, true), procs: seq_concat(c.procs, [p])}}, env, if e.data == "" then "opened a shell as " + c.acc.user else "ran as " + c.acc.user + ": " + clean(slice(e.data, 0, 200)))
+
+priv fn set_proc(c, p) = {c with procs: seq_map(c.procs, fn(o) => if o.ch == p.ch then p else o)}
+
+priv fn end_proc(ops, p) = if p.pty then (ops.pty_close)(p.p) else (ops.close)(p.p)
+
+priv fn on_event(w, env, e) =
+    if e.k == "auth" then on_auth(w, env, e.user, e.data)
+    else if e.k == "code" then on_code(w, env, e.user, e.data)
+    else if e.k == "start" then on_start(w, env, e)
+    else
+        let l = seq_filter(w.c.procs, fn(p) => p.ch == e.ch) in
+        if l == Nil then w
+        else
+            let p = seq_nth(l, 0) in
+            if e.k == "data" then {w with c: set_proc(w.c, {p with inq: p.inq + e.data})}
+            else if e.k == "eof" then {w with c: set_proc(w.c, {p with eof: true})}
+            else if e.k == "size" then (let z = if p.pty then (env.ops.pty_resize)(p.p, e.cols, e.rows) else 0 in w)
+            else (let z = end_proc(env.ops, p) in {w with c: {w.c with procs: seq_filter(w.c.procs, fn(o) => o.ch != e.ch)}})
+
+# What the client typed goes to the program as it takes it; only then the client may send more.
+priv fn push_in(c, env, p) =
+    let part = slice(p.inq, 0, if p.pty then 1024 else 65536) in
+    let n = if part == "" then 0 else if p.pty then (env.ops.pty_write)(p.p, part) else (env.ops.write)(p.p, part) in
+    # A terminal says -1 for "later" too; a program that closed its input loses the rest of it.
+    let k = if n < 0 then (if p.pty then 0 else count(p.inq)) else n in
+    let p1 = cast_add({p with inq: slice(p.inq, k, count(p.inq))}, env.now, "i", slice(p.inq, 0, if n > 0 then n else 0)) in
+    let p2 = if p1.eof and p1.inq == "" and not p1.pty then {p1 with p: (env.ops.close_in)(p1.p), eof: false} else if p1.eof and p1.inq == "" then (let z = (env.ops.pty_write)(p1.p, "\x04") in {p1 with eof: false}) else p1 in
+    set_proc(if k > 0 then {c with s: ssh_took(c.s, p.ch, k)} else c, p2)
+
+priv fn pull_out(c, env, p, k) =
+    let room = ssh_room(c.s, p.ch) in
+    if k >= turn_chunks() or room <= 0 or count(c.pend) + count(c.s.out) > max_pend() then
+        {c: c, p: p, more: true}
+    else if p.pty then
+        (let d = (env.ops.pty_read)(p.p, room) in
+         if d == "" then {c: c, p: p, more: false} else pull_out({c with s: ssh_data(c.s, p.ch, d, false)}, env, cast_add(p, env.now, "o", d), k + 1))
+    else
+        let o = (env.ops.read)(p.p, false, room) in
+        let e = if o.n > 0 then {n: 0 - 2, data: ""} else (env.ops.read)(p.p, true, room) in
+        let d = if o.n > 0 then o.data else e.data in
+        if d != "" then pull_out({c with s: ssh_data(c.s, p.ch, d, o.n <= 0)}, env, cast_add(p, env.now, "o", d), k + 1)
+        else {c: c, p: p, more: not (o.n == 0 and e.n == 0)}
+
+# The channel ends when the program ended and all it wrote went out; something it left running may hold the pipes open,
+# and is given 2 s.
+priv fn pump_one(c0, env, p0) =
+    if not ssh_quiet(c0.s) then
+        c0
+    else
+        let c1 = push_in(c0, env, p0) in
+        let r = pull_out(c1, env, seq_nth(seq_filter(c1.procs, fn(o) => o.ch == p0.ch), 0), 0) in
+        # The system tells the code of a terminal's program only once.
+        let w = if r.p.done_at >= 0 then {done: true, code: r.p.code} else if r.p.pty then (env.ops.pty_wait)(r.p.p) else (env.ops.wait)(r.p.p) in
+        let p = {r.p with done_at: if w.done and r.p.done_at < 0 then env.now else r.p.done_at, code: w.code} in
+        let blocked = ssh_room(r.c.s, p.ch) <= 0 or count(r.c.pend) + count(r.c.s.out) > max_pend() in
+        if w.done and not blocked and (not r.more or env.now - p.done_at > 2000) and (not p.pty or env.now - p.done_at > 150) then
+            let z = end_proc(env.ops, p) in
+            {r.c with s: ssh_end(r.c.s, p.ch, w.code), procs: seq_filter(r.c.procs, fn(o) => o.ch != p.ch)}
+        else
+            set_proc(r.c, p)
+
+priv fn events(w, env, k) =
+    let e = ssh_events(w.c.s) in
+    let w1 = {w with c: {w.c with s: e.s}} in
+    if e.evs == Nil or k >= 64 then w1 else events(seq_fold(e.evs, w1, fn(acc, x) => on_event(acc, env, x)), env, k + 1)
+
+priv fn drop(w, env, why) =
+    let z = seq_fold(w.c.procs, 0, fn(acc, p) => let y = end_proc(env.ops, p) in acc) + net_close(w.c.fd) in
+    let w1 = {w with v: {w.v with conns: map_remove(w.v.conns, w.c.fd)}} in
+    note(w1, env, (if w.c.in_ok then "left" else "did not enter") + (if why == "" then "" else " (" + why + ")"))
+
+priv fn flush(c) =
+    let o = ssh_out(c.s) in
+    let all = c.pend + o.out in
+    let n = if all == "" then 0 else net_send_some(c.fd, all) in
+    {n: n, c: {c with s: o.s, pend: if n > 0 then slice(all, n, count(all)) else all}}
+
+priv fn serve(w, env) =
+    let r = if count(w.c.pend) > max_pend() then {n: 0 - 2, data: ""} else net_recv_some(w.c.fd, 65536) in
+    if r.n == 0 or r.n == 0 - 1 then
+        drop(w, env, "")
+    else
+        let w1 = if r.n > 0 then events({w with c: {w.c with s: ssh_feed(w.c.s, r.data)}}, env, 0) else w in
+        let c2 = seq_fold(w1.c.procs, w1.c, fn(acc, p) => pump_one(acc, env, p)) in
+        let f = flush(c2) in
+        let w2 = {w1 with c: f.c} in
+        if f.n < 0 then drop(w2, env, "")
+        else if f.c.s.dead != "" then drop(w2, env, if f.c.s.dead == "the client left" then "" else f.c.s.dead)
+        else if not f.c.in_ok and env.now - f.c.since > sshd_entry_ms() then drop(w2, env, "took too long")
+        else {w2 with v: {w2.v with conns: map_put(w2.v.conns, f.c.fd, f.c)}}
+
+fn sshd_turn(v, env) =
+    let a = accept(v, env, 0, Nil) in
+    let r = map_fold(a.v.conns, {v: a.v, g: env.g, vf: env.vf, log: a.log}, fn(acc, fd, c) => let w = serve({c: c, v: acc.v, g: acc.g, vf: acc.vf, log: acc.log}, env) in {v: w.v, g: w.g, vf: w.vf, log: w.log}) in
+    r
+
+# Somebody who may no longer enter is put out at once when the policy changes.
+fn sshd_recheck(v, env) =
+    map_fold(v.conns, {v: v, g: env.g, vf: env.vf, log: Nil}, fn(acc, fd, c) =>
+        if c.in_ok and not (sshd_decide(env.rules, c.ip, c.acc.user)).ok and not (sshd_decide(env.rules, c.ip, c.s.user)).ok then
+            (let w = drop({c: c, v: acc.v, g: acc.g, vf: acc.vf, log: acc.log}, env, "the policy no longer allows it") in {v: w.v, g: w.g, vf: w.vf, log: w.log})
+        else
+            acc)
+
+fn sshd_busy(v) = map_size(v.conns) > 0
+
+fn sshd_close(v, ops) = map_fold(v.conns, 0, fn(acc, fd, c) => seq_fold(c.procs, 0, fn(a, p) => let z = end_proc(ops, p) in a) + net_close(fd)) + (if v.l >= 0 then net_close(v.l) else 0)
+
+# ---- Tests
+
+priv fn rules0() = ["100.64.0.2|root,ubuntu|check|3600|rec", "100.64.0.2,100.64.0.3|autogroup:nonroot|accept|0|", "broken", "100.64.0.9|*|other|0|"]
+
+fn test_sshd_decide() =
+    let d = fn(ip, u) => sshd_decide(rules0(), ip, u) in
+    let a = d("100.64.0.2", "ubuntu") in
+    a.action == "check" and a.period == 3600 and a.record and (d("100.64.0.2", "maria")).action == "accept" and (d("100.64.0.3", "ubuntu")).action == "accept" and not (d("100.64.0.3", "root")).ok and not (d("100.64.0.4", "maria")).ok and not (d("100.64.0.9", "maria")).ok and not (d("100.64.0.3", "")).ok and not (d("100.64.0.3", "*")).ok and not (sshd_decide(Nil, "100.64.0.2", "ubuntu")).ok
+
+fn test_sshd_passwd() =
+    let t = "root:x:0:0:root:/root:/bin/bash\nana:x:1000:1001:Ana,,,:/home/ana:/bin/bash\nwww:x:33:33::/var/www:/usr/sbin/nologin\nnosh:x:40:40::/:\n" in
+    let a = sshd_passwd(t, "ana", 0) in
+    a.ok and a.uid == 1000 and a.gid == 1001 and a.home == "/home/ana" and a.change and not (sshd_passwd(t, "root", 0)).ok and not (sshd_passwd(t, "www", 0)).ok and not (sshd_passwd(t, "an", 0)).ok and not (sshd_passwd(t, "ana:x", 0)).ok and not (sshd_passwd(t, "ana", 1005)).ok and not (sshd_passwd(t, "ana", 1000)).change and (sshd_passwd(t, "nosh", 0)).shell == "/bin/sh"
+
+fn test_sshd_command() =
+    let a = {(no_account("")) with user: "ana", home: "/home/o'x", shell: "/bin/bash"} in
+    let c = sshd_command(a, "echo 'a b'; id", false) in
+    str_find(c, "cd '/home/o'\\''x'", 0) == 0 and str_find(c, "'/bin/bash' -c 'echo '\\''a b'\\''; id'", 0) > 0 and str_find(sshd_command(a, "", true), " -l", 0) > 0 and str_find(c, "TERM", 0) < 0

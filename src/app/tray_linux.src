@@ -1,0 +1,286 @@
+# tray_linux.src: the icon next to the clock on Linux (StatusNotifierItem over D-Bus: XFCE, KDE, Cinnamon, MATE, COSMIC)
+#
+#   sni_open(title, tip) -> st            st.on = the desktop has a place for icons and took this one
+#   sni_turn(st) -> {st, events}          answers the desktop; the clicks come as the records tray.src reads
+#   sni_tip(st, title, tip) -> st         new text over the icon
+#   sni_menu(st, items) -> st             the menu of the right button, [{id, text}]; an empty text is a line
+#   sni_close(st)                         takes the icon away
+#
+# A choice in the menu comes as the event {kind: "menu_pick", id}. The panel draws the menu itself (com.canonical.dbusmenu):
+# XFCE and COSMIC show nothing of LumeDesk on a right click without it.
+#
+# The desktop asks this program for the icon's picture and texts, and calls it back when the person clicks. When the
+# desktop's panel starts again, the icon is offered again.
+
+use std/seq
+use ../service/dbus
+use ../media/logo
+use ../codec/octets
+
+priv fn watcher() = "org.kde.StatusNotifierWatcher"
+
+priv fn item() = "org.kde.StatusNotifierItem"
+
+priv fn item_path() = "/StatusNotifierItem"
+
+priv fn menu_iface() = "com.canonical.dbusmenu"
+
+priv fn menu_path() = "/MenuBar"
+
+priv fn props_iface() = "org.freedesktop.DBus.Properties"
+
+fn sni_none() = {on: false, fd: 0 - 1, serial: 1, name: "", title: "", tip: "", wait: Nil, items: Nil, rev: 1}
+
+priv fn next(st) = {st with serial: st.serial + 1}
+
+priv fn bus(st, member, sig, body) = dbus_call(st.serial, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", member, sig, body)
+
+priv fn ask(st, m) =
+    let r = dbus_ask(st.fd, m) in
+    {r: r, st: {(next(st)) with wait: seq_concat(st.wait, r.others)}}
+
+priv fn offer(st) =
+    let a = ask(st, dbus_call(st.serial, watcher(), "/StatusNotifierWatcher", watcher(), "RegisterStatusNotifierItem", "s", dbus_str("", st.name))) in
+    {a.st with on: a.r.ok}
+
+fn sni_open(title, tip) =
+    let fd = dbus_open("") in
+    if fd < 0 then
+        sni_none()
+    else
+        let s0 = {(sni_none()) with fd: fd, serial: 10, name: item() + "-" + str(os_getpid()) + "-1", title: title, tip: tip} in
+        let a = ask(s0, bus(s0, "RequestName", "su", dbus_u32(dbus_str("", s0.name), 4))) in
+        let b = ask(a.st, bus(a.st, "AddMatch", "s", dbus_str("", "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" + watcher() + "'"))) in
+        offer(b.st)
+
+fn sni_close(st) = dbus_close(st.fd)
+
+# ---- What the desktop reads
+
+# Bytes A, R, G, B of each point, as the specification asks.
+priv fn argb(side) =
+    let b = buf_new(4 * side * side) in
+    let z = seq_loop(0, side * side, 0, fn(i, acc) => let c = logo_pixel(i % side, i / side, side) in let w = buf_set(buf_set(buf_set(buf_set(b, 4 * i, ord(at(c, 3))), 4 * i + 1, ord(at(c, 2))), 4 * i + 2, ord(at(c, 1))), 4 * i + 3, ord(at(c, 0))) in 0) in
+    buf_to_str(b, 0, 4 * side * side)
+
+priv fn picture(b, side) = let p = argb(side) in dbus_u32(dbus_i32(dbus_i32(dbus_pad(b, 8), side), side), count(p)) + p
+
+priv fn pictures(b) = dbus_arr(b, 8, [24, 48], picture)
+
+priv fn no_pictures(b) = dbus_arr(b, 8, Nil, fn(x, y) => x)
+
+# The first line of the text is its title.
+priv fn tip_body(b, st) =
+    let ls = split(st.tip, chr(10)) in
+    let rest = seq_fold(if ls == Nil then Nil else seq_drop(ls, 1), "", fn(acc, l) => if acc == "" then l else acc + chr(10) + l) in
+    dbus_str(dbus_str(no_pictures(dbus_str(dbus_pad(b, 8), "")), if ls == Nil then st.title else seq_nth(ls, 0)), dbus_plain(rest))
+
+fn sni_names() = ["Category", "Id", "Title", "Status", "WindowId", "IconName", "IconPixmap", "OverlayIconName", "AttentionIconName", "ItemIsMenu", "Menu", "ToolTip"]
+
+# The value of one property as a variant put after b; "" = there is no such property.
+priv fn value(b, name, st) =
+    if name == "Category" then
+        dbus_var_str(b, "ApplicationStatus")
+    else if name == "Id" then
+        dbus_var_str(b, "lumedesk")
+    else if name == "Title" then
+        dbus_var_str(b, st.title)
+    else if name == "Status" then
+        dbus_var_str(b, "Active")
+    else if name == "WindowId" then
+        dbus_i32(dbus_sig(b, "i"), 0)
+    else if name == "IconName" or name == "OverlayIconName" or name == "AttentionIconName" then
+        dbus_var_str(b, "")
+    else if name == "IconPixmap" then
+        pictures(dbus_sig(b, "a(iiay)"))
+    else if name == "ItemIsMenu" then
+        dbus_bool(dbus_sig(b, "b"), false)
+    else if name == "Menu" then
+        dbus_str(dbus_sig(b, "o"), menu_path())
+    else if name == "ToolTip" then
+        tip_body(dbus_sig(b, "(sa(iiay)ss)"), st)
+    else
+        ""
+
+fn sni_all(st) = dbus_arr("", 8, sni_names(), fn(b, n) => value(dbus_str(dbus_pad(b, 8), n), n, st))
+
+# ---- The menu: the root is number 0 and its rows are 1, 2, 3... in the order of st.items
+
+priv fn row_props(b, it, root) =
+    let put = fn(c, k, v) => dbus_var_str(dbus_str(dbus_pad(c, 8), k), v) in
+    let sep = it.text == "" in
+    dbus_arr(b, 8, if root then ["children-display"] else if sep then ["type"] else ["label"], fn(c, k) => put(c, k, if root then "submenu" else if sep then "separator" else replace(it.text, "_", "__")))
+
+priv fn row(b, id, it) = dbus_arr(row_props(dbus_i32(dbus_pad(b, 8), id), it, false), 1, Nil, fn(c, x) => c)
+
+priv fn rows_of(st) = seq_range(0, count(st.items))
+
+# The answer of GetLayout: the revision and the tree under one number.
+fn sni_layout(st, parent) =
+    let h = dbus_u32("", st.rev) in
+    if parent > 0 and parent <= count(st.items) then
+        row(h, parent, seq_nth(st.items, parent - 1))
+    else
+        dbus_arr(row_props(dbus_i32(dbus_pad(h, 8), 0), {id: 0, text: ""}, true), 1, rows_of(st), fn(b, i) => row(dbus_sig(b, "(ia\{sv}av)"), i + 1, seq_nth(st.items, i)))
+
+# GetGroupProperties: the rows asked for; none asked = all of them.
+priv fn asked(p, last, acc) =
+    if not p.ok or p.i >= last or count(acc) > 200 then
+        seq_rev(acc)
+    else
+        (let r = dbus_r_i32(p) in asked(r.p, last, if r.p.ok then Cons(r.v, acc) else acc))
+
+fn sni_group(st, body) =
+    let n = dbus_r_u32(dbus_at(body)) in
+    let xs = asked(n.p, n.p.i + n.v, Nil) in
+    let ids = seq_filter(if xs == Nil then seq_range(0, count(st.items) + 1) else xs, fn(i) => i >= 0 and i <= count(st.items)) in
+    dbus_arr("", 8, ids, fn(b, i) => row_props(dbus_i32(dbus_pad(b, 8), i), if i == 0 then {id: 0, text: ""} else seq_nth(st.items, i - 1), i == 0))
+
+priv fn menu_value(b, name) =
+    if name == "Version" then
+        dbus_u32(dbus_sig(b, "u"), 3)
+    else if name == "TextDirection" then
+        dbus_var_str(b, "ltr")
+    else if name == "Status" then
+        dbus_var_str(b, "normal")
+    else if name == "IconThemePath" then
+        dbus_arr(dbus_sig(b, "as"), 4, Nil, fn(c, x) => c)
+    else
+        ""
+
+priv fn menu_names() = ["Version", "TextDirection", "Status", "IconThemePath"]
+
+priv fn picked(st, id, what) = if what == "clicked" and id > 0 and id <= count(st.items) and (seq_nth(st.items, id - 1)).text != "" then [{(seq_nth(click(0), 0)) with kind: "menu_pick", id: (seq_nth(st.items, id - 1)).id}] else Nil
+
+# One event: (number, kind, variant, time); p stands at the number.
+priv fn one_event(st, p) = let a = dbus_r_i32(p) in let k = dbus_r_str(a.p) in if k.p.ok then picked(st, a.v, k.v) else Nil
+
+priv fn menu_answer(m, st) =
+    let no = {sig: "", body: "", err: "", ev: Nil} in
+    if m.member == "GetLayout" then
+        {no with sig: "u(ia\{sv}av)", body: sni_layout(st, (dbus_r_i32(dbus_at(m.body))).v)}
+    else if m.member == "GetGroupProperties" then
+        {no with sig: "a(ia\{sv})", body: sni_group(st, m.body)}
+    else if m.member == "AboutToShow" then
+        {no with sig: "b", body: dbus_bool("", false)}
+    else if m.member == "AboutToShowGroup" then
+        {no with sig: "aiai", body: dbus_arr(dbus_arr("", 4, Nil, fn(c, x) => c), 4, Nil, fn(c, x) => c)}
+    else if m.member == "Event" then
+        {no with ev: one_event(st, dbus_at(m.body))}
+    else if m.member == "EventGroup" then
+        (let n = dbus_r_u32(dbus_at(m.body)) in let i = (n.p.i + 7) / 8 * 8 in {no with sig: "ai", body: dbus_arr("", 4, Nil, fn(c, x) => c), ev: if n.v > 0 then one_event(st, {n.p with i: i}) else Nil})
+    else if m.member == "GetAll" and m.iface == props_iface() then
+        {no with sig: "a\{sv}", body: dbus_arr("", 8, menu_names(), fn(b, n) => menu_value(dbus_str(dbus_pad(b, 8), n), n))}
+    else if m.member == "Get" and m.iface == props_iface() then
+        (let a = dbus_r_str(dbus_at(m.body)) in let b = dbus_r_str(a.p) in let v = menu_value("", b.v) in if v == "" then {no with err: "org.freedesktop.DBus.Error.UnknownProperty"} else {no with sig: "v", body: v})
+    else if m.member == "Introspect" then
+        {no with sig: "s", body: dbus_str("", menu_xml())}
+    else
+        {no with err: "org.freedesktop.DBus.Error.UnknownMethod"}
+
+# A changed menu is told to the panel, which asks for it again.
+fn sni_menu(st, items) =
+    if st.fd < 0 or items == st.items then
+        st
+    else
+        let n = {st with items: items, rev: st.rev + 1} in
+        let z = dbus_send(st.fd, dbus_msg(4, st.serial, "", menu_path(), menu_iface(), "LayoutUpdated", 0, "ui", dbus_i32(dbus_u32("", n.rev), 0))) in
+        next(n)
+
+priv fn menu_xml() = "<node><interface name=\"com.canonical.dbusmenu\"><property name=\"Version\" type=\"u\" access=\"read\"/><property name=\"TextDirection\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"IconThemePath\" type=\"as\" access=\"read\"/>" + menu_calls("<method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"(ia\{sv}av)\" direction=\"out\"/></method>") + "</interface></node>"
+
+priv fn menu_calls(first) = first + "<method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia\{sv})\" direction=\"out\"/></method><method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method><method name=\"EventGroup\"><arg type=\"a(isvu)\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/></method><method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method><method name=\"AboutToShowGroup\"><arg type=\"ai\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/><arg type=\"ai\" direction=\"out\"/></method><signal name=\"LayoutUpdated\"><arg type=\"u\"/><arg type=\"i\"/></signal>"
+
+priv fn xml() = "<node><interface name=\"org.kde.StatusNotifierItem\"><property name=\"Category\" type=\"s\" access=\"read\"/><property name=\"Id\" type=\"s\" access=\"read\"/><property name=\"Title\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"IconName\" type=\"s\" access=\"read\"/><property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/><property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/><property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/><method name=\"Activate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"SecondaryActivate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"ContextMenu\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"Scroll\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method><signal name=\"NewToolTip\"/><signal name=\"NewIcon\"/></interface></node>"
+
+# ---- What the desktop calls
+
+priv fn click(n) = [{kind: "command", msg: 273, wparam: 1, lparam: n, x: 0, y: 0, key: 0, scan: 0, extended: 0, delta: 0, button: 0, id: 1, code: 0, hwnd: n}]
+
+# The answer to one call: {sig, body, err, ev}.
+fn sni_answer(m, st) =
+    let no = {sig: "", body: "", err: "", ev: Nil} in
+    if m.path == menu_path() then
+        menu_answer(m, st)
+    else if m.member == "Activate" or m.member == "SecondaryActivate" then
+        {no with ev: click(514)}
+    else if m.member == "ContextMenu" then
+        {no with ev: click(517)}
+    else if m.member == "Scroll" or m.member == "Ping" then
+        no
+    else if m.member == "Introspect" then
+        {no with sig: "s", body: dbus_str("", xml())}
+    else if m.member == "GetAll" and m.iface == props_iface() then
+        {no with sig: "a\{sv}", body: sni_all(st)}
+    else if m.member == "Get" and m.iface == props_iface() then
+        (let a = dbus_r_str(dbus_at(m.body)) in let b = dbus_r_str(a.p) in let v = value("", b.v, st) in if v == "" then {no with err: "org.freedesktop.DBus.Error.UnknownProperty"} else {no with sig: "v", body: v})
+    else
+        {no with err: "org.freedesktop.DBus.Error.UnknownMethod"}
+
+priv fn serve(acc, m) =
+    if m.kind == 1 then
+        let a = sni_answer(m, acc.st) in
+        let r = dbus_reply(acc.st.serial, m, a.sig, a.body) in
+        let z = if m.quiet then true else dbus_send(acc.st.fd, if a.err != "" then {r with kind: 3, err: a.err} else r) in
+        {st: next(acc.st), events: seq_concat(acc.events, a.ev)}
+    else if m.kind == 4 and m.member == "NameOwnerChanged" then
+        let a = dbus_r_str(dbus_at(m.body)) in
+        let c = dbus_r_str((dbus_r_str(a.p)).p) in
+        if a.v == watcher() then {acc with st: if c.v != "" then offer(acc.st) else {acc.st with on: false}} else acc
+    else
+        acc
+
+priv fn arrived(acc, n) =
+    let r = if n > 0 then dbus_next(acc.st.fd) else {has: false, lost: false, m: dbus_unpack("")} in
+    if r.lost then
+        let z = dbus_close(acc.st.fd) in
+        {acc with st: sni_none()}
+    else if r.has then
+        arrived(serve(acc, r.m), n - 1)
+    else
+        acc
+
+fn sni_turn(st) =
+    if st.fd < 0 then
+        {st: st, events: Nil}
+    else
+        arrived(seq_fold(st.wait, {st: {st with wait: Nil}, events: Nil}, serve), 32)
+
+fn sni_tip(st, title, tip) =
+    if st.fd < 0 or st.tip == tip and st.title == title then
+        st
+    else
+        let z = dbus_send(st.fd, dbus_msg(4, st.serial, "", item_path(), item(), "NewToolTip", 0, "", "")) in
+        {(next(st)) with tip: tip, title: title}
+
+fn test_sni_clicks() =
+    let m = fn(w) => dbus_call(5, "x", item_path(), item(), w, "ii", dbus_i32(dbus_i32("", 3), 4)) in
+    let e = fn(w) => (sni_answer(m(w), sni_none())).ev in
+    (seq_nth(e("Activate"), 0)).hwnd == 514 and (seq_nth(e("ContextMenu"), 0)).hwnd == 517 and e("Scroll") == Nil and (sni_answer(m("Other"), sni_none())).err != ""
+
+fn test_sni_menu() =
+    let st = {(sni_none()) with items: [{id: 7, text: "a_b"}, {id: 0, text: ""}, {id: 100, text: "c"}]} in
+    let ev = fn(i, k) => (sni_answer(dbus_call(5, "x", menu_path(), menu_iface(), "Event", "isvu", dbus_u32(dbus_var_str(dbus_str(dbus_i32("", i), k), ""), 0)), st)).ev in
+    let l = sni_layout(st, 0) in
+    let kids = dbus_r_u32(dbus_at(slice(l, 0, 4))) in
+    (seq_nth(ev(3, "clicked"), 0)).id == 100 and (seq_nth(ev(1, "clicked"), 0)).kind == "menu_pick" and ev(2, "clicked") == Nil and ev(9, "clicked") == Nil and ev(0 - 1, "clicked") == Nil and ev(1, "hovered") == Nil and kids.v == 1 and count(split(l, "a__b")) == 2 and count(split(l, "separator")) == 2 and count(split(l, "submenu")) == 2
+
+# The number of bytes of the group answer is the real one, for all the rows and for some.
+fn test_sni_group() =
+    let st = {(sni_none()) with items: [{id: 7, text: "a"}, {id: 0, text: ""}]} in
+    let some = sni_group(st, dbus_arr("", 4, [1, 99], fn(b, x) => dbus_i32(b, x))) in
+    (dbus_r_u32(dbus_at(sni_group(st, "\0\0\0\0")))).v == count(sni_group(st, "\0\0\0\0")) - 8 and count(split(some, "label")) == 2 and count(split(some, "separator")) == 1
+
+fn test_sni_get() =
+    let ask_for = fn(n) => sni_answer(dbus_call(5, "x", item_path(), props_iface(), "Get", "ss", dbus_str(dbus_str("", item()), n)), sni_none()) in
+    (ask_for("Id")).body == dbus_var_str("", "lumedesk") and (ask_for("Nope")).err != "" and seq_all(sni_names(), fn(n) => (ask_for(n)).body != "") == 1
+
+# The length written before the list is the real one, with the points of both pictures inside.
+fn test_sni_all() =
+    let b = sni_all({(sni_none()) with title: "LumeDesk", tip: "a\nb<c"}) in
+    let n = dbus_r_u32(dbus_at(b)) in
+    n.v == count(b) - 8 and n.v > 4 * (24 * 24 + 48 * 48)
+
+fn test_sni_argb() = count(argb(8)) == 256 and at(argb(8), 0) == at(logo_pixel(0, 0, 8), 3)
+
+law sni_ids(n: int) = n == n

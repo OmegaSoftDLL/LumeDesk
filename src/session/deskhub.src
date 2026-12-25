@@ -5,7 +5,7 @@
 #   alocar(total_bps, tiles) -> lista de {bps, fps}; tile: {visivel, focado, teto}
 #   grupo_ligar(primario, pares) -> g; alvos(g); grupo_desligar(g) -> {pares, g}
 
-use seq
+use std/seq
 
 fn budget_default() = 20000000
 
@@ -43,7 +43,7 @@ fn weight(t) = if t.focused then weight_focused() else 1
 
 priv fn smaller(a, b) = if a < b then a else b
 
-fn quota(pool, p, sum, space, resto)
+fn quota(pool: int, p: int, sum: int, space: int, resto: int)
   requires pool >= 0 and pool <= 100000000 and p >= 1 and p <= 4 and sum >= p and space >= 0 and resto >= 0
   ensures result >= 0 and result <= space and result <= resto
 = let q = pool * p / sum in

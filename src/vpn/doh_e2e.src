@@ -1,0 +1,31 @@
+# doh_e2e.src — encrypted DNS on a real Windows, run by hand as administrator (15, item T10)
+#
+#   doh_e2e <name|path|ip,ip|strict> <seconds> <log file>
+#
+# It runs the node's side (doh_sup_turn) for that time and writes what it says; the process it starts is this same
+# program, as in the app. The rule of Windows is removed at the end.
+
+use std/seq
+use std/sysinfo
+use ../codec/octets
+use doh
+
+priv fn turns(d, want, until, log) =
+    let now = os_monotonic_ns() / 1000000 in
+    if now >= until then
+        doh_sup_close(d)
+    else
+        let r = doh_sup_turn(d, want, now) in
+        let w = seq_fold(r.log, 0, fn(acc, t) => fs_append_sync(log, str(os_unix_time()) + " " + t + chr(10))) in
+        let s = os_sleep_ms(100) in
+        turns(r.d, want, until, log)
+
+fn doh_e2e_main(args) =
+    if count(args) == 2 and seq_nth(args, 0) == "__doh" then
+        doh_main([seq_nth(args, 1)])
+    else if count(args) == 3 then
+        turns(doh_sup_new(), seq_nth(args, 0), os_monotonic_ns() / 1000000 + toint(seq_nth(args, 1)) * 1000, seq_nth(args, 2))
+    else
+        2
+
+fn test_doh_e2e_usage() = doh_e2e_main(Nil) == 2

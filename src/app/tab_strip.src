@@ -17,7 +17,7 @@
 #   tst_budgets(m, total_bps) -> [{sid, bps, fps}]        the VideoBudget of each session (deskhub allocation)
 #   tst_draw(ui, names, active, hover, grid_on, w, s, render) -> {ui, pic}
 
-use seq
+use std/seq
 use ui_render
 use ../session/deskhub
 use ../codec/session

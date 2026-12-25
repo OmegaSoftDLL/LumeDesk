@@ -12,7 +12,7 @@
 #   - a link that names another session is refused (the Rust invariant), and ending the session revokes every link;
 #   - at most max_shares() links and max_joins() join records are kept.
 
-use seq
+use std/seq
 use ../codec/octets
 
 fn min_code() = 8

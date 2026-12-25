@@ -21,8 +21,8 @@
 # tun entries with key "" go to the adapter as they are (the front's answers to its own program); the others came
 # from the back side and must pass vpn_plane.plane_in(v, key, pkt) first, like any packet from that peer.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use utcp
 use tcpq

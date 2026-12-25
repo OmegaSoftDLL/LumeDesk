@@ -1,0 +1,162 @@
+# cloud_id.src — a machine joins with the identity token of the place it runs in (16 §36, item T16)
+#
+#   cid_rules(text, loader) -> {ok, err, rules}     the --identity-file; loader(path) gives the text of a jwks_file
+#   cid_new(rules) -> st                          {rules, keys: issuer -> JWKS text, seen: token hash -> {did, exp}}
+#   cid_is(credential) -> bool                    "jwt:<token>" in the place of the pre-auth key
+#   cid_check(st, credential, did, now_s) -> {ok, err, retry, st, rule, sub}
+#   cid_work(st, dir) -> w ; cid_turn(w, st, exe, random8, now_ms) -> {w, st, note}
+#       fetches the provider keys of one issuer at a time, each call in a child process (fetcher.src)
+#
+# retry: the refusal may pass by itself (keys not loaded yet, token about to be replaced), so the node keeps trying.
+# The token is a secret until it expires: it is never logged and only its SHA-256 is kept.
+
+use std/seq
+use std/map
+use std/text
+use ../codec/octets
+use ../codec/json
+use ../crypto/crypto
+use ../panel/oidc
+use fetcher
+
+fn cid_max_rules() = 64
+
+fn cid_max_token() = 8192
+
+fn cid_max_seen() = 10000
+
+fn cid_refresh_ms() = 3600000
+
+fn cid_retry_ms() = 60000
+
+law cid_retry_sooner(x: int) = cid_retry_ms() < cid_refresh_ms()
+
+priv fn field(v, k) = (jsn_field(v, k)).v
+
+priv fn txt(v, k) = (jsn_into_text(field(v, k))).v
+
+priv fn starts(t, p) = count(t) >= count(p) and slice(t, 0, count(p)) == p
+
+priv fn star(t) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == "*" then i else acc)
+
+priv fn rule_of(v, loader) =
+    let eph = field(v, "ephemeral") in
+    let file = txt(v, "jwks_file") in
+    {issuer: txt(v, "issuer"), audience: txt(v, "audience"), subject: txt(v, "subject"), claims: seq_map(jsn_pairs(field(v, "claims")), fn(p) => {k: jsn_pair_key(p), v: jsn_pair_value(p)}), tenant: txt(v, "tenant"), tags: seq_map(jsn_items(field(v, "tags")), fn(x) => (jsn_into_text(x)).v), ephemeral: eph != JBool(false), odd: eph != JNull and eph != JBool(true) and eph != JBool(false), file: file, jwks: if file == "" then "" else loader(file)}
+
+priv fn rule_fault(r) =
+    let s = star(r.subject) in
+    if not fetcher.https_only(r.issuer) then "\"issuer\" must be https://"
+    else if r.audience == "" then "\"audience\" is required"
+    else if r.subject == "" or s == 0 or s > 0 and s != count(r.subject) - 1 then "\"subject\" must be the whole value, or its beginning and one * at the end"
+    else if r.tenant == "" then "\"tenant\" is required"
+    else if r.tags == Nil or seq_any(r.tags, fn(t) => count(t) < 5 or not starts(t, "tag:")) == 1 then "\"tags\" needs at least one tag:name"
+    else if r.odd then "\"ephemeral\" must be true or false"
+    else if seq_any(r.claims, fn(c) => jsn_kind(c.v) != "str") == 1 then "\"claims\" takes only text values"
+    else if r.file != "" and jsn_items(field((jsn_read(r.jwks)).v, "keys")) == Nil then "cannot read the keys in " + r.file
+    else ""
+
+fn cid_rules(text, loader) =
+    let j = jsn_read(text) in
+    let xs = jsn_items(field(j.v, "identities")) in
+    if not j.ok or jsn_kind(j.v) != "obj" then {ok: false, err: "not valid JSON: " + j.err, rules: Nil}
+    else if xs == Nil or count(xs) > cid_max_rules() then {ok: false, err: "\"identities\" must have 1 to " + str(cid_max_rules()) + " entries", rules: Nil}
+    else
+        let rs = seq_map(xs, fn(v) => rule_of(v, loader)) in
+        let bad = seq_fold(rs, {n: 1, e: ""}, fn(acc, r) => if acc.e != "" then acc else let e = rule_fault(r) in if e == "" then {acc with n: acc.n + 1} else {acc with e: "entry " + str(acc.n) + ": " + e}) in
+        {ok: bad.e == "", err: bad.e, rules: if bad.e == "" then rs else Nil}
+
+fn cid_new(rules) = {rules: rules, keys: seq_fold(rules, map_new(), fn(m, r) => if r.file != "" then map_put(m, r.issuer, r.jwks) else m), seen: map_new()}
+
+fn cid_is(c) = starts(c, "jwt:")
+
+priv fn none_rule() = {issuer: "", audience: "", subject: "", claims: Nil, tenant: "", tags: Nil, ephemeral: true, odd: false, file: "", jwks: ""}
+
+priv fn no(st, e, retry) = {ok: false, err: e, retry: retry, st: st, rule: none_rule(), sub: ""}
+
+priv fn subject_ok(r, sub) =
+    let s = star(r.subject) in
+    if s < 0 then
+        sub == r.subject
+    else
+        starts(sub, slice(r.subject, 0, s))
+
+priv fn plain(t) = oct_unite(seq_map(seq_range(0, if count(t) > 200 then 200 else count(t)), fn(i) => let o = oct_on(t, i) in if o < 32 or o > 126 then "?" else at(t, i)))
+
+# The issuer is read before the signature only to pick the keys; nothing else of the token is used until it checks.
+fn cid_check(st0, cred, did, now) =
+    let token = if cid_is(cred) then slice(cred, 4, count(cred)) else "" in
+    let st = {st0 with seen: map_fold(st0.seen, st0.seen, fn(m, k, s) => if s.exp < now - skew_s() then map_remove(m, k) else m)} in
+    let iss = if token == "" or count(token) > cid_max_token() then "" else jwt_issuer(token) in
+    let rs = seq_filter(st.rules, fn(r) => r.issuer == iss) in
+    let keys = map_get_or(st.keys, iss, "") in
+    let h = oct_to_hex(crypto.crypto_sha256(token)) in
+    let used = map_get_or(st.seen, h, {did: "", exp: 0}) in
+    if iss == "" then no(st, "malformed identity token", true)
+    else if rs == Nil then no(st, "this server does not take identities from that provider", false)
+    else if keys == "" then no(st, "the keys of the identity provider are not loaded yet", true)
+    else
+        let tried = seq_map(rs, fn(r) => {r: r, j: jwt_open(token, keys, iss, r.audience, now)}) in
+        let good = seq_filter(tried, fn(a) => a.j.ok) in
+        let sub = if good == Nil then "" else txt((seq_nth(good, 0)).j.p, "sub") in
+        let fit = seq_filter(good, fn(a) => sub != "" and subject_ok(a.r, sub) and seq_all(a.r.claims, fn(c) => field(a.j.p, c.k) == c.v) == 1) in
+        if good == Nil then no(st, "identity token refused: " + (seq_nth(tried, 0)).j.err, true)
+        else if fit == Nil then no(st, "no identity rule for " + plain(sub), false)
+        else if used.did != "" and used.did != did then no(st, "this identity token was already used by another machine", true)
+        else if used.did == "" and map_size(st.seen) >= cid_max_seen() then no(st, "too many identity tokens in use; try again later", true)
+        else let a = seq_nth(fit, 0) in {ok: true, err: "", retry: false, st: {st with seen: map_put(st.seen, h, {did: did, exp: a.j.exp})}, rule: a.r, sub: plain(sub)}
+
+# ---- The provider keys: discovery, then jwks_uri, every hour (a minute after a failure)
+
+fn cid_work(st, dir) =
+    let is = seq_fold(st.rules, Nil, fn(acc, r) => if r.file != "" or map_has(st.keys, r.issuer) == 1 or seq_any(acc, fn(x) => x.issuer == r.issuer) == 1 then acc else seq_concat(acc, [{issuer: r.issuer, next: 0}])) in
+    {xs: is, dir: dir, on: "", keys: false, job: fetcher.fetch_none()}
+
+priv fn again(w, st, ms, now, note) = {w: {w with on: "", keys: false, xs: seq_map(w.xs, fn(x) => if x.issuer == w.on then {x with next: now + ms} else x)}, st: st, note: note}
+
+priv fn ask(w, st, exe, url, random8, now) =
+    let s = fetcher.fetch_start(exe, w.dir, {method: "GET", url: url, headers: Nil, body: "", ms: 15000}, random8, now) in
+    if s.ok then {w: {w with job: s.job}, st: st, note: ""} else again(w, st, cid_retry_ms(), now, w.on + ": " + s.err)
+
+fn cid_turn(w, st, exe, random8, now) =
+    if w.xs == Nil then {w: w, st: st, note: ""}
+    else if w.on == "" then
+        let due = seq_filter(w.xs, fn(x) => now >= x.next) in
+        if due == Nil then {w: w, st: st, note: ""}
+        else let i = (seq_nth(due, 0)).issuer in ask({w with on: i, keys: false}, st, exe, (if at(i, count(i) - 1) == "/" then slice(i, 0, count(i) - 1) else i) + "/.well-known/openid-configuration", random8, now)
+    else
+        let p = fetcher.fetch_step(w.job, now) in
+        if not p.done then {w: {w with job: p.job}, st: st, note: ""}
+        else if not p.result.ok or p.result.status != 200 then again(w, st, cid_retry_ms(), now, w.on + ": " + (if p.result.err != "" then p.result.err else "status " + str(p.result.status)))
+        else
+            let v = (jsn_read(p.result.body)).v in
+            if not w.keys then
+                let u = txt(v, "jwks_uri") in
+                if txt(v, "issuer") != w.on or not fetcher.https_only(u) then again(w, st, cid_retry_ms(), now, w.on + ": the discovery document is of another issuer or has no https jwks_uri")
+                else ask({w with keys: true}, st, exe, u, random8, now)
+            else if jsn_items(field(v, "keys")) == Nil then again(w, st, cid_retry_ms(), now, w.on + ": no keys in the answer")
+            else again(w, {st with keys: map_put(st.keys, w.on, p.result.body)}, cid_refresh_ms(), now, if map_has(st.keys, w.on) == 1 then "" else "keys of " + w.on + " loaded")
+
+# ---- Tests
+
+priv fn rules_text(extra) = "{\"identities\":[{\"issuer\":\"https://id.example\",\"audience\":\"lumedesk\",\"subject\":\"repo:org/app:*\",\"tenant\":\"acme\",\"tags\":[\"tag:ci\"]" + extra + "}]}"
+
+fn test_cid_rules() =
+    let nothing = fn(p) => "" in
+    let ok = cid_rules(rules_text(",\"claims\":{\"ref\":\"main\"},\"ephemeral\":false"), nothing) in
+    let bad = fn(t) => not (cid_rules(t, nothing)).ok in
+    ok.ok and not (seq_nth(ok.rules, 0)).ephemeral and (seq_nth((cid_rules(rules_text(""), nothing)).rules, 0)).ephemeral
+        and bad("{}") and bad("[") and bad(str_replace(rules_text(""), "repo:org/app:*", "*")) and bad(str_replace(rules_text(""), "repo:org/app:*", "a*b")) and bad(str_replace(rules_text(""), "https://", "http://")) and bad(str_replace(rules_text(""), "tag:ci", "ci")) and bad(str_replace(rules_text(""), "\"lumedesk\"", "\"\"")) and bad(rules_text(",\"ephemeral\":\"no\"")) and bad(rules_text(",\"claims\":{\"n\":1}")) and bad(rules_text(",\"jwks_file\":\"x\""))
+
+fn test_cid_check() =
+    let k = oct_repeat(3, 32) in
+    let keys = jwt_test_jwks(k) in
+    let st = cid_new((cid_rules(rules_text(",\"claims\":{\"ref\":\"main\"},\"jwks_file\":\"f\""), fn(p) => keys)).rules) in
+    let t = fn(key, aud, sub, ref, exp) => "jwt:" + jwt_test_token(key, "{\"iss\":\"https://id.example\",\"aud\":\"" + aud + "\",\"exp\":" + str(exp) + ",\"iat\":1000,\"sub\":\"" + sub + "\",\"ref\":\"" + ref + "\"}") in
+    let good = t(k, "lumedesk", "repo:org/app:ref:x", "main", 2000) in
+    let a = cid_check(st, good, "d1", 1500) in
+    let no_ = fn(c) => not (cid_check(st, c, "d1", 1500)).ok in
+    a.ok and a.rule.tenant == "acme" and a.sub == "repo:org/app:ref:x" and (cid_check(a.st, good, "d1", 1500)).ok and not (cid_check(a.st, good, "d2", 1500)).ok and map_size((cid_check(a.st, "jwt:x", "d1", 9000)).st.seen) == 0
+        and no_(t(oct_repeat(4, 32), "lumedesk", "repo:org/app:x", "main", 2000)) and no_(t(k, "other", "repo:org/app:x", "main", 2000)) and no_(t(k, "lumedesk", "repo:org/application:x", "main", 2000)) and no_(t(k, "lumedesk", "repo:org/app:x", "dev", 2000)) and no_(t(k, "lumedesk", "repo:org/app:x", "main", 1400)) and no_(good + "A") and no_("jwt:") and no_("jwt:a.b.c") and no_("ldk_a_b")
+        and (let far = t(k, "lumedesk", "repo:org/app:x", "main", 9223372036854775807) in let f = cid_check(st, far, "d1", 1500) in f.ok and (cid_check(f.st, good, "d1", 1500)).ok) and no_("jwt:" + oct_repeat(46, 8000))
+        and (cid_check({st with keys: map_new()}, good, "d1", 1500)).retry and not (cid_check({st with rules: Nil}, good, "d1", 1500)).ok

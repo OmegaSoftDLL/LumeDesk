@@ -1,0 +1,122 @@
+# swap.src — the files of a self-update: the running program gives its place to the downloaded one, and back
+#
+#   swp_apply(x, version, now_s) -> ok   x -> a free .old name, x.update -> x, and the marker x.rollback
+#   swp_pending(x) -> bool               the program that is starting has to prove itself (enroll)
+#   swp_commit(x) -> ok                  it did: the marker and the old copies go
+#   swp_undo(x, now_s) -> ok             it did not: the previous program comes back
+#   swp_stuck(x, running, now_s) -> bool the new program neither proved itself nor undid itself: whoever starts it (the
+#                                        service) undoes the update; running = its process is alive
+#   swp_held(x, now_s) -> version        the version that was undone less than swp_hold_s() ago ("" = none)
+#   swp_refuse(x, version, now_s) -> ok  a download that is not the version it was published as: held like an undo
+#   swp_mismatch(x, running) -> bool     the program that started is not the version that was published: a file
+#                                        signed as 0.4.9 that is really 0.4.8 would otherwise be taken again forever
+#
+# Windows does not replace or delete a program that is running, but lets it be renamed. So nothing is ever written over
+# x: an old copy that an open window still runs keeps its name and the next free one is used (.old, .old2 ... .old9).
+
+use std/seq
+use std/sysinfo
+use update
+
+fn swp_hold_s() = 21600
+
+priv fn old_name(x, i) = if i <= 1 then x + ".old" else x + ".old" + str(i)
+
+priv fn free_name(x, i) =
+    let p = old_name(x, i) in
+    if fs_path_exists(p) == 0 or fs_remove(p) == 1 or i >= 9 then
+        p
+    else
+        free_name(x, i + 1)
+
+priv fn marker(x) = x + ".rollback"
+
+priv fn failed(x) = x + ".failed"
+
+# "<time>|<version>|<number of the .old name>"
+priv fn note_of(p) =
+    let t = if fs_path_exists(p) == 1 and fs_size(p) <= 256 then fs_read_file(p) else "" in
+    let b = seq_filter(seq_range(0, count(t)), fn(i) => at(t, i) == "|") in
+    if seq_len(b) != 2 then
+        {at: 0, version: "", n: 1}
+    else
+        let n = toint(slice(t, seq_nth(b, 1) + 1, count(t))) in
+        {at: toint(slice(t, 0, seq_nth(b, 0))), version: slice(t, seq_nth(b, 0) + 1, seq_nth(b, 1)), n: if n >= 1 and n <= 9 then n else 1}
+
+priv fn number_of(x, p) = seq_fold(seq_range(1, 10), 1, fn(acc, i) => if old_name(x, i) == p then i else acc)
+
+# The marker is written before the names change: a computer that loses power in the middle still knows what to undo.
+fn swp_apply(x, version, now_s) =
+    let old = free_name(x, 1) in
+    let m = fs_write_sync(marker(x), str(now_s) + "|" + version + "|" + str(number_of(x, old))) in
+    let a = if m == 1 and fs_path_exists(x + ".update") == 1 then fs_rename(x, old) else 0 in
+    let b = if a == 1 then fs_rename(x + ".update", x) else 0 in
+    if b == 1 then
+        fs_make_executable(x) >= 0
+    else
+        let back = if a == 1 then fs_rename(old, x) else 0 in
+        let z = fs_remove(marker(x)) in
+        false
+
+fn swp_pending(x) = fs_path_exists(marker(x)) == 1
+
+# The program undoes itself after update.rollback_ms(). One that does not even open cannot, so past that time the
+# service does it; one that is open gets longer, because it may be doing it right now.
+fn swp_late(age_ms: int, running) = age_ms >= update.rollback_ms() + (if running then 180000 else 10000)
+
+fn swp_stuck(x, running, now_s) = swp_pending(x) and swp_late((now_s - (note_of(marker(x))).at) * 1000, running)
+
+fn swp_commit(x) =
+    let z = seq_fold(seq_range(1, 10), fs_remove(failed(x)), fn(acc, i) => if fs_path_exists(old_name(x, i)) == 1 then acc + fs_remove(old_name(x, i)) else acc) in
+    fs_remove(marker(x)) == 1
+
+fn swp_undo(x, now_s) =
+    let n = note_of(marker(x)) in
+    let old = old_name(x, n.n) in
+    let bad = x + ".bad" in
+    let z = if fs_path_exists(bad) == 1 then fs_remove(bad) else 1 in
+    let a = if fs_path_exists(old) == 1 then fs_rename(x, bad) else 0 in
+    let b = if a == 1 then fs_rename(old, x) else 0 in
+    let back = if a == 1 and b != 1 then fs_rename(bad, x) else 0 in
+    let w = fs_write_sync(failed(x), str(now_s) + "|" + n.version + "|1") in
+    let m = fs_remove(marker(x)) in
+    b == 1
+
+fn swp_refuse(x, version, now_s) = fs_write_sync(failed(x), str(now_s) + "|" + version + "|1") == 1
+
+fn swp_mismatch(x, running) = let v = (note_of(marker(x))).version in swp_pending(x) and v != "" and v != running
+
+fn swp_held(x, now_s) =
+    let n = note_of(failed(x)) in
+    if n.at > 0 and now_s >= n.at and now_s - n.at < swp_hold_s() then
+        n.version
+    else
+        ""
+
+law swp_hold_positive() = swp_hold_s() > 0 and swp_hold_s() <= 86400
+
+priv fn tdir(tag) =
+    let d = ".tmp/t_swap_" + tag + "_" + str(os_getpid()) in
+    let a = fs_mkdir_private(".tmp") in
+    let b = fs_mkdir_private(d) in
+    d + "/app"
+
+fn test_swp_commit() =
+    let x = tdir("c") in
+    let w = fs_write_sync(x, "one") + fs_write_sync(x + ".update", "two") in
+    let a = swp_apply(x, "1.2.3", 1000) in
+    let mid = fs_read_file(x) == "two" and fs_read_file(x + ".old") == "one" and swp_pending(x) in
+    let same = mid and not swp_mismatch(x, "1.2.3") and swp_mismatch(x, "1.2.2") in
+    let c = swp_commit(x) in
+    a and mid and same and c and not swp_pending(x) and not swp_mismatch(x, "1.2.2") and fs_path_exists(x + ".old") == 0 and swp_held(x, 1001) == "" and not swp_apply(x, "1.2.4", 1) and fs_read_file(x) == "two" and not swp_pending(x)
+
+fn test_swp_undo() =
+    let x = tdir("u") in
+    let w = fs_write_sync(x, "one") + fs_write_sync(x + ".update", "two") in
+    let a = swp_apply(x, "1.2.3", 1000) in
+    let early = swp_stuck(x, false, 1129) or swp_stuck(x, true, 1299) in
+    let late = swp_stuck(x, false, 1130) and swp_stuck(x, true, 1300) in
+    let u = swp_undo(x, 2000) in
+    let y = tdir("r") in
+    let refused = swp_refuse(y, "2.0.0", 3000) and swp_held(y, 3001) == "2.0.0" and not swp_pending(y) in
+    a and u and refused and not early and late and not swp_stuck(x, false, 9000) and fs_read_file(x) == "one" and not swp_pending(x) and swp_held(x, 2001) == "1.2.3" and swp_held(x, 2000 + swp_hold_s()) == "" and swp_held(x, 1999) == ""

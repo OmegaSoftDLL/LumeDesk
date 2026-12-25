@@ -10,7 +10,7 @@
 #   adp_decode(data, channels, frames) -> {ok, pcm (buffer)}
 #   adp_frames_max() = 9600 (200 ms at 48 kHz), checked before allocating
 
-use seq
+use std/seq
 
 fn adp_frames_max() = 9600
 

@@ -23,7 +23,7 @@
 # Erros: "cabecalho_invalido", "tipo_nao_suportado", "corpo_malformado",
 # "cripto_falhou", "entropia_indisponivel".
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../codec/wire
@@ -49,7 +49,7 @@ fn size_pong()
   ensures result == 40
 = 2 + 12 + 18 + 8
 
-fn padding_of(msg_body)
+fn padding_of(msg_body: int)
   requires msg_body >= 52
   ensures result >= 0
 = msg_body - 52

@@ -20,8 +20,8 @@
 # - O cliente relê as interfaces a cada 5 s; se mudaram (troca de Wi-Fi), reabre o socket e a conexão
 #   continua pelo caminho novo.
 
-use seq
-use netctl
+use std/seq
+use std/netctl
 use ../codec/octets
 use ../codec/address
 use ../crypto/crypto
@@ -57,7 +57,7 @@ priv fn snoc(xs, v) = match xs
 
 priv fn smaller_def(a, b) = if a < 0 then b else if b < 0 then a else if a < b then a else b
 
-priv fn wait_ms(max_allowed, deadline, now)
+priv fn wait_ms(max_allowed: int, deadline: int, now: int)
   requires max_allowed >= 0
   ensures result >= 0 and result <= max_allowed
 = if deadline < 0 then
@@ -362,7 +362,7 @@ priv fn data_test() = connection.large(200000)
 
 fn eco_lan(retry, fp, reopen_on) =
     let p = port_base() in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => server_eco(p, 6000, retry)))
     else
@@ -413,7 +413,7 @@ fn test_lan_no_auth_exits() = let s0 = srv_empty(cfg_test(), seg_test()) in let 
 # Modo LAN por IPv6 (loopback ::1).
 fn eco_lan6() =
     let p = test_ports.range(13) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => 0) + (let a = lan_server(cfg_test(), sk("[::1]:" + str(p))) in if not a.ok then 9 else let m = serve_eco(a.srv, Nil, now_ms() + 4000, 0) in let z = srv_close(a.srv) in 0))
     else

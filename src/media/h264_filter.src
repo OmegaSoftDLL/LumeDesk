@@ -260,29 +260,27 @@ fn df_put32(b, o, v) =
     let d = buf_set(b, o + 2, bit_and(bit_shr(v, 16), 255)) in
     buf_set(b, o + 3, bit_and(bit_shr(v, 24), 255))
 
+# The small fields take one byte: the records are only written here, so their other bytes stay zero.
 fn df_record(fig, mb, c, o) =
     let intra = df_intra(buf_get(fig.type_tag, mb)) in
-    let a = df_put32(c, o, if intra then 1 else 0) in
-    let q = df_put32(c, o + 4, buf_get(fig.qpf, mb)) in
+    let a = buf_set(c, o, if intra then 1 else 0) in
+    let q = buf_set(c, o + 4, buf_get(fig.qpf, mb)) in
     if intra then
         c
     else
-        df_blocks(fig, mb, c, o, 0)
+        let f = df_order(c, o + 8, fig.nz, 24 * mb, 1) in
+        df_order(c, o + 40, fig.mv, 64 * mb, 4)
 
-# Inter: the coefficient flag and the vector of each block (fig.mv is big endian in raster block order).
-fn df_blocks(fig, mb, c, o, k) =
-    if k >= 16 then
-        c
-    else
-        let r = 4 * (h264_residual.blk_y(k) / 4) + h264_residual.blk_x(k) / 4 in
-        let f = buf_set(c, o + 8 + k, if buf_get(fig.nz, 24 * mb + r) > 0 then 1 else 0) in
-        let m = h264_inter.it_off(mb, r, 0) in
-        let v = o + 40 + 4 * k in
-        let x0 = buf_set(c, v, buf_get(fig.mv, m + 1)) in
-        let x1 = buf_set(c, v + 1, buf_get(fig.mv, m)) in
-        let y0 = buf_set(c, v + 2, buf_get(fig.mv, m + 3)) in
-        let y1 = buf_set(c, v + 3, buf_get(fig.mv, m + 2)) in
-        df_blocks(fig, mb, c, o, k + 1)
+# Sixteen entries of n bytes from raster order to luma4x4BlkIdx order. The flags are the TotalCoeff themselves (any
+# value but 0 is a flag) and the vectors are already little endian (h264_inter).
+fn df_order(c, o, src, p, n) =
+    let a = buf_copy(c, o, src, p, 2 * n) in
+    let b = buf_copy(c, o + 2 * n, src, p + 4 * n, 2 * n) in
+    let d = buf_copy(c, o + 4 * n, src, p + 2 * n, 2 * n) in
+    let e = buf_copy(c, o + 6 * n, src, p + 6 * n, 4 * n) in
+    let f = buf_copy(c, o + 10 * n, src, p + 12 * n, 2 * n) in
+    let g = buf_copy(c, o + 12 * n, src, p + 10 * n, 2 * n) in
+    buf_copy(c, o + 14 * n, src, p + 14 * n, 2 * n)
 
 fn df_cfg(fig) =
     let pw = 16 * fig.mbw in
@@ -292,6 +290,14 @@ fn df_cfg(fig) =
     let d = df_put32(c, 28, fig.mbw) in
     let e = df_put32(c, 32, fig.mbh) in
     c
+
+fn df_put16(b, o, v) = let a = buf_set(b, o, bit_and(v, 255)) in buf_set(b, o + 1, bit_shr(v, 8))
+
+fn df_slice(fig, mb, c, idc) =
+    let a = df_put32(c, 36, idc) in
+    let b = df_put32(c, 40, 2 * df_alfa(fig, mb)) in
+    let d = df_put32(c, 44, 2 * df_beta(fig, mb)) in
+    df_put32(c, 48, df_chroma(fig, mb))
 
 fn df_mb(fig, c, row, mb, mb0) =
     let w = fig.mbw in
@@ -306,14 +312,10 @@ fn df_mb(fig, c, row, mb, mb0) =
         0
     else
         let first = df_first(fig, mb) in
-        let p0 = df_put32(c, 20, mbx) in
-        let p1 = df_put32(c, 24, mby) in
-        let p2 = df_put32(c, 36, idc) in
-        let p3 = df_put32(c, 40, 2 * df_alfa(fig, mb)) in
-        let p4 = df_put32(c, 44, 2 * df_beta(fig, mb)) in
-        let p5 = df_put32(c, 48, df_chroma(fig, mb)) in
-        let p6 = df_put32(c, 52, (if mbx > 0 and mb - 1 < first then 1 else 0) + (if mby > 0 and mb - w < first then 2 else 0)) in
-        buf_h264_deblock_mb(fig.y, fig.u, fig.v, c)
+        let p0 = df_put16(c, 20, mbx) in
+        let p1 = df_put16(c, 24, mby) in
+        # What belongs to the slice is written at its first macroblock only.
+let p2 = if mb == mb0 or mb == first then df_slice(fig, mb, c, idc) else c in let p6 = buf_set(c, 52, (if mbx > 0 and mb - 1 < first then 1 else 0) + (if mby > 0 and mb - w < first then 2 else 0)) in buf_h264_deblock_mb(fig.y, fig.u, fig.v, c)
 
 fn df_all(fig, c, row, mb, mb0, n) =
     if mb >= n then
@@ -326,7 +328,11 @@ fn filter_by(fig) = filter_range(fig, 0, fig.mbw * fig.mbh)
 
 # Filters the macroblocks [mb0, mb1) only: one slice coded with idc 2, by the worker that coded it.
 # A range with the filter off everywhere (the P pictures of our encoder) has nothing to do.
-fn filter_range(fig, mb0, mb1) = if df_all_off(fig, mb0, mb1) then fig else df_all(fig, df_cfg(fig), buf_new(112 * fig.mbw), mb0, mb0, mb1)
+fn filter_range(fig, mb0, mb1) =
+    if df_all_off(fig, mb0, mb1) then
+        fig
+    else
+        df_all(fig, df_cfg(fig), buf_new(112 * fig.mbw), mb0, mb0, mb1)
 
 fn df_all_off(fig, mb, n) = if mb >= n then true else if df_idc(fig, mb) != 1 then false else df_all_off(fig, mb + 1, n)
 

@@ -15,7 +15,7 @@
 #   a444_bgra(frame) -> buf (4 x w x h bytes)                        frame = {w, h, y, u, v}, 4:4:4 or 4:2:0
 #   a444_to_i420(frame) -> frame                                     4:4:4 down to 4:2:0 (every 2x2 averaged)
 
-use seq
+use std/seq
 use colors
 
 fn a444_max_dim() = 8192

@@ -15,7 +15,7 @@
 # leva o caminho inteiro ("ad-ou-hq/vendas"), para que OUs com o mesmo nome em ramos diferentes não colidam;
 # valores LDIF em base64 ("::") são ignorados e contados.
 
-use seq
+use std/seq
 use ../codec/strings
 use xml
 
@@ -193,7 +193,7 @@ priv fn whole(s) =
 # Porta TCP válida (1..65535) ou -1: um .rdp ou XML com porta 70000 não passa adiante.
 priv fn port_of(s) = let n = whole(s) in if n >= 1 and n <= 65535 then n else 0 - 1
 
-fn port_or_else(n, default)
+fn port_or_else(n: int, default: int)
   requires default >= 1 and default <= 65535
   ensures result >= 1 and result <= 65535
 = if n >= 1 and n <= 65535 then n else default

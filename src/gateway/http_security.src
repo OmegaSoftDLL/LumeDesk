@@ -10,7 +10,7 @@
 # Melhoria sobre o Rust: os cabeçalhos de segurança vão também nas respostas 403/429 das
 # camadas de restrição (no Rust a camada de restrição ficava por fora e as rejeições saíam sem eles).
 
-use seq
+use std/seq
 use ../codec/strings
 
 priv fn kinds() = [["html", "text/html; charset=utf-8"], ["js", "text/javascript; charset=utf-8"], ["mjs", "text/javascript; charset=utf-8"], ["css", "text/css; charset=utf-8"], ["json", "application/json"], ["map", "application/json"], ["svg", "image/svg+xml"], ["png", "image/png"], ["ico", "image/x-icon"], ["wasm", "application/wasm"], ["webmanifest", "application/manifest+json"]]

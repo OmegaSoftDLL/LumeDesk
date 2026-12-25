@@ -13,7 +13,7 @@
 # client id, exp is in the future and iat not in the future (60 s of clock skew), and nonce is the one this login
 # sent. The HTTPS calls (discovery, token, JWKS) are the caller's, through std/http and its certificate checks.
 
-use seq
+use std/seq
 use std/tlspki
 use ../codec/octets
 use ../codec/base64
@@ -51,7 +51,8 @@ fn token_body(cfg, code, verifier) = "grant_type=authorization_code&code=" + url
 
 # ---- JWT
 
-priv fn dots(t) = seq_fold(seq_range(0, count(t)), Nil, fn(acc, i) => if at(t, i) == "." then seq_concat(acc, [i]) else acc)
+# At most 3 are kept: a token made of dots must not cost more than one that is right.
+priv fn dots(t) = (seq_fold(seq_range(0, count(t)), {n: 0, xs: Nil}, fn(acc, i) => if acc.n < 3 and at(t, i) == "." then {n: acc.n + 1, xs: seq_concat(acc.xs, [i])} else acc)).xs
 
 priv fn txt(v, k) = (jsn_into_text((jsn_field(v, k)).v)).v
 
@@ -88,10 +89,12 @@ priv fn sig_ok(alg, key, signing_input, sig) =
         let y = b64url_decode(txt(key, "y")) in
         txt(key, "crv") == "P-256" and x.ok and y.ok and count(x.v) == 32 and count(y.v) == 32 and count(sig) == 64 and tlspki.ecdsa_verify("p256", "\x04" + x.v + y.v, "sha256", signing_input, es256_der(sig))
 
-fn jwt_verify(token, jwks_text, cfg, nonce, now) =
+# The signature and the dates of a token of that issuer for that audience, every claim left in p: {ok, err, p, exp}.
+fn jwt_open(token, jwks_text, issuer, audience, now) =
+    let no = fn(e) => {ok: false, err: e, p: JNull, exp: 0} in
     let ds = dots(token) in
     if count(ds) != 2 or count(token) > 16384 then
-        bad("malformed id_token")
+        no("malformed id_token")
     else
         let a = seq_nth(ds, 0) in
         let b = seq_nth(ds, 1) in
@@ -105,16 +108,35 @@ fn jwt_verify(token, jwks_text, cfg, nonce, now) =
         let key = jwk_for(jw.v, txt(hj, "kid"), if alg == "RS256" then "RSA" else "EC") in
         let exp = num(pj, "exp") in
         let iat = num(pj, "iat") in
-        if not h.ok or not p.ok or not s.ok or jsn_kind(hj) != "obj" or jsn_kind(pj) != "obj" then bad("malformed id_token")
-        else if alg != "RS256" and alg != "ES256" then bad("id_token algorithm not allowed: " + alg)
-        else if not jw.ok or not key.found then bad("no provider key for the id_token")
-        else if not sig_ok(alg, key.k, slice(token, 0, b), s.v) then bad("id_token signature invalid")
-        else if txt(pj, "iss") != cfg.issuer then bad("id_token issuer mismatch")
-        else if not aud_has(pj, cfg.client_id) then bad("id_token audience mismatch")
-        else if not exp.ok or exp.v + skew_s() < now then bad("id_token expired")
-        else if not iat.ok or iat.v > now + skew_s() then bad("id_token issued in the future")
-        else if nonce == "" or not oct_equal_ct(txt(pj, "nonce"), nonce) then bad("id_token nonce mismatch")
-        else {ok: true, err: "", claims: {sub: txt(pj, "sub"), email: strings_lower(txt(pj, "email")), email_verified: (jsn_field(pj, "email_verified")).v == JBool(true), name: txt(pj, "name")}}
+        let nbf = num(pj, "nbf") in
+        if not h.ok or not p.ok or not s.ok or jsn_kind(hj) != "obj" or jsn_kind(pj) != "obj" then no("malformed id_token")
+        else if alg != "RS256" and alg != "ES256" then no("id_token algorithm not allowed: " + alg)
+        else if not jw.ok or not key.found then no("no provider key for the id_token")
+        else if not sig_ok(alg, key.k, slice(token, 0, b), s.v) then no("id_token signature invalid")
+        else if txt(pj, "iss") != issuer then no("id_token issuer mismatch")
+        else if not aud_has(pj, audience) then no("id_token audience mismatch")
+        else if not exp.ok or exp.v < now - skew_s() then no("id_token expired")
+        else if not iat.ok or iat.v > now + skew_s() then no("id_token issued in the future")
+        else if (jsn_field(pj, "nbf")).found and (not nbf.ok or nbf.v > now + skew_s()) then no("id_token not valid yet")
+        else {ok: true, err: "", p: pj, exp: exp.v}
+
+# Who the token says it is from, before anything is checked: only to choose the keys to check it with.
+fn jwt_issuer(token) =
+    let ds = dots(token) in
+    if count(ds) != 2 then
+        ""
+    else
+        let p = b64url_decode(slice(token, seq_nth(ds, 0) + 1, seq_nth(ds, 1))) in
+        if p.ok then
+            txt((jsn_read(p.v)).v, "iss")
+        else
+            ""
+
+fn jwt_verify(token, jwks_text, cfg, nonce, now) =
+    let r = jwt_open(token, jwks_text, cfg.issuer, cfg.client_id, now) in
+    if not r.ok then bad(r.err)
+    else if nonce == "" or not oct_equal_ct(txt(r.p, "nonce"), nonce) then bad("id_token nonce mismatch")
+    else {ok: true, err: "", claims: {sub: txt(r.p, "sub"), email: strings_lower(txt(r.p, "email")), email_verified: (jsn_field(r.p, "email_verified")).v == JBool(true), name: txt(r.p, "name")}}
 
 priv fn strings_lower(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let c = ord(at(s, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(s, i)))
 
@@ -147,6 +169,13 @@ priv fn raw_of_der(d) =
 priv fn es256_token(k, payload) =
     let input = b64url_encode("{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"JWT\"}") + "." + b64url_encode(payload) in
     input + "." + b64url_encode(raw_of_der(crypto.p256_sign(k, input)))
+
+# For the tests of other modules: a token signed with this P-256 key, and its JWKS.
+fn jwt_test_token(k, payload) = es256_token(k, payload)
+
+fn jwt_test_jwks(k) =
+    let p = crypto.p256_public(k) in
+    "{\"keys\":[{\"kty\":\"EC\",\"kid\":\"k1\",\"crv\":\"P-256\",\"x\":\"" + b64url_encode(slice(p, 1, 33)) + "\",\"y\":\"" + b64url_encode(slice(p, 33, 65)) + "\"}]}"
 
 fn test_oidc_es256_valid() =
     let k = oct_repeat(3, 32) in

@@ -10,9 +10,9 @@
 # screenshot is the last decoded picture of the session as PNG (waits up to 8 s for the first one); click, type_text
 # and key go through the same viewer layer as lumedesk-client, so the agent sees ordinary input from a client.
 
-use sysinfo
-use seq
-use process
+use std/sysinfo
+use std/seq
+use std/process
 use ../codec/strings
 use ../media/ocr
 use ../session/transfer_io
@@ -27,9 +27,10 @@ use ../session/viewer_io
 use ../media/png
 use ../mcp/mcp_server
 use ../mcp/mcp_keys
+use account_dial
 use ../codec/wire
 use ../codec/octets
-use text
+use std/text
 
 priv fn now_ms() = os_monotonic_ns() / 1000000
 
@@ -96,8 +97,8 @@ priv fn open_session(c, machine) =
     else if not tg.ok then
         {ok: false, err: tg.err, ss: none()}
     else
-        let cfg = {server_pub: c.key.pub, server: c.server, preauth: c.preauth, hostname: "lumedesk-mcp", bind: node_sk("0.0.0.0:0"), relay_only: false, target: machine} in
-        let o = viewer_io.io_open_mesh(cfg, tg, c.id, now_ms()) in
+        let cfg = {server_pub: c.key.pub, server: c.server, preauth: c.preauth, hostname: "lumedesk-mcp", bind: node_sk("0.0.0.0:0"), relay_only: false, target: machine, proxy: os_getenv("LUMEDESK_PROXY"), lock_pin: ""} in
+        let o = (account_dial.adl_open(cfg, tg, c.id, now_ms())).o in
         if not o.ok then
             {ok: false, err: o.err, ss: none()}
         else
@@ -132,7 +133,7 @@ priv fn until_changed(ss, before, deadline) =
 fn mcp_app_send_ms() = 120000
 
 priv fn until_sent(ss, deadline) =
-    if not ss.open or now_ms() >= deadline or not transfer_io.xfer_busy(ss.s.xf) then ss else until_sent(turn(ss, 20), deadline)
+    if not ss.open or now_ms() >= deadline or not transfer_io.xfer_sending(ss.s.xf) then ss else until_sent(turn(ss, 20), deadline)
 
 priv fn until_picture(ss, deadline) =
     if not ss.open or ss.frame.w > 0 or now_ms() >= deadline then
@@ -152,14 +153,6 @@ priv fn mcp_app_input(ss, out) = {ss with s: viewer_io.io_input(ss.s, viewer_io.
 priv fn key_tap(ss, xt) =
     let a = mcp_app_input(ss, viewer.viewer_key(ss.s.vw, 0, xt, true, false, false, now_ms())) in
     mcp_app_input(a, viewer.viewer_key(a.s.vw, 0, xt, false, false, false, now_ms()))
-
-priv fn stroke(ss, k) =
-    if k.shift then
-        let a = mcp_app_input(ss, viewer.viewer_key(ss.s.vw, 16, mcp_keys.shift(), true, false, false, now_ms())) in
-        let b = key_tap(a, k.xt) in
-        mcp_app_input(b, viewer.viewer_key(b.s.vw, 16, mcp_keys.shift(), false, false, false, now_ms()))
-    else
-        key_tap(ss, k.xt)
 
 priv fn button_of(b) = if b == "right" then 2 else if b == "middle" then 3 else 1
 
@@ -243,8 +236,10 @@ priv fn act(c, ss0, a) =
             let out = mcp_app_plain(r.term) in
             {ss: {r with term: ""}, reply: mcp_server.mcp_tool_text(a.id, if out == "" then "no output (the session must allow the terminal on " + a.machine + ")" else out, out == "")}
         else if a.kind == "type_text" then
-            let t = mcp_keys.text_strokes(a.text) in
-            if not t.ok then {ss: ss, reply: mcp_server.mcp_tool_text(a.id, t.err, true)} else {ss: seq_fold(t.strokes, ss, fn(acc, k) => stroke(acc, k)), reply: mcp_server.mcp_tool_text(a.id, "typed " + str(count(a.text)) + " characters", false)}
+            # As characters, not keys: the result is the same whatever keyboard layout the other computer has.
+            let n = count(viewer.viewer_code_points(a.text)) in
+            if n > viewer.viewer_type_max() then {ss: ss, reply: mcp_server.mcp_tool_text(a.id, "text must have at most " + str(viewer.viewer_type_max()) + " characters", true)}
+            else {ss: mcp_app_input(ss, viewer.viewer_type_text(ss.s.vw, a.text)), reply: mcp_server.mcp_tool_text(a.id, "typed " + str(n) + " characters", false)}
         else
             let xt = mcp_keys.key_xt(a.key) in
             {ss: key_tap(ss, xt), reply: mcp_server.mcp_tool_text(a.id, "pressed " + a.key, false)}
@@ -355,8 +350,10 @@ priv fn stop_command(on) =
     else
         (let r = fs_remove(mcp_stop_path()) in let z = emit_note("emergency stop lifted") in 0)
 
+fn mcp_app_help() = "lumedesk mcp: lets an AI agent see and use computers of this network (MCP over standard input and output)\n\nUsage: lumedesk mcp --server <host:port> --server-key <128 hex> --preauth-key <ldk_...> --passwords <file> --machine <name>=view|control|confirm [--machine ...] [OPTIONS]\n       lumedesk mcp stop | resume      refuse every action of the agent, or accept them again\n\nOptions:\n  --passwords <file>    one <machine>=<access password> per line; readable only by its owner\n  --files-dir <folder>  let the agent send the files of this folder\n  --key-file <file>     identity of this program\n  -h, --help\n"
+
 fn mcp_app_main(xs) =
-    if xs == ["stop"] then stop_command(true) else if xs == ["resume"] then stop_command(false) else
+    if xs == ["--help"] or xs == ["-h"] then (let o = emit(mcp_app_help()) in 0) else if xs == ["stop"] then stop_command(true) else if xs == ["resume"] then stop_command(false) else
     let f = flags(xs, {server: os_getenv("LUMEDESK_SERVER"), server_key: os_getenv("LUMEDESK_SERVER_KEY"), preauth: os_getenv("LUMEDESK_PREAUTH_KEY"), files: "", passwords: "", machines: Nil, key_file: "", bad: ""}) in
     let t = trust_of(f.machines) in
     let k = client.key_server(f.server_key) in

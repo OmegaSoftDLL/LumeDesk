@@ -1,0 +1,178 @@
+# proxy.src — leaving through an HTTP or SOCKS5 proxy (16 §25), sans-IO
+#
+#   prx_parse("socks5://user:pass@host:1080") -> {ok, on, kind, host, port, user, pass}     "" = no proxy (on = false)
+#   prx_bypass(host)                                  this computer and private addresses never go through the proxy
+#   prx_begin(p, host, port) -> {out, st}             what to send as soon as the proxy is connected
+#   prx_feed(p, st, data) -> {out, st}                st.phase: "wait" | "done" | "fail" (st.err)
+#
+# The proxy sees which server this computer asks for, and its own user name and password (both protocols send them
+# without encryption). What goes through it afterwards is the same as without a proxy: Noise or TLS 1.3, which the proxy
+# can neither read nor change. The proxy looks the name up, so a network without its own DNS works too.
+
+use std/seq
+use octets
+use address
+use base64
+
+fn prx_none() = {ok: true, on: false, kind: "", host: "", port: 0, user: "", pass: ""}
+
+fn prx_bad() = {(prx_none()) with ok: false}
+
+# An answer longer than this is not a proxy's.
+priv fn max_answer() = 8192
+
+priv fn find(t, ch) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == ch then i else acc)
+
+priv fn find_last(t, ch) = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if at(t, i) == ch then i else acc)
+
+priv fn plain(t) = seq_all(seq_range(0, count(t)), fn(i) => ord(at(t, i)) > 32 and ord(at(t, i)) != 127 and ord(at(t, i)) != 34) == 1
+
+fn prx_parse(text) =
+    if text == "" then
+        prx_none()
+    else
+        let kind = if slice(text, 0, 7) == "http://" then "http" else if slice(text, 0, 9) == "socks5://" then "socks5" else "" in
+        let rest0 = slice(text, if kind == "http" then 7 else 9, count(text)) in
+        let rest = if rest0 != "" and at(rest0, count(rest0) - 1) == "/" then slice(rest0, 0, count(rest0) - 1) else rest0 in
+        let k = find_last(rest, "@") in
+        let who = if k < 0 then "" else slice(rest, 0, k) in
+        let c = find(who, ":") in
+        let user = if c < 0 then who else slice(who, 0, c) in
+        let pass = if c < 0 then "" else slice(who, c + 1, count(who)) in
+        let h = address.split_host_port(slice(rest, k + 1, count(rest))) in
+        if kind == "" or not plain(text) or not h.ok or h.host == "" or count(h.host) > 253 or h.port < 1 or h.port > 65535 or count(user) > 255 or count(pass) > 255 or (k >= 0 and user == "") then prx_bad() else {ok: true, on: true, kind: kind, host: h.host, port: h.port, user: user, pass: pass}
+
+priv fn bracket(host) = if find(host, ":") >= 0 then "[" + host + "]" else host
+
+fn prx_address(p) = bracket(p.host) + ":" + str(p.port)
+
+# For the log: never the user name nor the password.
+fn prx_shown(p) = p.kind + "://" + prx_address(p)
+
+fn prx_bypass(host) =
+    let v = address.read_ipv4(host) in
+    let part = cut_octets(host) in
+    host == "localhost" or host == "::1" or (v.ok and count(part) == 4 and (let a = seq_nth(part, 0) in let b = seq_nth(part, 1) in a == 127 or a == 10 or a == 192 and b == 168 or a == 172 and b >= 16 and b <= 31))
+
+priv fn cut_octets(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: 0}, fn(acc, i) => if at(t, i) == "." then {xs: seq_concat(acc.xs, [acc.cur]), cur: 0} else {acc with cur: if acc.cur > 999 then acc.cur else acc.cur * 10 + ord(at(t, i)) - 48}) in
+    seq_concat(r.xs, [r.cur])
+
+priv fn state(phase, step, buf, err, host, port) = {phase: phase, step: step, buf: buf, err: err, host: host, port: port}
+
+fn prx_idle() = state("fail", "", "", "", "", 0)
+
+priv fn fail(st, err) = {out: "", st: {st with phase: "fail", buf: "", err: err}}
+
+priv fn crlf() = chr(13) + chr(10)
+
+fn prx_begin(p, host, port) =
+    if p.kind == "http" then
+        let goal = bracket(host) + ":" + str(port) in
+        {out: "CONNECT " + goal + " HTTP/1.1" + crlf() + "Host: " + goal + crlf() + (if p.user != "" then "Proxy-Authorization: Basic " + b64_encode(p.user + ":" + p.pass) + crlf() else "") + crlf(), st: state("wait", "http", "", "", host, port)}
+    else
+        {out: if p.user != "" then chr(5) + chr(2) + chr(0) + chr(2) else chr(5) + chr(1) + chr(0), st: state("wait", "greet", "", "", host, port)}
+
+# SOCKS5 request: an IPv4 address goes as it is, a name is looked up by the proxy.
+priv fn ask(st) =
+    let v4 = address.read_ipv4(st.host) in
+    let v6 = address.read_ip(st.host) in
+    chr(5) + chr(1) + chr(0) + (if v4.ok then chr(1) + octets_of(st.host) else if v6.ok then chr(4) + (v6.ip).b else chr(3) + chr(count(st.host)) + st.host) + oct_u16be(st.port)
+
+priv fn octets_of(t) = seq_fold(cut_octets(t), "", fn(acc, o) => acc + chr(o))
+
+priv fn reply_text(code) =
+    if code == 2 then
+        "the proxy does not allow this connection"
+    else if code == 3 or code == 4 then
+        "the proxy cannot reach the server"
+    else if code == 5 then
+        "the server refused the proxy's connection"
+    else
+        "the proxy answered with error " + str(code)
+
+# Nothing may follow the proxy's answer: the server speaks only after this side does.
+priv fn finished(st, buf, size) =
+    if count(buf) < size then
+        {out: "", st: {st with buf: buf}}
+    else if count(buf) > size then
+        fail(st, "unexpected data from the proxy")
+    else
+        {out: "", st: {st with phase: "done", buf: ""}}
+
+fn prx_feed(p, st0, data) =
+    let buf = st0.buf + data in
+    let st = {st0 with buf: buf} in
+    if st0.phase != "wait" then
+        {out: "", st: st0}
+    else if count(buf) > max_answer() then
+        fail(st, "the answer of the proxy is too long")
+    else if st.step == "http" then
+        http(st, buf)
+    else if st.step == "greet" or st.step == "login" then
+        (if count(buf) < 2 then
+            {out: "", st: st}
+        else if count(buf) > 2 then
+            fail(st, "unexpected data from the proxy")
+        else if st.step == "login" then
+            (if ord(at(buf, 1)) == 0 then {out: ask(st), st: {st with step: "ask", buf: ""}} else fail(st, "the proxy refused the user name or the password"))
+        else if ord(at(buf, 0)) != 5 then
+            fail(st, "not a SOCKS5 proxy")
+        else if ord(at(buf, 1)) == 0 then
+            {out: ask(st), st: {st with step: "ask", buf: ""}}
+        else if ord(at(buf, 1)) == 2 and p.user != "" then
+            {out: chr(1) + chr(count(p.user)) + p.user + chr(count(p.pass)) + p.pass, st: {st with step: "login", buf: ""}}
+        else
+            fail(st, "the proxy asks for a user name and a password"))
+    else if count(buf) < 5 then
+        (if count(buf) >= 2 and ord(at(buf, 1)) != 0 then fail(st, reply_text(ord(at(buf, 1)))) else {out: "", st: st})
+    else if ord(at(buf, 0)) != 5 then
+        fail(st, "not a SOCKS5 proxy")
+    else if ord(at(buf, 1)) != 0 then
+        fail(st, reply_text(ord(at(buf, 1))))
+    else
+        let kind = ord(at(buf, 3)) in
+        if kind == 1 then finished(st, buf, 10) else if kind == 4 then finished(st, buf, 22) else if kind == 3 then finished(st, buf, 7 + ord(at(buf, 4))) else fail(st, "not a SOCKS5 proxy")
+
+# "HTTP/1.x 200 ..." and headers up to the empty line.
+priv fn http(st, buf) =
+    let end = seq_fold(seq_range(0, count(buf) - 3), 0 - 1, fn(acc, i) => if acc < 0 and at(buf, i) == chr(13) and slice(buf, i, i + 4) == crlf() + crlf() then i + 4 else acc) in
+    if count(buf) >= 7 and slice(buf, 0, 7) != "HTTP/1." then
+        fail(st, "not an HTTP proxy")
+    else if end < 0 then
+        {out: "", st: st}
+    else
+        let code = slice(buf, 9, 12) in
+        if code == "407" then fail(st, "the proxy asks for a user name and a password (or refused them)")
+        else if at(code, 0) != "2" or at(buf, 8) != " " then fail(st, "the proxy answered with HTTP " + (if plain(code) then code else "?"))
+        else finished(st, buf, end)
+
+law prx_socks_reply_fits(n: int) = if n >= 0 and n <= 255 then 7 + n <= 262 else 1 == 1
+
+# ---- Tests
+
+fn test_prx_parse() =
+    let a = prx_parse("socks5://ana:p:a@s@proxy.lan:1080") in
+    let b = prx_parse("http://10.0.0.1:3128/") in
+    a.ok and a.on and a.kind == "socks5" and a.host == "proxy.lan" and a.port == 1080 and a.user == "ana" and a.pass == "p:a@s" and prx_shown(a) == "socks5://proxy.lan:1080" and b.ok and b.kind == "http" and b.port == 3128 and b.user == "" and not (prx_parse("")).on and (prx_parse("")).ok and not (prx_parse("https://x:1")).ok and not (prx_parse("http://x")).ok and not (prx_parse("http://a b:1")).ok and not (prx_parse("http://x:1\nY")).ok and not (prx_parse("http://:p@x:1")).ok
+
+fn test_prx_bypass() = prx_bypass("127.0.0.1") and prx_bypass("192.168.0.7") and prx_bypass("172.16.0.1") and prx_bypass("localhost") and not prx_bypass("172.32.0.1") and not prx_bypass("8.8.8.8") and not prx_bypass("example.com")
+
+priv fn one_by_one(p, st, t) = seq_fold(seq_range(0, count(t)), {out: "", st: st}, fn(acc, i) => let r = prx_feed(p, acc.st, at(t, i)) in {out: acc.out + r.out, st: r.st})
+
+fn test_prx_http() =
+    let p = prx_parse("http://ana:senha@proxy:3128") in
+    let b = prx_begin(p, "relay.example.com", 443) in
+    let ok = one_by_one(p, b.st, "HTTP/1.1 200 Connection established" + crlf() + "Via: x" + crlf() + crlf()) in
+    let after = fn(t) => (prx_feed(p, b.st, t)).st in
+    b.out == "CONNECT relay.example.com:443 HTTP/1.1" + crlf() + "Host: relay.example.com:443" + crlf() + "Proxy-Authorization: Basic YW5hOnNlbmhh" + crlf() + crlf() and ok.st.phase == "done" and (after("HTTP/1.1 407 No" + crlf() + crlf())).phase == "fail" and (after("HTTP/1.1 503 No" + crlf() + crlf())).err == "the proxy answered with HTTP 503" and (after("SSH-2.0-x")).phase == "fail" and (after("HTTP/1.1 200 OK" + crlf() + crlf() + "x")).phase == "fail" and (after(oct_repeat(72, 8193))).phase == "fail" and (after("HTTP/1.1 200 OK" + crlf())).phase == "wait"
+
+fn test_prx_socks() =
+    let p = prx_parse("socks5://ana:senha@proxy:1080") in
+    let b = prx_begin(p, "relay.example.com", 443) in
+    let g = one_by_one(p, b.st, "\x05\x02") in
+    let l = one_by_one(p, g.st, "\x01\0") in
+    let d = one_by_one(p, l.st, "\x05\0\0\x01\x01\x02\x03\x04\x00\x50") in
+    let n = prx_parse("socks5://proxy:1080") in
+    let nb = prx_begin(n, "93.184.216.34", 80) in
+    b.out == "\x05\x02\0\x02" and g.out == "\x01\x03ana\x05senha" and l.out == "\x05\x01\0\x03" + chr(17) + "relay.example.com" + "\x01\xbb" and d.st.phase == "done" and (prx_feed(p, g.st, "\x01\x01")).st.phase == "fail" and (prx_feed(p, l.st, "\x05\x02")).st.err == "the proxy does not allow this connection" and nb.out == "\x05\x01\0" and (prx_feed(n, nb.st, "\x05\xff")).st.phase == "fail" and (prx_feed(n, nb.st, "\x05\0")).out == "\x05\x01\0\x01" + chr(93) + chr(184) + chr(216) + chr(34) + "\0\x50" and (prx_feed(n, nb.st, "HT")).st.err == "not a SOCKS5 proxy"

@@ -11,8 +11,8 @@
 # The grid is one buffer, 12 bytes a cell (code point, colour, background), changed in place. Everything the remote side
 # sends is bounded: numbers to 4 digits, sequences to 64 bytes, the title to 120, the past to tsc_past() lines.
 
-use seq
-use utf8
+use std/seq
+use std/utf8
 
 fn tsc_past() = 500
 

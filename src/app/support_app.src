@@ -9,8 +9,8 @@
 # ignores the remote keyboard and mouse. Closing the window ends support: the coordinator drops the ephemeral node
 # and frees the ID.
 
-use seq
-use process
+use std/seq
+use std/process
 use ../codec/address
 use ../codec/strings
 use ../control/client
@@ -23,6 +23,7 @@ use ../media/desktop
 use ../identity/identity
 use ../identity/storage
 use ../service/selfexe
+use ../service/arg_file
 use ../quicksupport/elevate
 
 priv fn say(t) = emit(t)
@@ -32,7 +33,7 @@ priv fn fps_int(t) =
     let n = toint(slice(t, 0, i)) in
     if n < 1 then 1 else if n > 240 then 240 else n
 
-priv fn config(c, pub, bind, keep) = {server_pub: pub, server: c.server, credential: c.preauth, display_name: c.display_name, bind: bind, relay_only: c.relay_only, size_password: password.size_default(), consent_s: c.consent_timeout_s, view_only: c.view_only, bitrate_bps: c.bitrate_mbps * 1000000, max_fps: fps_int(c.fps), source: screen.source(), user_state: desktop.user_state, keep_id: keep}
+priv fn config(c, pub, bind, keep) = {server_pub: pub, server: c.server, credential: c.preauth, display_name: c.display_name, bind: bind, proxy: c.proxy, relay_only: c.relay_only, size_password: c.password_length, consent_s: c.consent_timeout_s, view_only: c.view_only, display: c.display, bitrate_bps: c.bitrate_mbps * 1000000, max_fps: fps_int(c.fps), source: screen.source(), user_state: desktop.user_state, keep_id: keep}
 
 # Lines typed on the console: stdin is read without blocking; end of input refuses every pending prompt.
 # Request 21: a line "/admin" asks for administrator rights (elevate.src); every other line goes to the host.
@@ -67,15 +68,26 @@ priv fn standalone_exe(p) = seq_any(seq_range(0, count(p)), fn(i) => slice(p, i,
 # nothing can be handed off), this copy keeps running as it was.
 priv fn elevate_now(st) =
     let w = if st.material != "" then elevate.elv_write(st.material, os_unix_time()) else {ok: false, path: "", key_hex: ""} in
-    let e = if w.ok then win_run_elevated(exe_path(), elevate.elv_args(if standalone_exe(strings.lowercase(exe_path())) then "" else "support", st.args, w.path, w.key_hex)) else {ok: 0} in
+    let h = if w.ok then arg_file.arf_put(st.args, arg_file.arf_temp(), false) else {ok: false, xs: Nil, path: ""} in
+    let word = if standalone_exe(strings.lowercase(exe_path())) then "" else "support" in
+    let e = if not w.ok or not h.ok then {ok: 0}
+        else if os_platform() == "linux" then (let l = say("Asking for the password of this computer. Support goes on with the same ID when it is accepted.\n") in {ok: if elevate.elv_linux(selfexe.sxe_path(), word, h.xs, w.path, w.key_hex) then 1 else 0})
+        else win_run_elevated(exe_path(), elevate.elv_args(word, h.xs, w.path, w.key_hex)) in
     if e.ok == 1 then
-        (let z = say("Restarting with administrator rights; the ID stays the same.\n") in let x = os_exit(0) in st)
+        (let z = say(if os_platform() == "linux" then "" else "Restarting with administrator rights; the ID stays the same.\n") in let x = os_exit(0) in st)
     else
-        (let r = if w.ok then fs_remove(w.path) else 0 in let z = say(if w.ok then "Administrator rights were not granted; support goes on as before.\n" else "This support session has no saved ID to keep; start it again as administrator.\n") in {st with admin: false})
+        (let r = if w.ok then fs_remove(w.path) + arg_file.arf_drop(h.path) else 0 in let z = say(if w.ok then "Administrator rights were not granted; support goes on as before.\n" else "This support session has no saved ID to keep; start it again as administrator.\n") in {st with admin: false})
+
+# Linux: the monitors may change, or the X server come back, while the support runs.
+priv fn follow_screen(st) =
+    let s = screen.screen_tick(st.h.source, os_monotonic_ns() / 1000000) in
+    let h = {st.h with source: s} in
+    if s.gen == st.h.source.gen then {st with h: h}
+    else {st with h: {h with cfg: {h.cfg with source: {h.cfg.source with displays: screen.screen_displays(s)}}}, catalog: screen.screen_displays(s)}
 
 fn loop_forever(st0) =
     let st = if st0.admin then elevate_now(st0) else st0 in
-    let s1 = read_console({st with h: host.host_step(st.h, 20)}) in
+    let s1 = follow_screen(read_console({st with h: host.host_step(st.h, 20)})) in
     let o = host.host_output(s1.h) in
     let z = seq_fold(o.xs, 0, fn(acc, t) => let w = say(t) in acc) in
     loop_forever(inject({s1 with h: o.h}, o.inputs))
@@ -131,7 +143,16 @@ priv fn run(xs0) =
             else
                 loop_forever({h: e.h, inj: injector.injector_new(), catalog: cfg.source.displays, buf: "", stdin_open: true, admin: false, args: xs0, material: if keep.has then identity.key_material(keep.id) else ""})
 
-fn support_app_main(xs) = let r = run(xs) in if r.ok then 0 else let z = emit("error: " + r.err + "\n") in 1
+fn support_help() = "LumeDesk quick support: this computer gets a 9-digit ID that a technician uses to connect.\n\nUsage: lumedesk support [OPTIONS]\n\nOptions:\n  --proxy <URL>                 http://[user:password@]host:port or socks5://... [env: LUMEDESK_PROXY=]\n  --join <ldi_...>              invite of the network (or support.invite next to the program)\n  --server <host:port>          coordinator address (or LUMEDESK_SERVER)\n  --server-key <128 hex>        coordinator key (or LUMEDESK_SERVER_KEY)\n  --preauth-key <ldk_/ldl_...>  enrollment key (or LUMEDESK_PREAUTH_KEY)\n  --listen <ip:port>            local address for sessions\n  --name <text>                 name shown to the technician\n  --display <n>                 monitor to share\n  --fps <n>                     frames per second\n  --encoder <auto|hardware|software>\n  --bitrate-mbps <1-1000>\n  --consent-timeout-secs <1-600> time to accept or refuse a session\n  --password-length <6-16>      size of the temporary password (default 8)\n  --view-only                   the technician sees but does not control\n  --relay-only                  never connect directly\n  --new-id                      forget the saved ID and get a new one\n"
+
+fn support_app_main(xs) =
+    if xs == ["--help"] or xs == ["-h"] then
+        (let z = emit(support_help()) in 0)
+    else
+        let t = arg_file.arf_take(xs) in
+        (let r = if t.ok then run(t.xs) else {ok: false, err: t.err} in if r.ok then 0 else let z = emit("error: " + r.err + "\n") in 1)
+
+fn test_support_help() = slice(support_help(), 0, 30) == "LumeDesk quick support: this c" and count(support_help()) > 400
 
 fn test_support_admin_line() = let s = split_lines("hello\n/admin\nrest", host_stub()) in s.admin and s.buf == "rest"
 

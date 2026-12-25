@@ -1,0 +1,177 @@
+# netlock.src — 16 §31 (T7): the owner's key, not the coordinator, says which machines are in the network
+#
+#   nlk_sign(seed, doc) -> {ok, err, data}              the signed document (made offline by the owner)
+#   nlk_read(data) -> {ok, err, doc, key}               bounds and signature; says nothing about trust
+#   nlk_none() -> held                                  no lock yet; nlk_take(held, data, pin) -> {ok, err, held}
+#   nlk_proof(id, exchange, pq_key, sequence) -> sig    a machine vouches for its own exchange key
+#   nlk_refusal(held, peer) -> "" or why                peer = {sgn, exchange, pq_key, sequence, proof}
+#
+#   doc = {tenant, version, on, keys: [32 bytes] (1 to 8), machines: [32 bytes] (signing keys), reason}
+#   Wire: protobuf {1 doc bytes, 2 key, 3 signature}; doc = {1 tenant, 2 version, 3 on, 4 keys, 5 machines, 6 reason}.
+#   The signature covers the domain and the exact bytes of the document, so nothing is decoded twice in two ways.
+#
+# A document is taken when a key of the one already held signed it and its version is larger. The first one is trusted
+# as it comes, or must carry the pinned key (--lock-key). Once held, only a signed document turns the lock off.
+
+use std/seq
+use ../codec/octets
+use ../codec/protobuf
+use ../codec/wire
+use ../crypto/crypto
+use identity
+
+fn nlk_max_bytes() = 262144
+
+fn nlk_max_machines() = 4096
+
+fn nlk_max_keys() = 8
+
+law nlk_size_bounded(n: int) = if n > 262144 then n > nlk_max_bytes() else 1 == 1
+
+priv fn empty_doc() = {tenant: "", version: 0, on: false, keys: Nil, machines: Nil, reason: ""}
+
+priv fn bad(e) = {ok: false, err: e, doc: empty_doc(), key: ""}
+
+priv fn all_32(xs) = seq_all(xs, fn(x) => count(x) == 32) == 1
+
+priv fn has(xs, x) = seq_any(xs, fn(y) => y == x) == 1
+
+# "" = a document that may exist.
+fn nlk_doc_error(d) =
+    if count(d.tenant) < 1 or count(d.tenant) > 128 then "bad network name"
+    else if d.version < 1 then "bad version"
+    else if count(d.keys) < 1 or count(d.keys) > nlk_max_keys() then "1 to 8 keys are needed"
+    else if count(d.machines) > nlk_max_machines() then "too many machines"
+    else if not all_32(d.keys) or not all_32(d.machines) then "a key has the wrong size"
+    else if count(d.reason) > 256 then "the reason is too long"
+    else ""
+
+priv fn encode(d) = pb_msg_of([pb_e_str(1, d.tenant), pb_e_u64(2, d.version), pb_e_bool(3, d.on), pb_e_rep(4, d.keys), pb_e_rep(5, d.machines), pb_e_str(6, d.reason)])
+
+priv fn decode(b) =
+    let m = pb_open(b) in
+    {tenant: pb_str(m, 1), version: pb_u64(m, 2), on: pb_bool(m, 3), keys: pb_rep_bytes(m, 4), machines: pb_rep_bytes(m, 5), reason: pb_str(m, 6)}
+
+fn nlk_sign(secret_seed, d) =
+    let e = nlk_doc_error(d) in
+    let b = encode(d) in
+    if e != "" then {ok: false, err: e, data: ""}
+    else
+        let k = crypto.ed25519_public(secret_seed) in
+        let s = crypto.ed25519_sign(secret_seed, wire.domain_netlock() + b) in
+        let data = pb_msg_of([pb_e_bytes(1, b), pb_e_bytes(2, k.key), pb_e_bytes(3, s.signature)]) in
+        if not k.ok or count(s.signature) != 64 then {ok: false, err: "bad lock key", data: ""} else if count(data) > nlk_max_bytes() then {ok: false, err: "the document is too large", data: ""} else {ok: true, err: "", data: data}
+
+fn nlk_read(data) =
+    if count(data) < 1 or count(data) > nlk_max_bytes() then bad("bad size")
+    else
+        let m = pb_open(data) in
+        let b = pb_bytes(m, 1) in
+        let key = pb_bytes(m, 2) in
+        let sig = pb_bytes(m, 3) in
+        if count(key) != 32 or count(sig) != 64 or b == "" then bad("not a signed document")
+        else if not crypto.ed25519_verify(key, wire.domain_netlock() + b, sig) then bad("the signature is not valid")
+        else
+            let d = decode(b) in
+            let e = nlk_doc_error(d) in
+            if e != "" then bad(e) else {ok: true, err: "", doc: d, key: key}
+
+# held = {has, doc, data (as received, for the disk), seen: [{sgn, sequence}] (the last exchange key sequence of a peer)}
+fn nlk_none() = {has: false, doc: empty_doc(), data: "", seen: Nil}
+
+# pin = the owner's public key given at the join ("" = trust the first document).
+fn nlk_take(held, data, pin) =
+    let r = nlk_read(data) in
+    let no = fn(e) => {ok: false, err: e, held: held} in
+    if not r.ok then no(r.err)
+    else if held.has and r.doc.tenant != held.doc.tenant then no("the document is of another network")
+    else if held.has and not has(held.doc.keys, r.key) then no("signed by a key this network does not know")
+    else if held.has and r.doc.version <= held.doc.version then no("an older document")
+    else if not held.has and pin != "" and r.key != pin then no("not signed by the pinned key")
+    else if not held.has and not has(r.doc.keys, r.key) then no("the signing key is not in the document")
+    else {ok: true, err: "", held: {held with has: true, doc: r.doc, data: data}}
+
+# On disk: {1 the document as received, 2 (repeated) signing key + sequence u64 BE}. The signature is checked again.
+fn nlk_save(held) =
+    if not held.has then
+        ""
+    else
+        pb_msg_of([pb_e_bytes(1, held.data), pb_e_rep(2, seq_map(held.seen, fn(s) => s.sgn + oct_u64be(s.sequence)))])
+
+fn nlk_load(b) =
+    let m = pb_open(if count(b) > nlk_max_bytes() * 2 then "" else b) in
+    let r = nlk_read(pb_bytes(m, 1)) in
+    if not r.ok then nlk_none() else {has: true, doc: r.doc, data: pb_bytes(m, 1), seen: seq_map(seq_filter(pb_rep_bytes(m, 2), fn(x) => count(x) == 40), fn(x) => {sgn: oct_take(x, 32), sequence: oct_read_be(x, 32, 8)})}
+
+priv fn transcript(sgn, exchange, pq_key, sequence) = wire.domain_exchange_proof() + sgn + exchange + oct_u64be(sequence) + crypto.crypto_sha256(pq_key)
+
+fn nlk_proof(id, exchange, pq_key, sequence) = identity.sign(id, transcript(id.pub_sig, exchange, pq_key, sequence))
+
+priv fn seen_of(held, sgn) = seq_fold(held.seen, 0, fn(acc, s) => if s.sgn == sgn then s.sequence else acc)
+
+# The proof covers the post-quantum key too, so the coordinator cannot drop it and weaken the tunnel unseen.
+fn nlk_refusal(held, p) =
+    if not held.has or not held.doc.on then ""
+    else if not has(held.doc.machines, p.sgn) then "the owner did not sign this computer"
+    else if count(p.exchange) != 32 or count(p.proof) != 64 then "no proof of its exchange key"
+    else if p.sequence < seen_of(held, p.sgn) then "an old exchange key"
+    else if not crypto.ed25519_verify(p.sgn, transcript(p.sgn, p.exchange, p.pq_key, p.sequence), p.proof) then "the proof of its exchange key is not valid"
+    else ""
+
+# After a peer was accepted: an exchange key with a smaller sequence is refused from now on.
+fn nlk_seen(held, p) =
+    if not held.has or p.sequence <= seen_of(held, p.sgn) then held
+    else {held with seen: seq_take(Cons({sgn: p.sgn, sequence: p.sequence}, seq_filter(held.seen, fn(s) => s.sgn != p.sgn)), nlk_max_machines())}
+
+# The short code people compare by eye: 16 hex digits of the key's hash, in groups of 4.
+fn nlk_code(key) =
+    let h = oct_to_hex(oct_take(crypto.crypto_sha256(wire.domain_netlock() + key), 8)) in
+    slice(h, 0, 4) + "-" + slice(h, 4, 8) + "-" + slice(h, 8, 12) + "-" + slice(h, 12, 16)
+
+# ---- Tests (16 §31, acceptance criteria)
+
+priv fn seed(n) = oct_repeat(n, 32)
+
+priv fn pub(n) = (crypto.ed25519_public(seed(n))).key
+
+priv fn machine(n) = (identity.of_keys(seed(n), oct_repeat(n + 100, 32))).id
+
+priv fn doc(v, ms) = {tenant: "acme", version: v, on: true, keys: [pub(1), pub(2)], machines: ms, reason: "start"}
+
+priv fn signed(k, d) = (nlk_sign(seed(k), d)).data
+
+priv fn peer(n, sequence) =
+    let id = machine(n) in
+    {sgn: id.pub_sig, exchange: id.pub_exchange, pq_key: "pq", sequence: sequence, proof: nlk_proof(id, id.pub_exchange, "pq", sequence)}
+
+priv fn held_with(ms) = (nlk_take(nlk_none(), signed(1, doc(1, ms)), "")).held
+
+fn test_nlk_document() =
+    let d = doc(1, [pub(5)]) in
+    let b = signed(1, d) in
+    let r = nlk_read(b) in
+    let flip = fn(i) => slice(b, 0, i) + chr(bit_xor(ord(at(b, i)), 1)) + slice(b, i + 1, count(b)) in
+    r.ok and r.doc == d and r.key == pub(1) and not (nlk_read(flip(12))).ok and not (nlk_read(flip(count(b) - 1))).ok and not (nlk_read("")).ok and not (nlk_read(oct_repeat(0, nlk_max_bytes() + 1))).ok and not (nlk_sign(seed(1), {d with keys: Nil})).ok and not (nlk_sign(seed(1), {d with machines: ["short"]})).ok and not (nlk_sign(seed(1), {d with version: 0})).ok
+
+fn test_nlk_take() =
+    let h = held_with([pub(5)]) in
+    let next = nlk_take(h, signed(2, {(doc(2, Nil)) with keys: [pub(2)]}), "") in
+    let off = nlk_take(h, signed(1, {(doc(2, Nil)) with on: false}), "") in
+    h.has and next.ok and not (nlk_take(next.held, signed(1, doc(3, Nil)), "")).ok and off.ok and nlk_refusal(off.held, peer(9, 0)) == "" and
+    not (nlk_take(h, signed(1, doc(1, Nil)), "")).ok and not (nlk_take(h, signed(3, {(doc(9, Nil)) with keys: [pub(3)]}), "")).ok and not (nlk_take(h, signed(1, {(doc(2, Nil)) with tenant: "evil"}), "")).ok and
+    not (nlk_take(nlk_none(), signed(1, doc(1, Nil)), pub(2))).ok and (nlk_take(nlk_none(), signed(2, doc(1, Nil)), pub(2))).ok and not (nlk_take(nlk_none(), signed(3, doc(1, Nil)), "")).ok
+
+fn test_nlk_peers() =
+    let a = machine(5) in
+    let h = held_with([a.pub_sig]) in
+    let p = peer(5, 3) in
+    let after = nlk_seen(h, p) in
+    nlk_refusal(nlk_none(), peer(6, 0)) == "" and nlk_refusal(h, p) == "" and nlk_refusal(h, peer(6, 0)) == "the owner did not sign this computer" and nlk_refusal(h, {p with proof: ""}) == "no proof of its exchange key" and
+    nlk_refusal(h, {p with exchange: (machine(6)).pub_exchange}) != "" and nlk_refusal(h, {p with pq_key: ""}) != "" and nlk_refusal(h, {p with sequence: 4}) != "" and nlk_refusal(h, {p with proof: (peer(6, 3)).proof}) != "" and
+    nlk_refusal(after, peer(5, 2)) == "an old exchange key" and nlk_refusal(after, p) == "" and nlk_refusal(after, peer(5, 4)) == ""
+
+fn test_nlk_code() = count(nlk_code(pub(1))) == 19 and nlk_code(pub(1)) != nlk_code(pub(2))
+
+fn test_nlk_disk() =
+    let h = nlk_seen(held_with([(machine(5)).pub_sig]), peer(5, 3)) in
+    nlk_load(nlk_save(h)) == h and not (nlk_load("")).has and not (nlk_load(slice(nlk_save(h), 0, 60))).has and nlk_save(nlk_none()) == ""

@@ -1,0 +1,70 @@
+# portmap_io.src — portmap.src with a real socket: finds the router of this network and keeps the port open there
+#
+#   pmi_new(on) -> x                                     on = --map-port
+#   pmi_turn(x, port, now_ms) -> {x, has, ip, port}      port = the mesh's UDP port; has = the router opened it
+#
+# The router is the default route's gateway, looked at again every 10 s (the computer may change networks). Only that
+# address is spoken to, from a socket of its own on the address of that network.
+
+use std/seq
+use std/net
+use std/netctl
+use std/tun
+use std/sysinfo
+use ../codec/address
+use ../crypto/crypto
+use portmap
+
+fn pmi_new(on) = {on: on, fd: 0 - 1, gw: "", local: "", s: portmap.pmp_new("", address.ip_empty(), address.ip_empty(), 0), look: 0, next: 0}
+
+priv fn v4_of(i) = seq_fold(i.addresses, "", fn(acc, a) => if acc == "" and a.family == 4 then a.ip else acc)
+
+# {gw, local}: the best default route (lowest metric) whose interface has an IPv4 address; "" when there is none.
+fn pmi_router(ifaces, rows) =
+    let best = seq_fold(rows, {gw: "", local: "", metric: 0}, fn(acc, r) => if r.dest != "0.0.0.0" or r.prefix != 0 or r.gateway == "" or r.gateway == "0.0.0.0" or (acc.gw != "" and acc.metric <= r.metric) then acc else (let ip = seq_fold(ifaces, "", fn(a, i) => if a == "" and i.index == r.ifindex then v4_of(i) else a) in if ip == "" then acc else {gw: r.gateway, local: ip, metric: r.metric})) in
+    {gw: best.gw, local: best.local}
+
+priv fn look_again(x, port, now) =
+    let r = pmi_router(net_interfaces(), route_list()) in
+    if r.gw == x.gw and r.local == x.local then
+        {x with look: now + 10000}
+    else
+        let z = if x.fd >= 0 then net_close(x.fd) else 0 in
+        let g = address.read_ipv4(r.gw) in
+        let l = address.read_ipv4(r.local) in
+        let n = crypto.random(12) in
+        let fd = if g.ok and l.ok and n.ok then net_udp_bind_addr(r.local, 0) else 0 - 1 in
+        let nb = if fd >= 0 then net_set_nonblocking(fd, 1) else 0 in
+        {x with fd: fd, gw: r.gw, local: r.local, look: now + 10000, s: portmap.pmp_new(n.data_bytes, l.ip, g.ip, port)}
+
+priv fn read_all(x, now, k) =
+    let d = if k >= 8 then "" else net_udp_recv_from(x.fd, 1100) in
+    if d == "" then
+        x
+    else
+        read_all({x with s: portmap.pmp_input(x.s, d, net_last_peer_ip(), net_last_peer_port(), now)}, now, k + 1)
+
+priv fn answer(x) =
+    if x.fd < 0 then
+        {x: x, has: false, ip: "", port: 0}
+    else
+        (let m = portmap.pmp_mapped(x.s) in {x: x, has: m.has, ip: m.ip, port: m.port})
+
+fn pmi_turn(x0, port, now) =
+    if not x0.on or port < 1 or now < x0.next then
+        answer(x0)
+    else
+        let x = {(if now >= x0.look then look_again(x0, port, now) else x0) with next: now + 100} in
+        if x.fd < 0 then
+            answer(x)
+        else
+            let y = read_all(x, now, 0) in
+            let t = portmap.pmp_turn(y.s, now) in
+            let z = seq_fold(t.send, 0, fn(acc, d) => net_udp_send_to(y.fd, y.gw, portmap.pmp_port(), d)) in
+            answer({y with s: t.s})
+
+fn test_pmi_router() =
+    let ifs = [{name: "TUN", up: 1, index: 80, addresses: [{ip: "198.19.0.2", prefix: 16, family: 4}]}, {name: "Wi-Fi", up: 1, index: 4, addresses: [{ip: "fe80::1", prefix: 64, family: 6}, {ip: "192.168.0.5", prefix: 24, family: 4}]}] in
+    let row = fn(d, p, g, i, m) => {dest: d, prefix: p, gateway: g, ifindex: i, metric: m} in
+    let r = pmi_router(ifs, [row("0.0.0.0", 1, "198.19.0.9", 80, 1), row("0.0.0.0", 0, "192.168.0.1", 4, 45), row("0.0.0.0", 0, "10.0.0.1", 4, 90), row("0.0.0.0", 0, "10.9.9.9", 77, 1)]) in
+    r.gw == "192.168.0.1" and r.local == "192.168.0.5" and (pmi_router(ifs, Nil)).gw == "" and not (pmi_turn(pmi_new(false), 7070, 5)).has

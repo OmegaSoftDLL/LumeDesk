@@ -16,7 +16,7 @@
 # with (never to what the message says alone), wants a strictly larger sequence, a window that has not ended and is no
 # longer than nodekey_max_lifetime_s(), at most one rotation per nodekey_min_interval_s(), and a strict signature.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/protobuf
 use ../codec/control

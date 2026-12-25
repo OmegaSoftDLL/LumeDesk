@@ -1,6 +1,7 @@
 # screen.src — screen capture source for the agent and the QuickSupport host, on top of `use winsys`
 #: Desktop Duplication through Direct3D 11, GDI when it is not available
-# (the fallback chain is inside winsys). On Linux winsys answers "absent": no displays and no frames.
+# (the fallback chain is inside winsys). On Linux the X server is read through the X11 protocol (x11.src): its monitors
+# (RANDR), a picture only when something changed (DAMAGE); screen_tick finds a server that starts later or comes back.
 #
 #   source() -> {st, displays, frame}     the record quicksupport/host.src takes
 #       displays: the monitor catalog (session/monitors.src format)
@@ -8,9 +9,12 @@
 # A capture is opened on the selected monitor and reopened when the monitor changes or the desktop is lost
 # (UAC prompt, lock screen, desktop switch: status "lost").
 
-use seq
-use winsys
+use std/seq
+use std/winsys
 use ../codec/session
+use x11
+use x11_draw
+use camera
 
 fn poll_ms() = 0
 
@@ -20,8 +24,10 @@ fn displays() = seq_map(win_displays(), fn(d) => catalog_entry(d))
 
 # The state: one entry per monitor in use ({index, cap, seen: it already gave a picture, again: when to try the still
 # picture again, pic: its last picture, fresh: nobody took that picture yet}), the desktop this thread is attached to
-# (the lock screen and the UAC prompt run on "Winlogon"), the monitors, and the picture of all of them together.
-fn closed() = {caps: Nil, desk: 0, desk_name: "", desk_at: 0, layout: Nil, all: buf_new(0), all_at: 0 - all_keep_ms(), all_new: false}
+# (the lock screen and the UAC prompt run on "Winlogon"), the monitors, and the picture of all of them together. On
+# Linux: gen grows when the monitors change, x_at = when to look at the X server again, x_served = the change number of
+# the last picture given of each monitor ({index, rev}).
+fn closed() = {cam: camera.cam_off(), cam_on: false, x11: x11_none(), caps: Nil, desk: 0, desk_name: "", desk_at: 0, layout: Nil, all: buf_new(0), all_at: 0 - all_keep_ms(), all_new: false, gen: 0, x_at: 0, x_served: Nil}
 
 # "All monitors" is one more entry of the catalog, so a viewer picks it like any other and the pointer lands right.
 fn screen_all() = 1000
@@ -172,13 +178,25 @@ law window_max_bounded() = screen_window_max() <= 64
 # Cuts a UTF-8 text at n bytes or fewer without splitting a character.
 fn screen_utf8_cut(t, n) = if count(t) <= n then t else cut_back(t, n)
 
-priv fn cut_back(t, n) = if n <= 0 then "" else if ord(at(t, n)) >= 128 and ord(at(t, n)) < 192 then cut_back(t, n - 1) else slice(t, 0, n)
+priv fn cut_back(t, n) =
+    if n <= 0 then
+        ""
+    else if ord(at(t, n)) >= 128 and ord(at(t, n)) < 192 then
+        cut_back(t, n - 1)
+    else
+        slice(t, 0, n)
 
 priv fn window_entry(w) =
     let r = win_window_rect(w.hwnd) in
     {index: ses_window_base() + w.hwnd, name: "Window: " + screen_utf8_cut(w.title, 60), width: if r.ok == 1 then r.w else 0, height: if r.ok == 1 then r.h else 0, origin_x: r.x, origin_y: r.y, scale_percent: 100, primary: false}
 
-fn screen_windows() =
+fn screen_windows() = if os_platform() == "linux" then linux_windows() else windows_windows()
+
+priv fn linux_windows() =
+    let ws = seq_filter(xdr_windows(), fn(w) => w.id < 2147483647 - ses_window_base() and w.w >= 64 and w.h >= 64) in
+    seq_take(seq_map(ws, fn(w) => {index: ses_window_base() + w.id, name: "Window: " + screen_utf8_cut(w.title, 60), width: w.w, height: w.h, origin_x: w.x, origin_y: w.y, scale_percent: 100, primary: false}), screen_window_max())
+
+priv fn windows_windows() =
     let ws = seq_filter(win_window_list(), fn(w) => w.visible == 1 and w.minimized == 0 and w.title != "" and w.hwnd > 0 and w.hwnd < 2147483647 - ses_window_base()) in
     seq_take(seq_filter(seq_map(ws, fn(w) => window_entry(w)), fn(e) => e.width >= 64 and e.height >= 64), screen_window_max())
 
@@ -208,8 +226,19 @@ priv fn frame_window(st, hwnd, now) =
             {st: put_entry(s1, {e with fresh: false}), has: true, bgra: screen_crop(e.pic, e.stride, r.x - m.d.origin_x, r.y - m.d.origin_y, r.w, r.h), w: r.w, h: r.h, stride_px: r.w}
 
 priv fn frame(st0, monitor, now) =
-    let sa = attach(st0, now) in
-    if ses_is_window(monitor) then frame_window(sa, monitor - ses_window_base(), now) else frame_monitor(sa, monitor, now)
+    if os_platform() == "linux" then
+        frame_x11(st0, monitor, now)
+    else
+        frame_windows(st0, monitor, now)
+
+priv fn frame_windows(st0, monitor, now) =
+    let sa = attach(if ses_is_camera(monitor) then st0 else {st0 with cam: camera.cam_idle(st0.cam, now)}, now) in
+    if ses_is_camera(monitor) then
+        (if not sa.cam_on then none(sa) else (let g = camera.cam_frame(sa.cam, monitor, now) in {st: {sa with cam: g.l}, has: g.has, bgra: g.bgra, w: g.w, h: g.h, stride_px: g.w}))
+    else if ses_is_window(monitor) then
+        frame_window(sa, monitor - ses_window_base(), now)
+    else
+        frame_monitor(sa, monitor, now)
 
 priv fn frame_monitor(sa, monitor, now) =
     let st = if buf_len(sa.all) > 0 and now - sa.all_at > all_keep_ms() then {sa with all: buf_new(0), all_new: false} else sa in
@@ -218,18 +247,105 @@ priv fn frame_monitor(sa, monitor, now) =
     else
         frame_one(st, monitor, now)
 
+# Linux (X11): at most one picture every screen_x11_every_ms(), about 30 a second; the agent asks more often. A screen
+# that did not change since the last picture gives none, as on Windows.
+fn screen_x11_every_ms() = 33
+
+fn screen_x11_layout(mons) = screen_catalog(seq_map(seq_range(0, count(mons)), fn(i) => let m = seq_nth(mons, i) in {index: i, name: m.name, width: m.w / 2 * 2, height: m.h / 2 * 2, origin_x: m.x, origin_y: m.y, scale_percent: 100, primary: m.primary}))
+
+# The part of a window that is on the screen, taken from the picture of the screen as on Windows.
+priv fn window_area(c, monitor) =
+    let r = xdr_rect(c, monitor - ses_window_base()) in
+    let x = if r.x < 0 then 0 else r.x in
+    let y = if r.y < 0 then 0 else r.y in
+    let x2 = if r.x + r.w > c.w then c.w else r.x + r.w in
+    let y2 = if r.y + r.h > c.h then c.h else r.y + r.h in
+    {c: r.c, d: if r.ok and x2 - x >= 16 and y2 - y >= 16 then {index: monitor, origin_x: x, origin_y: y, width: (x2 - x) / 2 * 2, height: (y2 - y) / 2 * 2} else {index: monitor, origin_x: 0, origin_y: 0, width: 0, height: 0}}
+
+priv fn x11_area(st, monitor) =
+    let f = seq_filter(st.layout, fn(d) => d.index == monitor) in
+    if f != Nil then seq_nth(f, 0) else if st.layout != Nil then seq_nth(st.layout, 0) else {index: 0 - 1, origin_x: 0, origin_y: 0, width: 0, height: 0}
+
+fn screen_x11_due(served, index, rev, watched) = not watched or seq_any(served, fn(s) => s.index == index and s.rev == rev) != 1
+
+priv fn x11_gone(st) = let z = x11_close(st.x11) in {st with x11: x11_none(), x_at: 0, x_served: Nil}
+
+priv fn frame_x11(st, monitor, now) =
+    if not ses_is_camera(monitor) then
+        frame_screen({st with cam: camera.cam_idle(st.cam, now)}, monitor, now)
+    else if not st.cam_on then
+        none(st)
+    else
+        let g = camera.cam_frame(st.cam, monitor, now) in
+        {st: {st with cam: g.l}, has: g.has, bgra: g.bgra, w: g.w, h: g.h, stride_px: g.w}
+
+priv fn frame_screen(st0, monitor, now) =
+    if not st0.x11.ok or now < st0.x11.at then
+        none(st0)
+    else
+        let c0 = x11_poll(st0.x11) in
+        let a = if ses_is_window(monitor) and c0.ok then window_area(c0, monitor) else {c: c0, d: x11_area(st0, monitor)} in
+        let c = a.c in
+        let st = {st0 with x11: c} in
+        let d = a.d in
+        if not c.ok then
+            none(x11_gone(st))
+        else if d.width < 2 or not screen_x11_due(st.x_served, d.index, c.rev, c.damage_id > 0) then
+            none(st)
+        else
+            let r = x11_capture_at(c, d.origin_x, d.origin_y, d.width, d.height) in
+            if not r.ok then
+                none(x11_gone({st with x11: r.c}))
+            else
+                {st: {st with x11: {r.c with at: now + screen_x11_every_ms()}, x_served: Cons({index: d.index, rev: c.rev}, seq_filter(st.x_served, fn(s) => s.index != d.index))}, has: true, bgra: r.bgra, w: r.w, h: r.h, stride_px: r.w}
+
+# The service starts before the graphical session, the X server may end and come back, and monitors change size: every
+# 2 s the server is looked at again. gen grows when the list of monitors is another one.
+fn screen_tick(st, now) =
+    if os_platform() != "linux" or now < st.x_at then
+        st
+    else
+        let c = if not st.x11.ok then x11_open_screen() else if x11_moved(st.x11) then (let z = x11_close(st.x11) in x11_open_screen()) else x11_poll(st.x11) in
+        let l = if c.ok then x11_layout(c) else {ok: false, c: c, w: 0, h: 0, mons: Nil} in
+        if not l.ok then
+            {(x11_gone({st with x11: l.c})) with x_at: now + 2000}
+        else
+            let ds = screen_x11_layout(l.mons) in
+            let s1 = {st with x11: {l.c with w: l.w, h: l.h}, x_at: now + 2000} in
+            if ds == st.layout then s1 else {s1 with layout: ds, gen: st.gen + 1, x_served: Nil}
+
+fn screen_displays(st) = st.layout
+
 fn source() =
-    let ds = displays() in
-    {st: {(closed()) with layout: ds}, displays: screen_catalog(ds), frame: frame, windows: screen_windows}
+    let s0 = screen_tick(closed(), 0) in
+    let ds = if os_platform() == "linux" then s0.layout else displays() in
+    {st: {s0 with layout: ds}, displays: if os_platform() == "linux" then ds else screen_catalog(ds), frame: frame, windows: screen_windows, cameras: fn() => Nil}
+
+# The same source with the cameras of this computer in the list (16 §27), when its owner allows it.
+fn screen_source_with(cameras) =
+    let s = source() in
+    if not cameras or os_platform() != "windows" and os_platform() != "linux" then s else {s with st: {s.st with cam_on: true}, cameras: fn() => camera.cam_catalog()}
 
 law poll_never_blocks(x: int) = poll_ms() == 0
 
-# ---- Tests (Linux: winsys is absent, so the source is empty and never fails)
+# ---- Tests (Linux: winsys is absent; with an X server the X11 display is the only one, without one the source is
+# empty and never fails)
 
 fn test_screen_absent_is_empty() =
     let s = source() in
     let f = (s.frame)(s.st, 0, 0) in
-    os_platform() == "windows" or (s.displays == Nil and not f.has and f.st.caps == Nil)
+    let z = x11_close(f.st.x11) in
+    os_platform() == "windows" or (s.st.x11.ok and s.displays != Nil) or (s.displays == Nil and not f.has and f.st.caps == Nil)
+
+fn test_screen_x11_due() =
+    let v = [{index: 0, rev: 4}] in
+    not screen_x11_due(v, 0, 4, true) and screen_x11_due(v, 0, 5, true) and screen_x11_due(v, 1, 4, true) and screen_x11_due(v, 0, 4, false)
+
+# Two monitors give a third entry with both; one monitor gives itself.
+fn test_screen_x11_layout() =
+    let m = {x: 0, y: 0, w: 1920, h: 1080, primary: true, name: "eDP-1"} in
+    let two = screen_x11_layout([m, {m with x: 1920, primary: false}]) in
+    count(screen_x11_layout([m])) == 1 and count(two) == 3 and (seq_nth(two, 2)).index == screen_all() and (seq_nth(two, 2)).width == 3840 and (seq_nth(two, 1)).origin_x == 1920
 
 fn test_screen_catalog_entry() =
     let e = catalog_entry({index: 1, name: "\\\\.\\DISPLAY2", x: 1920, y: 0, width: 2560, height: 1440, dpi: 144, scale: 150, rotation: 0, primary: 0, refresh: 60, monitor: 7}) in

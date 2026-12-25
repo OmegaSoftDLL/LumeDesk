@@ -6,7 +6,7 @@
 # Words are 64-bit little-endian; additions wrap (+%), rotations use the logical shift oct_lsr. The message is
 # processed in 128-byte blocks with the counter t (at most 2^63 bytes here, far above any use in LumeDesk).
 
-use seq
+use std/seq
 use ../codec/octets
 
 fn block_size() = 128

@@ -1,0 +1,63 @@
+# linux_admin.src: what the UAC prompt does on Windows, done by polkit on Linux
+#
+#   lad_run(exe, args) -> {ok, pid, declined}     starts the program as root after the person types a password in the
+#                          system's own window (pkexec); ok = 1 once it runs as root, declined = 1 when it was refused
+#
+#   lad_verify() -> bool   only asks for that password
+#
+# LumeDesk never sees that password. The answer comes when the program begins, not when it ends, as win_run_elevated.
+
+use std/seq
+use std/process
+
+priv fn pkexec() = "/usr/bin/pkexec"
+
+priv fn no(d) = {ok: 0, pid: 0, declined: d}
+
+fn lad_run(exe, args) =
+    if os_platform() != "linux" or at(exe, 0) != "/" or fs_path_exists(pkexec()) != 1 then
+        no(0)
+    else
+        let k = os_spawn_capture(pkexec(), Cons(exe, args), "/dev/null", "/dev/null") in
+        if k <= 0 then
+            no(0)
+        else
+            wait_root(k, os_monotonic_ns() / 1000000 + 300000)
+
+# The words of /proc/<pid>/stat after the name in brackets: the state is the first one ("Z" = ended).
+fn lad_state(stat) =
+    let i = seq_fold(seq_range(0, count(stat)), 0 - 1, fn(acc, k) => if at(stat, k) == ")" then k else acc) in
+    if i < 0 then "" else at(stat, i + 2)
+
+# pkexec turns into the program it was asked to run: its name in /proc changes when the password was accepted.
+priv fn wait_root(pid, until) =
+    let d = "/proc/" + str(pid) in
+    let there = fs_path_exists(d + "/stat") == 1 in
+    let name = if there then fs_read_file(d + "/comm") else "" in
+    let st = if there then lad_state(fs_read_file(d + "/stat")) else "" in
+    if not there or st == "Z" or st == "" then
+        (let w = os_waitpid_status(pid) in let code = if w > 255 then w / 256 else w in if code == 126 or code == 127 then no(1) else {ok: 1, pid: pid, declined: 0})
+    else if name != "" and slice(name, 0, 6) != "pkexec" and slice(name, 0, 5) != "lume-" and os_monotonic_ns() / 1000000 < until then
+        (if slice(name, 0, 8) == "lumedesk" and not fresh(d) then {ok: 1, pid: pid, declined: 0} else (let z = os_sleep_ms(30) in wait_root(pid, until)))
+    else if os_monotonic_ns() / 1000000 >= until then
+        no(1)
+    else
+        let z = os_sleep_ms(50) in
+        wait_root(pid, until)
+
+# Between fork and exec the child still has this program's name: it is only root's once its user number is 0.
+priv fn fresh(d) = lad_uid(fs_read_file(d + "/status")) != "0"
+
+fn lad_uid(status) =
+    let l = seq_fold(split(status, chr(10)), "", fn(acc, x) => if slice(x, 0, 4) == "Uid:" then x else acc) in
+    let w = seq_filter(split(l, "\t"), fn(x) => x != "" and x != "Uid:") in
+    if w == Nil then "" else seq_nth(w, 0)
+
+# The person at the computer proves who they are with their password, in the system's own window.
+fn lad_verify() = os_platform() == "linux" and fs_path_exists(pkexec()) == 1 and os_run_capture(pkexec(), ["/usr/bin/true"], "/dev/null", "/dev/null") == 0
+
+fn test_lad_state() = lad_state("12 (a ) b) Z 1 2") == "Z" and lad_state("12 (lumedesk) S 1") == "S" and lad_state("") == ""
+
+fn test_lad_uid() = lad_uid("Name:\tx\nUid:\t0\t0\t0\t0\nGid:\t5\n") == "0" and lad_uid("Uid:\t1000\t0\t0\t0\n") == "1000" and lad_uid("") == ""
+
+fn test_lad_refuses() = (lad_run("lumedesk", Nil)).ok == 0

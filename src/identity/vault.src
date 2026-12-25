@@ -17,7 +17,7 @@
 #
 # Uso: use ../identidade/cofre e cofre.novo(material).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../crypto/crypto
 

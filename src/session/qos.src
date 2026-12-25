@@ -17,7 +17,7 @@
 #     nos 250 ms seguintes a um keyframe emitido.
 #   - 9.2-8: o pedido de keyframe por fila do decodificador cheia também respeita os 250 ms.
 
-use seq
+use std/seq
 
 fn fps_initial() = 30
 
@@ -50,19 +50,19 @@ priv fn smaller(a, b) = if a < b then a else b
 priv fn sub_sat(a, b) = if a > b then a - b else 0
 
 # Subida de bitrate: +max(10 %, 150 kbps), sem passar do máximo.
-priv fn rise(br, mx)
+priv fn rise(br: int, mx: int)
   requires br >= 0 and br <= mx and mx <= 100000000
   ensures result >= br and result <= mx
 = let s = br + larger(br / 10, 150) in if s > mx then mx else s
 
 # Corte de bitrate: −max(20 %, 150 kbps), sem cair abaixo do mínimo.
-priv fn cut(br, mn)
+priv fn cut(br: int, mn: int)
   requires mn >= 0 and br >= mn and br <= 100000000
   ensures result >= mn and result <= br
 = let d = larger(br / 5, 150) in if br - d < mn then mn else br - d
 
 # Corte de fps com piso.
-fn cut_fps(fps, divisor, floor)
+fn cut_fps(fps: int, divisor: int, floor: int)
   requires fps >= floor and floor >= 1 and divisor >= 2 and fps <= 120
   ensures result >= floor and result <= fps
 = let d = larger(fps / divisor, 1) in if fps - d < floor then floor else fps - d
@@ -134,6 +134,23 @@ fn on_ack(c, a, now_us) =
 
 fn on_stall(c, s) =
     if s < 2 then c else {c with start_point: 255, br: larger(c.br - c.br / 4, c.mn), fps: larger(c.fps / 2, smaller(fps_auto_min(), c.ceiling))}
+
+# ---- The clock of captured_at and of its acks
+#
+# os_unix_time() moves once a second, and until 17/12/2026 the pictures carried it while their acks were read on the
+# monotonic clock: every delay came out 0 and the control never saw a slow connection. Both now use the same clock: Unix
+# time at the start (qos_epoch_us, kept by the agent) plus the monotonic clock, in microseconds.
+fn qos_epoch_us(unix_s, mono_us) = unix_s * 1000000 - mono_us
+
+fn qos_clock_us(epoch_us, mono_us) = epoch_us + mono_us
+
+law qos_clock_delay(e: int, a: int, b: int) = qos_clock_us(e, b) - qos_clock_us(e, a) == b - a
+
+# A picture sent at 5.000 s and acked at 5.240 s on the monotonic clock has a delay of 240 ms, not 0.
+fn test_qos_clock_delay() =
+    let e = qos_epoch_us(1765974000, 5000000) in
+    let a = (agt_ack(qos_agent(8000000, 60), ack_of(1, qos_clock_us(e, 5000000), 0), qos_clock_us(e, 5240000), 5240)).a in
+    qos_clock_us(e, 5000000) == 1765974000000000 and a.c.window == [240]
 
 # ---- QoS do agente
 
@@ -385,7 +402,7 @@ fn qos_probe_sent(a, seq, bytes, now_us) =
         {a with probe: {state: "sent", seq: seq, bytes: bytes, sent_us: now_us}}
 
 # kbps from bytes and µs, with the time floored at 1 ms (a loopback ack cannot claim an absurd rate).
-fn qos_probe_kbps(bytes, us) -> int
+fn qos_probe_kbps(bytes: int, us: int) -> int
   requires bytes >= 0 and us >= 0
   ensures result >= 0
 = bytes * 8000 / (if us < 1000 then 1000 else us)

@@ -17,9 +17,9 @@
 #   servidor (keyUsage digitalSignature, extKeyUsage serverAuth, basicConstraints CA:FALSE); validade de 397 dias
 #   (limite aceito pelos navegadores) e troca automática faltando 30 dias ou quando a lista de nomes muda.
 
-use sysinfo
-use seq
-use fs
+use std/sysinfo
+use std/seq
+use std/fs
 use ../codec/octets
 use ../codec/base64
 use ../codec/address

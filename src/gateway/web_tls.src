@@ -17,7 +17,7 @@
 # vazio aceito, com o tipo no último byte não nulo.
 # Texto em claro (ex.: "GET / HTTP/1.1") não é um registro TLS válido: alerta e fim, sem resposta HTTP.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../crypto/crypto
 use ../quic/tls

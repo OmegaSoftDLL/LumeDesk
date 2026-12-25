@@ -6,8 +6,8 @@
 # fmt --check com erro, e prove que não prova tudo (refuted, unknown, failed ou só checagem em execução,
 # runtime_checked). Termina com "=== falhas: N" e código de saída 1 se N > 0.
 
-use seq
-use process
+use std/seq
+use std/process
 
 fn lume_bin() = let e = os_getenv("LUME_BIN") in if e != "" then e else os_getenv("HOME") + "/.lume/bin/lume"
 

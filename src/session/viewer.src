@@ -22,7 +22,7 @@
 # the keyboard hook are tracked, so focus loss releases them too (item 20); Pause is generated (item 21);
 # pointer moves are coalesced to one per tick or before a button or wheel event (item 24).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/protobuf
 use ../codec/session
@@ -37,6 +37,8 @@ use loop
 use audio_link
 use qos
 use monitors
+use ../media/mf_decoder
+use ../quicksupport/permissions
 
 # 16, not the Rust's 3 (11/12/2026): a burst of 4 frames from the network dropped one, which asked for a whole new
 # picture, the slowest to send and to decode, and the picture froze and jumped. Pictures decoded together are drawn once.
@@ -59,7 +61,7 @@ fn mod_sas() = 64
 
 fn mod_locks_valid() = 128
 
-fn viewer_new(cfg, now_ms) = {cfg: cfg, phase: "hello", fr: fra_new(), vfr: fra_new(), totp_sent: false, challenge: "", peer: "", cl: loop.cl_new(cfg.clipboard, now_ms), dq: qos.decoder_queue(), dec: h264_reader.new_limited(cfg.max_w, cfg.max_h), c444: false, dec2: h264_reader.new_limited(cfg.max_w, cfg.max_h), last_main: h264_reader.no_relay_frame(), last_aux: h264_reader.no_relay_frame(), pending: Nil, keys: Nil, buttons: 0, chord: 0 - 1, swapped: Nil, altgr: {state: "free", t0: 0}, move: {has: false, x: 0, y: 0}, frame_w: 0, frame_h: 0, ended: false, srp_st: srp_flow.client_srp(if cfg.srp then cfg.password else "", srp_flow.binding_of(cfg.device_key), if cfg.srp then cfg.srp_rnd else oct_repeat(0, 32)), srp_ok: false, chat_n: 0}
+fn viewer_new(cfg, now_ms) = {drop: false, shown_codec: 0, cfg: cfg, phase: "hello", fr: fra_new(), vfr: fra_new(), totp_sent: false, challenge: "", peer: "", cl: loop.cl_new(cfg.clipboard, now_ms), dq: qos.decoder_queue(), dec: h264_reader.new_limited(cfg.max_w, cfg.max_h), c444: false, hd: mf_decoder.mfd_none(), h4: mf_decoder.mfd_none(), dec2: h264_reader.new_limited(cfg.max_w, cfg.max_h), last_main: h264_reader.no_relay_frame(), last_aux: h264_reader.no_relay_frame(), pending: Nil, keys: Nil, buttons: 0, chord: 0 - 1, swapped: Nil, altgr: {state: "free", t0: 0}, move: {has: false, x: 0, y: 0}, frame_w: 0, frame_h: 0, ended: false, srp_st: srp_flow.client_srp(if cfg.srp then cfg.password else "", srp_flow.binding_of(cfg.device_key), if cfg.srp then cfg.srp_rnd else oct_repeat(0, 32)), srp_ok: false, chat_n: 0, sctl: ses_sctl_none(), wish: permissions.everything(), block_asked: false}
 
 priv fn out(st, send, ev) = {st: st, send: send, ev: ev}
 
@@ -78,10 +80,30 @@ priv fn active(st) = st.phase == "active"
 # Item 53: --full-color offers the 4:4:4 mode (two pictures per frame, media/avc444.src) before plain H.264.
 fn viewer_with_444(st, on) = {st with c444: on}
 
-fn viewer_hello(st) =
+# --h265 (item 17, codecs): d = an open Media Foundation H.265 decoder (mf_decoder.mfd_open); the client offers H.265
+# only when it opened. The agent picks it only when it has a GPU H.265 encoder; else the session stays on H.264.
+fn viewer_with_hevc(st, d) = {st with hd: d}
+
+# d = an open H.264 decoder of Windows (mf_decoder.mfd_open_codec("h264", ...)), used in place of the Lume one: on a
+# 1080p screen it took 9 to 11 ms a picture where h264_reader took 99 to 421 ms, with the same pictures (17/12/2026).
+# A decoder that is not open (Linux, Windows N) leaves h264_reader in charge.
+fn viewer_with_h264(st, d) = {st with h4: d}
+
+fn viewer_decoders(c444, hevc) = seq_concat(if c444 then [ses_codec_h264_444()] else Nil, seq_concat(if hevc then [ses_codec_h265()] else Nil, [ses_codec_h264()]))
+
+fn test_viewer_decoders() = viewer_decoders(false, false) == [1] and viewer_decoders(true, false) == [200, 1] and viewer_decoders(false, true) == [2, 1] and viewer_decoders(true, true) == [200, 2, 1]
+
+# 16 §28: this connection only delivers files; it has no session and no password.
+fn viewer_with_drop(st) = {st with drop: true}
+
+priv fn hello_drop(c) = frame(ses_hello(), ses_e_hello_drop({protocol_version: ses_version_protocol(), device_public_key: c.device_key, device_name: c.device_name, has_capabilities: true, capabilities: {decoders: [1], encoders: Nil}, access_password: "", has_posture: true, posture: c.posture}))
+
+fn viewer_hello(st) = if st.drop then hello_drop(st.cfg) else hello_session(st)
+
+priv fn hello_session(st) =
     let c = st.cfg in
     let srp_start = if c.srp then frame(ses_srp_start(), ses_e_srp_bytes(srp_flow.client_a(st.srp_st))) else "" in
-    frame(ses_hello(), ses_e_hello_share({protocol_version: if c.srp then ses_version_srp() else ses_version_protocol(), device_public_key: c.device_key, device_name: c.device_name, has_capabilities: true, capabilities: {decoders: if st.c444 then [ses_codec_h264_444(), ses_codec_h264()] else [ses_codec_h264()], encoders: Nil}, access_password: if c.srp then "" else c.password, has_posture: true, posture: c.posture}, c.share)) + srp_start
+    frame(ses_hello(), ses_e_hello_share({protocol_version: if c.srp then ses_version_srp() else ses_version_protocol(), device_public_key: c.device_key, device_name: c.device_name, has_capabilities: true, capabilities: {decoders: viewer_decoders(st.c444, st.hd.ok), encoders: Nil}, access_password: if c.srp then "" else c.password, has_posture: true, posture: c.posture}, c.share)) + srp_start
 
 priv fn trim_code(t) = strings.trim(t)
 
@@ -124,8 +146,44 @@ priv fn active_frame(st, f, now_ms) =
         let share = seq_map(seq_filter(r.action_list, fn(a) => a.type_tag == "share_info"), fn(a) => ev("share", a.text + (if a.msg_body == "rw" then " (can control)" else " (view only)"), a.n)) in
         let term = seq_map(seq_filter(r.action_list, fn(a) => a.type_tag == "terminal_data"), fn(a) => ev("terminal", a.text, a.n)) in
         let spd = if f.n == ses_speed_test() then [ev("speed", f.msg_body, 0)] else Nil in
-        let sk = if f.n == ses_security_key() then [ev("seckey", f.msg_body, 0)] else Nil in
-        out({st with cl: r.c}, Nil, seq_concat(seq_concat(seq_concat(seq_concat(seq_concat(seq_concat(clip, disp), chat), share), term), spd), sk))
+        let sk = if f.n == ses_security_key() then [ev("seckey", f.msg_body, 0)] else if f.n == ses_port_forward() then [ev("forward", f.msg_body, 0)] else if f.n == ses_voice() then [ev("voice", f.msg_body, 0)] else Nil in
+        let k = if f.n == ses_session_control() then sctl_state({st with cl: r.c}, f.msg_body) else {st: {st with cl: r.c}, text: ""} in
+        let kev = if k.text != "" then [ev("control", k.text, 0)] else Nil in
+        out(k.st, Nil, seq_concat(seq_concat(seq_concat(seq_concat(seq_concat(seq_concat(seq_concat(clip, disp), chat), share), term), spd), sk), kev))
+
+# 16 §21: the state of the session as the agent says it. The clipboard follows it at once on this side too, so nothing
+# is sent that the agent would throw away. text: "blocked" | "released" | "refused" when that is news, else "".
+priv fn sctl_state(st, body) =
+    let d = ses_d_sctl(pb_open(body)) in
+    if d.kind != ses_sctl_state() then
+        {st: st, text: ""}
+    else
+        let was = bit_and(st.sctl.value, 1) != 0 in
+        let is_on = bit_and(d.value, 1) != 0 in
+        let has = fn(b) => st.cfg.clipboard and bit_and(bit_and(d.perms, st.wish), b) != 0 in
+        {st: {st with sctl: d, block_asked: false, cl: {st.cl with clip_in: has(permissions.clipboard_read()), clip_out: has(permissions.clipboard_set())}}, text: if is_on and not was then "blocked" else if was and not is_on then "released" else if st.block_asked and not is_on then "refused" else ""}
+
+# Blocks (or frees) the mouse and keyboard of the person at the other computer; only when the agent said it may.
+fn viewer_block(st, on) =
+    if not active(st) or st.cfg.view_only or bit_and(st.sctl.value, 2) == 0 then out(st, Nil, Nil)
+    else out({st with block_asked: on}, [frame(ses_session_control(), ses_e_sctl({kind: ses_sctl_block(), value: if on then 1 else 0, perms: 0, granted: 0}))], Nil)
+
+# Gives up some permissions of this session, or takes them back up to what the agent granted. The clipboard stops on
+# this side without waiting for the answer. Nothing goes to an agent that never sent its state (an older one).
+fn viewer_wish(st, bits, on) =
+    let w = if on then bit_or(st.wish, bits) else bit_and(st.wish, bit_xor(permissions.everything(), bits)) in
+    let has = fn(b) => bit_and(w, b) != 0 in
+    if not active(st) or st.sctl.kind == 0 then out(st, Nil, Nil)
+    else out({st with wish: w, cl: {st.cl with clip_in: st.cl.clip_in and has(permissions.clipboard_read()), clip_out: st.cl.clip_out and has(permissions.clipboard_set())}}, [frame(ses_session_control(), ses_e_sctl({kind: ses_sctl_wish(), value: 0, perms: w, granted: 0}))], Nil)
+
+# "Only watch": whatever is pressed goes up first, then this side stops sending input and the agent refuses it too.
+fn viewer_watch_only(st, on) =
+    if not active(st) or st.cfg.view_only == on then
+        out(st, Nil, Nil)
+    else
+        let f = if on then viewer_focus_lost(st) else out(st, Nil, Nil) in
+        let w = viewer_wish({f.st with cfg: {f.st.cfg with view_only: on}}, permissions.every_inputs(), not on) in
+        out(w.st, seq_concat(f.send, w.send), Nil)
 
 priv fn one_frame(acc, f, now_ms) =
     if acc.st.ended then
@@ -211,6 +269,9 @@ priv fn first_pending(xs) = match xs
     Nil        => {sequence: 0, captured_at_micros: 0, keyframe: false, data: "", aux: "", codec: 0}
 
 # Decodes the oldest queued frame. clock_us() reads the monotonic clock (decode time in the FrameAck).
+# The line the client logs at the first picture of each codec, so one can see what the two computers agreed on.
+fn viewer_codec_text(codec, w, h) = "video: " + (if codec == ses_codec_h265() then "H.265" else if codec == ses_codec_h264_444() then "H.264 4:4:4" else "H.264") + ", " + str(w) + "x" + str(h)
+
 fn viewer_decode(st, now_ms, clock_us) =
     if st.pending == Nil or st.ended then
         out(st, Nil, Nil)
@@ -222,15 +283,40 @@ fn viewer_decode(st, now_ms, clock_us) =
             out({s0 with dq: r.cl}, if r.request then [request_keyframe()] else Nil, Nil)
         else
             let t0 = clock_us() in
-            let d = if q.codec == ses_codec_h264_444() then decode_444(s0, q) else (let x = h264_reader.decode_access_unit(s0.dec, q.data) in {ok: x.ok, st: {s0 with dec: x.st}, relay_frame: x.relay_frame}) in
+            let d = if q.codec == ses_codec_h264_444() then decode_444(s0, q) else if q.codec == ses_codec_h265() then decode_hevc(s0, q) else decode_h264(s0, q.data) in
             let dt = clock_us() - t0 in
             let k = qos.decoded(r.cl, d.ok, now_ms) in
             let s1 = {d.st with dq: k.cl} in
             let ack = if k.ack then [frame(ses_frame_ack(), ses_e_frame_ack(qos.frame_ack_of(q, dt, r.behind)))] else Nil in
             let req = if k.request then [request_keyframe()] else Nil in
             let pic = d.ok and d.relay_frame.w > 0 in
-            let s2 = if pic then {s1 with frame_w: d.relay_frame.w, frame_h: d.relay_frame.h} else s1 in
-            out(s2, seq_concat(ack, req), if pic then [{type_tag: "picture", text: "", n: 0, frame: d.relay_frame}] else Nil)
+            let s2 = if pic then {s1 with shown_codec: q.codec, frame_w: d.relay_frame.w, frame_h: d.relay_frame.h} else s1 in
+            out(s2, seq_concat(ack, req), if not pic then Nil else Cons({type_tag: "picture", text: "", n: 0, frame: d.relay_frame}, if q.codec != s0.shown_codec then [{type_tag: "log", text: viewer_codec_text(q.codec, d.relay_frame.w, d.relay_frame.h), n: 0}] else Nil))
+
+priv fn decode_lume(s0, data) =
+    let x = h264_reader.decode_access_unit(s0.dec, data) in
+    {ok: x.ok, st: {s0 with dec: x.st}, relay_frame: x.relay_frame}
+
+# H.264 by Windows when it is open. The first failure closes it and h264_reader takes over with this same frame: a
+# keyframe decodes at once, any other one fails and asks for a keyframe, as after a lost frame.
+priv fn decode_h264(s0, data) =
+    if not s0.h4.ok then
+        decode_lume(s0, data)
+    else
+        let r = mf_decoder.mfd_decode(s0.h4, data) in
+        if r.ok then
+            {ok: true, st: {s0 with h4: r.d}, relay_frame: r.frame}
+        else
+            let z = mf_decoder.mfd_close({r.d with ok: true}) in
+            decode_lume({s0 with h4: mf_decoder.mfd_none()}, data)
+
+# H.265 by Media Foundation (mf_decoder.src); a frame of a codec this client did not offer is refused.
+priv fn decode_hevc(s0, q) =
+    if not s0.hd.ok then
+        {ok: false, st: s0, relay_frame: h264_reader.no_relay_frame()}
+    else
+        let r = mf_decoder.mfd_decode(s0.hd, q.data) in
+        {ok: r.ok, st: {s0 with hd: r.d}, relay_frame: r.frame}
 
 # Item 53: both pictures of a 4:4:4 frame (an empty one did not change and the last one stands), joined into one
 # picture whose U and V planes are full size (media/avc444.src). The two must have the same size.
@@ -537,6 +623,10 @@ fn viewer_speed(st, seq, up, want) =
 fn viewer_seckey(st, m) =
     if not active(st) or not ses_seckey_ok(m) then out(st, Nil, Nil) else out(st, [frame(ses_security_key(), ses_e_seckey(m))], Nil)
 
+# 16 §26: one Voice message (asking for a call, ending it, or its sound).
+fn viewer_voice(st, kind, sound) =
+    if not active(st) then out(st, Nil, Nil) else out(st, [frame(ses_voice(), ses_e_voice({kind: kind, error: "", sound: sound}))], Nil)
+
 fn viewer_audio(st, on, channels, mute_host) =
     if not active(st) then out(st, Nil, Nil)
     else out(st, [frame(ses_audio_control(), ses_e_audio_control({on: on, channels: if channels == 6 then 6 else 2, mute_host: mute_host, opus: audio_link.alk_opus_available()}))], Nil)
@@ -559,6 +649,10 @@ fn terminal_max_input() = 65536
 
 fn viewer_terminal_open(st, id, cols, rows) =
     if not active(st) then out(st, Nil, Nil) else out(st, [frame(ses_terminal_resize(), ses_e_terminal_resize({session_id: id, cols: cols, rows: rows}))], Nil)
+
+# The same with the rights of an administrator, when the other computer allows it (16 §3.3).
+fn viewer_terminal_admin(st, id, cols, rows) =
+    if not active(st) then out(st, Nil, Nil) else out(st, [frame(ses_terminal_resize(), ses_e_terminal_admin({session_id: id, cols: cols, rows: rows}))], Nil)
 
 fn viewer_terminal_input(st, id, data) =
     if not active(st) or data == "" then
@@ -617,6 +711,25 @@ fn test_viewer_mfa() =
     let c = viewer_mfa(b.st, "654321" + chr(10)) in
     let r2 = ses_d_mfa_response(pb_open((seq_nth(decoded_frames(c.send), 0)).msg_body)) in
     r.challenge_id == "abc" and r.code == "123456" and a.ev == Nil and b.send == Nil and (seq_nth(b.ev, 0)).type_tag == "mfa" and (seq_nth(b.ev, 0)).n == 2 and r2.code == "654321" and (viewer_mfa(connected(cfg_t(false, "")), "1")).send == Nil
+
+# 16 §21: before the agent's state nothing is asked (an older agent); then the clipboard follows it, a permission given
+# up stops here at once, "only watch" releases what is pressed and stops the input, and the block tells its outcome.
+fn test_viewer_session_control() =
+    let state = fn(v, p) => agent_frame(ses_session_control(), ses_e_sctl({kind: ses_sctl_state(), value: v, perms: p, granted: permissions.everything()})) in
+    let all = permissions.everything() in
+    let s0 = connected(cfg_t(false, "")) in
+    let s1 = (viewer_control(s0, state(2, all), 0)).st in
+    let w = viewer_wish(s1, permissions.clipboard_set(), false) in
+    let wd = ses_d_sctl(pb_open((seq_nth(decoded_frames(w.send), 0)).msg_body)) in
+    let only_in = (viewer_control(s1, state(2, bit_xor(all, permissions.clipboard_set())), 0)).st in
+    let held = {s1 with frame_w: 100, frame_h: 100, buttons: 1} in
+    let o = viewer_watch_only(held, true) in
+    let b = viewer_block(s1, true) in
+    let on = viewer_control(b.st, state(3, all), 0) in
+    let off = viewer_control(on.st, state(2, all), 0) in
+    let no = viewer_control(b.st, state(2, all), 0) in
+    let text = fn(r) => if r.ev == Nil then "" else (seq_nth(r.ev, 0)).text in
+    (viewer_wish(s0, permissions.clipboard_set(), false)).send == Nil and (viewer_block(s0, true)).send == Nil and wd.kind == ses_sctl_wish() and bit_and(wd.perms, permissions.clipboard_set()) == 0 and bit_and(wd.perms, permissions.clipboard_read()) != 0 and not w.st.cl.clip_out and w.st.cl.clip_in and not only_in.cl.clip_out and only_in.cl.clip_in and kinds(o.send) == [ses_pointer_event(), ses_session_control()] and o.st.cfg.view_only and (viewer_button(o.st, 1, true, 5, 5, 100, 100)).send == Nil and not (viewer_watch_only(o.st, false)).st.cfg.view_only and text(on) == "blocked" and text(off) == "released" and text(no) == "refused" and text(viewer_control(s1, state(2, all), 0)) == ""
 
 # Frames split at any byte still give one HelloAck.
 fn test_viewer_fragmented() =
@@ -736,7 +849,8 @@ fn test_viewer_terminal() =
     let rz = ses_d_terminal_resize(pb_open((seq_nth(decoded_frames(o.send), 0)).msg_body)) in
     let td = ses_d_terminal_data(pb_open((seq_nth(decoded_frames(i.send), 0)).msg_body)) in
     let r = viewer_control(s0, agent_frame(ses_terminal_data(), ses_e_terminal_data({session_id: 1, data: "C:\\>\x1b[0m"})), 0) in
-    kinds(o.send) == [ses_terminal_resize()] and rz.cols == 120 and rz.rows == 30 and rz.session_id == 1 and count(td.data) == terminal_max_input() and pre.send == Nil and viewer_terminal_input(s0, 1, "").send == Nil and seq_any(r.ev, fn(e) => e.type_tag == "terminal" and e.text == "C:\\>\x1b[0m" and e.n == 1) == 1
+    let ad = ses_d_terminal_resize(pb_open((seq_nth(decoded_frames((viewer_terminal_admin(s0, 2, 80, 24)).send), 0)).msg_body)) in
+    ad.admin and ad.session_id == 2 and ad.cols == 80 and not rz.admin and kinds(o.send) == [ses_terminal_resize()] and rz.cols == 120 and rz.rows == 30 and rz.session_id == 1 and count(td.data) == terminal_max_input() and pre.send == Nil and viewer_terminal_input(s0, 1, "").send == Nil and seq_any(r.ev, fn(e) => e.type_tag == "terminal" and e.text == "C:\\>\x1b[0m" and e.n == 1) == 1
 
 fn test_viewer_bar() =
     let s = connected(cfg_t(false, "")) in
@@ -777,3 +891,5 @@ fn viewer_type_text(st, text) =
         out(st, seq_rev(seq_fold(cps, Nil, fn(acc, c) => seq_fold(type_frames(c), acc, fn(a2, fr) => Cons(fr, a2)))), Nil)
 
 fn test_viewer_code_points() = viewer_code_points("aé€😀") == [97, 233, 8364, 128512] and viewer_code_points("a\xffb") == [97, 65533, 98] and viewer_code_points("\xc3") == [65533]
+
+fn test_viewer_codec_text() = viewer_codec_text(2, 1920, 1080) == "video: H.265, 1920x1080" and viewer_codec_text(1, 64, 48) == "video: H.264, 64x48" and viewer_codec_text(200, 64, 48) == "video: H.264 4:4:4, 64x48"

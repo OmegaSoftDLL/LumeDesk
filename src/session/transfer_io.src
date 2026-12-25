@@ -14,7 +14,7 @@
 # A failed transfer never ends the session, and its .odpart stays for resume unless the integrity check failed.
 # Frames on a transfer stream are limited to one chunk plus its header, so a peer cannot make us buffer 16 MiB.
 
-use seq
+use std/seq
 use ../codec/protobuf
 use ../codec/session
 use ../codec/framing
@@ -43,6 +43,18 @@ fn xfer_queue(x, path) = {x with queue: seq_concat(x.queue, [path])}
 fn xfer_log(x) = {xs: x.log, x: {x with log: Nil}}
 
 priv fn say(x, t) = {x with log: seq_concat(x.log, [t])}
+
+# 16 §21: the permission to receive files was given back (dir) or taken away in the middle of a session. Taken away,
+# what is arriving stops at once; the partial file stays on the disk, as after a dropped connection.
+fn xfer_allow_in(x, dir) = {x with dir: dir}
+
+fn xfer_stop_in(x, c, why) =
+    seq_fold(x.rx, {x: {x with dir: "", rx: Nil}, c: c}, fn(acc, r) => if r.phase == "drain" then {acc with x: {acc.x with rx: seq_concat(acc.x.rx, [r])}} else (let f = rx_fail(acc.x, acc.c, r, "failed to receive " + r.path + ": " + why) in {x: {f.x with rx: seq_concat(f.x.rx, [f.r])}, c: f.c}))
+
+# The same for what this side sends: the queue is emptied and the file on its way stops.
+fn xfer_stop_out(x, c, why) =
+    let x1 = {x with queue: Nil} in
+    if not x1.tx.has then {x: x1, c: c} else tx_end(x1, c, "failed to send " + x1.tx.name + ": " + why)
 
 priv fn frame(c, id, n, body, fin) = (connection.connection_write(c, id, (fra_encode(ses_e_envelope(n, body))).frame, fin)).c
 
@@ -178,7 +190,8 @@ priv fn rx_frame(acc, f) =
     else if r.phase == "reoffer" and f.n == ses_file_transfer_offer() then
         rx_reoffer(acc.x, acc.c, r, ses_d_file_offer(pb_open(f.msg_body)))
     else if r.phase == "data" and f.n == ses_file_transfer_chunk() then
-        (let m = pb_open(f.msg_body) in rx_chunk(acc.x, acc.c, r, ses_d_file_chunk(m), ses_d_file_copy(m)))
+        let m = pb_open(f.msg_body) in
+        rx_chunk(acc.x, acc.c, r, ses_d_file_chunk(m), ses_d_file_copy(m))
     else
         rx_fail(acc.x, acc.c, r, "failed to receive " + (if r.path == "" then "a file" else r.path) + ": unexpected message")
 
@@ -287,8 +300,14 @@ priv fn tx_data(x, c, data_bytes, fin) =
 
 # ---- Turns
 
-fn xfer_stream(x, c, id) =
-    let l = connection.parse(c, id) in
+# A stream this side already knows: one it opened, or one whose first bytes were a file's.
+fn xfer_known(x, c, id) = (x.tx.has and x.tx.id == id) or connection.local(c, id) or (find_rx(x, id)).found
+
+fn xfer_stream(x, c, id) = xfer_stream_with(x, id, connection.parse(c, id))
+
+# l = what connection.parse gave for this stream, read by who called.
+fn xfer_stream_with(x, id, l) =
+    let c = l.c in
     if x.tx.has and x.tx.id == id then
         tx_data(x, l.c, l.data_bytes, l.fin)
     else
@@ -317,9 +336,22 @@ fn xfer_pump(x0, c0, now_us) =
 # Some work waits on this side (hashing, or chunks the window allows): busy. The rest waits on the network.
 fn xfer_busy(x) = (x.tx.has and (x.tx.phase == "hash" or files.tx_can_send(x.tx.t))) or (not x.tx.has and x.queue != Nil) or seq_any(x.rx, fn(r) => r.phase == "basis") == 1
 
+# A file is on its way out, whether there is something to do right now (xfer_busy) or the network has to answer first.
+fn xfer_sending(x) = x.tx.has or x.queue != Nil
+
+fn test_xfer_sending() =
+    let x = xfer_new("", Nil) in
+    not xfer_sending(x) and xfer_sending(xfer_queue(x, "a.txt")) and xfer_sending({x with tx: {(no_tx()) with has: true, phase: "offer"}}) and not xfer_busy({x with tx: {(no_tx()) with has: true, phase: "offer"}})
+
 # When the loop should come back for the transfer, or -1: now while hashing, 1 ms later while feeding chunks (the
 # connection drains its send buffer in between), -1 when everything waits on the network.
-fn xfer_next_ms(x, now) = if not xfer_busy(x) then 0 - 1 else if x.tx.has and x.tx.phase != "hash" and seq_any(x.rx, fn(r) => r.phase == "basis") == 0 then now + 1 else now
+fn xfer_next_ms(x, now) =
+    if not xfer_busy(x) then
+        0 - 1
+    else if x.tx.has and x.tx.phase != "hash" and seq_any(x.rx, fn(r) => r.phase == "basis") == 0 then
+        now + 1
+    else
+        now
 
 # ---- Tests: two QUIC connections in memory (connection.connected_list), the client sends and the agent receives
 
@@ -420,6 +452,21 @@ fn test_xfer_receiving_off() =
     let p0 = connection.connected_list() in
     let r = cross({a: p0.c, b: p0.s, xa: xfer_new("", [src]), xb: xfer_new("", Nil)}, 40, 100) in
     has_line(logs(r.xb), "refused incoming file: receiving is off") and has_line(logs(r.xa), "failed to send x.txt") and not r.a.closing and not r.b.closing
+
+# 16 §21: the permission taken away in the middle: the file stops on both sides, nothing reaches the destination, what
+# came stays as a partial, and the connection goes on.
+fn test_xfer_stopped_in_the_middle() =
+    let d = tdir("stop") in
+    let src = d + "/big.bin" in
+    let w = fs_write_sync(src, bytes_of(3000000, 4)) in
+    let inbox = d + "/inbox" in
+    let m = fs_mkdir(inbox) in
+    let p0 = connection.connected_list() in
+    let h = cross({a: p0.c, b: p0.s, xa: xfer_new("", [src, src]), xb: xfer_new(inbox, Nil)}, 12, 100) in
+    let s = xfer_stop_in(h.xb, h.b, "not allowed any more") in
+    let r = cross({h with xb: s.x, b: s.c}, 60, 200) in
+    let out = xfer_stop_out(h.xa, h.a, "not allowed any more") in
+    h.xa.tx.has and count(h.xb.rx) == 1 and fs_path_exists(inbox + "/big.bin") == 0 and has_line(logs(r.xb), "failed to receive big.bin: not allowed any more") and has_line(logs(r.xa), "failed to send big.bin") and not r.b.closing and r.xb.dir == "" and not out.x.tx.has and out.x.queue == Nil and (xfer_allow_in(s.x, inbox)).dir == inbox
 
 fn test_xfer_missing_file() = has_line(logs(tx_begin(xfer_new("", ["/no/such/file.bin"]))), "cannot send /no/such/file.bin: file not found")
 

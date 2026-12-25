@@ -28,7 +28,7 @@
 # - pedidos pendentes (tickets e consultas QuickSupport) têm teto de 64, o
 #   tamanho da fila de saída do Rust, em vez de uma fila sem limite.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/protobuf
 use ../codec/control
@@ -63,12 +63,12 @@ fn max_pending() = 64
 
 # ---- Contratos e leis
 
-priv fn next_backoff(b)
+priv fn next_backoff(b: int)
   requires b >= 1000 and b <= 60000
   ensures result >= 1000 and result <= 60000 and result >= b
 = if b > 30000 then 60000 else b * 2
 
-fn delay(b, j)
+fn delay(b: int, j: int)
   requires b >= 1000 and b <= 60000 and j >= 0 and 2 * j <= b
   ensures result >= 500 and result <= 60000
 = b - j
@@ -107,7 +107,9 @@ fn key_server(t) = identity.read_key_server(t)
 # Credencial que começa com ldl_/odl_ (depois de aparar) é link de
 # implantação; o resto vai como chave pré-autorizada, também aparada (§9.2 item 8).
 fn credential(c) =
-    let a = strings.trim(c) in
+    let b = strings.trim(c) in
+    # 16 §36: the identity token is read at every enrollment, because the place that gives it replaces the file
+    let a = if count(b) > 8 and slice(b, 0, 8) == "jwtfile:" then "jwt:" + strings.trim(fs_read_range(slice(b, 8, count(b)), 0, 8192)) else b in
     if wire.e_link_deployment(a) then
         {preauth_key: "", deployment_token: a}
     else
@@ -116,11 +118,12 @@ fn credential(c) =
 # cfg = {credencial, hostname, endpoints (sockets), tem_qs, qs}
 # caps and routes go in the vpn/1 extension of the EnrollRequest (15 §5.1); empty for the remote-access nodes.
 # pq_key: this node's ML-KEM-768 encapsulation key for tunnel-pq/1 ("" = none), EnrollRequest field 202.
-fn config(cred, host, eps) = {credential: cred, hostname: host, endpoints: eps, has_qs: false, qs: 0, caps: Nil, routes: Nil, pq_key: ""}
+# proxy: how this node reaches the coordinator and the relays (16 §25, "" = directly).
+fn config(cred, host, eps) = {credential: cred, hostname: host, endpoints: eps, has_qs: false, qs: 0, caps: Nil, routes: Nil, pq_key: "", proxy: "", proof: "", key_seq: 0, lock_path: "", lock_pin: ""}
 
 fn request_enroll(cfg) =
     let k = credential(cfg.credential) in
-    ctl_e_envelope(ctl_enroll_request(), ctl_e_enroll_request({protocol_version: ctl_version_protocol(), preauth_key: k.preauth_key, hostname: cfg.hostname, endpoints: address.sockets_text(cfg.endpoints), quicksupport_id: if cfg.has_qs then quicksupport.digits(cfg.qs) else "", deployment_token: k.deployment_token}) + ctl_vpn_e_enroll({capabilities: cfg.caps, advertised_routes: cfg.routes, pq_key: cfg.pq_key}))
+    ctl_e_envelope(ctl_enroll_request(), ctl_e_enroll_request({protocol_version: ctl_version_protocol(), preauth_key: k.preauth_key, hostname: cfg.hostname, endpoints: address.sockets_text(cfg.endpoints), quicksupport_id: if cfg.has_qs then quicksupport.digits(cfg.qs) else "", deployment_token: k.deployment_token}) + ctl_vpn_e_enroll({capabilities: cfg.caps, advertised_routes: cfg.routes, pq_key: cfg.pq_key, proof: cfg.proof, proof_seq: cfg.key_seq}))
 
 # ---- NodeInfo -> par, RelayInfo -> grant (06 §5.3)
 
@@ -273,6 +276,15 @@ fn ev_key_ack(m) =
 fn ev_terminate(id, reason) = let e = ev("session_terminate") in {e with key: id, cause: reason}
 
 # Request 105: a message from the operator for the person at this computer.
+fn ev_netlock(data) = let e = ev("netlock") in {e with cause: data}
+
+# 16 §33: key = the certificate and cause = the authority; or key "" and cause = why there is none.
+fn ev_cert(m) =
+    let e = ev("cert") in
+    let leaf = pb_bytes(m, 1) in
+    let ca = pb_bytes(m, 2) in
+    if leaf != "" and count(leaf) <= 4096 and count(ca) <= 4096 then {e with key: leaf, cause: ca} else {e with cause: oct_take(pb_str(m, 3), 128)}
+
 fn ev_message(text) = let e = ev("user_message") in {e with cause: text}
 
 fn ev_tag(type_tag, tag) = let e = ev(type_tag) in {e with tag: tag}
@@ -433,6 +445,10 @@ priv fn dispatch(r, text) =
         with_event(r, ev_key_ack(pb_open(d.msg_body)))
     else if d.n == ctl_user_message() then
         (let t = ctl_d_text1(pb_open(d.msg_body)) in if count(t) < 1 or count(t) > ctl_message_max() then r else with_event(r, ev_message(t)))
+    else if d.n == ctl_netlock() then
+        with_event(r, ev_netlock(pb_bytes(pb_open(d.msg_body), 1)))
+    else if d.n == ctl_cert_issued() then
+        with_event(r, ev_cert(pb_open(d.msg_body)))
     else if d.n == ctl_session_terminate() then
         (let m = pb_open(d.msg_body) in if count(pb_str(m, 1)) < 1 or count(pb_str(m, 1)) > 64 then r else with_event(r, ev_terminate(pb_str(m, 1), oct_take(pb_str(m, 2), 128))))
     else if d.n == ctl_error() then
@@ -544,6 +560,9 @@ fn send_key_rotation(est, cert) = command(est, ctl_node_key_rotate(), nodekey_e_
 
 fn send_session_event(est, e) = command(est, ctl_session_event(), slog_e_event(e))
 
+# 16 §33: asks the coordinator to sign the certificate of this machine's name.
+fn send_cert_request(est, pub, sig) = command(est, ctl_cert_request(), pb_msg_of([pb_e_bytes(1, pub), pb_e_bytes(2, sig)]))
+
 fn send_result_value(est, res) = command(est, ctl_script_result(), ctl_e_script_result(res))
 
 fn send_update_chunk_request(est, version, offset) = command(est, ctl_update_chunk_request(), ctl_e_update_chunk_request({version: version, offset: offset}))
@@ -585,7 +604,10 @@ fn snapshot_complete(s) = nbytes(s.peers) >= s.total
 fn snapshot_ready(s, now) = snapshot_complete(s) or s.dropped or now >= s.deadline
 
 fn snapshot_event(s, e) =
-    if e.type_tag == "upsert" and not snapshot_complete(s) and not s.dropped then
+    if e.type_tag == "upsert" and e.peer.pub.sgn == s.self.pub.sgn then
+        # Our own NodeInfo is never a peer: it waits with the other events and brings the new filter and routes.
+        {s with deferred_list: snoc(s.deferred_list, e)}
+    else if e.type_tag == "upsert" and not snapshot_complete(s) and not s.dropped then
         {s with peers: snoc(s.peers, e.peer)}
     else if e.type_tag == "desconectado" then
         {s with dropped: true}
@@ -597,6 +619,12 @@ fn snapshot_events(s, es) = seq_fold(es, s, fn(acc, e) => snapshot_event(acc, e)
 # destrutivo: o snapshot completo substitui a netmap (remove quem sumiu); senão
 # só os upserts valem. reconectar: a conexão caiu durante o resync.
 fn snapshot_result_value(s) = {destructive: snapshot_complete(s), self: s.self, peers: s.peers, deferred_list: s.deferred_list, reconnect: s.dropped}
+
+# An update about this node itself, while the list of a big network is still arriving, is not one more peer.
+fn test_cli_snapshot_own_record() =
+    let i = enrolled(0) in
+    let s = snapshot_event({(snapshot_new(i.enr, 0)) with peers: Nil, total: 2}, {(ev("upsert")) with peer: i.enr.self}) in
+    s.peers == Nil and count(s.deferred_list) == 1 and not snapshot_complete(s)
 
 # ---- Back-off da reinscrição (06 §4.11, §9.2 item 9)
 

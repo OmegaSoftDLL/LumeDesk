@@ -13,7 +13,7 @@
 #   nal(tipo, ref_idc, rbsp) = 00 00 00 01 + cabeçalho + EBSP
 #   nals(annexb) -> lista de {tipo, ref, rbsp}; recusa cabeçalho com forbidden_zero_bit = 1
 
-use seq
+use std/seq
 
 # Quantidade de bits significativos de x >= 0.
 # Comparison tree instead of one recursive call per bit (the motion search calls it millions of times per frame);
@@ -55,9 +55,9 @@ fn write(b, p, v, n) = if p < 0 then 0 - 1 else if n == 0 then p else buf_bits_w
 # ue(v): (largura(v + 1) - 1) zeros e depois v + 1 em binário; v em [0, 2^32 - 2], fora disso -1.
 fn ue(b, p, v) = if p < 0 then 0 - 1 else buf_bits_ue(b, p, v)
 
-fn when_to_ue(v) = if v > 0 then 2 * v - 1 else 0 - 2 * v
+fn bits_se_to_ue(v) = if v > 0 then 2 * v - 1 else 0 - 2 * v
 
-fn when(b, p, v) = if p < 0 then 0 - 1 else buf_bits_se(b, p, v)
+fn bits_se(b, p, v) = if p < 0 then 0 - 1 else buf_bits_se(b, p, v)
 
 fn align(p) = if p < 0 then p else if bit_and(p, 7) == 0 then p else p + 8 - bit_and(p, 7)
 
@@ -110,9 +110,9 @@ fn read_ue(b, total, p) =
         else
             {ok: true, v: c - 1, p: p + 2 * z + 1}
 
-fn ue_to_when(k) = if bit_and(k, 1) == 1 then (k + 1) / 2 else 0 - k / 2
+fn bits_ue_to_se(k) = if bit_and(k, 1) == 1 then (k + 1) / 2 else 0 - k / 2
 
-fn read_when(b, total, p) = let r = read_ue(b, total, p) in {ok: r.ok, v: ue_to_when(r.v), p: r.p}
+fn read_when(b, total, p) = let r = read_ue(b, total, p) in {ok: r.ok, v: bits_ue_to_se(r.v), p: r.p}
 
 # ---- Prevenção de emulação (§7.4.1)
 
@@ -190,7 +190,7 @@ fn nals(annexb) =
     let i = start(annexb, n, 0) in
     if i >= n then {ok: false, list: []} else nals_of(annexb, n, i + 3, [])
 
-law ue_grows(v: int) = if v >= 0 then when_to_ue(v) >= 0 else when_to_ue(v) > 0
+law ue_grows(v: int) = if v >= 0 then bits_se_to_ue(v) >= 0 else bits_se_to_ue(v) > 0
 
 # ---- Testes (tabelas 9-2 e 9-3 e §7.4.1 do H.264)
 
@@ -217,8 +217,8 @@ fn test_bits_ue_table() =
 # Tabela 9-3: codeNum 0, 1, 2, 3, 4 <-> 0, 1, -1, 2, -2.
 fn test_bits_when_table() =
     let b = buf_new(8) in
-    let p = when(b, when(b, when(b, when(b, when(b, 0, 0), 1), 0 - 1), 2), 0 - 2) in
-    bytes_of(b, p) == of_bits("1" + "010" + "011" + "00100" + "00101") and when_to_ue(0 - 2) == 4 and ue_to_when(3) == 2 and ue_to_when(4) == 0 - 2
+    let p = bits_se(b, bits_se(b, bits_se(b, bits_se(b, bits_se(b, 0, 0), 1), 0 - 1), 2), 0 - 2) in
+    bytes_of(b, p) == of_bits("1" + "010" + "011" + "00100" + "00101") and bits_se_to_ue(0 - 2) == 4 and bits_ue_to_se(3) == 2 and bits_ue_to_se(4) == 0 - 2
 
 fn le_ues(b, total, p, n, acc) =
     if n <= 0 then
@@ -256,7 +256,7 @@ fn test_bits_fail_closed() =
     let c = buf_new(2) in
     let q = buf_set(c, 0, 255) in
     let z = write(c, 4, 0, 8) in
-    f == 0 - 1 and write(b, f, 1, 1) == 0 - 1 and ue(b, f, 3) == 0 - 1 and when(b, f, 0 - 3) == 0 - 1 and halted(b, f) == 0 - 1 and copy_to(b, f, "ab", 0, 1) == 0 - 1 and copy_to(b, 8, "ab", 0, 2) == 0 - 1 and ue(buf_new(16), 0, 4294967295) == 0 - 1 and ue(buf_new(16), 0, 0 - 1) == 0 - 1 and write(b, 0, 1, 0) == 0 and z == 12 and buf_get(c, 0) == 240 and not (bits_parse(b, 64, 40, 8)).ok
+    f == 0 - 1 and write(b, f, 1, 1) == 0 - 1 and ue(b, f, 3) == 0 - 1 and bits_se(b, f, 0 - 3) == 0 - 1 and halted(b, f) == 0 - 1 and copy_to(b, f, "ab", 0, 1) == 0 - 1 and copy_to(b, 8, "ab", 0, 2) == 0 - 1 and ue(buf_new(16), 0, 4294967295) == 0 - 1 and ue(buf_new(16), 0, 0 - 1) == 0 - 1 and write(b, 0, 1, 0) == 0 and z == 12 and buf_get(c, 0) == 240 and not (bits_parse(b, 64, 40, 8)).ok
 
 # §7.4.1: 00 00 0x (x <= 3) recebe 0x03; 00 00 04 não; último byte zero recebe 0x03.
 fn test_bits_prevention() = with_prevention("\0\0\0") == "\0\0\x03\0\x03" and with_prevention("\0\0\x01") == "\0\0\x03\x01" and with_prevention("\0\0\x02\0\0\x03") == "\0\0\x03\x02\0\0\x03\x03" and with_prevention("\0\0\x04") == "\0\0\x04" and with_prevention("\x05\0\0\0\0\x07") == "\x05\0\0\x03\0\0\x07" and with_prevention("") == ""

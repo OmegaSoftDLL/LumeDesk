@@ -1,0 +1,486 @@
+# mf_decoder.src — H.265 decoded by Windows through Media Foundation, via the camaleão
+#
+# The client decodes H.264 itself (h264_reader). H.265 is decoded by the Media Foundation decoder of Windows, reached
+# through mfplat.dll (signed by Microsoft) with the COM helpers of std/winsys, like the encoder (mf_encoder.src).
+# Windows decodes HEVC with Microsoft's "HEVC Video Extensions"; a computer without them has no decoder, the client
+# then never offers H.265 (mfd_available) and the session stays on H.264.
+#
+# The decoder runs synchronously (MFT_ENUM_FLAG_SYNCMFT) in system memory, with MF_LOW_LATENCY on. The picture comes out
+# as I420 (or IYUV) when the decoder offers it, else NV12, which is split into the I420 planes here. Every size the
+# decoder reports is checked against the client's limits (max_w x max_h, as h264_reader.new_limited) before anything
+# is copied, and the output buffer must hold the whole picture.
+#
+#   mfd_available() -> bool                      a HEVC decoder exists on this computer (Windows only)
+#   mfd_open(max_w, max_h) -> d                  d.ok false (and d.err) when there is none or it refused
+#   mfd_decode(d, au) -> {ok, err, d, frame}     au = one access unit in Annex B; frame = {w, h, y, u, v} (I420), w = 0
+#                                                when the decoder holds the picture (it comes out at a later call)
+#   mfd_close(d) -> 0
+#   mfd_planes(raw, fmt, stride, rows, w, h) -> {w, h, y, u, v}   the I420 picture from a decoder buffer (pure)
+#
+# Outside Windows mfd_available is false and mfd_open answers ok false ("not_windows") at once.
+
+use std/seq
+use std/winsys
+
+fn mfd_max_au() = 16777216
+
+fn mfd_max_side() = 8192
+
+fn mfd_max_buffer() = 134217728
+
+law mfd_limits() = mfd_max_au() <= 16777216 and mfd_max_side() <= 8192 and mfd_max_side() > 0 and mfd_max_buffer() >= 3 * mfd_max_side() * mfd_max_side() / 2
+
+# ---- GUIDs (Windows SDK 10.0.26100: mfapi.h, mftransform.h, mfobjects.h)
+
+priv fn g_media(d1) = ws_guid(d1, 0, 16, [128, 0, 0, 170, 0, 56, 155, 113])
+
+priv fn cat_video_decoder() = ws_guid(3602918731, 26675, 17844, [151, 26, 5, 164, 176, 75, 171, 145])
+
+priv fn video() = g_media(1935960438)
+
+priv fn sub_hevc() = g_media(1129727304)
+
+priv fn sub_h264() = g_media(875967048)
+
+priv fn sub_of(codec) = if codec == "h264" then sub_h264() else sub_hevc()
+
+priv fn sub_nv12() = g_media(842094158)
+
+priv fn sub_i420() = g_media(808596553)
+
+priv fn sub_iyuv() = g_media(1448433993)
+
+priv fn iid_transform() = ws_guid(3214197025, 23301, 20079, [128, 0, 186, 89, 137, 97, 65, 77])
+
+priv fn a_low_latency() = ws_guid(2619836698, 60794, 16609, [136, 232, 178, 39, 39, 160, 36, 238])
+
+priv fn a_major() = ws_guid(1223401870, 63689, 18055, [191, 17, 10, 116, 201, 249, 106, 143])
+
+priv fn a_subtype() = ws_guid(4158868634, 17128, 18196, [183, 75, 203, 41, 215, 44, 53, 229])
+
+priv fn a_frame_size() = ws_guid(374522685, 54962, 16402, [184, 52, 114, 3, 8, 73, 163, 125])
+
+priv fn a_default_stride() = ws_guid(1682656840, 7682, 17686, [176, 235, 192, 28, 169, 212, 154, 198])
+
+priv fn a_aperture() = ws_guid(3610806118, 6398, 18630, [161, 119, 238, 137, 72, 103, 200, 196])
+
+# ---- Constants (mfapi.h, mftransform.h, mferror.h)
+
+priv fn mf_version() = 131184
+
+priv fn e_need_more_input() = 3222105458
+
+priv fn e_stream_change() = 3222105441
+
+priv fn e_not_accepting() = 3222091445
+
+priv fn msg_begin() = 268435456
+
+priv fn msg_end_streaming() = 268435457
+
+priv fn msg_end_of_stream() = 268435458
+
+priv fn msg_start() = 268435459
+
+priv fn provides_samples() = 256
+
+# MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
+priv fn enum_flags() = 65
+
+# One frame at 60 per second, in 100 ns units (sample times only need to grow evenly).
+priv fn frame_100ns() = 166666
+
+# ---- Small COM helpers (every buffer handed to Windows is touched again after the call, so it stays alive)
+
+priv fn release(obj) = (unsafe ws_release(obj))
+
+priv fn out_ptr(obj, idx) =
+    let p = buf_new(8) in
+    let hr = (unsafe ws_vcall(obj, idx, ws_l1(buf_addr(p)))) in
+    if hr != 0 then
+        0
+    else
+        ws_u64(p, 0)
+
+priv fn out_ptr2(obj, idx, iid) =
+    let p = buf_new(8) in
+    let hr = (unsafe ws_vcall(obj, idx, ws_l2(buf_addr(iid), buf_addr(p)))) in
+    if hr != 0 or buf_len(iid) != 16 then
+        0
+    else
+        ws_u64(p, 0)
+
+priv fn out_ptr_n(obj, idx, n) =
+    let p = buf_new(8) in
+    let hr = (unsafe ws_vcall(obj, idx, ws_l2(n, buf_addr(p)))) in
+    if hr != 0 then
+        0
+    else
+        ws_u64(p, 0)
+
+priv fn out_ptr_type(obj, idx, n) =
+    let p = buf_new(8) in
+    let hr = (unsafe ws_vcall(obj, idx, ws_l3(0, n, buf_addr(p)))) in
+    if hr != 0 then
+        0
+    else
+        ws_u64(p, 0)
+
+priv fn set_u32(obj, key, v) = let hr = (unsafe ws_vcall(obj, 21, ws_l2(buf_addr(key), v))) in if buf_len(key) == 16 then hr else 1
+
+priv fn set_guid(obj, key, v) =
+    let hr = (unsafe ws_vcall(obj, 24, ws_l2(buf_addr(key), buf_addr(v)))) in
+    if buf_len(key) == 16 and buf_len(v) == 16 then
+        hr
+    else
+        1
+
+priv fn get_u32(obj, key) =
+    let p = buf_new(8) in
+    let hr = (unsafe ws_vcall(obj, 7, ws_l2(buf_addr(key), buf_addr(p)))) in
+    if hr != 0 or buf_len(key) != 16 then
+        0 - 1
+    else
+        ws_u32(p, 0)
+
+# MF_MT_FRAME_SIZE: width in the high 32 bits, height in the low ones.
+priv fn get_size(obj) =
+    let p = buf_new(8) in
+    let hr = (unsafe ws_vcall(obj, 8, ws_l2(buf_addr(a_frame_size()), buf_addr(p)))) in
+    if hr != 0 then
+        {w: 0, h: 0}
+    else
+        {w: ws_u32(p, 4), h: ws_u32(p, 0)}
+
+priv fn get_guid(obj, key) =
+    let p = buf_new(16) in
+    let hr = (unsafe ws_vcall(obj, 10, ws_l2(buf_addr(key), buf_addr(p)))) in
+    if hr != 0 or buf_len(key) != 16 then
+        ""
+    else
+        buf_to_str(p, 0, 16)
+
+# MF_MT_MINIMUM_DISPLAY_APERTURE (MFVideoArea: OffsetX, OffsetY as fixed point, then cx, cy): the visible part of a
+# picture whose coded height was rounded up (1920 x 1088 for 1080 lines). {w: 0, h: 0} when absent.
+priv fn get_aperture(obj) =
+    let b = buf_new(16) in
+    let got = buf_new(8) in
+    let hr = (unsafe ws_vcall(obj, 15, ws_l4(buf_addr(a_aperture()), buf_addr(b), 16, buf_addr(got)))) in
+    if hr != 0 or ws_u32(got, 0) != 16 then
+        {w: 0, h: 0}
+    else
+        {w: ws_u32(b, 8), h: ws_u32(b, 12)}
+
+priv fn started() =
+    let c = (unsafe ws_call("ole32.dll", "CoInitializeEx", ws_l2(0, 0))) in
+    (unsafe ws_call("mfplat.dll", "MFStartup", ws_l2(mf_version(), 0))) == 0
+
+priv fn media_type(sub) =
+    let pt = buf_new(8) in
+    let hr = (unsafe ws_call("mfplat.dll", "MFCreateMediaType", ws_l1(buf_addr(pt)))) in
+    let t = if hr != 0 then 0 else ws_u64(pt, 0) in
+    if t == 0 then
+        0
+    else if set_guid(t, a_major(), video()) + set_guid(t, a_subtype(), sub) != 0 then
+        let z = release(t) in
+        0
+    else
+        t
+
+priv fn new_sample(size) =
+    let pb = buf_new(8) in
+    let h1 = (unsafe ws_call("mfplat.dll", "MFCreateMemoryBuffer", ws_l2(size, buf_addr(pb)))) in
+    let ps = buf_new(8) in
+    let h2 = (unsafe ws_call("mfplat.dll", "MFCreateSample", ws_l1(buf_addr(ps)))) in
+    let b = if h1 == 0 then ws_u64(pb, 0) else 0 in
+    let s = if h2 == 0 then ws_u64(ps, 0) else 0 in
+    let a = if b != 0 and s != 0 then (unsafe ws_vcall(s, 42, ws_l1(b))) else 1 in
+    let z = release(b) in
+    if a != 0 then
+        let y = release(s) in
+        0
+    else
+        s
+
+# MF_MT_FRAME_SIZE: the width in the high 32 bits, the height in the low ones; both at most mfd_max_side() here.
+priv fn set_size(t, w, h) =
+    let key = a_frame_size() in
+    let hr = (unsafe ws_vcall(t, 22, ws_l2(buf_addr(key), w * 4294967296 + h))) in
+    if buf_len(key) == 16 then
+        hr
+    else
+        1
+
+# The decoders of Windows for one codec ("hevc" or "h264"), best first: {arr, n} (the array is freed with CoTaskMemFree).
+priv fn enum_dec(codec) =
+    let tin = buf_new(32) in
+    let a = buf_copy(tin, 0, video(), 0, 16) in
+    let b = buf_copy(tin, 16, sub_of(codec), 0, 16) in
+    let cat = cat_video_decoder() in
+    let pp = buf_new(8) in
+    let pn = buf_new(8) in
+    let hr = (unsafe ws_call("mfplat.dll", "MFTEnumEx", ws_l6(buf_addr(cat), enum_flags(), buf_addr(tin), 0, buf_addr(pp), buf_addr(pn)))) in
+    if hr != 0 or buf_len(cat) != 16 or buf_len(tin) != 32 then
+        {arr: 0, n: 0}
+    else
+        {arr: ws_u64(pp, 0), n: ws_u32(pn, 0)}
+
+priv fn free_list(l) =
+    let z = seq_fold(seq_range(0, if l.arr == 0 then 0 else l.n), 0, fn(acc, i) => release((unsafe ws_rd64(l.arr + 8 * i)))) in
+    if l.arr != 0 then (unsafe ws_call("ole32.dll", "CoTaskMemFree", ws_l1(l.arr))) else 0
+
+fn mfd_available() =
+    if ws_win() == 0 or not started() then
+        false
+    else
+        let l = enum_dec("hevc") in
+        let n = if l.arr == 0 then 0 else l.n in
+        let z = free_list(l) in
+        n > 0
+
+# ---- Open
+
+priv fn none(err) = {ok: false, err: err, codec: "hevc", act: 0, mft: 0, fmt: "", w: 0, h: 0, stride: 0, rows: 0, max_w: 0, max_h: 0, st: buf_new(8)}
+
+fn mfd_none() = none("")
+
+fn mfd_open(max_w, max_h) = mfd_open_codec("hevc", max_w, max_h)
+
+# The same for "h264": Windows has that decoder itself; where it has none (Windows N, Linux) ok is false and the client
+# uses its own (h264_reader).
+fn mfd_open_codec(codec, max_w, max_h) =
+    if ws_win() == 0 then
+        none("not_windows")
+    else if max_w < 2 or max_h < 2 or max_w > mfd_max_side() or max_h > mfd_max_side() then
+        none("invalid_limits")
+    else if not started() then
+        none("media_foundation_unavailable")
+    else
+        let l = enum_dec(codec) in
+        if l.arr == 0 or l.n <= 0 then
+            (let f = free_list(l) in none("no_" + codec + "_decoder"))
+        else
+            let acts = seq_map(seq_range(0, l.n), fn(i) => (unsafe ws_rd64(l.arr + 8 * i))) in
+            let won = seq_fold(acts, none("no_" + codec + "_decoder"), fn(acc, a) => if acc.ok then (let z = release(a) in acc) else (let d = open_one(a, codec, max_w, max_h) in if d.ok then d else (let z = release(a) in d))) in
+            let f = (unsafe ws_call("ole32.dll", "CoTaskMemFree", ws_l1(l.arr))) in
+            won
+
+priv fn open_one(act, codec, max_w, max_h) =
+    let mft = out_ptr2(act, 33, iid_transform()) in
+    if mft == 0 then
+        none("activate_failed")
+    else
+        let attrs = out_ptr(mft, 8) in
+        let low = if attrs == 0 then 0 else set_u32(attrs, a_low_latency(), 1) in
+        let ra = release(attrs) in
+        let tin = media_type(sub_of(codec)) in
+        let fs = if tin == 0 then 1 else set_size(tin, if max_w < 1280 then max_w else 1280, if max_h < 720 then max_h else 720) in
+        let i = if fs != 0 then 1 else (unsafe ws_vcall(mft, 15, ws_l3(0, tin, 0))) in
+        let z = release(tin) in
+        if i != 0 then
+            (let y = (unsafe ws_vcall(act, 34, Nil)) + release(mft) in none("input_type_refused"))
+        else
+            let d0 = {ok: true, err: "", codec: codec, act: act, mft: mft, fmt: "", w: 0, h: 0, stride: 0, rows: 0, max_w: max_w, max_h: max_h, st: buf_new(8)} in
+            # The decoder takes no picture until both types are set, and offers output types only for an input type with a
+            # size (17/12/2026: MF_E_TRANSFORM_TYPE_NOT_SET on every picture). The size given here is only a start: the
+            # real one comes with the stream change of the first picture.
+            let t = choose_output(d0) in
+            if not t.ok then
+                (let y = (unsafe ws_vcall(act, 34, Nil)) + release(mft) in none(t.err))
+            else
+                let m = (unsafe ws_vcall(mft, 23, ws_l2(msg_begin(), 0))) + (unsafe ws_vcall(mft, 23, ws_l2(msg_start(), 0))) in
+                t.d
+
+# ---- Output format: I420 or IYUV first (no conversion), NV12 last
+
+priv fn choose_output(d) =
+    let a = output_of(d, sub_i420(), "i420", 0) in
+    let b = if a.ok then a else output_of(d, sub_iyuv(), "i420", 0) in
+    if b.ok then
+        b
+    else
+        output_of(d, sub_nv12(), "nv12", 0)
+
+priv fn output_of(d, sub, fmt, i) =
+    if i >= 32 then
+        {ok: false, err: "no picture format", d: d}
+    else
+        let tt = out_ptr_type(d.mft, 14, i) in
+        if tt == 0 then
+            {ok: false, err: "no picture format", d: d}
+        else if get_guid(tt, a_subtype()) != buf_to_str(sub, 0, 16) then
+            (let z = release(tt) in output_of(d, sub, fmt, i + 1))
+        else
+            let hr = (unsafe ws_vcall(d.mft, 16, ws_l3(0, tt, 0))) in
+            let fs = get_size(tt) in
+            let ap = get_aperture(tt) in
+            let sv = get_u32(tt, a_default_stride()) in
+            let z = release(tt) in
+            let g = mfd_geometry(fs.w, fs.h, ap.w, ap.h, sv, d.max_w, d.max_h) in
+            if hr != 0 then
+                {ok: false, err: "SetOutputType " + str(hr), d: d}
+            else if not g.ok then
+                {ok: false, err: g.err, d: d}
+            else
+                {ok: true, err: "", d: {d with fmt: fmt, w: g.w, h: g.h, stride: g.stride, rows: g.rows}}
+
+# The picture the decoder announced, checked: coded size fw x fh (at most the limits), visible part ap (when given and
+# inside), stride (MF_MT_DEFAULT_STRIDE, the real bytes of a line; a missing or negative one, or one narrower than the
+# picture, means fw). The
+# visible size is made even for the I420 planes.
+fn mfd_geometry(fw, fh, apw, aph, stride0, max_w, max_h) =
+    if fw < 2 or fh < 2 or fw > max_w or fh > max_h or fw > mfd_max_side() or fh > mfd_max_side() then
+        {ok: false, err: "picture size outside the limits", w: 0, h: 0, stride: 0, rows: 0}
+    else
+        let vw = if apw >= 2 and apw <= fw then apw else fw in
+        let vh = if aph >= 2 and aph <= fh then aph else fh in
+        let st = if stride0 >= fw and stride0 <= 2 * mfd_max_side() then stride0 else fw in
+        {ok: true, err: "", w: vw - vw % 2, h: vh - vh % 2, stride: st, rows: fh}
+
+# ---- Decode
+
+priv fn no_frame() = {w: 0, h: 0, y: "", u: "", v: ""}
+
+priv fn fail(d, e) = {ok: false, err: e, d: d, frame: no_frame()}
+
+priv fn input_sample(d, au) =
+    let n = count(au) in
+    let s = new_sample(n) in
+    if s == 0 then
+        0
+    else
+        let b = out_ptr_n(s, 40, 0) in
+        let pp = buf_new(8) in
+        let hl = if b == 0 then 1 else (unsafe ws_vcall(b, 3, ws_l3(buf_addr(pp), 0, 0))) in
+        let src = buf_from_str(au) in
+        let c = if hl == 0 then (unsafe ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(ws_u64(pp, 0), buf_addr(src), n))) else 0 in
+        let u = if hl == 0 then (unsafe ws_vcall(b, 4, Nil)) + (unsafe ws_vcall(b, 6, ws_l1(n))) else 1 in
+        let zb = release(b) in
+        let k = ws_u64(d.st, 0) in
+        let nx = ws_put64(d.st, 0, k + 1, 0) in
+        let t = (unsafe ws_vcall(s, 36, ws_l1(k * frame_100ns()))) + (unsafe ws_vcall(s, 38, ws_l1(frame_100ns()))) in
+        if hl != 0 or u != 0 or buf_len(src) != n then
+            let z = release(s) in
+            0
+        else
+            s
+
+# An access unit delimiter (NAL type 35; 9 in H.264) after each picture: the decoder gives a picture only when it sees where the
+# next one starts, so without it every picture came out one late and the last change of a still screen never showed
+# (17/12/2026). The encoder may start its own pictures with another one; two in a row are fine.
+fn mfd_next_aud(codec) = if codec == "h264" then "\0\0\x01\x09\xf0" else "\0\0\x01\x46\x01\x50"
+
+fn mfd_decode(d, au) =
+    if not d.ok then
+        fail(d, "closed")
+    else if count(au) == 0 or count(au) > mfd_max_au() then
+        fail(d, "invalid access unit size")
+    else
+        let s = input_sample(d, au + mfd_next_aud(d.codec)) in
+        if s == 0 then
+            fail(d, "input sample")
+        else
+            let hr0 = (unsafe ws_vcall(d.mft, 24, ws_l3(0, s, 0))) in
+            # MF_E_NOTACCEPTING: a picture still waits; take it out, then the input goes in.
+            let first = if hr0 == e_not_accepting() then pull(d, 0, no_frame()) else {ok: true, err: "", d: d, frame: no_frame()} in
+            let hr = if hr0 == e_not_accepting() and first.ok then (unsafe ws_vcall(first.d.mft, 24, ws_l3(0, s, 0))) else hr0 in
+            let z = release(s) in
+            if not first.ok then
+                first
+            else if hr != 0 then
+                fail(first.d, "ProcessInput " + str(hr))
+            else
+                pull(first.d, 0, first.frame)
+
+# ProcessOutput until the decoder needs input again (at most 8 times); the newest picture wins.
+priv fn pull(d, n, last) =
+    if n >= 8 then
+        {ok: true, err: "", d: d, frame: last}
+    else
+        let r = output_once(d) in
+        if not r.ok then
+            {ok: false, err: r.err, d: r.d, frame: last}
+        else if r.more then
+            {ok: true, err: "", d: r.d, frame: last}
+        else
+            pull(r.d, n + 1, if r.frame.w > 0 then r.frame else last)
+
+priv fn output_once(d) =
+    let info = buf_new(16) in
+    let hi = (unsafe ws_vcall(d.mft, 7, ws_l2(0, buf_addr(info)))) in
+    let self_alloc = hi == 0 and bit_and(ws_u32(info, 0), provides_samples()) != 0 in
+    let need = if d.fmt == "" then 0 else 3 * d.stride * d.rows / 2 in
+    let size = if hi == 0 and ws_u32(info, 4) > need then ws_u32(info, 4) else need in
+    # Before the format is known the decoder only announces the stream change; a 1-byte sample is enough for that.
+let s0 = if self_alloc or size > mfd_max_buffer() then 0 else new_sample(if size > 0 then size else 1) in let ob = ws_put64(buf_new(32), 8, s0, 0) in let status = buf_new(8) in let hr = (unsafe ws_vcall(d.mft, 25, ws_l4(0, 1, buf_addr(ob), buf_addr(status)))) in let s = ws_u64(ob, 8) in let evs = ws_u64(ob, 24) in let z0 = if evs != 0 then release(evs) else 0 in let z1 = if s0 != 0 and s != s0 then release(s0) else 0 in if hr == e_need_more_input() then let z = release(s) in {ok: true, more: true, err: "", d: d, frame: no_frame()} else if hr == e_stream_change() then let z = release(s) in let t = choose_output(d) in {ok: t.ok, more: false, err: t.err, d: t.d, frame: no_frame()} else if hr != 0 or s == 0 then let z = release(s) in {ok: false, more: false, err: "ProcessOutput " + str(hr), d: d, frame: no_frame()} else let f = picture(d, s) in let z = release(s) in {ok: f.ok, more: false, err: f.err, d: d, frame: f.frame}
+
+# The bytes of an output sample (ConvertToContiguousBuffer, Lock), as an I420 picture.
+priv fn picture(d, s) =
+    let b = out_ptr(s, 41) in
+    if b == 0 or d.fmt == "" then
+        let z = release(b) in
+        {ok: false, err: "no picture buffer", frame: no_frame()}
+    else
+        let pp = buf_new(8) in
+        let pmax = buf_new(8) in
+        let pcur = buf_new(8) in
+        let hr = (unsafe ws_vcall(b, 3, ws_l3(buf_addr(pp), buf_addr(pmax), buf_addr(pcur)))) in
+        let n = ws_u32(pcur, 0) in
+        let need = 3 * d.stride * d.rows / 2 in
+        let raw = if hr != 0 or n < need or n > mfd_max_buffer() then buf_new(0) else (unsafe ws_copy(ws_u64(pp, 0), n)) in
+        let u = if hr == 0 then (unsafe ws_vcall(b, 4, Nil)) else 0 in
+        let z = release(b) in
+        if buf_len(raw) < need or need <= 0 then
+            {ok: false, err: "picture buffer smaller than the picture", frame: no_frame()}
+        else
+            {ok: true, err: "", frame: mfd_planes(raw, d.fmt, d.stride, d.rows, d.w, d.h)}
+
+# raw: Y plane of `rows` lines of `stride` bytes, then U and V (I420, half stride and half rows each) or UV interleaved
+# (NV12, full stride, half rows). The caller checked that raw holds 3 * stride * rows / 2 bytes, w <= stride and
+# h <= rows, all even.
+fn mfd_planes(raw, fmt, stride, rows, w, h) =
+    let cw = w / 2 in
+    let ch = h / 2 in
+    let y = buf_new(w * h) in
+    let a = seq_fold(seq_range(0, h), 0, fn(acc, r) => buf_copy(y, r * w, raw, r * stride, w)) in
+    let u = buf_new(cw * ch) in
+    let v = buf_new(cw * ch) in
+    let base = stride * rows in
+    let b = if fmt == "nv12" then
+            seq_fold(seq_range(0, ch), 0, fn(acc, r) => seq_fold(seq_range(0, cw), 0, fn(a2, i) => let o = base + r * stride + 2 * i in let p = buf_set(u, r * cw + i, buf_get(raw, o)) in buf_set(v, r * cw + i, buf_get(raw, o + 1))))
+        else
+            let cs = stride / 2 in
+            let vbase = base + cs * (rows / 2) in
+            seq_fold(seq_range(0, ch), 0, fn(acc, r) => let p = buf_copy(u, r * cw, raw, base + r * cs, cw) in buf_copy(v, r * cw, raw, vbase + r * cs, cw)) in
+    {w: w, h: h, y: buf_to_str(y, 0, w * h), u: buf_to_str(u, 0, cw * ch), v: buf_to_str(v, 0, cw * ch)}
+
+# ---- Close
+
+fn mfd_close(d) =
+    if not d.ok then
+        0
+    else
+        let m = (unsafe ws_vcall(d.mft, 23, ws_l2(msg_end_of_stream(), 0))) + (unsafe ws_vcall(d.mft, 23, ws_l2(msg_end_streaming(), 0))) in
+        let s = (unsafe ws_vcall(d.act, 34, Nil)) in
+        let r = release(d.mft) + release(d.act) in
+        0
+
+# ---- Tests
+
+fn test_mfd_guids() = buf_to_str(sub_hevc(), 0, 4) == "HEVC" and buf_to_str(sub_nv12(), 0, 4) == "NV12" and buf_to_str(sub_i420(), 0, 4) == "I420" and buf_len(cat_video_decoder()) == 16 and buf_get(cat_video_decoder(), 0) == 75 and buf_get(a_aperture(), 0) == 102
+
+# 1080 visible lines in 1088 coded ones; a stride wider than the picture is kept; sizes beyond the limits are refused.
+fn test_mfd_geometry() =
+    let g = mfd_geometry(1920, 1088, 1920, 1080, 2048, 3840, 2160) in
+    g.ok and g.w == 1920 and g.h == 1080 and g.stride == 2048 and g.rows == 1088 and (mfd_geometry(1920, 1080, 0, 0, 0 - 1, 3840, 2160)).stride == 1920 and not (mfd_geometry(4096, 2160, 0, 0, 4096, 3840, 2160)).ok and not (mfd_geometry(1, 1, 0, 0, 1, 3840, 2160)).ok and (mfd_geometry(1921, 1081, 5000, 1, 1921, 3840, 2160)).w == 1920 and (mfd_geometry(1921, 1081, 0, 0, 1921, 3840, 2160)).stride == 1921
+
+# A 4 x 2 picture in a buffer of stride 6 and 2 rows: NV12 (UV interleaved) and I420 give the same planes.
+fn test_mfd_planes() =
+    let ys = "\x01\x02\x03\x04\xaa\xbb" + "\x05\x06\x07\x08\xcc\xdd" in
+    let nv = buf_from_str(ys + "\x10\x20\x11\x21\xee\xee") in
+    let i4 = buf_from_str(ys + "\x10\x11\xee" + "\x20\x21\xee") in
+    let a = mfd_planes(nv, "nv12", 6, 2, 4, 2) in
+    let b = mfd_planes(i4, "i420", 6, 2, 4, 2) in
+    a.y == "\x01\x02\x03\x04\x05\x06\x07\x08" and a.u == "\x10\x11" and a.v == "\x20\x21" and b == a
+
+fn test_mfd_not_windows() = ws_win() == 1 or (not mfd_available() and (mfd_open(1920, 1080)).err == "not_windows")

@@ -15,8 +15,8 @@
 #   - Reciclagem de endereços (§9.2-3): o índice de um nó efêmero removido volta ao pool depois de 24 h de
 #     quarentena (nenhum par fica com o IP antigo em cache); o Rust nunca reciclava.
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/strings
 use ../codec/address
@@ -40,7 +40,7 @@ fn index_vip_first() = 65024
 
 fn index_vip_last() = 65279
 
-fn index_ok(i)
+fn index_ok(i: int)
   requires i >= 0
   ensures result == (i >= 1 and i < 65535 and i != 53 and (i < 65024 or i > 65279))
 = i >= 1 and i < 65535 and i != 53 and (i < 65024 or i > 65279)

@@ -10,15 +10,16 @@
 # conseguia se reinscrever.
 
 use geoip
-use sysinfo
-use seq
-use map
-use fs
+use std/sysinfo
+use std/seq
+use std/map
+use std/fs
 use ../codec/octets
 use ../codec/json
 use keys
 use names
 use coordinator
+use lend
 
 priv fn version() = 1
 
@@ -34,7 +35,7 @@ priv fn join(xs) = "[" + seq_fold(xs, "", fn(a, s) => if a == "" then s else a +
 
 fn key_json(k) = "{\"prefixo\":" + q(k.prefix) + ",\"hash\":" + q(oct_to_hex(k.hash)) + ",\"tenant\":" + q(k.tenant) + ",\"usuario\":" + q(k.user_name) + ",\"reutilizavel\":" + state_b(k.is_reusable) + ",\"efemera\":" + state_b(k.ephem) + ",\"usada\":" + state_b(k.in_use) + ",\"tags\":" + list_txt(k.tags) + ",\"expira\":" + str(k.expires) + ",\"revogada\":" + state_b(k.revoked) + "}"
 
-fn node_json(n) = "{\"did\":" + q(n.did) + ",\"ass\":" + q(oct_to_hex(n.sgn)) + ",\"troca\":" + q(oct_to_hex(n.exchange)) + ",\"tenant\":" + q(n.tenant) + ",\"hostname\":" + q(n.hostname) + ",\"fqdn\":" + q(n.fqdn) + ",\"ipv4\":" + q(n.ipv4) + ",\"ipv6\":" + q(n.ipv6) + ",\"indice\":" + str(n.index) + ",\"endpoints\":" + list_txt(n.endpoints) + ",\"tags\":" + list_txt(n.tags) + ",\"usuario\":" + q(n.user_name) + ",\"rotas_aprovadas\":" + list_txt(n.approved) + ",\"chave_seq\":" + str(n.nk.sequence) + ",\"chave_expira\":" + str(n.nk.expires) + "}"
+fn node_json(n) = "{\"did\":" + q(n.did) + ",\"ass\":" + q(oct_to_hex(n.sgn)) + ",\"troca\":" + q(oct_to_hex(n.exchange)) + ",\"tenant\":" + q(n.tenant) + ",\"hostname\":" + q(n.hostname) + ",\"fqdn\":" + q(n.fqdn) + ",\"ipv4\":" + q(n.ipv4) + ",\"ipv6\":" + q(n.ipv6) + ",\"indice\":" + str(n.index) + ",\"endpoints\":" + list_txt(n.endpoints) + ",\"tags\":" + list_txt(n.tags) + ",\"usuario\":" + q(n.user_name) + ",\"rotas_aprovadas\":" + list_txt(n.approved) + ",\"chave_seq\":" + str(n.nk.sequence) + ",\"chave_expira\":" + str(n.nk.expires) + (if n.nk.keep then ",\"chave_mantida\":true" else "") + "}"
 
 # 16 §9: the published agent release survives a restart (the file itself stays where the operator put it).
 # 16 §7: open access requests survive a restart (they expire on their own within 24 h).
@@ -63,12 +64,22 @@ priv fn blocked_json(c) = ",\"bloqueados\":" + join(map_fold(c.blocked, Nil, fn(
 # A bad entry is an error, not a device silently let back in.
 priv fn read_blocked(v) = seq_fold(jsn_items(v), {ok: true, m: map_new()}, fn(acc, x) => let d = txt(x, "did") in let n = read_node(field(x, "no")) in let rs = bol(x, "restaura") in if d == "" or (rs and not valid_node(n)) then {acc with ok: false} else {acc with m: map_put(acc.m, d, {since: num(x, "desde"), restore: rs, prefix: txt(x, "prefixo"), node: n})})
 
+# 16 §35: loans and the codes nobody used yet (only their SHA-256).
+priv fn lends_json(c) = ",\"lend_next\":" + str(c.lends.next) + ",\"lends\":" + join(seq_map(c.lends.xs, fn(x) => "{\"id\":" + str(x.id) + ",\"did\":" + q(x.did) + ",\"tenant\":" + q(x.tenant) + ",\"ports\":" + q(x.ports) + ",\"at\":" + str(x.at) + "}")) + ",\"lend_offers\":" + join(map_fold(c.lends.offers, Nil, fn(acc, k, o) => Cons("{\"code\":" + q(k) + ",\"did\":" + q(o.did) + ",\"ports\":" + q(o.ports) + ",\"until\":" + str(o.until) + "}", acc)))
+
+# A loan with ports that do not read is dropped: it must not come back as "every port".
+priv fn read_lends(v) =
+    let xs = seq_filter(seq_map(jsn_items(field(v, "lends")), fn(x) => {id: num(x, "id"), did: txt(x, "did"), tenant: txt(x, "tenant"), ports: txt(x, "ports"), at: num(x, "at")}), fn(x) => x.id > 0 and x.did != "" and x.tenant != "" and (lend.lnd_ports(x.ports)).ok) in
+    let top = seq_fold(xs, 0, fn(acc, x) => if x.id > acc then x.id else acc) in
+    let next = num(v, "lend_next") in
+    {next: if next > top then next else top + 1, xs: seq_take(xs, lend.lnd_max()), offers: seq_fold(jsn_items(field(v, "lend_offers")), map_new(), fn(m, x) => if count(txt(x, "code")) == 64 and txt(x, "did") != "" and (lend.lnd_ports(txt(x, "ports"))).ok then map_put(m, txt(x, "code"), {did: txt(x, "did"), ports: txt(x, "ports"), until: num(x, "until")}) else m)}
+
 priv fn serialize(c) =
     let ks = map_fold(c.keys, Nil, fn(acc, p, k) => Cons(key_json(k), acc)) in
     let ns = map_fold(c.nodes, Nil, fn(acc, d, n) => if n.is_ephemeral then acc else Cons(node_json(n), acc)) in
     let ic = map_fold(c.enrolled_having, Nil, fn(acc, d, p) => if map_has(c.nodes, d) == 1 and (coordinator.node_by_did(c, d)).is_ephemeral then acc else Cons("[" + q(d) + "," + q(p) + "]", acc)) in
     let lv = seq_map(c.pool.free_list, fn(l) => "[" + str(l.index) + "," + str(l.since) + "]") in
-    "{\"versao\":" + str(version()) + ",\"prox_geracao\":" + str(c.next_generation) + ",\"mesh_v6\":" + q(oct_to_hex(c.v6)) + ",\"pool\":{\"proximo\":" + str(c.pool.upcoming) + ",\"livres\":" + join(lv) + "},\"chaves\":" + join(ks) + ",\"nos\":" + join(ns) + ",\"inscrito_com\":" + join(ic) + release_json(c.release) + requests_json(c) + maint_json(c) + blocked_json(c) + "}"
+    "{\"versao\":" + str(version()) + ",\"prox_geracao\":" + str(c.next_generation) + ",\"mesh_v6\":" + q(oct_to_hex(c.v6)) + ",\"pool\":{\"proximo\":" + str(c.pool.upcoming) + ",\"livres\":" + join(lv) + "},\"chaves\":" + join(ks) + ",\"nos\":" + join(ns) + ",\"inscrito_com\":" + join(ic) + release_json(c.release) + requests_json(c) + maint_json(c) + lends_json(c) + blocked_json(c) + "}"
 
 # ---- Leitura
 
@@ -100,7 +111,7 @@ priv fn hex(v, k) = oct_hex(txt(v, k))
 
 fn read_key(v) = {prefix: txt(v, "prefixo"), hash: hex(v, "hash"), tenant: txt(v, "tenant"), user_name: txt(v, "usuario"), is_reusable: bol(v, "reutilizavel"), ephem: bol(v, "efemera"), in_use: bol(v, "usada"), tags: txts(v, "tags"), expires: num(v, "expira"), revoked: bol(v, "revogada")}
 
-fn read_node(v) = {did: txt(v, "did"), sgn: hex(v, "ass"), exchange: hex(v, "troca"), tenant: txt(v, "tenant"), hostname: txt(v, "hostname"), fqdn: txt(v, "fqdn"), ipv4: txt(v, "ipv4"), ipv6: txt(v, "ipv6"), index: num(v, "indice"), endpoints: txts(v, "endpoints"), tags: txts(v, "tags"), is_ephemeral: false, qs: "", user_name: txt(v, "usuario"), caps: Nil, advertised: Nil, approved: txts(v, "rotas_aprovadas"), auto: Nil, nk: {sequence: num(v, "chave_seq"), expires: num(v, "chave_expira")}, geo: geoip.geo_nowhere(), pq_key: ""}
+fn read_node(v) = {did: txt(v, "did"), sgn: hex(v, "ass"), exchange: hex(v, "troca"), tenant: txt(v, "tenant"), hostname: txt(v, "hostname"), fqdn: txt(v, "fqdn"), ipv4: txt(v, "ipv4"), ipv6: txt(v, "ipv6"), index: num(v, "indice"), endpoints: txts(v, "endpoints"), tags: txts(v, "tags"), is_ephemeral: false, qs: "", user_name: txt(v, "usuario"), caps: Nil, advertised: Nil, approved: txts(v, "rotas_aprovadas"), auto: Nil, nk: {sequence: num(v, "chave_seq"), expires: num(v, "chave_expira"), keep: bol(v, "chave_mantida")}, geo: geoip.geo_nowhere(), pq_key: "", proof: "", proof_seq: 0}
 
 priv fn read_requests(v) =
     seq_fold(jsn_items(v), map_new(), fn(m, x) => let r = {id: num(x, "id"), requester: txt(x, "requester"), target: txt(x, "target"), reason: txt(x, "reason"), levels: if num(x, "levels") >= 2 then 2 else 1, approvers: seq_map(jsn_items(field(x, "approvers")), fn(a) => (jsn_into_text(a)).v), denied: bol(x, "denied"), expires: num(x, "expires")} in if r.id <= 0 or r.requester == "" or r.target == "" then m else map_put(m, str(r.id), r))
@@ -133,7 +144,7 @@ priv fn restore(c0, t) =
             let v6 = hex(j.v, "mesh_v6") in
             let v6_ok = names.names_v6_ok(v6) in
             let bl = read_blocked(field(j.v, "bloqueados")) in
-            if not bl.ok then {ok: false, err: "estado com registro inválido", c: c0} else {ok: true, err: "", c: {c0 with blocked: bl.m, v6: if v6_ok then v6 else c0.v6, v6_mark: v6_ok, next_generation: num(j.v, "prox_geracao"), pool: {upcoming: num(pool, "proximo"), free_list: free_list}, keys: seq_fold(ks, map_new(), fn(m, k) => map_put(m, k.prefix, k)), nodes: seq_fold(ns, map_new(), fn(m, n) => map_put(m, n.did, n)), enrolled_having: ic, dns: seq_fold(ns, names.dns(), fn(d, n) => with_name(d, n)), release: read_release(field(j.v, "release")), requests: read_requests(field(j.v, "requests")), next_request: if num(j.v, "next_request") > 0 then num(j.v, "next_request") else 1, maint: read_maint(j.v, seq_fold(ns, map_new(), fn(m, n) => map_put(m, n.did, 1)))}}
+            if not bl.ok then {ok: false, err: "estado com registro inválido", c: c0} else {ok: true, err: "", c: {c0 with lends: read_lends(j.v), blocked: bl.m, v6: if v6_ok then v6 else c0.v6, v6_mark: v6_ok, next_generation: num(j.v, "prox_geracao"), pool: {upcoming: num(pool, "proximo"), free_list: free_list}, keys: seq_fold(ks, map_new(), fn(m, k) => map_put(m, k.prefix, k)), nodes: seq_fold(ns, map_new(), fn(m, n) => map_put(m, n.did, n)), enrolled_having: ic, dns: seq_fold(ns, names.dns(), fn(d, n) => with_name(d, n)), release: read_release(field(j.v, "release")), requests: read_requests(field(j.v, "requests")), next_request: if num(j.v, "next_request") > 0 then num(j.v, "next_request") else 1, maint: read_maint(j.v, seq_fold(ns, map_new(), fn(m, n) => map_put(m, n.did, 1)))}}
 
 fn save(c, path) = fs_write_private(path, serialize(c)) == 1
 
@@ -168,6 +179,13 @@ fn test_est_round_trip() =
     r.ok and map_size(r.c.nodes) == 1 and back.ok and back.me.ipv4 == "198.19.0.1" and back.me.fqdn == "alice-desk.lume" and back.generation >= c.next_generation and (names.find(r.c.dns, "acme", "alice-desk")).found
 
 # A block survives a restart, and so does what unblocking restores.
+fn test_est_lends() =
+    let o = lend.lnd_offer(lend.lnd_new(), "d1", "443", "0123456789", 100) in
+    let l = lend.lnd_add(o.st, "d1", "acct-2", "22,80-90", 5) in
+    let r = restore(state_base(), serialize({(state_base()) with lends: l.st})) in
+    let old = restore(state_base(), serialize(state_base())) in
+    r.ok and r.c.lends.xs == l.st.xs and r.c.lends.next == 2 and (lend.lnd_take(r.c.lends, o.code, 200)).ok and old.ok and old.c.lends.xs == Nil and old.c.lends.next == 1
+
 fn test_est_blocked() =
     let a = coordinator.enroll(state_base(), coordinator.enroll_req(coordinator.tok(1), "pc"), pub(10), 0) in
     let k = coordinator.coordinator_block(a.c, "pc", 5000) in
@@ -180,7 +198,7 @@ fn test_est_blocked() =
 # O arquivo não leva o token nem o segredo, só o hash.
 fn test_est_no_secret() =
     let t = serialize(enrolled()) in
-    let s = (keys.split(coordinator.tok(1))).key_material in
+    let s = (keys.keys_split(coordinator.tok(1))).key_material in
     not seq_any(seq_range(0, count(t) - count(s) + 1), fn(i) => slice(t, i, i + count(s)) == s) == 1
 
 # Arquivo real: salvar (0600, atômico) e carregar; ausente = vazio; corrompido é recusado.
@@ -210,6 +228,14 @@ fn test_est_requests() =
     let back = restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(a.c)) in
     let x = map_get_or(back.c.requests, "1", {id: 0, requester: "", target: "", reason: "", levels: 1, approvers: Nil, denied: false, expires: 0}) in
     r.ok and back.ok and x.requester == "carol@example.com" and x.approvers == ["ops@example.com"] and x.levels == 2 and x.expires == 61000 and back.c.next_request == 2
+
+# T12: the "key does not expire" mark survives a restart; a state file without it reads as not marked.
+fn test_est_key_keep() =
+    let did = coordinator.did(10) in
+    let back = fn(c) => restore(coordinator.coordinator_new(oct_repeat(9, 32)), serialize(c)) in
+    let a = back((coordinator.coordinator_key_keep(enrolled(), did, true)).c) in
+    let b = back(enrolled()) in
+    a.ok and coordinator.coordinator_key_kept(a.c, did) and b.ok and not coordinator.coordinator_key_kept(b.c, did)
 
 # 01 §4.8 (approved 22/11/2026): a rotated key, its sequence and expiry survive a restart; an old state file without
 # them reads as no rotation; an expired key is listed for the server to mark.

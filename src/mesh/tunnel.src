@@ -42,7 +42,7 @@ priv fn smaller_u64(a, b) = if a >= 0 and b >= 0 or a < 0 and b < 0 then a < b e
 
 # ---- Contratos e leis
 
-priv fn upcoming(c)
+priv fn upcoming(c: int)
   requires c >= 0 and c < 9223372036854775807
   ensures result > c
 = c + 1

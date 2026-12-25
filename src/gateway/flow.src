@@ -7,7 +7,7 @@
 #   lacuna(r) -> r     (a fila de vídeo transbordou)
 # Tempos em ms.
 
-use seq
+use std/seq
 
 fn capacity() = 128
 

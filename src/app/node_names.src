@@ -2,7 +2,7 @@
 #
 #   nnm_is_client(fqdn) -> bool
 
-use seq
+use std/seq
 
 # The name a viewer joins the network with ("pc-client.lume"): the person using a computer, not one to connect to.
 fn nnm_is_client(fqdn) =

@@ -10,11 +10,23 @@
 # ---- Hash and KDF domains (01, 03, 05, 06, 08)
 
 fn domain_device_id() = "lumedesk-device-id-v1"
+# 16 §33: the network's certificate authority, derived from the coordinator's secret, and the proof in a request.
+fn domain_net_ca() = "lumedesk-net-ca-v1"
+
+fn domain_cert_request() = "lumedesk-cert-request-v1:"
+
+# Local only: the SSH host key comes from the machine's identity with this label (16, T6).
+fn ssh_host_label() = "lumedesk-ssh-host-key-v1"
 # The X.509 serial number of the agent's certificate, derived from its identity (stable fingerprint across restarts).
 fn domain_x509_serial() = "lumedesk-x509-serial-v1"
 fn prologue_control() = "lumedesk-control-v1"
 fn domain_signature_noise() = "lumedesk-noise-ik-v1:"
 fn domain_rotation_node_key() = "lumedesk-node-key-rot-v1"
+
+# 16 §31 (T7): the owner's signature on the list of machines, and a machine's signature on its own exchange key.
+fn domain_netlock() = "lumedesk-netlock-v1"
+
+fn domain_exchange_proof() = "lumedesk-exchange-v1"
 fn domain_zkp_non_attended() = "lumedesk-unattended-zkp-v1"
 fn domain_tunnel() = "lumedesk-tunnel-v3:"
 fn domain_disco() = "lumedesk-disco-v1:"
@@ -22,6 +34,7 @@ fn domain_disco() = "lumedesk-disco-v1:"
 fn magic_pq() = "LDPQ1"
 fn domain_pq_rekey() = "lumedesk-noise-pq-v1:"
 fn domain_support_handoff() = "lumedesk-support-handoff-v1"
+fn domain_args() = "lumedesk-args-v1"
 fn domain_login_relay() = "lumedesk-relay-login-v1:"
 fn domain_links_deployment() = "lumedesk-deployment-links-v1"
 fn domain_guid_iddcx() = "lumedesk-iddcx-v1:"
@@ -47,6 +60,9 @@ fn domain_tunnel_pq_ack() = "lumedesk-tunnel-pq-ack-v1:"
 fn magic_tcp_stream() = "LDTQ"
 fn cap_tcp_proxy() = "tcp-proxy/1"
 fn kind_service_mdns() = "_lumedesk._udp.local."
+# 16 §23: the question and the answer of the search in the local network (session/lan_find.src), 18 bytes each.
+fn magic_find_question() = "lumedesk-find-v1?\0"
+fn magic_find_answer() = "lumedesk-find-v1!\0"
 fn subprotocol_web_video() = "lumedesk-web-video/1"
 fn subprotocol_web_control() = "lumedesk-web-control/1"
 fn packet_proto_session() = "lumedesk.v1"
@@ -88,7 +104,7 @@ fn e_key_preauth(s) = starts_with(s, prefix_key_preauth()) or starts_with(s, pre
 
 # ---- Limit of the mesh FQDN: label of up to 63 bytes + "." + suffix
 
-fn size_fqdn(label)
+fn size_fqdn(label: int)
   requires label >= 1 and label <= 63
   ensures result <= 68
 = label + 5
@@ -111,8 +127,8 @@ fn test_text_short_non_matches() = not e_link_deployment("ld")
 
 # No wire string keeps the old product name (owner's decision of 28/11/2026).
 fn test_wire_no_legacy_name() =
-    let xs = [domain_device_id(), prologue_control(), domain_signature_noise(), domain_rotation_node_key(), domain_zkp_non_attended(), domain_tunnel(), domain_disco(), domain_login_relay(), domain_links_deployment(), domain_guid_iddcx(), prefix_handshake_lan(), alpn(), name_server_tls(), stun_software(), kind_service_mdns(), subprotocol_web_video(), subprotocol_web_control(), packet_proto_session(), packet_proto_control(), packet_proto_service()] in
-    count(xs) == 20 and wire_none_has(xs, "omega")
+    let xs = [domain_device_id(), prologue_control(), domain_signature_noise(), domain_rotation_node_key(), domain_netlock(), domain_exchange_proof(), domain_zkp_non_attended(), domain_tunnel(), domain_disco(), domain_login_relay(), domain_links_deployment(), domain_guid_iddcx(), prefix_handshake_lan(), alpn(), name_server_tls(), stun_software(), kind_service_mdns(), subprotocol_web_video(), subprotocol_web_control(), packet_proto_session(), packet_proto_control(), packet_proto_service()] in
+    count(xs) == 22 and wire_none_has(xs, "omega")
 
 priv fn has_part(s, p, i) =
     if i + count(p) > count(s) then

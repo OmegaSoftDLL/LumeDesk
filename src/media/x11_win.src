@@ -1,0 +1,1401 @@
+# x11_win.src: windows, drawing, text, keyboard and clipboard on Linux, spoken to the X server (x11.src opens it)
+#
+# The same questions and answers as the win_* functions of the Lume's winsys, so the LumeDesk pages are one code on both
+# systems (winui.src chooses). A window is a number from 1 (0 = none).
+#
+#   xw_open(title, w, h) -> hwnd     xw_destroy(h)   xw_alive(h) -> 1|0   xw_show(h, on)   xw_state(h, 3|9)   xw_title(h, t)
+#   xw_client_size(h) -> {width, height}      xw_place(h, x, y)     xw_front() -> hwnd     xw_activate(h)
+#   xw_events(h) -> [event]                   the records of win_window_events, oldest first
+#   xw_draw_rect(h, bgra, w, h, stride, dx, dy, dw, dh)     xw_text(text, font, pt, color) -> {w, h, bgra}
+#   xw_key(vk) -> {down, toggled}   xw_held(vk) -> 1|0   xw_pointer() -> {x, y, ok}   xw_grab_keys(h, on)
+#   xw_clip_set(text)   xw_clip_text() -> text   xw_clip_seq() -> n
+#
+# The Lume has no global variables and the pages keep only the window's number, as on Windows. What Windows keeps for a
+# program (the connection, the sizes, the events that wait, the letters already drawn) is kept here in a memory file of
+# this process (memfd) under a fixed descriptor. It holds the process number: a child made by fork opens its own.
+#
+# Each window has a picture of itself in the server; drawing goes to that picture and from it to the window, so what was
+# covered comes back without the program drawing again.
+
+use std/seq
+use std/utf8
+use x11
+use ttf
+use icons
+use dib
+use logo
+use ../codec/octets
+
+# ---- The memory file: 64-bit numbers by place, and a few areas
+
+priv fn mem_fd() = 1000
+
+priv fn mem_bytes() = 100663296
+
+# A picture of the clipboard (as a .bmp file), after the letters.
+priv fn a_pic() = 67108864
+
+# The list of files dropped on a window.
+priv fn a_drop() = 1310720
+
+priv fn drop_max() = 524288
+
+priv fn sys_pread() = 17
+
+priv fn sys_pwrite() = 18
+
+priv fn ld(i) =
+    let b = buf_new(8) in
+    let n = (unsafe sys_call(sys_pread(), mem_fd(), buf_addr(b), 8, 8 * i, 0)) in
+    if n == 8 and buf_len(b) == 8 then
+        buf_get_u64le(b, 0)
+    else
+        0
+
+priv fn sv(i, v) =
+    let b = buf_set_u64le(buf_new(8), 0, v) in
+    let n = (unsafe sys_call(sys_pwrite(), mem_fd(), buf_addr(b), 8, 8 * i, 0)) in
+    if buf_len(b) == 8 then
+        n
+    else
+        0
+
+priv fn area(off, n) =
+    let b = buf_new(n) in
+    let k = if n > 0 then (unsafe sys_call(sys_pread(), mem_fd(), buf_addr(b), n, off, 0)) else 0 in
+    if k == n and buf_len(b) == n then
+        b
+    else
+        buf_new(0)
+
+priv fn area_put(off, b) =
+    let n = buf_len(b) in
+    let k = if n > 0 then (unsafe sys_call(sys_pwrite(), mem_fd(), buf_addr(b), n, off, 0)) else 0 in
+    if buf_len(b) == n then
+        k
+    else
+        0
+
+priv fn s_mark() = 0
+
+priv fn s_fd() = 1
+
+priv fn s_root() = 2
+
+priv fn s_w() = 3
+
+priv fn s_h() = 4
+
+priv fn s_seq() = 5
+
+priv fn s_base() = 6
+
+priv fn s_next() = 7
+
+priv fn s_lo() = 8
+
+priv fn s_per() = 9
+
+priv fn s_codes() = 10
+
+priv fn s_dpi() = 11
+
+priv fn s_max() = 12
+
+priv fn s_render() = 13
+
+priv fn s_fmt() = 14
+
+priv fn s_depth() = 15
+
+priv fn s_mods() = 16
+
+priv fn s_hold() = 17
+
+priv fn s_dead() = 18
+
+priv fn s_time() = 19
+
+priv fn s_front() = 20
+
+priv fn s_grab() = 21
+
+priv fn s_want() = 22
+
+priv fn s_glyphs() = 23
+
+priv fn s_map_old() = 24
+
+priv fn s_clip_n() = 25
+
+priv fn s_clip_own() = 26
+
+priv fn s_clip_seq() = 27
+
+priv fn s_hidden_cursor() = 28
+
+# The answer to a request for the clipboard: 0 = none yet, 1 = refused, 2 = it is in the property.
+priv fn s_clip_got() = 29
+
+# Bytes of the picture this program put in the clipboard, 0 = a text.
+priv fn s_pic_n() = 30
+
+priv fn s_drop_n() = 31
+
+priv fn s_atoms() = 1024
+
+priv fn s_fonts() = 64
+
+priv fn s_held() = 256
+
+priv fn s_xids() = 512
+
+# Areas in bytes: the keyboard map, the clipboard text, the windows (64 KB each), the letters.
+priv fn a_keys() = 65536
+
+# The text of the clipboard, after the picture (which has 16 MB).
+priv fn a_clip() = 83886336
+
+fn xw_clip_max() = 8388608
+
+priv fn a_wins() = 2097152
+
+priv fn max_wins() = 60
+
+priv fn a_index() = 8388608
+
+priv fn a_cells() = 12582912
+
+# Window numbers (in its area): the X window, size, graphics context, its picture and that picture's size, ...
+priv fn wn(h, k) = (a_wins() + h * 65536) / 8 + k
+
+priv fn w_xid() = 0
+
+priv fn w_w() = 1
+
+priv fn w_h() = 2
+
+priv fn w_gc() = 3
+
+priv fn w_pix() = 4
+
+priv fn w_pw() = 5
+
+priv fn w_ph() = 6
+
+priv fn w_alive() = 7
+
+priv fn w_pic() = 8
+
+priv fn w_n() = 9
+
+priv fn w_src() = 10
+
+priv fn w_sw() = 11
+
+priv fn w_sh() = 12
+
+priv fn w_spic() = 13
+
+priv fn w_kind() = 14
+
+priv fn w_parent() = 15
+
+priv fn w_x() = 16
+
+priv fn w_y() = 17
+
+priv fn w_shown() = 18
+
+priv fn a_ring(h) = a_wins() + h * 65536 + 4096
+
+priv fn max_ring() = 1024
+
+# ---- Bytes
+
+priv fn u16(v) = oct_le(v, 2)
+
+priv fn u32(v) = oct_le(v, 4)
+
+priv fn rd8(s, i) = if i < count(s) then ord(at(s, i)) else 0
+
+priv fn rd16(s, i) = if i + 2 <= count(s) then oct_read_le(s, i, 2) else 0
+
+priv fn rs16(s, i) = let v = rd16(s, i) in if v >= 32768 then v - 65536 else v
+
+priv fn rd32(s, i) = if i + 4 <= count(s) then oct_read_le(s, i, 4) else 0
+
+priv fn padded(s) = s + oct_repeat(0, (4 - count(s) % 4) % 4)
+
+# A request: opcode, its second byte, the length in 4-byte units and the body (a multiple of 4 bytes).
+fn xw_request(op, sub, body) = chr(op) + chr(sub) + u16(1 + count(body) / 4) + body
+
+# ---- The connection
+
+priv fn write_all(fd, b, off, n) =
+    if n <= 0 then
+        true
+    else
+        let k = (unsafe sys_call(1, fd, buf_addr(b) + off, n, 0, 0)) in
+        if k <= 0 then
+            false
+        else
+            write_all(fd, b, off + k, n - k)
+
+priv fn lost() = let z = sv(s_fd(), 0 - 1) in false
+
+priv fn tell(req) =
+    let fd = ld(s_fd()) in
+    if fd < 0 then
+        false
+    else
+        let b = buf_from_str(req) in
+        let ok = write_all(fd, b, 0, buf_len(b)) in
+        let z = sv(s_seq(), (ld(s_seq()) + 1) % 65536) in
+        if ok and buf_len(b) > 0 then
+            true
+        else
+            lost()
+
+priv fn read_all(fd, b, off, n) =
+    if n <= 0 then
+        true
+    else
+        let k = (unsafe sys_call(0, fd, buf_addr(b) + off, n, 0, 0)) in
+        if k <= 0 then
+            false
+        else
+            read_all(fd, b, off + k, n - k)
+
+priv fn take(n, limit) =
+    if n < 0 or n > limit then
+        {ok: false, s: ""}
+    else if n == 0 then
+        {ok: true, s: ""}
+    else
+        let b = buf_new(n) in
+        if read_all(ld(s_fd()), b, 0, n) then
+            {ok: true, s: buf_to_str(b, 0, n)}
+        else
+            {ok: false, s: ""}
+
+priv fn no_answer() = {ok: false, head: "", data: ""}
+
+# A request that is answered. Events that come before the answer wait in their windows; none is thrown away.
+priv fn ask(req, limit) = if tell(req) then answer(ld(s_seq()), limit, 0) else no_answer()
+
+priv fn answer(want, limit, n) =
+    let r = take(32, 32) in
+    if not r.ok or n > 100000 then
+        (let z = lost() in no_answer())
+    else
+        let kind = rd8(r.s, 0) in
+        if kind == 1 then
+            let x = take(4 * rd32(r.s, 4), 16777216) in
+            if not x.ok then (let z = lost() in no_answer()) else if rd16(r.s, 2) != want then answer(want, limit, n + 1) else if count(x.s) > limit then no_answer() else {ok: true, head: r.s, data: x.s}
+        else if kind == 0 then
+            (if rd16(r.s, 2) == want then no_answer() else answer(want, limit, n + 1))
+        else
+            let z = if kind % 128 == 35 then (take(4 * rd32(r.s, 4), 1048576)).ok else route(r.s) in
+            answer(want, limit, n + 1)
+
+priv fn new_id() = let n = ld(s_next()) + 1 in let z = sv(s_next(), n) in ld(s_base()) + n
+
+priv fn atom_names() = ["WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_ICON", "_NET_ACTIVE_WINDOW", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN", "CLIPBOARD", "TARGETS", "LUMEDESK_CLIP", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_PID", "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndDrop", "XdndFinished", "XdndSelection", "XdndActionCopy", "text/uri-list", "_NET_SYSTEM_TRAY_S0", "_NET_SYSTEM_TRAY_OPCODE", "_XEMBED_INFO", "_NET_WM_ICON_NAME", "MANAGER", "image/png", "image/bmp", "INCR"]
+
+fn xw_atom(name) = seq_fold(seq_range(0, count(atom_names())), 0, fn(acc, i) => if acc == 0 and seq_nth(atom_names(), i) == name then ld(s_atoms() + i) else acc)
+
+fn xw_intern(name) =
+    let r = ask(xw_request(16, 0, u16(count(name)) + u16(0) + padded(name)), 0) in
+    if r.ok then
+        rd32(r.head, 8)
+    else
+        0
+
+fn xw_property(win, name, kind, longs) =
+    let r = ask(xw_request(20, 0, u32(win) + u32(name) + u32(kind) + u32(0) + u32(longs)), 4 * longs) in
+    if r.ok and rd32(r.head, 16) > 0 then
+        slice(r.data, 0, rd32(r.head, 16) * rd8(r.head, 1) / 8)
+    else
+        ""
+
+# "Xft.dpi:\t96" in the server's resources: the size the person chose for texts, 96 when nothing is said.
+fn xw_dpi_of(text) =
+    let hit = seq_fold(split(text, chr(10)), "", fn(acc, l) => if acc == "" and slice(l, 0, 8) == "Xft.dpi:" then slice(l, 8, count(l)) else acc) in
+    let n = seq_fold(seq_range(0, count(hit)), {v: 0, stop: false}, fn(acc, i) => let c = ord(at(hit, i)) in if acc.stop or c == 9 or c == 32 then acc else if c >= 48 and c <= 57 and acc.v < 1000 then {v: 10 * acc.v + c - 48, stop: false} else {acc with stop: true}) in
+    if n.v >= 48 and n.v <= 480 then n.v else 96
+
+priv fn mark() = os_getpid() * 1000003 + 77
+
+priv fn mem_open() =
+    let nm = buf_from_str("lumedesk\0") in
+    let f = (unsafe sys_call(319, buf_addr(nm), 1, 0, 0, 0)) in
+    if f < 0 or buf_len(nm) == 0 then
+        false
+    else
+        let t = (unsafe sys_call(77, f, mem_bytes(), 0, 0, 0)) in
+        let d = (unsafe sys_call(292, f, mem_fd(), 524288, 0, 0)) in
+        let c = (unsafe sys_call(3, f, 0, 0, 0, 0)) in
+        t == 0 and d == mem_fd() and sv(s_mark(), mark()) == 8
+
+# The connection is made at the first question and kept; a server that went away is not looked for again.
+fn xw_ready() =
+    if os_platform() != "linux" then
+        false
+    else if ld(s_mark()) == mark() then
+        ld(s_fd()) > 0
+    else if not mem_open() then
+        false
+    else
+        let c = x11_open() in
+        if not c.ok then
+            lost()
+        else
+            start(c)
+
+priv fn put_all(xs) = seq_fold(xs, 0, fn(z, p) => sv(p.k, p.v))
+
+priv fn start(c) =
+    let z = put_all([{k: s_fd(), v: c.fd}, {k: s_root(), v: c.root}, {k: s_w(), v: c.w}, {k: s_h(), v: c.h}, {k: s_seq(), v: 0}, {k: s_base(), v: c.base}, {k: s_lo(), v: c.key_lo}, {k: s_codes(), v: c.key_hi - c.key_lo + 1}, {k: s_max(), v: 262140}, {k: s_dpi(), v: 96}]) in
+    let g = ask(xw_request(14, 0, u32(c.root)), 0) in
+    let d = sv(s_depth(), if g.ok then rd8(g.head, 1) else 24) in
+    let a = seq_fold(seq_range(0, count(atom_names())), 0, fn(acc, i) => sv(s_atoms() + i, xw_intern(seq_nth(atom_names(), i)))) in
+    let b = extension("BIG-REQUESTS") in
+    let m = if b > 0 then ask(xw_request(b, 0, ""), 0) else no_answer() in
+    let s = if m.ok and rd32(m.head, 8) > 65535 then sv(s_max(), 4 * (if rd32(m.head, 8) > 4000000 then 4000000 else rd32(m.head, 8))) else 0 in
+    let r = extension("RENDER") in
+    let f = if r > 0 then render_format(r) else 0 in
+    let q = put_all([{k: s_render(), v: if f > 0 then r else 0}, {k: s_fmt(), v: f}, {k: s_dpi(), v: xw_dpi_of(xw_property(c.root, 23, 31, 16384))}]) in
+    let y = read_keys() in
+    ld(s_fd()) > 0
+
+priv fn extension(name) =
+    let r = ask(xw_request(98, 0, u16(count(name)) + u16(0) + padded(name)), 0) in
+    if r.ok and rd8(r.head, 8) == 1 then
+        rd8(r.head, 9)
+    else
+        0
+
+# The picture format of the screen's depth with blue in the low byte (QueryVersion 0.10, QueryPictFormats).
+priv fn render_format(major) =
+    let v = ask(xw_request(major, 0, u32(0) + u32(10)), 0) in
+    let r = if v.ok then ask(xw_request(major, 1, ""), 1048576) else v in
+    let n = if r.ok then rd32(r.head, 8) else 0 in
+    let d = ld(s_depth()) in
+    seq_fold(seq_range(0, if n > 1024 then 0 else n), 0, fn(acc, i) => let o = 28 * i in if acc == 0 and rd8(r.data, o + 4) == 1 and rd8(r.data, o + 5) == d and rd16(r.data, o + 8) == 16 and rd16(r.data, o + 12) == 8 and rd16(r.data, o + 16) == 0 then rd32(r.data, o) else acc)
+
+priv fn read_keys() =
+    let n = ld(s_codes()) in
+    let r = ask(xw_request(101, 0, chr(ld(s_lo())) + chr(n) + "\0\0"), 131072) in
+    if not r.ok then
+        0
+    else
+        let z = put_all([{k: s_per(), v: rd8(r.head, 1)}, {k: s_map_old(), v: 0}]) in
+        area_put(a_keys(), buf_from_str(r.data))
+
+# ---- Events: read from the server into the window they belong to
+
+priv fn find_win(xid) =
+    if xid == 0 then
+        0
+    else
+        seq_fold(seq_range(1, max_wins()), 0, fn(acc, h) => if acc == 0 and ld(s_xids() + h) == xid then h else acc)
+
+# Moves of the mouse in a row become the last one, as Windows does.
+priv fn push(h, e) =
+    let n = ld(wn(h, w_n())) in
+    let last = if n > 0 then buf_to_str(area(a_ring(h) + 32 * (n - 1), 32), 0, 32) else "" in
+    let i = if n > 0 and rd8(e, 0) % 128 == 6 and rd8(last, 0) % 128 == 6 then n - 1 else n in
+    if i >= max_ring() then
+        false
+    else
+        let z = area_put(a_ring(h) + 32 * i, buf_from_str(slice(e + oct_repeat(0, 32), 0, 32))) in
+        let y = sv(wn(h, w_n()), i + 1) in
+        true
+
+priv fn route(e) =
+    let k = rd8(e, 0) % 128 in
+    if k == 34 then
+        (let z = if rd8(e, 4) == 1 then sv(s_map_old(), 1) else 0 in true)
+    else if k == 30 then
+        give_clip(e)
+    else if k == 31 then
+        (let z = sv(s_clip_got(), if rd32(e, 20) == 0 then 1 else 2) in true)
+    else if k == 29 then
+        (let z = put_all([{k: s_clip_own(), v: 0}, {k: s_clip_seq(), v: ld(s_clip_seq()) + 1}]) in true)
+    else
+        let xid = rd32(e, if k >= 2 and k <= 8 then 12 else 4) in
+        let h = find_win(xid) in
+        if h == 0 then
+            false
+        else if k == 22 then
+            (let same = ld(wn(h, w_w())) == rd16(e, 20) and ld(wn(h, w_h())) == rd16(e, 22) in let z = put_all([{k: wn(h, w_w()), v: rd16(e, 20)}, {k: wn(h, w_h()), v: rd16(e, 22)}]) in if same then true else push(h, expose_of(xid)))
+        else if k == 12 then
+            (let z = back(h, rd16(e, 8), rd16(e, 10), rd16(e, 12), rd16(e, 14)) in if ld(wn(h, w_pix())) == 0 and rd16(e, 16) == 0 then push(h, e) else true)
+        else if k == 17 then
+            (let z = put_all([{k: wn(h, w_alive()), v: 0}, {k: s_xids() + h, v: 0}]) in true)
+        else if k == 18 or k == 19 then
+            (let z = sv(wn(h, w_shown()), if k == 19 then 1 else 0) in true)
+        else if k == 9 or k == 10 then
+            focus(h, k == 9, rd8(e, 8), e)
+        else if ld(wn(h, w_kind())) == 2 and k == 5 then
+            push(ld(wn(h, w_parent())), "\x7e" + chr(rd8(e, 1)) + oct_repeat(0, 30))
+        else if ld(wn(h, w_kind())) == 2 then
+            true
+        else
+            push(h, e)
+
+priv fn expose_of(xid) = "\x0c\0\0\0" + u32(xid) + oct_repeat(0, 24)
+
+# mode 1 and 2 are the marks of a keyboard grab beginning and ending: the person changed nothing.
+priv fn focus(h, came, mode, e) =
+    if mode == 1 or mode == 2 then
+        true
+    else
+        let z = sv(s_front(), if came then h else if ld(s_front()) == h then 0 else ld(s_front())) in
+        let g = if came and ld(s_want()) == h then grab(h) else if not came and ld(s_grab()) == h then ungrab() else false in
+        push(h, e)
+
+priv fn waiting(fd) =
+    let b = buf_new(8) in
+    let r = (unsafe sys_call(16, fd, 21531, buf_addr(b), 0, 0)) in
+    if r < 0 or buf_len(b) != 8 then
+        0
+    else
+        bit_and(buf_get_u64le(b, 0), 4294967295)
+
+priv fn readable(fd, ms) =
+    let p = buf_from_str(u32(fd) + u16(1) + u16(0)) in
+    let r = (unsafe sys_call(7, buf_addr(p), 1, ms, 0, 0)) in
+    r > 0 and buf_len(p) == 8
+
+# Everything that already arrived. Between two answers only events (32 bytes) and errors come.
+fn xw_pump() =
+    let fd = ld(s_fd()) in
+    if fd <= 0 or not readable(fd, 0) then
+        0
+    else
+        let n = waiting(fd) in
+        if n == 0 then
+            (let z = lost() in 0)
+        else if n < 32 then
+            0
+        else
+            let r = take(if n > 32768 then 32768 else n / 32 * 32, 32768) in
+            let z = seq_fold(seq_range(0, count(r.s) / 32), 0, fn(acc, i) => let e = slice(r.s, 32 * i, 32 * i + 32) in if rd8(e, 0) >= 2 and route(e) then acc + 1 else acc) in
+            if r.ok and n > 32768 then xw_pump() else z
+
+# ---- Windows
+
+priv fn free_slot() = seq_fold(seq_range(1, max_wins()), 0, fn(acc, h) => if acc == 0 and ld(s_xids() + h) == 0 and ld(wn(h, w_alive())) == 0 then h else acc)
+
+priv fn event_mask() = 2326639
+
+# The six numbers of a window attribute list: bit gravity north-west (nothing blinks while it grows), events.
+priv fn create(parent, x, y, w, h, cover) =
+    let id = new_id() in
+    let vals = if cover then {m: 16 + 512 + 2048, b: u32(1) + u32(1) + u32(event_mask())} else {m: 16 + 2048, b: u32(1) + u32(event_mask())} in
+    let ok = tell(xw_request(1, 0, u32(id) + u32(parent) + u16(x) + u16(y) + u16(w) + u16(h) + u16(0) + u16(1) + u32(0) + u32(vals.m) + vals.b)) in
+    id
+
+fn xw_prop_request(win, prop, kind, bits, data) = xw_request(18, 0, u32(win) + u32(prop) + u32(kind) + chr(bits) + "\0\0\0" + u32(count(data) / (bits / 8)) + padded(data))
+
+priv fn new_window(parent, x, y, w, h, cover, kind, owner) =
+    let s = free_slot() in
+    if s == 0 or not tell(xw_request(127, 0, "")) then
+        0
+    else
+        let id = create(parent, x, y, w, h, cover) in
+        let gc = new_id() in
+        let g = tell(xw_request(55, 0, u32(gc) + u32(id) + u32(65536) + u32(0))) in
+        let z = seq_fold(seq_range(0, 32), 0, fn(acc, i) => sv(wn(s, i), 0)) in
+        let y1 = put_all([{k: s_xids() + s, v: id}, {k: wn(s, w_xid()), v: id}, {k: wn(s, w_w()), v: w}, {k: wn(s, w_h()), v: h}, {k: wn(s, w_gc()), v: gc}, {k: wn(s, w_alive()), v: 1}, {k: wn(s, w_kind()), v: kind}, {k: wn(s, w_parent()), v: owner}]) in
+        if g then s else 0
+
+priv fn size_ok(v) = if v < 1 then 1 else if v > 16000 then 16000 else v
+
+fn xw_open(title, w0, h0) = xw_open_over(title, w0, h0, 0)
+
+# A question of the window over: the window manager keeps it in front of that one, in its middle.
+fn xw_open_over(title, w0, h0, over) =
+    if not xw_ready() then
+        0
+    else
+        let w = size_ok(w0) in
+        let h = size_ok(h0) in
+        let cx = (ld(s_w()) - w) / 2 in
+        let cy = (ld(s_h()) - h) / 2 in
+        let s = new_window(ld(s_root()), if cx < 0 then 0 else cx, if cy < 0 then 0 else cy, w, h, false, 0, 0) in
+        if s == 0 then
+            0
+        else
+            let id = ld(wn(s, w_xid())) in
+            let a = tell(xw_prop_request(id, xw_atom("WM_PROTOCOLS"), 4, 32, u32(xw_atom("WM_DELETE_WINDOW")))) in
+            let b = tell(xw_prop_request(id, 67, 31, 8, "lumedesk\0LumeDesk\0")) in
+            let c = tell(xw_prop_request(id, xw_atom("_NET_WM_PID"), 6, 32, u32(os_getpid()))) in
+            let d = tell(xw_prop_request(id, xw_atom("XdndAware"), 4, 32, u32(5))) in
+            let i = tell(xw_prop_request(id, xw_atom("_NET_WM_ICON"), 6, 32, icon_data(48))) in
+            let t = xw_title(s, title) in
+            let o = if xw_xid(over) != 0 then tell(xw_prop_request(id, 68, 33, 32, u32(xw_xid(over)))) else true in
+            let m = tell(xw_request(8, 0, u32(id))) in
+            let p = wait_shown(s, 40) in
+            if ld(s_fd()) > 0 then s else 0
+
+# A small window with no frame over everything: a menu.
+fn xw_open_popup(x, y, w, h) =
+    if not xw_ready() then
+        0
+    else
+        let s = new_window(ld(s_root()), x, y, size_ok(w), size_ok(h), true, 1, 0) in
+        let m = if s > 0 then tell(xw_request(8, 0, u32(ld(wn(s, w_xid()))))) else false in
+        if m then s else 0
+
+priv fn wait_shown(h, n) =
+    let z = xw_pump() in
+    if n <= 0 or ld(wn(h, w_shown())) == 1 or ld(s_fd()) < 0 then
+        0
+    else
+        let r = readable(ld(s_fd()), 25) in
+        wait_shown(h, n - 1)
+
+# The logo as _NET_WM_ICON wants it: width, height and the pixels, each one a 32-bit number.
+priv fn icon_data(side) =
+    let b = buf_new(4 * side * side) in
+    let z = seq_loop(0, side * side, 0, fn(i, a) => let c = buf_copy(b, 4 * i, logo_pixel(i % side, i / side, side), 0, 4) in 0) in
+    u32(side) + u32(side) + buf_to_str(b, 0, 4 * side * side)
+
+fn xw_title(h, title) =
+    if xw_alive(h) == 0 then
+        0
+    else
+        let id = ld(wn(h, w_xid())) in
+        let t = slice(title, 0, 1000) in
+        let a = tell(xw_prop_request(id, xw_atom("_NET_WM_NAME"), xw_atom("UTF8_STRING"), 8, t)) in
+        let b = tell(xw_prop_request(id, 39, xw_atom("UTF8_STRING"), 8, t)) in
+        if a and b then
+            1
+        else
+            0
+
+fn xw_alive(h) = if h < 1 or h >= max_wins() or not xw_ready() then 0 else ld(wn(h, w_alive()))
+
+fn xw_client_size(h) =
+    if xw_alive(h) == 0 then
+        {width: 0, height: 0}
+    else
+        let z = xw_pump() in
+        {width: ld(wn(h, w_w())), height: ld(wn(h, w_h()))}
+
+fn xw_xid(h) = if xw_alive(h) == 0 then 0 else ld(wn(h, w_xid()))
+
+priv fn drop_pictures(h) =
+    let r = ld(s_render()) in
+    let a = if ld(wn(h, w_pic())) != 0 then tell(xw_request(r, 7, u32(ld(wn(h, w_pic()))))) else true in
+    let b = if ld(wn(h, w_pix())) != 0 then tell(xw_request(54, 0, u32(ld(wn(h, w_pix()))))) else true in
+    put_all([{k: wn(h, w_pic()), v: 0}, {k: wn(h, w_pix()), v: 0}])
+
+priv fn drop_source(h) =
+    let r = ld(s_render()) in
+    let a = if ld(wn(h, w_spic())) != 0 then tell(xw_request(r, 7, u32(ld(wn(h, w_spic()))))) else true in
+    let b = if ld(wn(h, w_src())) != 0 then tell(xw_request(54, 0, u32(ld(wn(h, w_src()))))) else true in
+    put_all([{k: wn(h, w_spic()), v: 0}, {k: wn(h, w_src()), v: 0}])
+
+fn xw_destroy(h) =
+    if xw_alive(h) == 0 then
+        0
+    else
+        let g = if ld(s_grab()) == h then ungrab() else false in
+        let a = drop_source(h) + drop_pictures(h) in
+        let b = tell(xw_request(60, 0, u32(ld(wn(h, w_gc()))))) in
+        let c = tell(xw_request(4, 0, u32(ld(wn(h, w_xid()))))) in
+        let z = put_all([{k: wn(h, w_alive()), v: 0}, {k: wn(h, w_n()), v: 0}, {k: s_xids() + h, v: 0}]) in
+        let f = if ld(s_front()) == h then sv(s_front(), 0) else 0 in
+        1
+
+# A message to the window manager: the event goes to the root window for whoever manages the windows.
+priv fn to_manager(xid, kind, a, b, c) = tell(xw_request(25, 0, u32(ld(s_root())) + u32(1572864) + "\x21\x20\0\0" + u32(xid) + u32(kind) + u32(a) + u32(b) + u32(c) + u32(1) + u32(0)))
+
+fn xw_activate(h) =
+    if xw_alive(h) == 0 then
+        0
+    else
+        let a = tell(xw_request(8, 0, u32(ld(wn(h, w_xid()))))) in
+        let r = tell(xw_request(12, 0, u32(ld(wn(h, w_xid()))) + u16(64) + u16(0) + u32(0))) in
+        if to_manager(ld(wn(h, w_xid())), xw_atom("_NET_ACTIVE_WINDOW"), 1, ld(s_time()), 0) then
+            1
+        else
+            0
+
+# Hiding is not making small: the window manager is told with an UnmapNotify, as the ICCCM asks.
+fn xw_show(h, on) =
+    if xw_alive(h) == 0 then
+        0
+    else if on != 0 then
+        xw_activate(h)
+    else
+        let id = ld(wn(h, w_xid())) in
+        let a = tell(xw_request(10, 0, u32(id))) in
+        let b = tell(xw_request(25, 0, u32(ld(s_root())) + u32(1572864) + "\x12\0\0\0" + u32(ld(s_root())) + u32(id) + oct_repeat(0, 20))) in
+        if a and b then
+            1
+        else
+            0
+
+# As ShowWindow: 3 = the whole screen for the viewer, 9 = the size it had, 6 = small.
+fn xw_state(h, how) =
+    if xw_alive(h) == 0 then
+        0
+    else
+        let id = ld(wn(h, w_xid())) in
+        if how == 6 then
+            (if to_manager(id, xw_intern("WM_CHANGE_STATE"), 3, 0, 0) then 1 else 0)
+        else
+            let st = xw_atom("_NET_WM_STATE") in
+            let a = to_manager(id, st, if how == 3 then 1 else 0, xw_atom("_NET_WM_STATE_MAXIMIZED_VERT"), xw_atom("_NET_WM_STATE_MAXIMIZED_HORZ")) in
+            if a then
+                1
+            else
+                0
+
+fn xw_place(h, x, y) =
+    if xw_alive(h) == 0 then
+        0
+    else if tell(xw_request(12, 0, u32(ld(wn(h, w_xid()))) + u16(3) + u16(0) + u32(x) + u32(y))) then
+        1
+    else
+        0
+
+fn xw_hold_close(on) = if xw_ready() then let z = sv(s_hold(), if on != 0 then 1 else 0) in 1 else 0
+
+fn xw_front() = if xw_ready() then let z = xw_pump() in ld(s_front()) else 0
+
+fn xw_screen() = if xw_ready() then {w: ld(s_w()), h: ld(s_h()), dpi: ld(s_dpi())} else {w: 0, h: 0, dpi: 96}
+
+# ---- Drawing
+
+# The window's picture in the server, with the window's size; what was in it is kept when the size changes.
+priv fn picture(h) =
+    let w = ld(wn(h, w_w())) in
+    let hh = ld(wn(h, w_h())) in
+    let old = ld(wn(h, w_pix())) in
+    if old != 0 and ld(wn(h, w_pw())) == w and ld(wn(h, w_ph())) == hh then
+        old
+    else
+        let id = new_id() in
+        let gc = ld(wn(h, w_gc())) in
+        let a = tell(xw_request(53, ld(s_depth()), u32(id) + u32(ld(wn(h, w_xid()))) + u16(w) + u16(hh))) in
+        let b = tell(xw_request(56, 0, u32(gc) + u32(4) + u32(0))) in
+        let c = tell(xw_request(70, 0, u32(id) + u32(gc) + u16(0) + u16(0) + u16(w) + u16(hh))) in
+        let d = if old != 0 then tell(xw_request(62, 0, u32(old) + u32(id) + u32(gc) + u16(0) + u16(0) + u16(0) + u16(0) + u16(w) + u16(hh))) else true in
+        let e = drop_pictures(h) in
+        let z = put_all([{k: wn(h, w_pix()), v: id}, {k: wn(h, w_pw()), v: w}, {k: wn(h, w_ph()), v: hh}]) in
+        id
+
+# From the picture to the window.
+priv fn back(h, x, y, w, hh) =
+    let p = ld(wn(h, w_pix())) in
+    if p == 0 or w <= 0 or hh <= 0 then
+        false
+    else
+        tell(xw_request(62, 0, u32(p) + u32(ld(wn(h, w_xid()))) + u32(ld(wn(h, w_gc()))) + u16(x) + u16(y) + u16(x) + u16(y) + u16(w) + u16(hh)))
+
+# PutImage with the pixels straight from the program's buffer. Rows go in pieces the server takes.
+priv fn put_rows(d, gc, b, w, rows, stride, dx, dy, r) =
+    if r >= rows then
+        true
+    else
+        let most = (ld(s_max()) - 28) / (4 * w) in
+        let k = if rows - r < most then rows - r else most in
+        let units = 7 + w * k in
+        let body = u32(d) + u32(gc) + u16(w) + u16(k) + u16(bit_and(dx, 65535)) + u16(bit_and(dy + r, 65535)) + "\0" + chr(ld(s_depth())) + "\0\0" in
+        let head = buf_from_str(if ld(s_max()) > 262140 then "\x48\x02\0\0" + u32(units) + body else "\x48\x02" + u16(units - 1) + body) in
+        let fd = ld(s_fd()) in
+        let n = buf_len(head) in
+        let a = fd > 0 and write_all(fd, head, 0, n) and buf_len(head) == n in
+        let ok = a and (if stride == 4 * w then write_all(fd, b, r * stride, k * stride) else seq_all(seq_range(0, k), fn(i) => write_all(fd, b, (r + i) * stride, 4 * w)) == 1) in
+        let z = sv(s_seq(), (ld(s_seq()) + 1) % 65536) in
+        if ok and buf_len(b) > 0 then put_rows(d, gc, b, w, rows, stride, dx, dy, r + k) else lost()
+
+priv fn source(h, w, hh) =
+    if ld(wn(h, w_src())) != 0 and ld(wn(h, w_sw())) == w and ld(wn(h, w_sh())) == hh then
+        ld(wn(h, w_src()))
+    else
+        let z = drop_source(h) in
+        let id = new_id() in
+        let a = tell(xw_request(53, ld(s_depth()), u32(id) + u32(ld(wn(h, w_xid()))) + u16(w) + u16(hh))) in
+        let p = new_id() in
+        let b = if ld(s_render()) > 0 then tell(xw_request(ld(s_render()), 4, u32(p) + u32(id) + u32(ld(s_fmt())) + u32(0))) else false in
+        let y = put_all([{k: wn(h, w_src()), v: id}, {k: wn(h, w_sw()), v: w}, {k: wn(h, w_sh()), v: hh}, {k: wn(h, w_spic()), v: if b then p else 0}]) in
+        id
+
+priv fn target_picture(h, pix) =
+    if ld(wn(h, w_pic())) != 0 then
+        ld(wn(h, w_pic()))
+    else
+        let p = new_id() in
+        let a = tell(xw_request(ld(s_render()), 4, u32(p) + u32(pix) + u32(ld(s_fmt())) + u32(0))) in
+        let z = sv(wn(h, w_pic()), p) in
+        p
+
+# The server makes the picture larger or smaller (RENDER, bilinear), as StretchBlt does on Windows. The edge pixels
+# are repeated (RepeatPad): without it the border would mix with nothing and go dark.
+priv fn scaled(h, pix, b, w, hh, stride, dx, dy, dw, dh) =
+    let src = source(h, w, hh) in
+    let a = put_rows(src, ld(wn(h, w_gc())), b, w, hh, stride, 0, 0, 0) in
+    let r = ld(s_render()) in
+    let sp = ld(wn(h, w_spic())) in
+    let one = 65536 in
+    let m = u32(w * one / dw) + u32(0) + u32(0) + u32(0) + u32(hh * one / dh) + u32(0) + u32(0) + u32(0) + u32(one) in
+    let t = tell(xw_request(r, 28, u32(sp) + m)) in
+    let f = tell(xw_request(r, 30, u32(sp) + u16(8) + u16(0) + "bilinear")) in
+    let e = tell(xw_request(r, 5, u32(sp) + u32(1) + u32(2))) in
+    a and t and f and tell(xw_request(r, 8, "\x01\0\0\0" + u32(sp) + u32(0) + u32(target_picture(h, pix)) + u16(0) + u16(0) + u16(0) + u16(0) + u16(bit_and(dx, 65535)) + u16(bit_and(dy, 65535)) + u16(dw) + u16(dh)))
+
+# Without RENDER: the nearest pixel, made here.
+priv fn nearest(b, w, hh, stride, dw, dh) =
+    let out = buf_new(4 * dw * dh) in
+    let z = seq_fold(seq_range(0, dh), 0, fn(acc, y) => let so = (y * hh / dh) * stride in seq_loop(0, dw, 0, fn(x, q) => let c = buf_copy(out, 4 * (y * dw + x), b, so + 4 * (x * w / dw), 4) in 0)) in
+    out
+
+priv fn flat(b, w, hh, stride) = w == 2 and hh == 2 and stride >= 8 and buf_get(b, 0) == buf_get(b, 4) and buf_get(b, 1) == buf_get(b, 5) and buf_get(b, 2) == buf_get(b, 6)
+
+fn xw_draw_rect(h, b, w, hh, stride, dx, dy, dw, dh) =
+    if xw_alive(h) == 0 or w <= 0 or hh <= 0 or dw <= 0 or dh <= 0 or w > 32000 or hh > 32000 or dw > 32000 or dh > 32000 or stride < 4 * w or buf_len(b) < stride * hh or ld(s_fd()) < 0 then
+        0
+    else
+        let pix = picture(h) in
+        let gc = ld(wn(h, w_gc())) in
+        let ok = if dw == w and dh == hh then put_rows(pix, gc, b, w, hh, stride, dx, dy, 0) else if flat(b, w, hh, stride) then let c = tell(xw_request(56, 0, u32(gc) + u32(4) + u32(buf_get(b, 0) + 256 * buf_get(b, 1) + 65536 * buf_get(b, 2)))) in c and tell(xw_request(70, 0, u32(pix) + u32(gc) + u16(bit_and(dx, 65535)) + u16(bit_and(dy, 65535)) + u16(dw) + u16(dh))) else if ld(s_render()) > 0 then scaled(h, pix, b, w, hh, stride, dx, dy, dw, dh) else put_rows(pix, gc, nearest(b, w, hh, stride, dw, dh), dw, dh, 4 * dw, dx, dy, 0) in
+        let x0 = if dx < 0 then 0 else dx in
+        let y0 = if dy < 0 then 0 else dy in
+        let z = back(h, x0, y0, dx + dw - x0, dy + dh - y0) in
+        if ok and z then
+            1
+        else
+            0
+
+# ---- Text
+
+# The fonts of the usual systems, best first: letters like those of Windows, then ones that have signs and other
+# scripts. Files that are not there are skipped.
+fn xw_font_files(mono) =
+    let d = "/usr/share/fonts/" in
+    if mono then
+        [d + "truetype/dejavu/DejaVuSansMono.ttf", d + "dejavu-sans-mono-fonts/DejaVuSansMono.ttf", d + "TTF/DejaVuSansMono.ttf", d + "truetype/liberation/LiberationMono-Regular.ttf", d + "liberation-mono/LiberationMono-Regular.ttf", d + "truetype/noto/NotoSansMono-Regular.ttf", d + "truetype/ubuntu/UbuntuMono-R.ttf"]
+    else
+        [d + "truetype/noto/NotoSans-Regular.ttf", d + "noto/NotoSans-Regular.ttf", d + "google-noto/NotoSans-Regular.ttf", d + "truetype/liberation/LiberationSans-Regular.ttf", d + "liberation-sans/LiberationSans-Regular.ttf", d + "truetype/ubuntu/Ubuntu-R.ttf", d + "truetype/dejavu/DejaVuSans.ttf", d + "dejavu-sans-fonts/DejaVuSans.ttf", d + "TTF/DejaVuSans.ttf", d + "truetype/wqy/wqy-microhei.ttc", d + "truetype/droid/DroidSansFallbackFull.ttf", d + "opentype/noto/NotoSansCJK-Regular.ttc"]
+
+priv fn max_fonts() = 6
+
+priv fn font_slot(mono, i) = s_fonts() + 16 * ((if mono then max_fonts() else 0) + i)
+
+priv fn file_reader(fd) = fn(o, n) =>
+    if o < 0 or n < 1 or n > 1048576 then
+        buf_new(0)
+    else
+        let b = buf_new(n) in
+        let k = (unsafe sys_call(sys_pread(), fd, buf_addr(b), n, o, 0)) in
+        if k == n and buf_len(b) == n then b else buf_new(0)
+
+priv fn open_file(path) =
+    let p = buf_from_str(path + "\0") in
+    let fd = (unsafe sys_call(2, buf_addr(p), 524288, 0, 0, 0)) in
+    if buf_len(p) > 0 then
+        fd
+    else
+        0 - 1
+
+priv fn font_keep(k, fd, f) = put_all([{k: k, v: fd + 1}, {k: k + 1, v: f.upem}, {k: k + 2, v: f.asc}, {k: k + 3, v: f.desc}, {k: k + 4, v: f.loca}, {k: k + 5, v: f.glyf}, {k: k + 6, v: f.hmtx}, {k: k + 7, v: f.nhm}, {k: k + 8, v: f.ngl}, {k: k + 9, v: if f.long then 1 else 0}, {k: k + 10, v: f.cmap}, {k: k + 11, v: f.fmt}])
+
+priv fn font_load(mono) = seq_fold(xw_font_files(mono), 0, fn(n, p) =>
+    if n >= max_fonts() or fs_path_exists(p) != 1 then
+        n
+    else
+        let fd = open_file(p) in
+        let f = if fd >= 0 then ttf_open(file_reader(fd)) else ttf_none() in
+        if f.ok then (let z = font_keep(font_slot(mono, n), fd, f) in n + 1) else n)
+
+priv fn font_at(k) =
+    let fd = ld(k) - 1 in
+    if fd < 0 then
+        ttf_none()
+    else
+        {ok: true, upem: ld(k + 1), asc: ld(k + 2), desc: ld(k + 3), loca: ld(k + 4), glyf: ld(k + 5), hmtx: ld(k + 6), nhm: ld(k + 7), ngl: ld(k + 8), long: ld(k + 9) == 1, cmap: ld(k + 10), fmt: ld(k + 11), rd: file_reader(fd)}
+
+priv fn fonts(mono) =
+    let n = if ld(font_slot(mono, 0)) == 0 then font_load(mono) else 1 in
+    seq_filter(seq_map(seq_range(0, max_fonts()), fn(i) => font_at(font_slot(mono, i))), fn(f) => f.ok)
+
+# Letters already drawn: an entry of 64 bytes at a place given by the letter, its pixels one after the other. When the
+# space ends everything is forgotten at once (the number in s_glyphs says which entries count).
+priv fn entry_at(mono, key) = a_index() + 64 * ((key.cp * 40503 + key.px * 9973 + (if mono then 31337 else 0)) % 65536)
+
+priv fn entry_id(mono, key, gen) = gen * 137438953472 + (if mono then 68719476736 else 0) + key.px * 134217728 + key.cp + 1
+
+priv fn gen_now() = ld(s_glyphs()) / 1073741824
+
+priv fn cell_look(mono) = fn(key) =>
+    let e = area(entry_at(mono, key), 64) in
+    let v = fn(i) => buf_get_u64le(e, 8 * i) in
+    if buf_len(e) != 64 or v(0) != entry_id(mono, key, gen_now()) then
+        {has: false, cell: ttf_empty_cell(0)}
+    else
+        {has: true, cell: {w: v(1), h: v(2), left: v(3), top: v(4), adv: v(5), cov: area(v(6), v(1) * v(2))}}
+
+priv fn cell_keep(mono) = fn(key, c) =>
+    let g = ld(s_glyphs()) in
+    let used = g % 1073741824 in
+    let n = c.w * c.h in
+    let full = a_cells() + used + n > a_pic() in
+    let gen = if full then (g / 1073741824 + 1) % 1000 else g / 1073741824 in
+    let from = if full then 0 else used in
+    let e = buf_new(64) in
+    let z = seq_fold([{i: 0, v: entry_id(mono, key, gen)}, {i: 1, v: c.w}, {i: 2, v: c.h}, {i: 3, v: c.left}, {i: 4, v: c.top}, {i: 5, v: c.adv}, {i: 6, v: a_cells() + from}], e, fn(b, p) => buf_set_u64le(b, 8 * p.i, p.v)) in
+    let a = area_put(a_cells() + from, c.cov) in
+    let s = sv(s_glyphs(), gen * 1073741824 + from + n) in
+    area_put(entry_at(mono, key), e)
+
+fn xw_px(pt, dpi) = (pt * dpi + 36) / 72
+
+# The fonts of Linux desktops are wider than Segoe UI, for which the pages were drawn.
+fn xw_text(text, font, pt, color) =
+    if not xw_ready() then
+        {w: 0, h: 0, bgra: buf_new(0)}
+    else if font == "Segoe MDL2 Assets" then
+        icn_text(text, xw_px(pt, ld(s_dpi())), color)
+    else
+        let mono = font == "Consolas" in
+        let px = xw_px(pt, ld(s_dpi())) in
+        ttf_text(fonts(mono), if mono then px else (px * 93 + 50) / 100, text, color, cell_look(mono), cell_keep(mono))
+
+# ---- Keyboard
+
+# What Windows calls the keys, by the place on the keyboard (set 1 scan codes); letters and figures come from the layout.
+priv fn vk_table() = [{s: 1, v: 27}, {s: 12, v: 189}, {s: 13, v: 187}, {s: 14, v: 8}, {s: 15, v: 9}, {s: 26, v: 219}, {s: 27, v: 221}, {s: 28, v: 13}, {s: 29, v: 17}, {s: 39, v: 186}, {s: 40, v: 222}, {s: 41, v: 192}, {s: 42, v: 16}, {s: 43, v: 220}, {s: 51, v: 188}, {s: 52, v: 190}, {s: 53, v: 191}, {s: 54, v: 16}, {s: 55, v: 106}, {s: 56, v: 18}, {s: 57, v: 32}, {s: 58, v: 20}, {s: 69, v: 144}, {s: 70, v: 145}, {s: 74, v: 109}, {s: 78, v: 107}, {s: 86, v: 226}, {s: 87, v: 122}, {s: 88, v: 123}, {s: 115, v: 193}, {s: 126, v: 194}]
+
+priv fn pad_table() = [{s: 71, v: 36, n: 103}, {s: 72, v: 38, n: 104}, {s: 73, v: 33, n: 105}, {s: 75, v: 37, n: 100}, {s: 76, v: 12, n: 101}, {s: 77, v: 39, n: 102}, {s: 79, v: 35, n: 97}, {s: 80, v: 40, n: 98}, {s: 81, v: 34, n: 99}, {s: 82, v: 45, n: 96}, {s: 83, v: 46, n: 110}]
+
+priv fn ext_vk() = [{s: 28, v: 13}, {s: 29, v: 17}, {s: 53, v: 111}, {s: 55, v: 44}, {s: 56, v: 18}, {s: 71, v: 36}, {s: 72, v: 38}, {s: 73, v: 33}, {s: 75, v: 37}, {s: 77, v: 39}, {s: 79, v: 35}, {s: 80, v: 40}, {s: 81, v: 34}, {s: 82, v: 45}, {s: 83, v: 46}, {s: 91, v: 91}, {s: 92, v: 92}, {s: 93, v: 93}]
+
+priv fn row_letters() = "qwertyuiop....asdfghjkl.....zxcvbnm"
+
+# X keycode -> {scan, ext} as Windows says it, the way back of x11_keycode.
+fn xw_scan(code) =
+    if code >= 9 and code <= 96 and x11_keycode(code - 8, false) == code then
+        {scan: code - 8, ext: 0}
+    else
+        let e = seq_fold(seq_range(1, 128), 0, fn(acc, s) => if acc == 0 and x11_keycode(s, true) == code then s else acc) in
+        if e > 0 then {scan: e, ext: 1} else {scan: seq_fold(seq_range(89, 128), 0, fn(acc, s) => if acc == 0 and x11_keycode(s, false) == code then s else acc), ext: 0}
+
+# sym = what the key gives alone in the layout in use.
+fn xw_vk(scan, ext, sym, num) =
+    let hit = fn(xs) => seq_fold(xs, 0, fn(acc, p) => if p.s == scan then p.v else acc) in
+    if ext == 1 then
+        hit(ext_vk())
+    else if sym >= 97 and sym <= 122 then
+        sym - 32
+    else if scan >= 2 and scan <= 11 then
+        (if scan == 11 then 48 else 47 + scan)
+    else if scan >= 59 and scan <= 68 then
+        scan + 53
+    else if hit(vk_table()) > 0 then
+        hit(vk_table())
+    else if scan >= 16 and scan <= 50 and at(row_letters(), scan - 16) != "." then
+        ord(at(row_letters(), scan - 16)) - 32
+    else if num then
+        seq_fold(pad_table(), 0, fn(acc, p) => if p.s == scan then p.n else acc)
+    else
+        hit(pad_table())
+
+# The keysym of a keycode in a group (0..3) and level (0 plain, 1 Shift, 2 AltGr, 3 both): the server lists the first
+# two groups' plain levels first, then the levels of AltGr.
+fn xw_sym(map, per, i, group, level) =
+    let v = fn(k) => if k < per then rd32(map, 4 * (i * per + k)) else 0 in
+    let g = if group > 0 and per >= 4 and v(2) != 0 then 2 else 0 in
+    if level < 2 then
+        (let s = v(g + level) in if s == 0 and level == 1 then v(g) else s)
+    else
+        let s = v(4 + g + level - 2) in
+        if s != 0 then s else if level == 3 then v(4 + g) else 0
+
+# The character of a keysym: Latin-1 and Unicode ones directly, the euro sign, the keypad; 0 when it is not a character.
+fn xw_char(sym) =
+    if sym >= 32 and sym < 127 or sym >= 160 and sym < 256 then
+        sym
+    else if sym > 16777216 + 255 and sym <= 16777216 + 1114111 then
+        sym - 16777216
+    else if sym == 8364 then
+        8364
+    else if sym >= 65456 and sym <= 65465 then
+        sym - 65408
+    else if sym >= 65450 and sym <= 65455 then
+        sym - 65408
+    else if sym == 65469 then
+        61
+    else if sym >= 1729 and sym <= 1791 then
+        cyrillic(sym - 1728)
+    else if sym == 65288 then
+        8
+    else if sym == 65289 or sym == 65056 then
+        9
+    else if sym == 65293 or sym == 65421 then
+        13
+    else if sym == 65307 then
+        27
+    else
+        0
+
+# KOI8-R order of the Cyrillic keysyms, small letters first.
+priv fn cyrillic(i) =
+    let t = utf8_decode("юабцдефгхийклмнопярстужвьызшэщчъЮАБЦДЕФГХИЙКЛМНОПЯРСТУЖВЬЫЗШЭЩЧЪ") in
+    if i < count(t) then
+        seq_nth(t, i)
+    else
+        0
+
+priv fn dead_marks() = [{k: 65104, alone: "`", from: "aeiouAEIOUnN", to: "àèìòùÀÈÌÒÙǹǸ"}, {k: 65105, alone: "´", from: "aeiouAEIOUcCyYnNsSzZlLrR", to: "áéíóúÁÉÍÓÚçÇýÝńŃśŚźŹĺĹŕŔ"}, {k: 65106, alone: "^", from: "aeiouAEIOU", to: "âêîôûÂÊÎÔÛ"}, {k: 65107, alone: "~", from: "aonAONiIuU", to: "ãõñÃÕÑĩĨũŨ"}, {k: 65108, alone: "¯", from: "aeiouAEIOU", to: "āēīōūĀĒĪŌŪ"}, {k: 65109, alone: "˘", from: "aguAGU", to: "ăğŭĂĞŬ"}, {k: 65110, alone: "˙", from: "czegIZ", to: "ċżėġİŻ"}, {k: 65111, alone: "¨", from: "aeiouyAEIOU", to: "äëïöüÿÄËÏÖÜ"}, {k: 65112, alone: "°", from: "auAU", to: "åůÅŮ"}, {k: 65113, alone: "˝", from: "ouOU", to: "őűŐŰ"}, {k: 65114, alone: "ˇ", from: "cszrentdCSZREN", to: "čšžřěňťďČŠŽŘĚŇ"}, {k: 65115, alone: "¸", from: "cstCST", to: "çşţÇŞŢ"}, {k: 65116, alone: "˛", from: "aeAE", to: "ąęĄĘ"}]
+
+fn xw_is_dead(sym) = seq_any(dead_marks(), fn(d) => d.k == sym) == 1
+
+# An accent key and then a letter: the letter with the accent, or both one after the other when there is no such letter.
+fn xw_compose(dead, cp) =
+    let d = seq_fold(dead_marks(), {k: 0, alone: "", from: "", to: ""}, fn(acc, x) => if x.k == dead then x else acc) in
+    let alone = utf8_decode(d.alone) in
+    if d.k == 0 then
+        [cp]
+    else if cp == 32 then
+        alone
+    else if cp < 32 then
+        [cp]
+    else
+        let fs = utf8_decode(d.from) in
+        let ts = utf8_decode(d.to) in
+        let hit = seq_fold(seq_range(0, count(fs)), 0, fn(acc, i) => if seq_nth(fs, i) == cp then seq_nth(ts, i) else acc) in
+        if hit > 0 then [hit] else seq_concat(alone, [cp])
+
+priv fn letter(sym) = sym >= 97 and sym <= 122 or sym >= 65 and sym <= 90 or sym >= 192 and sym < 256 and sym != 215 and sym != 247 or sym >= 1728 and sym <= 1791 or sym > 16777471
+
+# The level of a key: Shift, turned around by Caps Lock on letters and by Num Lock on the keypad; AltGr (Mod5) above.
+fn xw_level(state, plain, shifted) =
+    let shift = bit_and(state, 1) != 0 in
+    let caps = bit_and(state, 2) != 0 and letter(plain) in
+    let pad = bit_and(state, 16) != 0 and shifted >= 65450 and shifted <= 65465 in
+    (if shift != (caps or pad) then 1 else 0) + (if bit_and(state, 128) != 0 then 2 else 0)
+
+priv fn ev(kind, msg, x, y, key, scan, ext, delta, button) = {kind: kind, msg: msg, wparam: key, lparam: 0, x: x, y: y, key: key, scan: scan, extended: ext, delta: delta, button: button, id: 0, code: 0, hwnd: 0}
+
+priv fn hold(vk, down) = if vk > 0 and vk < 256 then sv(s_held() + vk, if down then 1 else 0) else 0
+
+priv fn key_events(e, down) =
+    let z = if ld(s_map_old()) == 1 then read_keys() else 0 in
+    let code = rd8(e, 1) in
+    let state = rd16(e, 28) in
+    let t = put_all([{k: s_mods(), v: state}, {k: s_time(), v: rd32(e, 4)}]) in
+    let per = ld(s_per()) in
+    let i = code - ld(s_lo()) in
+    let row = if i < 0 or per < 1 then "" else let b = area(a_keys() + 4 * per * i, 4 * per) in buf_to_str(b, 0, buf_len(b)) in
+    let g = bit_and(bit_shr(state, 13), 3) in
+    let plain = xw_sym(row, per, 0, g, 0) in
+    let sym = xw_sym(row, per, 0, g, xw_level(state, plain, xw_sym(row, per, 0, g, 1))) in
+    let sc = xw_scan(code) in
+    let vk = xw_vk(sc.scan, sc.ext, plain, bit_and(state, 16) != 0) in
+    let h = hold(vk, down) in
+    let k = ev(if down then "key_down" else "key_up", if down then 256 else 257, 0, 0, vk, sc.scan, sc.ext, 0, 0) in
+    if not down then
+        [k]
+    else
+        Cons(k, seq_map(chars(state, plain, sym), fn(cp) => ev("char", 258, 0, 0, cp, sc.scan, sc.ext, 0, 0)))
+
+# Ctrl with a letter gives 1 to 26, as Windows does (Ctrl+V is 22); with Alt nothing is typed.
+priv fn chars(state, plain, sym) =
+    let ctrl = bit_and(state, 4) != 0 in
+    let altgr = bit_and(state, 128) != 0 in
+    let was = ld(s_dead()) in
+    if ctrl and not altgr then
+        (if plain >= 97 and plain <= 122 then [plain - 96] else Nil)
+    else if bit_and(state, 8) != 0 and not altgr then
+        Nil
+    else if xw_is_dead(sym) then
+        (let z = sv(s_dead(), if was == sym then 0 else sym) in if was == sym then xw_compose(sym, 32) else Nil)
+    else
+        let cp = xw_char(sym) in
+        if cp == 0 then
+            Nil
+        else
+            let z = sv(s_dead(), 0) in
+            xw_compose(was, cp)
+
+fn xw_button_of(b) = if b == 1 then 1 else if b == 2 then 3 else if b == 3 then 2 else if b == 8 then 4 else 5
+
+priv fn button_events(e, down) =
+    let b = rd8(e, 1) in
+    let x = rs16(e, 24) in
+    let y = rs16(e, 26) in
+    let t = sv(s_time(), rd32(e, 4)) in
+    if b >= 4 and b <= 7 then
+        (if not down then Nil else if b < 6 then [ev("wheel", 522, x, y, 0, 0, 0, if b == 4 then 120 else 0 - 120, 0)] else [ev("hwheel", 526, x, y, 0, 0, 0, if b == 7 then 120 else 0 - 120, 0)])
+    else
+        let k = xw_button_of(b) in
+        let h = hold(if k == 1 then 1 else if k == 2 then 2 else if k == 3 then 4 else k + 1, down) in
+        [ev(if down then "button_down" else "button_up", 0, x, y, 0, 0, 0, 0, k)]
+
+# Files dragged over a window (XDND): every place of it takes them, as a copy.
+priv fn drag_say(h, to, what, four) = tell(xw_request(25, 0, u32(to) + u32(0) + "\x21\x20\0\0" + u32(to) + u32(xw_atom(what)) + u32(ld(wn(h, w_xid()))) + four))
+
+priv fn dropped(h, from, at_ms) =
+    let t = clip_fetch_at(xw_atom("XdndSelection"), xw_atom("text/uri-list"), at_ms, drop_max()) in
+    let z = drag_say(h, from, "XdndFinished", u32(1) + u32(xw_atom("XdndActionCopy")) + u32(0) + u32(0)) in
+    if xw_uri_paths(t) == Nil then
+        Nil
+    else
+        let a = area_put(a_drop(), buf_from_str(t)) in
+        let n = sv(s_drop_n(), count(t)) in
+        [ev("other", 563, 0, 0, 0, 0, 0, 0, 0)]
+
+# The files of the last drop, once.
+fn xw_dropped() =
+    let n = if xw_ready() then ld(s_drop_n()) else 0 in
+    if n < 1 or n > drop_max() then
+        Nil
+    else
+        let z = sv(s_drop_n(), 0) in
+        xw_uri_paths(buf_to_str(area(a_drop(), n), 0, n))
+
+# "file:///home/a/b%20c.txt" one a line -> the paths on this computer; anything else is left out.
+fn xw_uri_paths(text) =
+    seq_fold(split(text, chr(10)), Nil, fn(acc, l0) =>
+        let l = if l0 != "" and at(l0, count(l0) - 1) == chr(13) then slice(l0, 0, count(l0) - 1) else l0 in
+        let r = if slice(l, 0, 7) == "file://" then slice(l, 7, count(l)) else "" in
+        let s = seq_fold(seq_range(0, count(r)), 0 - 1, fn(a, i) => if a < 0 and at(r, i) == "/" then i else a) in
+        let host = if s > 0 then slice(r, 0, s) else "" in
+        let p = if s >= 0 and (host == "" or host == "localhost") then unescaped(slice(r, s, count(r))) else "" in
+        if p == "" then acc else seq_concat(acc, [p]))
+
+priv fn hex(c) =
+    let o = if c == "" then 0 else ord(c) in
+    if o >= 48 and o <= 57 then
+        o - 48
+    else if o >= 65 and o <= 70 then
+        o - 55
+    else if o >= 97 and o <= 102 then
+        o - 87
+    else
+        0 - 1
+
+# "" when a mark is broken or hides a zero byte.
+priv fn unescaped(t) =
+    let r = seq_fold(seq_range(0, count(t)), {s: "", skip: 0, ok: true}, fn(acc, i) =>
+        if acc.skip > 0 then {acc with skip: acc.skip - 1}
+        else if at(t, i) != "%" then {acc with s: acc.s + at(t, i)}
+        else let v = hex(at(t, i + 1)) * 16 + hex(at(t, i + 2)) in if hex(at(t, i + 1)) < 0 or hex(at(t, i + 2)) < 0 or v == 0 then {acc with ok: false} else {s: acc.s + chr(v), skip: 2, ok: acc.ok}) in
+    if r.ok then r.s else ""
+
+fn test_xw_uri_paths() = xw_uri_paths("# x\r\nfile:///a/b%20c%C3%A9.txt\r\nhttp://x/y\r\nfile://localhost/z\r\nfile://other/q\r\nfile:///bad%0\r\nfile:///n%00l\r\n") == ["/a/b cé.txt", "/z"]
+
+priv fn message_events(h, e) =
+
+    let kind = rd32(e, 8) in
+    if kind == xw_atom("XdndPosition") then
+        (let z = drag_say(h, rd32(e, 12), "XdndStatus", u32(1) + u32(0) + u32(0) + u32(xw_atom("XdndActionCopy"))) in Nil)
+    else if kind == xw_atom("XdndDrop") then
+        dropped(h, rd32(e, 12), rd32(e, 20))
+    else if kind == xw_atom("WM_PROTOCOLS") and rd32(e, 12) == xw_atom("WM_DELETE_WINDOW") then
+        (if ld(s_hold()) == 1 then [ev("close_request", 16, 0, 0, 0, 0, 0, 0, 0)] else (let z = xw_destroy(h) in [ev("quit", 18, 0, 0, 0, 0, 0, 0, 0)]))
+    else
+        Nil
+
+# 126 = a click on the icon next to the clock, as tray.src knows it: left button 514, right button 517.
+priv fn one_event(h, e) =
+    let k = rd8(e, 0) in
+    let t = k % 128 in
+    if t == 2 or t == 3 then
+        key_events(e, t == 2)
+    else if t == 4 or t == 5 then
+        button_events(e, t == 4)
+    else if t == 6 then
+        [ev("mouse_move", 512, rs16(e, 24), rs16(e, 26), 0, 0, 0, 0, 0)]
+    else if t == 12 then
+        [ev("other", 15, 0, 0, 0, 0, 0, 0, 0)]
+    else if t == 10 then
+        (let z = seq_fold(seq_range(0, 256), 0, fn(acc, i) => if ld(s_held() + i) != 0 then sv(s_held() + i, 0) else 0) in [ev("other", 8, 0, 0, 0, 0, 0, 0, 0)])
+    else if t == 9 then
+        [ev("other", 7, 0, 0, 0, 0, 0, 0, 0)]
+    else if t == 33 then
+        message_events(h, e)
+    else if k == 126 then
+        (let b = rd8(e, 1) in if b == 1 or b == 3 then [{(ev("command", 273, 0, 0, 0, 0, 0, 0, 0)) with id: 1, hwnd: if b == 1 then 514 else 517}] else Nil)
+    else
+        Nil
+
+# A key kept down comes from the server as up and down at the same moment; Windows sends only the downs.
+priv fn repeats(es) = match es
+    Nil        => Nil
+    Cons(a, r) => match r
+        Nil        => es
+        Cons(b, q) => if rd8(a, 0) % 128 == 3 and rd8(b, 0) % 128 == 2 and rd8(a, 1) == rd8(b, 1) and rd32(a, 4) == rd32(b, 4) then
+                repeats(r)
+            else
+                Cons(a, repeats(r))
+
+fn xw_events(h) =
+    if xw_alive(h) == 0 then
+        Nil
+    else
+        let p = xw_pump() in
+        let n = ld(wn(h, w_n())) in
+        if ld(s_fd()) < 0 then
+            (let z = sv(wn(h, w_alive()), 0) in [ev("quit", 18, 0, 0, 0, 0, 0, 0, 0)])
+        else if n == 0 then
+            Nil
+        else
+            let b = area(a_ring(h), 32 * n) in
+            let z = sv(wn(h, w_n()), 0) in
+            let es = seq_map(seq_range(0, buf_len(b) / 32), fn(i) => buf_to_str(b, 32 * i, 32)) in
+            seq_flat(seq_map(repeats(es), fn(e) => one_event(h, e)))
+
+priv fn seq_flat(xs) = seq_rev(seq_fold(xs, Nil, fn(acc, x) => seq_fold(x, acc, fn(a, y) => Cons(y, a))))
+
+fn xw_held(vk) = if vk < 0 or vk > 255 or not xw_ready() then 0 else let z = xw_pump() in ld(s_held() + vk)
+
+fn xw_key(vk) = {down: xw_held(vk), toggled: if not xw_ready() then 0 else let s = ld(s_mods()) in if vk == 20 and bit_and(s, 2) != 0 or vk == 144 and bit_and(s, 16) != 0 then 1 else 0}
+
+# Alt+Tab, the Super key and the like go to the program while its window is in front (the hook of Windows). Another
+# window coming to the front ends it, and it comes back with the focus.
+priv fn grab(h) =
+    let r = ask(xw_request(31, 1, u32(ld(wn(h, w_xid()))) + u32(0) + "\x01\x01\0\0"), 0) in
+    let ok = r.ok and rd8(r.head, 1) == 0 in
+    let z = if ok then sv(s_grab(), h) else 0 in
+    ok
+
+priv fn ungrab() = let a = tell(xw_request(32, 0, u32(0))) in let z = sv(s_grab(), 0) in a
+
+fn xw_grab_keys(h, on) =
+    if xw_alive(h) == 0 then
+        0
+    else if on == 0 then
+        let w = if ld(s_want()) == h then sv(s_want(), 0) else 0 in
+        let u = if ld(s_grab()) == h then ungrab() else false in
+        1
+    else
+        let w = sv(s_want(), h) in
+        if ld(s_grab()) == h or ld(s_front()) != h then
+            1
+        else if grab(h) then
+            1
+        else
+            0
+
+# A menu takes every click and key until it closes (GrabPointer, GrabKeyboard); a click elsewhere comes with a point
+# outside it.
+fn xw_grab_all(h) =
+    if xw_alive(h) == 0 then
+        0
+    else
+        let id = u32(ld(wn(h, w_xid()))) in
+        let p = ask(xw_request(26, 0, id + u16(76) + "\x01\x01" + u32(0) + u32(0) + u32(0)), 0) in
+        let k = ask(xw_request(31, 0, id + u32(0) + "\x01\x01\0\0"), 0) in
+        if p.ok and rd8(p.head, 1) == 0 then
+            1
+        else
+            0
+
+fn xw_ungrab_all() = if xw_ready() and tell(xw_request(27, 0, u32(0))) and tell(xw_request(32, 0, u32(0))) then 1 else 0
+
+# The mouse on the whole screen, and what a window sees as the same point.
+fn xw_pointer_in(h) =
+    let r = if xw_ready() then ask(xw_request(38, 0, u32(if h > 0 then ld(wn(h, w_xid())) else ld(s_root()))), 0) else no_answer() in
+    {ok: r.ok, x: rs16(r.head, 16), y: rs16(r.head, 18), wx: rs16(r.head, 20), wy: rs16(r.head, 22), mask: rd16(r.head, 24)}
+
+fn xw_pointer() = xw_pointer_in(0)
+
+fn xw_to_client(h, x, y) =
+    let r = if xw_alive(h) == 1 then ask(xw_request(40, 0, u32(ld(s_root())) + u32(ld(wn(h, w_xid()))) + u16(bit_and(x, 65535)) + u16(bit_and(y, 65535))), 0) else no_answer() in
+    {ok: r.ok, x: rs16(r.head, 12), y: rs16(r.head, 14)}
+
+fn xw_warp(h, x, y) =
+    if xw_alive(h) == 1 and tell(xw_request(41, 0, u32(0) + u32(ld(wn(h, w_xid()))) + u32(0) + u32(0) + u16(x) + u16(y))) then
+        1
+    else
+        0
+
+# The pointer of a window: none (relative mouse) or the usual one. An empty 1 x 1 picture is a pointer nobody sees.
+fn xw_cursor(h, on) =
+    if xw_alive(h) == 0 then
+        0
+    else
+        let have = ld(s_hidden_cursor()) in
+        let id = if on or have != 0 then have else let p = new_id() in let c = new_id() in let root = u32(ld(s_root())) in let a = tell(xw_request(53, 1, u32(p) + root + u16(1) + u16(1))) in let g = new_id() in let b = tell(xw_request(55, 0, u32(g) + u32(p) + u32(4) + u32(0))) in let f = tell(xw_request(70, 0, u32(p) + u32(g) + u16(0) + u16(0) + u16(1) + u16(1))) in let d = tell(xw_request(93, 0, u32(c) + u32(p) + u32(p) + oct_repeat(0, 12) + u16(0) + u16(0))) in let z = sv(s_hidden_cursor(), c) in c in
+        if tell(xw_request(2, 0, u32(ld(wn(h, w_xid()))) + u32(16384) + u32(if on then 0 else id))) then
+            1
+        else
+            0
+
+# ---- Clipboard (text): one more window that is never shown owns it
+
+priv fn clip_window() =
+    let have = ld(s_clip_own() + 200) in
+    if have != 0 then
+        have
+    else
+        let id = create(ld(s_root()), 0 - 10, 0 - 10, 1, 1, true) in
+        let z = sv(s_clip_own() + 200, id) in
+        id
+
+fn xw_clip_set(text) =
+    if not xw_ready() or count(text) > xw_clip_max() then
+        0
+    else
+        let id = clip_window() in
+        let a = if text == "" then 0 else area_put(a_clip(), buf_from_str(text)) in
+        let z = put_all([{k: s_clip_n(), v: count(text)}, {k: s_pic_n(), v: 0}, {k: s_clip_own(), v: 1}, {k: s_clip_seq(), v: ld(s_clip_seq()) + 1}]) in
+        if tell(xw_request(22, 0, u32(id) + u32(xw_atom("CLIPBOARD")) + u32(0))) then 1 else 0
+
+priv fn clip_own() = let n = ld(s_clip_n()) in if n == 0 then "" else buf_to_str(area(a_clip(), n), 0, n)
+
+# A picture (packed DIB, as Windows gives it) for the other programs of this computer.
+fn xw_clip_set_image(dib) =
+    let b = if xw_ready() then dib_to_bmp(dib) else "" in
+    if b == "" then
+        0
+    else
+        let id = clip_window() in
+        let a = area_put(a_pic(), buf_from_str(b)) in
+        let z = put_all([{k: s_clip_n(), v: 0}, {k: s_pic_n(), v: count(b)}, {k: s_clip_own(), v: 1}, {k: s_clip_seq(), v: ld(s_clip_seq()) + 1}]) in
+        if tell(xw_request(22, 0, u32(id) + u32(xw_atom("CLIPBOARD")) + u32(0))) then 1 else 0
+
+priv fn clip_pic() = let n = ld(s_pic_n()) in if n < 1 then "" else buf_to_str(area(a_pic(), n), 0, n)
+
+# ChangeProperty for any size the server takes in one request (BIG-REQUESTS); false = too large.
+priv fn put_prop(win, prop, kind, data) =
+    let units = 6 + (count(data) + 3) / 4 in
+    if units <= 65535 then
+        tell(xw_prop_request(win, prop, kind, 8, data))
+    else if 4 * units + 4 > ld(s_max()) then
+        false
+    else
+        tell("\x12\0\0\0" + u32(units + 1) + u32(win) + u32(prop) + u32(kind) + "\x08\0\0\0" + u32(count(data)) + padded(data))
+
+# Another program wants what this one put there, in one of the forms offered.
+priv fn give_clip(e) =
+    let asker = rd32(e, 12) in
+    let target = rd32(e, 20) in
+    let prop = if rd32(e, 24) == 0 then target else rd32(e, 24) in
+    let utf = xw_atom("UTF8_STRING") in
+    let pic = ld(s_pic_n()) > 0 in
+    let list = if pic then u32(xw_atom("image/png")) + u32(xw_atom("image/bmp")) else u32(utf) + u32(31) in
+    let ok = if ld(s_clip_own()) != 1 then false
+        else if target == xw_atom("TARGETS") then tell(xw_prop_request(asker, prop, 4, 32, u32(target) + list))
+        else if pic and target == xw_atom("image/bmp") then put_prop(asker, prop, target, clip_pic())
+        else if pic and target == xw_atom("image/png") then put_prop(asker, prop, target, dib_to_png(dib_from_bmp(clip_pic())))
+        else if not pic and (target == utf or target == 31) then put_prop(asker, prop, target, clip_own())
+        else false in
+    tell(xw_request(25, 0, u32(asker) + u32(0) + "\x1f\0\0\0" + u32(rd32(e, 4)) + u32(asker) + u32(rd32(e, 16)) + u32(target) + u32(if ok then prop else 0) + oct_repeat(0, 8)))
+
+priv fn clip_mine() = let z = xw_pump() in ld(s_clip_own()) == 1
+
+fn xw_clip_text() =
+    if not xw_ready() then
+        ""
+    else if clip_mine() then
+        clip_own()
+    else
+        clip_fetch("UTF8_STRING", xw_clip_max())
+
+# The picture in the clipboard as a packed DIB, "" when there is none.
+fn xw_clip_image() =
+    if not xw_ready() then
+        ""
+    else if clip_mine() then
+        dib_from_bmp(clip_pic())
+    else
+        let ts = clip_fetch("TARGETS", 4096) in
+        let has = fn(name) => seq_any(seq_range(0, count(ts) / 4), fn(i) => rd32(ts, 4 * i) == xw_atom(name)) == 1 in
+        if has("image/bmp") then dib_from_bmp(clip_fetch("image/bmp", dib_max() + 14))
+        else if has("image/png") then dib_from_png(clip_fetch("image/png", dib_max()))
+        else ""
+
+# The files copied in the file manager.
+fn xw_clip_files() =
+    if not xw_ready() or clip_mine() then
+        Nil
+    else
+        xw_uri_paths(clip_fetch("text/uri-list", drop_max()))
+
+priv fn clip_fetch(target, most) = clip_fetch_at(xw_atom("CLIPBOARD"), xw_atom(target), 0, most)
+
+priv fn clip_fetch_at(sel, target, at_ms, most) =
+    let id = clip_window() in
+    let prop = xw_atom("LUMEDESK_CLIP") in
+    let d = tell(xw_request(19, 0, u32(id) + u32(prop))) in
+    let g = sv(s_clip_got(), 0) in
+    let a = tell(xw_request(24, 0, u32(id) + u32(sel) + u32(target) + u32(prop) + u32(at_ms))) in
+    let got = clip_wait(clock() + 1500) in
+    let r = if got == 2 then clip_take(id, prop, most) else {kind: 0, data: ""} in
+    if r.kind != 0 and r.kind == xw_atom("INCR") then
+        clip_pieces(id, prop, most, "", clock() + 3000)
+    else
+        r.data
+
+priv fn clock() = os_monotonic_ns() / 1000000
+
+priv fn clip_wait(until) =
+    let z = xw_pump() in
+    let g = ld(s_clip_got()) in
+    if g != 0 or clock() >= until or ld(s_fd()) < 0 then
+        g
+    else
+        let w = os_sleep_ms(3) in
+        clip_wait(until)
+
+# The property, taken away as it is read; longer than most = nothing.
+priv fn clip_take(id, prop, most) =
+    let r = ask(xw_request(20, 1, u32(id) + u32(prop) + u32(0) + u32(0) + u32((most + 3) / 4)), most + 4) in
+    if not r.ok or rd32(r.head, 8) == 0 then {kind: 0, data: ""}
+    else if rd32(r.head, 12) > 0 then {kind: 1, data: ""}
+    else {kind: rd32(r.head, 8), data: slice(r.data, 0, rd32(r.head, 16) * rd8(r.head, 1) / 8)}
+
+# A large content comes in pieces (INCR): each one is taken away and the owner puts the next; an empty one ends it.
+priv fn clip_pieces(id, prop, most, acc, until) =
+    let r = clip_take(id, prop, most) in
+    if r.kind != 0 and r.data == "" then
+        (if r.kind == 1 then "" else acc)
+    else if count(acc) + count(r.data) > most or clock() >= until or ld(s_fd()) < 0 then
+        ""
+    else if r.kind != 0 then
+        clip_pieces(id, prop, most, acc + r.data, clock() + 3000)
+    else
+        let z = os_sleep_ms(3) in
+        let p = xw_pump() in
+        clip_pieces(id, prop, most, acc, until)
+
+fn xw_clip_seq() = if xw_ready() then let z = xw_pump() in ld(s_clip_seq()) else 0
+
+# ---- Tests (pure; the real server is tried by the page tests on a virtual screen)
+
+fn test_xw_dpi() = xw_dpi_of("a: b\nXft.dpi:\t120\nXft.rgba: none\n") == 120 and xw_dpi_of("") == 96 and xw_dpi_of("Xft.dpi: 9") == 96 and xw_dpi_of("Xft.dpi: 99999999999999999999") == 96
+
+fn test_xw_scan() = xw_scan(38) == {scan: 30, ext: 0} and xw_scan(105) == {scan: 29, ext: 1} and xw_scan(111) == {scan: 72, ext: 1} and xw_scan(119) == {scan: 83, ext: 1} and xw_scan(36) == {scan: 28, ext: 0} and xw_scan(97) == {scan: 115, ext: 0}
+
+# Every key Windows would name keeps its place when it goes to X and comes back.
+fn test_xw_scan_round_trip() = seq_all(seq_range(1, 89), fn(s) => let c = x11_keycode(s, false) in c == 0 or c > 96 or xw_scan(c) == {scan: s, ext: 0}) == 1
+
+fn test_xw_vk() = xw_vk(30, 0, 97, false) == 65 and xw_vk(16, 0, 97, false) == 65 and xw_vk(2, 0, 38, false) == 49 and xw_vk(11, 0, 224, false) == 48 and xw_vk(59, 0, 0, false) == 112 and xw_vk(87, 0, 0, false) == 122 and xw_vk(83, 1, 0, false) == 46 and xw_vk(71, 0, 0, true) == 103 and xw_vk(71, 0, 0, false) == 36 and xw_vk(44, 0, 1103, false) == 90 and xw_vk(29, 0, 0, false) == 17 and xw_vk(28, 0, 0, false) == 13
+
+fn test_xw_sym() =
+    let m = u32(113) + u32(81) + u32(113) + u32(81) + u32(64) + u32(2009) in
+    xw_sym(m, 6, 0, 0, 0) == 113 and xw_sym(m, 6, 0, 0, 1) == 81 and xw_sym(m, 6, 0, 0, 2) == 64 and xw_sym(m, 6, 0, 1, 1) == 81 and xw_sym(u32(65289), 1, 0, 0, 1) == 65289 and xw_sym("", 0, 0, 0, 0) == 0
+
+fn test_xw_compose() =
+    xw_compose(65105, 97) == [225] and xw_compose(65107, 111) == [245] and xw_compose(65105, 99) == [231] and xw_compose(65106, 32) == [94] and xw_compose(65105, 98) == [180, 98] and xw_compose(0, 120) == [120] and xw_compose(65105, 13) == [13] and xw_is_dead(65105) and not xw_is_dead(97) and seq_all(dead_marks(), fn(d) => utf8_len(d.from) == utf8_len(d.to) and utf8_len(d.alone) == 1) == 1
+
+fn test_xw_char() = xw_char(97) == 97 and xw_char(231) == 231 and xw_char(8364) == 8364 and xw_char(16777216 + 8364) == 8364 and xw_char(65293) == 13 and xw_char(65457) == 49 and xw_char(65505) == 0 and xw_char(65454) == 46 and xw_char(1729) == 1072
+
+fn test_xw_level() = xw_level(0, 97, 65) == 0 and xw_level(1, 97, 65) == 1 and xw_level(2, 97, 65) == 1 and xw_level(3, 97, 65) == 0 and xw_level(2, 49, 33) == 0 and xw_level(16, 65436, 65457) == 1 and xw_level(128, 113, 81) == 2 and xw_level(129, 113, 81) == 3
+
+fn test_xw_repeats() =
+    let k = fn(t, c, at_ms) => chr(t) + chr(c) + "\0\0" + u32(at_ms) + oct_repeat(0, 24) in
+    repeats([k(2, 38, 1), k(3, 38, 9), k(2, 38, 9), k(3, 38, 20)]) == [k(2, 38, 1), k(2, 38, 9), k(3, 38, 20)]
+
+fn test_xw_requests() = xw_request(8, 0, u32(5)) == "\x08\0\x02\0\x05\0\0\0" and count(xw_prop_request(1, 2, 3, 8, "abc")) == 28 and xw_button_of(3) == 2 and xw_button_of(2) == 3 and xw_px(9, 96) == 12
+
+fn test_xw_not_linux() = os_platform() == "linux" or not xw_ready() and xw_open("x", 10, 10) == 0 and xw_events(1) == Nil and xw_alive(1) == 0 and xw_clip_text() == ""

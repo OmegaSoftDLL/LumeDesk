@@ -9,7 +9,7 @@
 # coordinator's ack the new identity is saved first, then the mesh is reopened with it (new Noise key for the
 # control channel, new key for the peers). A refusal or no answer within nkr_ack_wait_s() waits 30 s ... 1 h.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/wire
 use ../crypto/crypto
@@ -32,6 +32,11 @@ priv fn meta_path() =
     storage.join_path(storage.join_path(if b.ok then b.base else ".", wire.dir_config()), "node-key.txt")
 
 priv fn words(s) = seq_filter(seq_fold(seq_range(0, count(s)), {xs: Nil, cur: ""}, fn(acc, i) => if at(s, i) == " " or at(s, i) == "\n" then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {xs: acc.xs, cur: acc.cur + at(s, i)}).xs, fn(w) => w != "")
+
+# The sequence of the key in use, for the proof of the EnrollRequest (16 §31).
+fn nkr_sequence(now_s) =
+    let p = meta_path() in
+    (nkr_parse(if fs_path_exists(p) == 1 then fs_read_file(p) else "", now_s)).seq
 
 priv fn digits(w) = count(w) >= 1 and count(w) <= 18 and seq_all(seq_range(0, count(w)), fn(i) => ord(at(w, i)) >= 48 and ord(at(w, i)) <= 57) == 1
 
@@ -72,7 +77,8 @@ priv fn apply(r, h, now_s) =
         {r: r1, h: h, log: ["node key rotation: bad new key: " + ni.err]}
     else
         let z = node.node_shut(h.t.node) in
-        let o = node.open_mesh(ni.id, r.args.server_pub, r.args.server, r.args.ccfg, r.args.sock, r.args.relay_only) in
+        let cc = r.args.ccfg in
+        let o = node.open_mesh(ni.id, r.args.server_pub, r.args.server, {cc with key_seq: m.seq}, r.args.sock, r.args.relay_only) in
         if not o.ok then
             # The identity is saved: a restart by the supervisor comes back with the new key.
             (let q = os_exit(75) in {r: r1, h: h, log: ["node key rotation: cannot reopen the mesh: " + o.err]})

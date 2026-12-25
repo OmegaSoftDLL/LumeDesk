@@ -97,7 +97,7 @@ priv fn verify_proof(v, host_id, challenge, nonce, proof) =
 
 # ---- Contrato: a janela de validade [emitido, expira) não é vazia quando emitido < expira
 
-priv fn duration(emitted, expires)
+priv fn duration(emitted: int, expires: int)
   requires emitted >= 0 and expires > emitted
   ensures result >= 1
 = expires - emitted

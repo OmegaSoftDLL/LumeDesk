@@ -1,13 +1,13 @@
 # packet_rules.src — packet-filter rules between the policy, the wire and the filter
 #
 #   rules_for(p, has_policy, goal, nodes) -> {ok, err, wire}
-#       coordinator side: the FilterRule list (control_vpn.src shape) for the node goal = {id, user, ips, tags},
+#       coordinator side: the FilterRule list (control_vpn.src shape) for the node goal = {id, user, ips, tags, nets},
 #       from policy.compile_to; without a policy file, one rule "everything from the tenant's mesh ranges"
 #   rules_of_wire(wire) -> [filter rule]       node side: the rules filter.src applies; a rule with a CIDR that does
 #       not parse is dropped whole (fail closed: a bad source must not widen into "anyone")
-#   allow_tenant(goal_ips) -> wire              the rule used without a policy (and when a Rust coordinator sends none)
+#   allow_tenant(goal) -> wire                  the rule used without a policy (and when a Rust coordinator sends none)
 
-use seq
+use std/seq
 use ../codec/address
 use ../codec/octets
 use ../policy/policy
@@ -29,17 +29,34 @@ fn mesh_v6_of(ips) =
     let v6 = seq_filter(ips, fn(ip) => ip.v == 6 and count(ip.b) == 16 and oct_on(ip.b, 0) == 253) in
     if v6 == Nil then mesh_v6_text() else address.v6_text(oct_take((seq_nth(v6, 0)).b, 6) + oct_repeat(0, 10)) + "/48"
 
-fn allow_tenant(goal_ips) = [{srcs: [mesh_v4_text(), mesh_v6_of(goal_ips)], dsts: seq_map(goal_ips, fn(ip) => {cidr: host_cidr(ip), first: 0, last: 65535}), protos: Nil}]
+# A network behind the machine as destinations. The exit (0.0.0.0/0) becomes the list of public networks: as a single
+# CIDR it would also open the machine's own addresses and the network it stands in.
+priv fn nets_dsts(nets, first, last) = seq_map(seq_flatten(seq_map(nets, fn(c) => if routes.is_exit(c) then routes.routes_public_part(c) else [c])), fn(c) => {cidr: routes.cidr_text(c), first: first, last: last})
+
+priv fn own_dsts(ips, first, last) = seq_map(ips, fn(ip) => {cidr: host_cidr(ip), first: first, last: last})
+
+fn allow_tenant(goal) = [{srcs: [mesh_v4_text(), mesh_v6_of(goal.ips)], dsts: seq_concat(own_dsts(goal.ips, 0, 65535), nets_dsts(goal.nets, 0, 65535)), protos: Nil}]
+
+# A filter that lets nothing in. An empty list on the wire reads as "no filter came" in nodes up to 0.4.5, which then let
+# the whole network in; a rule from this machine to itself matches no packet of anyone else (its source is checked first).
+fn deny_all(goal_ips) = [{srcs: seq_map(goal_ips, host_cidr), dsts: seq_map(goal_ips, fn(ip) => {cidr: host_cidr(ip), first: 0, last: 65535}), protos: Nil}]
+
+# Without a policy, while a machine of another network is visible to this one (an ID looked up): only its own network.
+fn rules_of_peers(goal, nodes) =
+    let ips = seq_flatten(seq_map(nodes, fn(n) => n.ips)) in
+    if ips == Nil then deny_all(goal.ips) else [{srcs: seq_map(ips, host_cidr), dsts: seq_concat(own_dsts(goal.ips, 0, 65535), nets_dsts(goal.nets, 0, 65535)), protos: Nil}]
 
 fn rules_for(p, has_policy, goal, nodes) =
     if not has_policy then
-        {ok: true, err: "", wire: allow_tenant(goal.ips)}
+        {ok: true, err: "", wire: allow_tenant(goal)}
     else
         let c = policy.compile_to(p, goal, nodes) in
         if not c.ok then
-            {ok: false, err: c.err, wire: Nil}
+            {ok: false, err: c.err, wire: deny_all(goal.ips)}
+        else if c.rules == Nil then
+            {ok: true, err: "", wire: deny_all(goal.ips)}
         else
-            {ok: true, err: "", wire: seq_map(c.rules, fn(r) => {srcs: seq_map(r.src_ips, fn(ip) => host_cidr(ip)), dsts: seq_map(goal.ips, fn(ip) => {cidr: host_cidr(ip), first: r.from, last: r.until}), protos: protos_of(r.proto)})}
+            {ok: true, err: "", wire: seq_map(c.rules, fn(r) => {srcs: seq_map(r.src_ips, fn(ip) => host_cidr(ip)), dsts: seq_concat(if r.own then own_dsts(goal.ips, r.from, r.until) else Nil, nets_dsts(r.nets, r.from, r.until)), protos: protos_of(r.proto)})}
 
 priv fn one_of_wire(r) =
     let ss = seq_map(r.srcs, fn(t) => routes.cidr_parse(t)) in
@@ -55,7 +72,7 @@ fn rules_of_wire(wire) = seq_fold(wire, Nil, fn(acc, r) => seq_concat(acc, one_o
 
 priv fn ip(t) = (address.read_ip(t)).ip
 
-priv fn packet_rules_node(id, user, ips, tags) = {id: id, user: user, ips: seq_map(ips, fn(t) => ip(t)), tags: tags, country: ""}
+priv fn packet_rules_node(id, user, ips, tags) = {id: id, user: user, ips: seq_map(ips, fn(t) => ip(t)), tags: tags, country: "", nets: Nil}
 
 # 15 §8 item 1 on the coordinator side: group:ops -> tag:prod:22/tcp becomes one rule for the server.
 fn test_prl_from_policy() =
@@ -66,6 +83,15 @@ fn test_prl_from_policy() =
     let w = seq_nth(r.wire, 0) in
     r.ok and count(r.wire) == 1 and w.srcs == ["100.64.0.1/32"] and w.protos == [6] and (seq_nth(w.dsts, 0)).cidr == "100.64.0.3/32" and (seq_nth(w.dsts, 0)).first == 22 and (seq_nth(w.dsts, 0)).last == 22
 
+# A policy that gives this machine no rule, or a broken one, closes it; it never reads as "no filter".
+fn test_prl_no_rule_is_closed() =
+    let p = (policy.policy_parse("{\"acls\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"tag:prod:22\"]}]}")).p in
+    let alice = packet_rules_node("a", "alice@x", ["100.64.0.1"], Nil) in
+    let bob = packet_rules_node("b", "bob@x", ["100.64.0.2"], Nil) in
+    let w = (rules_for(p, true, alice, [alice, bob])).wire in
+    let peers = rules_of_peers(alice, [bob]) in
+    count(w) == 1 and (seq_nth(w, 0)).srcs == ["100.64.0.1/32"] and (seq_nth(peers, 0)).srcs == ["100.64.0.2/32"] and rules_of_peers(alice, Nil) == w
+
 fn test_prl_no_policy_and_wire() =
     let w = rules_for(policy.empty(), false, packet_rules_node("s", "", ["100.64.0.3"], Nil), Nil) in
     let rs = rules_of_wire(w.wire) in
@@ -74,3 +100,16 @@ fn test_prl_no_policy_and_wire() =
 
 fn test_mesh_v6_of() =
     mesh_v6_of([(address.read_ip("198.19.0.5")).ip, (address.read_ip("fd11:2233:4455::5")).ip]) == "fd11:2233:4455::/48" and mesh_v6_of([(address.read_ip("198.19.0.5")).ip]) == mesh_v6_text()
+
+# What goes through a gateway enters only with its route approved, and an exit opens neither itself nor private networks.
+fn test_prl_gateway() =
+    let net = fn(t) => (routes.cidr_parse(t)).c in
+    let gw = {(packet_rules_node("g", "", ["100.64.0.9"], Nil)) with nets: [net("192.168.50.0/24"), net("0.0.0.0/0")]} in
+    let none = (policy.policy_parse("{}")).p in
+    let only = (policy.policy_parse("{\"acls\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"autogroup:internet:443\"]}]}")).p in
+    let hit = fn(wire, t, port) => seq_any(rules_of_wire(wire), fn(r) => seq_any(r.dsts, fn(d) => routes.cidr_contains(d.c, ip(t)) and port >= d.first and port <= d.last) == 1) == 1 in
+    let a = (rules_for(none, false, gw, [gw])).wire in
+    let b = (rules_for(only, true, gw, [packet_rules_node("a", "", ["100.64.0.1"], Nil), gw])).wire in
+    let c = (rules_for(none, false, {gw with nets: Nil}, [gw])).wire in
+    hit(a, "192.168.50.7", 80) and hit(a, "1.1.1.1", 443) and hit(a, "100.64.0.9", 22) and not hit(a, "192.168.1.1", 80) and not hit(a, "10.0.0.1", 80)
+        and hit(b, "1.1.1.1", 443) and not hit(b, "1.1.1.1", 80) and not hit(b, "100.64.0.9", 443) and not hit(b, "192.168.50.7", 443) and not hit(c, "192.168.50.7", 80) and not hit(c, "1.1.1.1", 443)

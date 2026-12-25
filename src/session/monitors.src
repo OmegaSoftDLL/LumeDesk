@@ -7,7 +7,7 @@
 #          resumo(estado) -> {tem, texto}
 # Os índices no fio são os do agente; o cliente traduz posição (tecla 1–9) para índice.
 
-use seq
+use std/seq
 
 priv fn shift() = 1
 
@@ -35,9 +35,11 @@ fn select(cat, idx) =
     else
         {ok: false, err: "monitor_desconhecido", cat: cat}
 
-# build_catalog: enumeração vazia vira um monitor sintético; --display inexistente mantém o padrão.
+# build_catalog: no monitors becomes one synthetic monitor; a --display that does not exist keeps the default, the primary
+# monitor. preferred < 0 = none was asked for: until 17/12/2026 the default was monitor 0, which on a computer with two
+# may be the secondary one, so the session opened on the wrong screen.
 fn catalog_or_synthetic(ds, preferred) =
-    let c = if ds == Nil then catalog([synthetic(preferred)]) else catalog(ds) in
+    let c = if ds == Nil then catalog([synthetic(if preferred < 0 then 0 else preferred)]) else catalog(ds) in
     (select(c, preferred)).cat
 
 fn list(cat) = {displays: cat.displays, active_display_index: cat.active}
@@ -100,12 +102,12 @@ fn select_display(idx) = {display_index: idx, width: 0, height: 0, restore: fals
 fn monitors_resize(idx, w, h, restore) = {display_index: idx, width: w, height: h, restore: restore}
 
 # Próxima e anterior posição no catálogo, com volta: nunca saem da lista.
-fn pos_following(cur, n)
+fn pos_following(cur: int, n: int)
   requires n >= 1 and cur >= 0 and cur < n
   ensures result >= 0 and result < n
 = if cur + 1 >= n then 0 else cur + 1
 
-fn pos_previous(cur, n)
+fn pos_previous(cur: int, n: int)
   requires n >= 1 and cur >= 0 and cur < n
   ensures result >= 0 and result < n
 = if cur == 0 then n - 1 else cur - 1
@@ -150,3 +152,8 @@ fn test_mon_summary() =
     let ds = [mon(0, "\\\\.\\DISPLAY1", true), mon(1, "\\\\.\\DISPLAY2", false), mon(3, "\\\\.\\DISPLAY4", false)] in
     let r = digest({displays: ds, active: 3}) in
     not (digest(state_empty())).has and r.has and r.text == "display 3/3: \\\\.\\DISPLAY4" and (digest({displays: [mon(0, "", true), mon(1, "", false)], active: 0})).text == "display 1/2" and (select_display(3)).display_index == 3
+
+# Without --display the session opens on the primary monitor, even when monitor 0 is another one.
+fn test_monitors_default_is_primary() =
+    let two = [{(synthetic(0)) with primary: false}, {(synthetic(1)) with primary: true}] in
+    (catalog_or_synthetic(two, 0 - 1)).active == 1 and (catalog_or_synthetic(two, 0)).active == 0 and (catalog_or_synthetic(two, 7)).active == 1 and (catalog_or_synthetic(Nil, 0 - 1)).active == 0

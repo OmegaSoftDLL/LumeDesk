@@ -11,15 +11,17 @@
 # otherwise LAN, and the target must be an ip:port address. --server without the other two is an error, as with
 # clap's requires_all.
 
-use seq
+use std/seq
 use ../codec/invite
 use ../codec/strings
 use ../codec/address
 use files
+use port_forward
+use ../codec/proxy
 
-priv fn defaults() = {security_key: false, tabs: false, color444: false, audio: true, audio_channels: 2, mute_remote: false, on_connect: "", target: "", words: Nil, fingerprint: "", join: "", share: "", server: "", server_key: "", preauth: "", relay_only: false, key_file: "", password: "", has_password: false, totp: "", view_only: false, gui: false, no_clipboard: false, receive_dir: "", send_files: Nil, mesh: false, help: false, srp: false, only: "", ident: ""}
+priv fn defaults() = {lock_key: "", security_key: false, forward: "", proxy: "", admin: false, tabs: false, color444: false, h265: false, audio: true, audio_channels: 2, mute_remote: false, on_connect: "", target: "", words: Nil, fingerprint: "", join: "", share: "", server: "", server_key: "", preauth: "", relay_only: false, key_file: "", password: "", has_password: false, totp: "", view_only: false, gui: false, no_clipboard: false, receive_dir: "", send_files: Nil, mesh: false, help: false, srp: false, only: "", ident: ""}
 
-priv fn asks_value(n) = n == "--on-connect" or n == "--join" or n == "--share" or n == "--fingerprint" or n == "--server" or n == "--server-key" or n == "--preauth-key" or n == "--key-file" or n == "--password" or n == "--totp" or n == "--receive-dir" or n == "--send-file"
+priv fn asks_value(n) = n == "--on-connect" or n == "--join" or n == "--share" or n == "--fingerprint" or n == "--server" or n == "--server-key" or n == "--preauth-key" or n == "--key-file" or n == "--password" or n == "--totp" or n == "--receive-dir" or n == "--send-file" or n == "--forward" or n == "--proxy"
 
 priv fn with_value(c, n, v) =
     if n == "--join" then {c with join: v}
@@ -33,6 +35,8 @@ priv fn with_value(c, n, v) =
     else if n == "--password" then {c with password: v, has_password: true}
     else if n == "--totp" then {c with totp: v}
     else if n == "--receive-dir" then {c with receive_dir: v}
+    else if n == "--forward" then {c with forward: v}
+    else if n == "--proxy" then {c with proxy: v}
     else {c with send_files: seq_concat(c.send_files, [v])}
 
 priv fn fail(e) = {ok: false, err: e, c: defaults()}
@@ -52,12 +56,15 @@ priv fn read_go(xs, c) = match xs
         else if a == "--view-only" then read_go(t, {c with view_only: true})
         else if a == "--gui" then read_go(t, {c with gui: true})
         else if a == "--terminal" then read_go(t, {c with only: "terminal"})
+        else if a == "--admin-terminal" then read_go(t, {c with only: "terminal", admin: true})
         else if a == "--files" then read_go(t, {c with only: "files"})
         else if a == "--chat" then read_go(t, {c with only: "chat"})
+        else if a == "--drop" then read_go(t, {c with only: "drop"})
         else if a == "--srp" then read_go(t, {c with srp: true})
         else if a == "--no-clipboard" then read_go(t, {c with no_clipboard: true})
         else if a == "--no-audio" then read_go(t, {c with audio: false})
         else if a == "--full-color" then read_go(t, {c with color444: true})
+        else if a == "--h265" then read_go(t, {c with h265: true})
         else if a == "--security-key" then read_go(t, {c with security_key: true})
         else if a == "--tabs" then read_go(t, {c with tabs: true})
         else if a == "--surround" then read_go(t, {c with audio_channels: 6})
@@ -70,26 +77,41 @@ priv fn or_else(v, alt) = if v != "" then v else alt
 
 priv fn join_words(ws) = seq_fold(ws, "", fn(acc, w) => if acc == "" then w else acc + " " + w)
 
+# `lumedesk send <computer> <file>...`: the first word is the computer, the others are the files (16 §28).
+priv fn drop_words(c) =
+    if c.only != "drop" or count(c.words) < 2 then
+        c
+    else
+        {c with words: seq_take(c.words, 1), send_files: seq_concat(c.send_files, seq_drop(c.words, 1))}
+
 fn read_client_args(args, env) =
     let r = read_go(args, defaults()) in
     if not r.ok then
         r
     else
-        let c0 = r.c in
-        let c1 = {c0 with target: join_words(c0.words), server: or_else(c0.server, env("LUMEDESK_SERVER")), server_key: or_else(c0.server_key, env("LUMEDESK_SERVER_KEY")), preauth: or_else(c0.preauth, env("LUMEDESK_PREAUTH_KEY")), key_file: or_else(c0.key_file, env("LUMEDESK_CLIENT_KEY_FILE")), password: if c0.has_password then c0.password else env("LUMEDESK_PASSWORD"), receive_dir: or_else(c0.receive_dir, files.default_receive_dir(env))} in
+        let c0 = drop_words(r.c) in
+        let c1 = {c0 with proxy: or_else(c0.proxy, env("LUMEDESK_PROXY")), target: join_words(c0.words), server: or_else(c0.server, env("LUMEDESK_SERVER")), server_key: or_else(c0.server_key, env("LUMEDESK_SERVER_KEY")), preauth: or_else(c0.preauth, env("LUMEDESK_PREAUTH_KEY")), key_file: or_else(c0.key_file, env("LUMEDESK_CLIENT_KEY_FILE")), password: if c0.has_password then c0.password else env("LUMEDESK_PASSWORD"), receive_dir: or_else(c0.receive_dir, files.default_receive_dir(env))} in
         let j = invite.invite_apply(strings.trim(c1.join), c1.server, c1.server_key, c1.preauth) in
-        let c = {c1 with server: j.server, server_key: j.server_key, preauth: j.preauth} in
+        let c = {c1 with server: j.server, server_key: j.server_key, preauth: j.preauth, lock_key: j.lock_key} in
         if not j.ok then
             fail(j.err)
         else if c.help then
             {ok: true, err: "", c: c}
+        else if not (proxy.prx_parse(c.proxy)).ok then
+            fail("invalid value for '--proxy' (like http://host:3128 or socks5://user:password@host:1080)")
+        else if not (port_forward.pfw_rules(c.forward)).ok then
+            fail("invalid value '" + c.forward + "' for '--forward' (like 8080=127.0.0.1:3389,2222=22; at most 8)")
         else if c.words == Nil then
             fail("the following required arguments were not provided: <TARGET>...")
         else if c.server != "" and c.server_key == "" then
             fail("the following required arguments were not provided: --server-key <SERVER_KEY>")
         else if c.server != "" and c.preauth == "" then
             fail("the following required arguments were not provided: --preauth-key <PREAUTH_KEY>")
-        else if c.password == "" and not c0.has_password and c.share == "" then
+        else if c.only == "drop" and c.send_files == Nil then
+            fail("usage: lumedesk send <computer> <file>...")
+        else if c.only == "drop" and c.server == "" then
+            fail("sending a file without a session needs the LumeDesk network: --join <invite>")
+        else if c.password == "" and not c0.has_password and c.share == "" and c.only != "drop" then
             fail("the following required arguments were not provided: --password <PASSWORD>")
         else
             let mesh = c.server != "" and c.server_key != "" and c.preauth != "" in
@@ -98,6 +120,12 @@ fn read_client_args(args, env) =
             else
                 {ok: true, err: "", c: {c with mesh: mesh}}
 
+fn test_client_args_drop() =
+    let no_env = fn(n) => "" in
+    let net = ["--drop", "--server", "c:1", "--server-key", "k", "--preauth-key", "p"] in
+    let a = read_client_args(seq_concat(net, ["office.lume", "a.txt", "b c.txt"]), no_env) in
+    a.ok and a.c.mesh and a.c.target == "office.lume" and a.c.send_files == ["a.txt", "b c.txt"] and a.c.password == "" and not (read_client_args(seq_concat(net, ["office.lume"]), no_env)).ok and not (read_client_args(["--drop", "office.lume", "a.txt"], no_env)).ok
+
 fn enroll_hostname(env) =
     let n = or_else(env("COMPUTERNAME"), env("HOSTNAME")) in
     if n == "" then
@@ -105,7 +133,7 @@ fn enroll_hostname(env) =
     else
         n + "-client"
 
-fn client_help() = "LumeDesk remote desktop client" + chr(10) + chr(10) + "Usage: lumedesk-client [OPTIONS] --password <PASSWORD> <TARGET>..." + chr(10) + chr(10) + "Arguments:" + chr(10) + "  <TARGET>...  LAN: ip:port of the agent. Mesh: mesh name, mesh address or a nine-digit QuickSupport ID" + chr(10) + chr(10) + "Options:" + chr(10) + "      --fingerprint <FINGERPRINT>  SHA-256 of the agent certificate (LAN; without it the first connection asks you to trust it)" + chr(10) + "      --on-connect <PROGRAM>       run PROGRAM TARGET PEER when the session opens" + chr(10) + "      --server <SERVER>            [env: LUMEDESK_SERVER=]" + chr(10) + "      --server-key <SERVER_KEY>    [env: LUMEDESK_SERVER_KEY=]" + chr(10) + "      --preauth-key <PREAUTH_KEY>  [env: LUMEDESK_PREAUTH_KEY=]" + chr(10) + "      --relay-only" + chr(10) + "      --key-file <KEY_FILE>        [env: LUMEDESK_CLIENT_KEY_FILE=]" + chr(10) + "      --password <PASSWORD>        [env: LUMEDESK_PASSWORD=]" + chr(10) + "      --share <ID:CODE>            join a live session someone shared (instead of the password)" + chr(10) + "      --totp <TOTP>" + chr(10) + "      --view-only" + chr(10) + "      --srp                        password exchange that never sends the password (LumeDesk agents; automatic on the mesh)" + chr(10) + "      --no-clipboard" + chr(10) + "      --no-audio                 do not play the sound of the other computer" + chr(10) + "      --full-color               ask for full colour (4:4:4): sharp coloured text, more bandwidth and CPU" + chr(10) + "  --security-key             let the remote computer use the security key plugged in here (asks each time; run as administrator)" + chr(10) + "      --tabs                     open as a tab of the LumeDesk window already open with --tabs (drag tabs between windows; # shows every computer as a preview)" + chr(10) + "      --surround                 ask for 5.1 sound" + chr(10) + "      --mute-remote              silence the speakers of the other computer during the session" + chr(10) + "      --receive-dir <RECEIVE_DIR>" + chr(10) + "      --send-file <SEND_FILE>" + chr(10) + "      --terminal                   only a terminal of that computer, without its screen" + chr(10) + "      --files                      only a window that sends the files dropped on it" + chr(10) + "      --chat                       only a chat window (files dropped on it are sent too)" + chr(10) + "  -h, --help"
+fn client_help() = "LumeDesk remote desktop client" + chr(10) + chr(10) + "Usage: lumedesk-client [OPTIONS] --password <PASSWORD> <TARGET>..." + chr(10) + chr(10) + "Arguments:" + chr(10) + "  <TARGET>...  LAN: ip:port of the agent. Mesh: mesh name, mesh address or a nine-digit QuickSupport ID" + chr(10) + chr(10) + "Options:" + chr(10) + "      --fingerprint <FINGERPRINT>  SHA-256 of the agent certificate (LAN; without it the first connection asks you to trust it)" + chr(10) + "      --on-connect <PROGRAM>       run PROGRAM TARGET PEER when the session opens" + chr(10) + "      --server <SERVER>            [env: LUMEDESK_SERVER=]" + chr(10) + "      --server-key <SERVER_KEY>    [env: LUMEDESK_SERVER_KEY=]" + chr(10) + "      --preauth-key <PREAUTH_KEY>  [env: LUMEDESK_PREAUTH_KEY=]" + chr(10) + "      --relay-only" + chr(10) + "      --admin-terminal             only a terminal, with the administrator rights of the person logged in there (that computer must allow it)" + chr(10) + "      --proxy <URL>                reach the network through http://[user:password@]host:port or socks5://... [env: LUMEDESK_PROXY=]" + chr(10) + "      --key-file <KEY_FILE>        [env: LUMEDESK_CLIENT_KEY_FILE=]" + chr(10) + "      --password <PASSWORD>        [env: LUMEDESK_PASSWORD=]" + chr(10) + "      --share <ID:CODE>            join a live session someone shared (instead of the password)" + chr(10) + "      --totp <TOTP>" + chr(10) + "      --view-only" + chr(10) + "      --srp                        password exchange that never sends the password (LumeDesk agents; automatic on the mesh)" + chr(10) + "      --no-clipboard" + chr(10) + "      --no-audio                 do not play the sound of the other computer" + chr(10) + "      --full-color               ask for full colour (4:4:4): sharp coloured text, more bandwidth and CPU" + chr(10) + "      --h265                     ask for H.265 when both computers can (Windows decodes it; less bandwidth)" + chr(10) + "  --security-key             let the remote computer use the security key plugged in here (asks each time; run as administrator)" + chr(10) + "      --tabs                     open as a tab of the LumeDesk window already open with --tabs (drag tabs between windows; # shows every computer as a preview)" + chr(10) + "      --surround                 ask for 5.1 sound" + chr(10) + "      --mute-remote              silence the speakers of the other computer during the session" + chr(10) + "      --receive-dir <RECEIVE_DIR>" + chr(10) + "      --send-file <SEND_FILE>" + chr(10) + "      --forward <PORT=HOST:PORT,...> ports of this computer (127.0.0.1) that lead to ports of the other one, or to what it reaches (it must allow it)" + chr(10) + "      --terminal                   only a terminal of that computer, without its screen" + chr(10) + "      --files                      only a window that sends the files dropped on it" + chr(10) + "      --chat                       only a chat window (files dropped on it are sent too)" + chr(10) + "  -h, --help"
 
 law exit_code_usage(x: int) = 2 > 0
 
@@ -171,7 +199,9 @@ fn test_cargs_only() =
 
 fn test_cargs_full_color() =
     let a = read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--full-color"], no_env) in
+    let hv = read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--h265"], no_env) in
     let b = read_client_args(["192.168.0.10:7070", "--password=s3cret12"], no_env) in
     let c = read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--tabs"], no_env) in
     let d = read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--security-key"], no_env) in
-    a.ok and a.c.color444 and b.ok and not b.c.color444 and not b.c.tabs and c.ok and c.c.tabs and d.ok and d.c.security_key and not b.c.security_key
+    let fw = read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--forward", "8080=80"], no_env) in
+    fw.ok and fw.c.forward == "8080=80" and not (read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--forward=80"], no_env)).ok and a.ok and a.c.color444 and b.ok and not b.c.color444 and hv.ok and hv.c.h265 and not a.c.h265 and not b.c.tabs and c.ok and c.c.tabs and d.ok and d.c.security_key and not b.c.security_key

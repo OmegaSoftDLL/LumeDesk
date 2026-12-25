@@ -20,7 +20,7 @@
 # ler_segredo(hex) aceita só 64 dígitos [0-9a-fA-F] (05 §9.3 item 10: o Rust
 # aceita "+" dentro de um par).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/strings
 use ../codec/wire

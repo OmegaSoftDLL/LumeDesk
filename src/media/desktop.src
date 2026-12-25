@@ -7,7 +7,7 @@
 # opened at all (a process of the user cannot open the secure desktop). Off Windows the answer is
 # "logged in, not locked", which keeps every prompt on.
 
-use winsys
+use std/winsys
 use ../codec/strings
 
 priv fn state_of(user, desktop_name, opened) =

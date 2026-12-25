@@ -25,14 +25,15 @@
 # todos marcaram as marcas do par são limpas. A resolução aceita FQDN,
 # hostname ou IPv4 e trata .lume e .omega como o mesmo nome (06, Notas).
 
-use seq
-use netctl
+use std/seq
+use std/netctl
 use ../codec/octets
 use ../codec/address
 use ../codec/strings
 use ../identity/identity
 use engine
 use ip_packet
+use ../crypto/mlkem
 
 fn port_mesh() = 7070
 
@@ -121,7 +122,9 @@ fn resolve_peer(ms, goal) =
         per_ip(ms, v4.ip)
     else
         let a = strings.lowercase(no_dot_final(goal)) in
-        seq_fold(ms.mesh_peers, {found: false, mesh_peer: ms.me}, fn(acc, p) => if not acc.found and match_name(p, a) then {found: true, mesh_peer: p} else acc)
+        # a machine of this network keeps its name against one of another network (an ID looked up)
+        let named = fn(ours, start) => seq_fold(ms.mesh_peers, start, fn(acc, p) => if not acc.found and (p.tenant == ms.me.tenant) == ours and match_name(p, a) then {found: true, mesh_peer: p} else acc) in
+        named(false, named(true, {found: false, mesh_peer: ms.me}))
 
 # ---- Relays
 
@@ -174,8 +177,10 @@ priv fn encapsulate(ms, d, data_bytes, now) =
             let e = engine.encapsulate(ms.m, d, ip.packet, now) in
             if e.ok then
                 {ms with m: e.m}
-            else if e.err == "epoca_do_par_desconhecida" then
-                enqueue(ms, d, data_bytes)
+            else if e.err == "epoca_do_par_desconhecida" or e.err == "pq_pendente" then
+                # e.m: the agreement on the post-quantum key starts with this packet, which waits for it. Until 21/12/2026
+                # both were dropped, and a new connection waited 3 s for a heartbeat and then for QUIC to try again.
+                enqueue({ms with m: e.m}, d, data_bytes)
             else
                 tally(ms, 1)
 
@@ -293,7 +298,14 @@ fn socket_send_ip(ms, dest, packet, now) =
         {ok: false, err: "nao_conectado", ms: ms}
     else
         let e = engine.encapsulate(ms.m, a.mesh_peer.id, packet, now) in
-        if e.ok then {ok: true, err: "", ms: drain_out({ms with m: e.m}, now)} else {ok: false, err: e.err, ms: tally(ms, 1)}
+        if e.ok then {ok: true, err: "", ms: drain_out({ms with m: e.m}, now)} else {ok: false, err: e.err, ms: drain_out(tally({ms with m: e.m}, 1), now)}
+
+fn socket_mapped(ms, router, has, end, now) =
+    let m = engine.engine_mapped(ms.m, router, has, end, now) in
+    if m == ms.m then
+        ms
+    else
+        drain_out({ms with m: m}, now)
 
 fn path(ms, d) = engine.engine_path(ms.m, d)
 
@@ -342,7 +354,7 @@ fn socket_sk(t) = (address.read_socket(t)).sock
 
 priv fn ip4(t) = (address.read_ipv4(t)).ip
 
-fn mesh_peer(id, host, idx, eps) = {pub: identity.public(id), id: identity.id_of(id), tenant: "acme", hostname: host, fqdn: host + ".lume", ipv4: ip4("100.64.0." + str(idx)), ipv6: (address.read_ipv6("fd7a:115c:a1e0::" + str(idx))).ip, endpoints: eps, tags: Nil, ephemeral: false, has_qs: false, qs: 0, user: "", has_session: false, session_grant: 0, vpn: {capabilities: Nil, primary_routes: Nil, packet_filter: Nil, resources: Nil, split_dns: Nil, pq_key: ""}}
+fn mesh_peer(id, host, idx, eps) = {pub: identity.public(id), id: identity.id_of(id), tenant: "acme", hostname: host, fqdn: host + ".lume", ipv4: ip4("100.64.0." + str(idx)), ipv6: (address.read_ipv6("fd7a:115c:a1e0::" + str(idx))).ip, endpoints: eps, tags: Nil, ephemeral: false, has_qs: false, qs: 0, user: "", has_session: false, session_grant: 0, vpn: {capabilities: Nil, primary_routes: Nil, packet_filter: Nil, resources: Nil, split_dns: Nil, dns_records: Nil, pq_key: "", proof: "", proof_seq: 0, secure_dns: "", ssh_rules: Nil, certificates: false, share_rules: Nil, lent: 0}}
 
 priv fn end_a() = socket_sk("10.0.0.1:41641")
 
@@ -357,7 +369,7 @@ fn sock_a(relay_only) = socket_upsert(socket_new(forth(), pa(), [end_a()], Nil, 
 fn sock_b(relay_only) = socket_upsert(socket_new(idb(), pb(), [end_b()], Nil, 1, relay_only), pa(), 0)
 
 # Entrega as saídas de x para y: UDP se udp e o destino é end_y; relay pela chave de y.
-fn deliver_network(x, end_x, y, end_y, udp, now) =
+fn deliver_network(x, end_x, y, end_y, udp, now: int) =
     let s = outputs(x) in
     let y1 = seq_fold(s.udp, y, fn(acc, u) => if udp and u.to == end_y then recv_udp(acc, end_x, u.data_bytes, now) else acc) in
     let y2 = seq_fold(s.relay, y1, fn(acc, r) => if r.key == acc.me.pub.exchange then recv_relay(acc, 0, x.me.pub.exchange, r.data_bytes, now) else acc) in
@@ -400,6 +412,30 @@ fn test_soc_pending() =
 fn test_soc_via_relay() = let r0 = with_relays(sock_a(false), sock_b(false)) in let a1 = (socket_send(r0.a, virtual_b(), "oi bob", 1)).ms in let r = rounds(a1, r0.b, false, 2, 3) in let e = socket_input(r.b) in seq_len(e.xs) == 1 and (match e.xs
     Cons(d, t) => d.data_bytes == "oi bob" and address.socket_text(d.origin) == "100.64.0.1:7070"
     Nil        => false) and r.a.pend == Nil and r.b.stats.rejected_rx == 0
+
+# With the post-quantum agreement on both sides, the first packet of either one waits for the key and arrives without the
+# clock moving: no timer is part of a new connection (it took 7 s until 21/12/2026).
+priv fn still(a, b, n) = if n == 0 then {a: a, b: b} else let r = round(a, b, true, 2) in still(r.a, r.b, n - 1)
+
+priv fn pq_pair_of(ka, kb, relay) =
+    let key = fn(p, ek) => {p with vpn: {p.vpn with pq_key: ek}} in
+    let a = socket_upsert(socket_set_pq(socket_new(forth(), pa(), [end_a()], Nil, 1, false), ka.dk), key(pb(), kb.ek), 1) in
+    let b = socket_upsert(socket_set_pq(socket_new(idb(), pb(), [end_b()], Nil, 1, false), kb.dk), key(pa(), ka.ek), 1) in
+    if relay then with_relays(a, b) else {a: a, b: b}
+
+fn test_soc_pq_first_packet() = first_packet_ok(true) and first_packet_ok(false)
+
+# relay false = the two computers only reach each other directly, so what they learn first comes in a ping.
+priv fn first_packet_ok(relay) =
+    let k = fn(b) => mlkem.mlk_keygen_from(oct_repeat(b, 32), oct_repeat(b + 1, 32)) in
+    let r0 = pq_pair_of(k(1), k(3), relay) in
+    let has = fn(ms, t) => seq_any((socket_input(ms)).xs, fn(d) => d.data_bytes == t) == 1 in
+    # Sent before anything is known, by each side.
+    let x = still((socket_send(r0.a, virtual_b(), "one", 2)).ms, r0.b, 6) in
+    let y = still(r0.a, (socket_send(r0.b, socket_sk("100.64.0.1:7070"), "two", 2)).ms, 6) in
+    # Sent when the epochs are known and the key is not: the two moments in between.
+    let mid = seq_all(seq_range(1, 4), fn(n) => let m = still(r0.a, r0.b, n) in let u = still((socket_send(m.a, virtual_b(), "three", 2)).ms, m.b, 6) in let v = still(m.a, (socket_send(m.b, socket_sk("100.64.0.1:7070"), "four", 2)).ms, 6) in has(u.b, "three") and has(v.a, "four")) in
+    has(x.b, "one") and has(y.a, "two") and mid == 1
 
 # Com UDP, o caminho sobe para direto e o endereço virtual continua o mesmo.
 fn test_soc_direct() =

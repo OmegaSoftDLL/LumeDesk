@@ -13,7 +13,7 @@
 # from the agent but never below srp_min_iterations() on the client (an impostor cannot make the client weaken x).
 # Every comparison of proofs is in constant time.
 
-use seq
+use std/seq
 use std/bignum
 use ../codec/octets
 use ../crypto/crypto

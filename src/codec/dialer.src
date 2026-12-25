@@ -15,18 +15,31 @@
 # Quem chama registra no próprio epoll o fd da fase atual. Ao sair de "resolvendo" o resolvedor fecha
 # o fd dele (o epoll o esquece sozinho); ao entrar em "conectando" o fd do TCP é novo.
 
-use netctl
+use std/netctl
 use address
 use resolver
+use proxy
 
-fn dialer_fail(err) = {phase: "falhou", err: err, rs: resolver.resolver_empty(""), fd: 0 - 1, port: 0, deadline_tcp: 0, deadline: 0 - 1}
+# With a proxy (16 §25): the same states, plus "proxy" between "conectando" and "conectado" (wait for epoll_in, then
+# dialer.finish again); the fd is that of the proxy all along, and the proxy looks the server's name up.
 
-fn dialer_open(addr_txt, deadline_tcp_ms, now) =
+fn dialer_fail(err) = {phase: "falhou", err: err, rs: resolver.resolver_empty(""), fd: 0 - 1, port: 0, deadline_tcp: 0, deadline: 0 - 1, px: proxy.prx_none(), ps: proxy.prx_idle(), goal: "", goal_port: 0}
+
+fn dialer_open(addr_txt, deadline_tcp_ms, now) = dialer_open_by("", addr_txt, deadline_tcp_ms, now)
+
+priv fn proxy_ms() = 8000
+
+# by = the proxy ("" = none); this computer and private addresses are always reached directly.
+fn dialer_open_by(by, addr_txt, deadline_tcp_ms, now) =
     let s = address.split_host_port(addr_txt) in
+    let px = proxy.prx_parse(by) in
     if not s.ok then
         dialer_fail("endereco_invalido")
+    else if not px.ok then
+        dialer_fail("proxy_invalido")
     else
-        resolved({phase: "resolvendo", err: "", rs: resolver.resolver_new(s.host, now), fd: 0 - 1, port: s.port, deadline_tcp: deadline_tcp_ms, deadline: 0 - 1}, now)
+        let use_it = px.on and not proxy.prx_bypass(s.host) in
+        resolved({(dialer_fail("")) with phase: "resolvendo", rs: resolver.resolver_new(if use_it then px.host else s.host, now), port: if use_it then px.port else s.port, deadline_tcp: deadline_tcp_ms, px: if use_it then px else proxy.prx_none(), goal: s.host, goal_port: s.port}, now)
 
 priv fn first(xs) = match xs
     Cons(h, t) => h
@@ -56,20 +69,39 @@ fn read_dns(ab, now) =
     else
         resolved({ab with rs: resolver.resolver_parse(ab.rs, now)}, now)
 
+priv fn proxy_fail(ab, err) = let z = net_close(ab.fd) in dialer_fail("proxy: " + err)
+
+# Sends a step of the proxy's protocol: a few hundred bytes on a socket with nothing waiting go at once.
+priv fn proxy_say(ab, r) =
+    if r.st.phase == "fail" then
+        proxy_fail(ab, r.st.err)
+    else if r.out != "" and net_send_some(ab.fd, r.out) != count(r.out) then
+        proxy_fail(ab, "write failed")
+    else if r.st.phase == "done" then
+        {ab with phase: "conectado", deadline: 0 - 1, ps: r.st}
+    else
+        {ab with phase: "proxy", ps: r.st}
+
+priv fn proxy_read(ab) =
+    let r = net_recv_some(ab.fd, 4096) in
+    if r.n == 0 - 2 then ab else if r.n <= 0 then proxy_fail(ab, "closed the connection") else proxy_say(ab, proxy.prx_feed(ab.px, ab.ps, r.data))
+
 fn finish(ab) =
-    if ab.phase != "conectando" then
+    if ab.phase == "proxy" then
+        proxy_read(ab)
+    else if ab.phase != "conectando" then
         ab
     else
         let r = net_tcp_connect_result(ab.fd) in
         if r == 0 then
-            (let nd = net_tcp_nodelay(ab.fd, 1) in {ab with phase: "conectado", deadline: 0 - 1})
+            (let nd = net_tcp_nodelay(ab.fd, 1) in if ab.px.on then proxy_say({ab with deadline: now_ms() + proxy_ms()}, proxy.prx_begin(ab.px, ab.goal, ab.goal_port)) else {ab with phase: "conectado", deadline: 0 - 1})
         else
             (let z = net_close(ab.fd) in dialer_fail("conexao_falhou: " + str(r)))
 
 fn dialer_tick(ab, now) =
     if ab.phase == "resolvendo" then
         resolved({ab with rs: resolver.resolver_tick(ab.rs, now)}, now)
-    else if ab.phase == "conectando" and now >= ab.deadline then
+    else if (ab.phase == "conectando" or ab.phase == "proxy") and now >= ab.deadline then
         (let z = net_close(ab.fd) in dialer_fail("tempo_esgotado"))
     else
         ab
@@ -77,7 +109,7 @@ fn dialer_tick(ab, now) =
 fn deadline(ab) =
     if ab.phase == "resolvendo" then
         resolver.resolver_deadline(ab.rs)
-    else if ab.phase == "conectando" then
+    else if ab.phase == "conectando" or ab.phase == "proxy" then
         ab.deadline
     else
         0 - 1
@@ -85,7 +117,7 @@ fn deadline(ab) =
 fn dialer_shut(ab) =
     if ab.phase == "resolvendo" then
         resolver.resolver_shut(ab.rs)
-    else if ab.phase == "conectando" or ab.phase == "conectado" then
+    else if ab.phase == "conectando" or ab.phase == "proxy" or ab.phase == "conectado" then
         net_close(ab.fd)
     else
         0
@@ -123,6 +155,33 @@ priv fn wait_out(fd, ms) =
     let z = net_close(ep) in
     w.tag == 7
 
+# A proxy of this machine, over real TCP: asked for a server by name, it says yes and from there on the socket is the
+# server's; a "no" or a closed connection fails.
+priv fn wait_in(fd, ms) =
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 7, epoll_in()) in
+    let w = epoll_wait_ev(ep, ms) in
+    let z = net_close(ep) in
+    w.tag == 7
+
+priv fn via_proxy(answer) =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let ab = dialer_open_by("http://127.0.0.1:" + str(net_local_port(l)), "relay.example.com:443", 1000, now_ms()) in
+    let w = wait_out(ab.fd, 1000) in
+    let b = finish(ab) in
+    let a = net_tcp_accept(l) in
+    let asked = (net_recv_some(a, 4096)).data in
+    let s = if answer != "" then net_send_some(a, answer) else net_close(a) in
+    let w2 = wait_in(b.fd, 1000) in
+    let c = finish(b) in
+    let z = (if answer != "" then net_close(a) else 0) + net_close(l) + dialer_shut(c) in
+    {mid: b.phase, asked: slice(asked, 0, 38), end: c.phase}
+
+fn test_ab_proxy() =
+    let nl = chr(13) + chr(10) in
+    let yes = via_proxy("HTTP/1.1 200 OK" + nl + nl) in
+    yes == {mid: "proxy", asked: "CONNECT relay.example.com:443 HTTP/1.1", end: "conectado"} and (via_proxy("HTTP/1.1 403 No" + nl + nl)).end == "falhou" and (via_proxy("")).end == "falhou" and (dialer_open_by("ftp://x:1", "a.example:1", 1000, 0)).err == "proxy_invalido" and not (dialer_open_by("http://proxy.invalid:1", "127.0.0.1:9", 1000, 0)).px.on
+
 # Endereço que não responde: abrir volta na hora e o prazo do laço encerra.
 fn test_ab_non_blocks() =
     let t0 = now_ms() in
@@ -132,6 +191,7 @@ fn test_ab_non_blocks() =
     dt < 200 and ab.phase == "conectando" and t.phase == "falhou" and t.err == "tempo_esgotado"
 
 # Porta aberta: conclui pelo epoll; porta fechada: reporta o erro.
+# Windows retries a closed port for about 2 s before it reports the refusal, and before that the result is still 0.
 fn test_ab_completes_e_rejects() =
     let l = net_tcp_listen_addr("127.0.0.1", 0) in
     let p = net_local_port(l) in
@@ -143,7 +203,7 @@ fn test_ab_completes_e_rejects() =
     let p2 = net_local_port(l2) in
     let y = net_close(l2) in
     let ab2 = dialer_open("127.0.0.1:" + str(p2), 1000, now_ms()) in
-    let r2 = if ab2.phase == "conectando" then let o = wait_out(ab2.fd, 1000) in finish(ab2) else ab2 in
+    let r2 = if ab2.phase == "conectando" then let o = wait_out(ab2.fd, 6000) in finish(ab2) else ab2 in
     ok and c.phase == "conectado" and r2.phase == "falhou"
 
 fn test_ab_name_via_hosts_e_invalid() =

@@ -26,7 +26,7 @@
 #     COM1...), segmento terminado em ponto ou espaço (o Windows os apaga e dois nomes viram um),
 #     segmento acima de 255 bytes e caminho acima de 4096 bytes.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/strings
 use ../codec/protobuf
@@ -49,7 +49,7 @@ fn max_segmento() = 255
 # ---- Contratos
 
 # Fim do próximo pedaço: nunca passa do total nem de 64 KiB além do offset.
-fn end_chunk(offset, total)
+fn end_chunk(offset: int, total: int)
   requires offset >= 0 and offset <= total and total <= 1073741824
   ensures result >= offset and result <= total and result - offset <= 65536
 = if total - offset > 65536 then offset + 65536 else total
@@ -60,7 +60,7 @@ priv fn fits(received, n, total)
   ensures result == (received + n <= total)
 = received + n <= total
 
-fn bytes_per_second(bytes, ms)
+fn bytes_per_second(bytes: int, ms: int)
   requires bytes >= 0 and bytes <= 1099511627776 and ms >= 0
   ensures result >= 0
 = if ms == 0 then 0 else bytes * 1000 / ms
@@ -314,7 +314,7 @@ fn default_receive_dir(env) =
     else
         base + "/Downloads/LumeDesk"
 
-fn next_id(latest, now_us)
+fn next_id(latest: int, now_us: int)
   requires latest >= 0 and latest < 4611686018427387904 and now_us >= 0
   ensures result > latest and result >= now_us
 = if now_us > latest then now_us else latest + 1

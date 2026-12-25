@@ -1,0 +1,35 @@
+# wallpaper.src: a plain desktop on Linux while somebody is connected (--hide-wallpaper)
+#
+#   wpl_hide() -> 0|1       the picture of the desktop gives way to its plain colour
+#   wpl_restore() -> 0|1    back as it was; nothing to do = 1
+#
+# The desktops keep "how the picture is shown" apart from the picture itself: only that is changed, with the tools of
+# the desktop (xfconf-query, gsettings) and as the person logged in. What was there is kept in a file of the person
+# first, so a crash or a reboot never loses it: the agent puts it back when it starts.
+
+use std/seq
+use std/process
+use ../service/linux_seat
+
+priv fn keep() = "K=\"$HOME/.local/share/LumeDesk/wallpaper-was\"; "
+
+fn wpl_hide_script() = keep() + "[ -e \"$K\" ] && exit 0; mkdir -p \"$HOME/.local/share/LumeDesk\"; T=\"$K.new\"; : > \"$T\" || exit 1; if pgrep -u \"$(id -u)\" -x xfdesktop >/dev/null 2>&1; then for p in $(xfconf-query -c xfce4-desktop -l | grep '/image-style$'); do v=$(xfconf-query -c xfce4-desktop -p \"$p\"); echo \"x $p $v\" >> \"$T\"; done; else for s in org.gnome.desktop.background org.cinnamon.desktop.background org.mate.background; do v=$(gsettings get $s picture-options 2>/dev/null) && echo \"g $s $v\" >> \"$T\"; done; fi; mv \"$T\" \"$K\"; while read k a v; do case $k in x) xfconf-query -c xfce4-desktop -p \"$a\" -s 0;; g) gsettings set \"$a\" picture-options none;; esac; done < \"$K\"; [ -s \"$K\" ]"
+
+fn wpl_restore_script() = keep() + "[ -e \"$K\" ] || exit 0; while read k a v; do case $k in x) case $v in [0-9]) xfconf-query -c xfce4-desktop -p \"$a\" -s \"$v\";; esac;; g) v=${v#\\'}; v=${v%\\'}; case $v in *[!a-z-]*) ;; *) gsettings set \"$a\" picture-options \"$v\";; esac;; esac; done < \"$K\"; rm -f \"$K\""
+
+priv fn run(script) =
+    if os_platform() != "linux" then
+        0
+    else if not lst_root() then
+        (if (os_run_capture_limit("/bin/sh", ["-c", script], 4096, 5000)).exit_code == 0 then 1 else 0)
+    else
+        let p = lst_person() in
+        if p.ok and (os_run_capture_limit("/usr/sbin/runuser", ["-u", p.user, "--", "/bin/sh", "-c", lst_command({p with shell: "/bin/sh"}, script)], 4096, 5000)).exit_code == 0 then 1 else 0
+
+fn wpl_hide() = run(wpl_hide_script())
+
+fn wpl_restore() = run(wpl_restore_script())
+
+law wpl_time(n: int) = 5000 <= 10000
+
+fn test_wpl_scripts() = count(split(wpl_hide_script(), "image-style")) == 2 and count(split(wpl_restore_script(), "$v")) >= 4 and count(split(wpl_restore_script(), "\\'")) == 3

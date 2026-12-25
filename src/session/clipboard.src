@@ -15,7 +15,7 @@
 # para o par no próximo poll. Aqui cada formato lembra o próprio último conteúdo; mesmos bytes em
 # formatos diferentes continuam sendo conteúdos diferentes (issue #27, critério 2).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/protobuf
 use ../codec/session
@@ -43,7 +43,7 @@ fn clp_image() = 4
 
 fn format_known(f) = if f >= 0 and f <= 4 then f else 0
 
-priv fn size_ok(n)
+priv fn size_ok(n: int)
   requires n >= 0
   ensures result == (n <= 16777216)
 = n <= 16777216

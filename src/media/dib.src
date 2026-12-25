@@ -1,0 +1,91 @@
+# dib.src: pictures of the clipboard between the forms the systems use
+#
+#   dib_to_bmp(dib) / dib_from_bmp(file)     a Windows picture without and with the 14 bytes of a .bmp file
+#   dib_to_png(dib) / dib_from_png(file)     the form Linux programs give and take; "" = not a picture this program reads
+#
+# The session carries a picture as Windows keeps it (packed DIB). Whoever gets one from the network checks it first
+# (clipboard.clp_dib_ok); here every size is checked again before it is used.
+
+use std/seq
+use ../codec/octets
+use png
+
+fn dib_max() = 16777216
+
+priv fn i32(s, i) = let v = oct_read_le(s, i, 4) in if v >= 2147483648 then v - 4294967296 else v
+
+# Where the points begin and how the rows go; ok = false for a form this program does not read.
+priv fn shape(d) =
+    let hs = if count(d) >= 40 then oct_read_le(d, 0, 4) else 0 in
+    let none = {ok: false, w: 0, h: 0, up: false, bits: 0, row: 0, at_px: 0} in
+    if hs != 40 and hs != 108 and hs != 124 or count(d) > dib_max() then
+        none
+    else
+        let w = i32(d, 4) in
+        let h0 = i32(d, 8) in
+        let h = if h0 < 0 then 0 - h0 else h0 in
+        let bits = oct_read_le(d, 14, 2) in
+        let comp = oct_read_le(d, 16, 4) in
+        let start = hs + (if comp == 3 and hs == 40 then 12 else 0) in
+        if w < 1 or h < 1 or w > 16384 or h > 16384 or bits != 24 and bits != 32 or comp != 0 and comp != 3 then
+            none
+        else
+            let row = (w * bits + 31) / 32 * 4 in
+            if start + row * h > count(d) then
+                none
+            else
+                {ok: true, w: w, h: h, up: h0 > 0, bits: bits, row: row, at_px: start}
+
+fn dib_to_bmp(d) =
+    let s = shape(d) in
+    if s.ok then
+        "BM" + oct_le(14 + count(d), 4) + "\0\0\0\0" + oct_le(14 + s.at_px, 4) + d
+    else
+        ""
+
+fn dib_from_bmp(f) =
+    if count(f) < 54 or count(f) > dib_max() + 14 or slice(f, 0, 2) != "BM" then
+        ""
+    else
+        let d = slice(f, 14, count(f)) in
+        if (shape(d)).ok then
+            d
+        else
+            ""
+
+fn dib_to_png(d) =
+    let s = shape(d) in
+    if not s.ok then
+        ""
+    else
+        let src = buf_from_str(d) in
+        let out = buf_new(4 * s.w * s.h) in
+        let z = if s.bits == 32 then
+            seq_loop(0, s.h, 0, fn(y, acc) => let c = buf_copy(out, 4 * s.w * y, src, s.at_px + s.row * (if s.up then s.h - 1 - y else y), 4 * s.w) in 0)
+        else
+            seq_loop(0, s.w * s.h, 0, fn(i, acc) => let y = i / s.w in let f = s.at_px + s.row * (if s.up then s.h - 1 - y else y) + 3 * (i % s.w) in let c = buf_copy(out, 4 * i, src, f, 3) in 0) in
+        png_of_bgra(buf_to_str(out, 0, 4 * s.w * s.h), s.w, s.h, s.w)
+
+fn dib_from_png(f) =
+    let p = png_decode_max(f, 16384, dib_max()) in
+    if not p.ok or 40 + 4 * p.w * p.h > dib_max() then
+        ""
+    else
+        let src = buf_from_str(p.bgra) in
+        let out = buf_new(4 * p.w * p.h) in
+        let z = seq_loop(0, p.h, 0, fn(y, acc) => let c = buf_copy(out, 4 * p.w * y, src, 4 * p.w * (p.h - 1 - y), 4 * p.w) in 0) in
+        oct_le(40, 4) + oct_le(p.w, 4) + oct_le(p.h, 4) + oct_le(1, 2) + oct_le(32, 2) + oct_repeat(0, 24) + buf_to_str(out, 0, 4 * p.w * p.h)
+
+fn test_dib_round_trips() =
+    let d = oct_le(40, 4) + oct_le(2, 4) + oct_le(2, 4) + oct_le(1, 2) + oct_le(32, 2) + oct_repeat(0, 24) + "\x01\x02\x03\xff\x04\x05\x06\xff\x07\x08\x09\xff\x0a\x0b\x0c\xff" in
+    dib_from_bmp(dib_to_bmp(d)) == d and dib_from_png(dib_to_png(d)) == d
+
+# 24 bits, rows padded to 4 bytes, first row on top (negative height).
+fn test_dib_24() =
+    let d = oct_le(40, 4) + oct_le(1, 4) + oct_le(4294967294, 4) + oct_le(1, 2) + oct_le(24, 2) + oct_repeat(0, 24) + "\x01\x02\x03\0\x04\x05\x06\0" in
+    let p = png_decode(dib_to_png(d), 8) in
+    p.ok and p.w == 1 and p.h == 2 and slice(p.bgra, 0, 3) == "\x01\x02\x03" and slice(p.bgra, 4, 7) == "\x04\x05\x06"
+
+fn test_dib_refuses() = dib_to_png("") == "" and dib_to_bmp(oct_repeat(255, 60)) == "" and dib_from_bmp("BM") == "" and dib_from_png("x") == "" and dib_to_png(oct_le(40, 4) + oct_le(9000, 4) + oct_le(9000, 4) + oct_le(1, 2) + oct_le(32, 2) + oct_repeat(0, 24)) == ""
+
+law dib_row(w: int) = if w >= 1 and w <= 16384 then 4 * w <= 65536 else 1 == 1

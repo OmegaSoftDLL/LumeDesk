@@ -10,9 +10,9 @@
 # ui_model keeps its texts in English, so its tests and its state never depend on the language; the translation happens
 # only when a screen is drawn or a message is shown.
 
-use seq
-use utf8
-use winsys
+use std/seq
+use std/utf8
+use std/winsys
 use ui_model
 use ../codec/version
 
@@ -28,8 +28,15 @@ fn lng_choose(saved, locale) = if saved == "pt" or saved == "en" then saved else
 priv fn windows_locale() =
     if os_platform() == "windows" then
         reg_get_string("HKCU", "Control Panel\\International", "LocaleName")
-    else
+    else if os_getenv("LANG") != "" then
         os_getenv("LANG")
+    else
+        lng_system(if fs_path_exists("/etc/default/locale") == 1 then fs_read_file("/etc/default/locale") else if fs_path_exists("/etc/locale.conf") == 1 then fs_read_file("/etc/locale.conf") else "")
+
+# A service of Linux may start with no language: the one of the computer is in LANG=... of /etc/default/locale.
+fn lng_system(text) = seq_fold(split(text, chr(10)), "", fn(acc, l) => if slice(l, 0, 5) == "LANG=" then replace(slice(l, 5, count(l)), "\"", "") else acc)
+
+fn test_lng_system() = lng_system("# x\nLANG=\"pt_BR.UTF-8\"\nLC_TIME=en_US\n") == "pt_BR.UTF-8" and lng_system("") == ""
 
 fn lng_set(l) = let z = os_setenv(env_name(), l) in l
 
@@ -43,6 +50,39 @@ priv fn p(a, b) = {en: a, pt: b}
 priv fn table() = seq_concat(seq_concat(screens(), dialogs()), states())
 
 priv fn screens() = [
+    p("Save a picture of the screen", "Salvar uma foto da tela"), p("Swap the left and right buttons", "Trocar os botões esquerdo e direito"), p("Turn the wheel around", "Inverter a roda do mouse"),
+    p("Mouse for games", "Mouse para jogos"), p("Draw on the screen", "Desenhar na tela"), p("Block the mouse and keyboard there", "Bloquear o mouse e o teclado de lá"),
+    p("Only watch, without controlling", "Só assistir, sem controlar"), p("Clipboard: from here to there", "Área de transferência: daqui para lá"), p("Clipboard: from there to here", "Área de transferência: de lá para cá"),
+    p("Send files there", "Enviar arquivos para lá"), p("Open the terminal there", "Abrir o terminal de lá"), p("Mouse and keyboard", "Mouse e teclado"), p("What this session may do", "O que esta sessão pode fazer"),
+    p("Picture saved:", "Foto salva:"), p("The picture could not be saved.", "Não foi possível salvar a foto."), p("There is no picture yet.", "Ainda não chegou nenhuma imagem."),
+    p("The mouse and keyboard there are blocked. Ctrl+Alt+Del there frees them.", "O mouse e o teclado de lá estão bloqueados. Ctrl+Alt+Del no teclado de lá solta."), p("The mouse and keyboard there are free again.", "O mouse e o teclado de lá foram liberados."), p("The other computer did not allow it.", "O outro computador não permitiu."),
+    p("Looking for computers on this local network...", "Procurando computadores nesta rede local..."), p("None found. The other computer must allow it: Settings, \"Be found on the local network\".", "Nenhum. No outro: Configurações, \"Aparecer na rede local\"."), p("Found on this local network:", "Encontrados nesta rede local:"),
+    p("Find on the local network", "Procurar na rede local"), p("Back to my network", "Voltar à minha rede"), p("Be found on the local network", "Aparecer na rede local"),
+    p("Ports (optional)", "Portas (opcional)"), p("8080=80 or 8080=192.168.0.10:80", "8080=80 ou 8080=192.168.0.10:80"), p("Talk by voice with the person there", "Conversar por voz com a pessoa de lá"), p("Voice call", "Chamada de voz"), p("Voice call ended", "Chamada de voz encerrada"),
+    p("Asking the person there to talk...", "Perguntando à pessoa de lá se aceita conversar..."),
+    p("Voice call on: your microphone is open", "Chamada de voz ligada: seu microfone está aberto"),
+    p("Voice call on, but there is no microphone there", "Chamada ligada, mas não há microfone do outro lado"),
+    p("Voice call on, but this computer has no microphone", "Chamada ligada, mas este computador não tem microfone"),
+    p("The other computer did not answer the call", "O outro computador não respondeu à chamada"),
+    p("The camera there gave no picture: it may be in use or blocked", "A câmera de lá não deu imagem: pode estar em uso ou bloqueada"),
+    p("the person there did not accept the call", "a pessoa de lá não aceitou a chamada"),
+    p("voice calls are not allowed in this session", "chamada de voz não é permitida nesta sessão"),
+    p("the last call was refused: wait a little before asking again", "a última chamada foi recusada: espere um pouco antes de pedir de novo"),
+    p("ended by the person there", "encerrada pela pessoa de lá"), p("ended by the other side", "encerrada pelo outro lado"),
+    p("Ask the router to open a port (more direct connections)", "Pedir ao roteador para abrir uma porta (mais conexões diretas)"), p("Stop using", "Parar de usar"), p("Stop using its internet", "Parar de usar a internet dele"), p("Use its internet connection", "Usar a internet dele"),
+    p("The internet path was not changed (administrator rights are needed).", "O caminho da internet não mudou (é preciso ser administrador)."), p("The internet goes straight out again in a few seconds.", "A internet volta a sair direto em alguns segundos."), p("The internet of this computer goes through the other one in a few seconds. If that one goes off, the internet here stops until you click \"Stop using\".", "A internet deste computador passa pelo outro em alguns segundos. Se ele desligar, a internet aqui para até você clicar em \"Parar de usar\"."),
+    p("Take files from my other computers", "Receber arquivos dos meus computadores"), p("Choose what to send", "Escolha o que enviar"),
+    p("The file was not sent:", "O arquivo não foi enviado:"), p("Sent to", "Enviado para"), p("Sending to", "Enviando para"),
+    p("Join a network first: files are sent through it.", "Entre numa rede primeiro: é por ela que os arquivos vão."),
+    p("Allow the cameras of this computer", "Permitir as câmeras deste computador"), p("Camera", "Câmera"),
+    p("Also a terminal as administrator", "Também como administrador"),
+    p("Admin terminal", "Terminal admin"),
+    p("Sessions may reach its network ports", "Sessões alcançam as portas dele"),
+    p("The proxy of the Settings page did not open the connection. Check its address, or clear it.", "O proxy das Configurações não abriu a conexão. Confira o endereço dele ou apague."),
+    p("The proxy is like http://host:3128 or socks5://host:1080. One with a user name and password goes in the node's options (--proxy), not here.", "O proxy é como http://servidor:3128 ou socks5://servidor:1080. Um com usuário e senha vai nas opções do nó (--proxy), não aqui."),
+    p("Colors:", "Cores:"), p("Automatic", "Automático"), p("Light", "Claro"), p("Dark", "Escuro"),
+    p("Limit", "Limitar"), p("Clipboard", "Área de transferência"), p("The limits could not be saved: the LumeDesk service is not answering.", "Não foi possível gravar os limites: o serviço do LumeDesk não responde."),
+    p("Clipboard only into this computer", "Área de transferência só para cá"),
     p("Two-step login (authenticator app)", "Login em duas etapas (app autenticador)"), p("With it on, every login asks the 6-digit code of the app as well as the password.", "Ligado, todo login pede o código de 6 dígitos do app além da senha."),
     p("Logged in.", "Login feito."), p("A 6-digit code was sent to the e-mail: type it in Code and click Confirm code.", "Um código de 6 dígitos foi enviado ao e-mail: digite-o em Código e clique em Confirmar código."),
     p("The account is ready: click Log in.", "A conta está pronta: clique em Entrar."), p("If the account exists, a code was sent to the e-mail: type it in Code, a new password in Password, and click Change the password with the code.", "Se a conta existir, um código foi enviado ao e-mail: digite-o em Código, a senha nova em Senha e clique em Trocar a senha com o código."),
@@ -53,9 +93,15 @@ priv fn screens() = [
     p("Scan the code with the authenticator app,", "Leia o código com o app autenticador,"), p("then type the 6 digits it shows and click Confirm.", "digite os 6 dígitos que ele mostra e clique em Confirmar."),
     p("Scan the QR code with the authenticator app, then type its code and click Confirm.", "Leia o QR code com o app autenticador, digite o código dele e clique em Confirmar."),
     p("Two-step login is on: every login now asks the code of the app.", "Login em duas etapas ligado: todo login agora pede o código do app."), p("Two-step login is off.", "Login em duas etapas desligado."),
+    p("Lent computers", "Emprestados"), p("Computer of this account to lend", "Computador desta conta a emprestar"), p("Ports, for example 443,22 (empty: all)", "Portas, por exemplo 443,22 (vazio: todas)"), p("Create code", "Criar código"), p("Give this code to the other person (it works once, for 7 days):", "Passe este código à outra pessoa (vale uma vez, por 7 dias):"),
+    p("Code received from another person", "Código recebido de outra pessoa"), p("Accept code", "Aceitar código"), p("Loans", "Empréstimos"), p("End this loan", "Encerrar este"), p("Only the chosen ports open, and only towards the lent computer.", "Só as portas escolhidas abrem, e só na direção do computador emprestado."),
+    p("Code ready: give it to the other person.", "Código pronto: passe-o à outra pessoa."), p("This computer is now in your network. It cannot open anything here.", "O computador já está na sua rede. Ele não abre nada do seu lado."), p("The loan ended.", "O empréstimo foi encerrado."),
+    p("lent", "emprestado"), p("borrowed", "recebido"), p("ports all", "todas as portas"), p("(not working now: its network is off)", "(parado agora: a rede dele está desligada)"),
     p("Test the speed", "Testar a velocidade"), p("Group", "Grupo"), p("Save group", "Salvar grupo"), p("Account", "Conta"), p("Log in to reach your computers by ID from anywhere and to add computers without an invite.", "Entre para achar seus computadores pelo ID de qualquer lugar e para adicionar computadores sem convite."), p("Code (from the e-mail, or of the authenticator app)", "Código (do e-mail ou do app autenticador)"), p("Invite of the server (only the first time)", "Convite do servidor (só na primeira vez)"), p("Log in", "Entrar"), p("Create account", "Criar conta"), p("Confirm code", "Confirmar código"), p("Forgot the password", "Esqueci a senha"), p("Change the password with the code", "Trocar a senha com o código"), p("Create account sends a code to the e-mail; type it in Code and click Confirm code.", "Criar conta manda um código para o e-mail; digite-o em Código e clique em Confirmar código."), p("Logged in as", "Conectado como"), p("Remote access only (this computer stays out of the network)", "Só acesso remoto (este computador fica fora da rede)"), p("Add this computer to the account", "Adicionar este computador à conta"), p("Log out", "Sair"), p("ID of a computer of another account, or the code shown by a computer logging in by QR", "ID de um computador de outra conta, ou o código mostrado por um computador que entra por QR"), p("Approve code", "Aprovar código"), p("Find", "Procurar"), p("After Find, connect to it within 10 minutes; its own password is still asked.", "Depois de Procurar, conecte em até 10 minutos; a senha do próprio computador continua sendo pedida."), p("Measuring the speed...", "Medindo a velocidade..."), p("Speed", "Velocidade"), p("round trip", "ida e volta"), p("upload", "envio"), p("download", "recebimento"), p("Computers", "Computadores"), p("Online", "Online"), p("Out of the network", "Fora da rede"), p("Local network address", "Endereço da rede local"), p("Forget", "Esquecer"), p("Pin to top", "Fixar no topo"), p("Unpin", "Desafixar"), p("LumeDesk is locked", "O LumeDesk está bloqueado"), p("Type the PIN to open it.", "Digite o PIN para abrir."), p("Unlock", "Desbloquear"), p("PIN to open:", "PIN para abrir:"), p("Set PIN", "Definir PIN"), p("Remove", "Remover"), p("Too many wrong PINs. Wait a minute and try again.", "PIN errado muitas vezes. Espere um minuto e tente de novo."), p("Wrong PIN.", "PIN errado."), p("Use Windows Hello", "Usar o Windows Hello"), p("Draw on the other screen", "Desenhar na tela do outro"), p("Relative mouse (games)", "Mouse relativo (jogos)"), p("Sound of the other computer", "Som do outro computador"), p("Silence the other computer", "Silenciar o outro computador"), p("No window to show", "Nenhuma janela para mostrar"), p("Open LumeDesk", "Abrir o LumeDesk"), p("Windows Hello is not available on this computer.", "O Windows Hello não está disponível neste computador."), p("Windows Hello is not set up for this account.", "O Windows Hello não está configurado nesta conta."), p("Windows Hello is turned off by your administrator.", "O Windows Hello foi desligado pelo administrador."), p("Windows Hello was canceled.", "O Windows Hello foi cancelado."), p("Windows Hello did not confirm it is you.", "O Windows Hello não confirmou que é você."), p("Confirm it is you to connect to ", "Confirme que é você para conectar a "), p("Ask for Windows Hello before connecting", "Pedir o Windows Hello antes de conectar"), p("Switch sides", "Trocar de lado"), p("asks to switch sides: you connect to their computer and control it.", "pede para trocar de lado: você conecta no computador dele e controla."), p("Call technician", "Chamar técnico"), p("is calling you for help.", "está chamando você para ajudar."), p("Connect now?", "Conectar agora?"), p("Type the ID or name of the technician's computer in the field below first.", "Digite antes, no campo abaixo, o ID ou o nome do computador do técnico."), p("Resources you can reach:", "Recursos que você pode acessar:"), p("Open", "Abrir"), p("Open this resource with its own program (for example an SSH client).", "Abra este recurso com o programa dele (por exemplo, um cliente SSH)."), p("The PIN was removed.", "O PIN foi removido."), p("The PIN must have 4 to 64 characters.", "O PIN precisa ter de 4 a 64 caracteres."), p("The PIN could not be saved.", "Não foi possível salvar o PIN."), p("The PIN was saved. LumeDesk asks for it when the window opens.", "PIN salvo. O LumeDesk vai pedi-lo ao abrir a janela."), p("No computer yet. Connect once by ID and password and it stays here.", "Nenhum computador ainda. Conecte uma vez por ID e senha e ele fica aqui."),
     p("Home", "Início"), p("Connect", "Conectar"), p("Network", "Rede"), p("Settings", "Configurações"), p("About", "Sobre"),
     p("This Wi-Fi asks for a login — open the browser and accept its terms.", "Esta rede Wi-Fi pede login — abra o navegador e aceite os termos."), p("This Wi-Fi asks for a login (open the browser and accept its terms)", "Esta rede Wi-Fi pede login (abra o navegador e aceite os termos)"),
+    p("The network refused this computer — its invitation expired or it was blocked. Ask for a new invitation.", "A rede recusou este computador — o convite venceu ou ele foi bloqueado. Peça um convite novo."),
+    p("The network refused this computer (ask for a new invitation)", "A rede recusou este computador (peça um convite novo)"),
     p("No network connection — check the cable or the Wi-Fi.", "Sem conexão de rede — confira o cabo ou o Wi-Fi."), p("The clock of this computer is wrong — set the date and time in Windows.", "O relógio deste computador está errado — acerte a data e a hora no Windows."), p("The network server does not answer — computers already known still connect.", "O servidor da rede não responde — os computadores já conhecidos continuam se conectando."), p("No relay reachable — only direct connections work.", "Nenhum relay ao alcance — só as conexões diretas funcionam."), p("A new version is ready — it is installed when nobody is connected.", "Uma versão nova está pronta — ela é instalada quando ninguém estiver conectado."),
     p("Details", "Detalhes"), p("Back", "Voltar"), p("Address", "Endereço"), p("State", "Estado"), p("Connection", "Conexão"), p("Latency", "Latência"), p("Direct", "Direta"), p("Through a relay", "Por relay"),
     p("Invite a guest to watch", "Convidar alguém para assistir"), p("Invite a guest who may control", "Convidar alguém com controle"), p("Guest invitation copied — valid for 15 minutes", "Convite copiado — vale por 15 minutos"),
@@ -77,6 +123,7 @@ priv fn screens() = [
     p("Join another network instead (leaves this one): paste its invite code (ldi_...)", "Entrar em outra rede (sai desta): cole o convite dela (ldi_...)"),
     p("Invite code of your network (leave empty to create a new one):", "Convite da sua rede (deixe vazio para criar uma nova):"),
     p("That is not an invite code. It starts with ldi_ and is copied on the Network page of the computer that runs the network; the 9-digit ID is for connecting.", "Isso não é um convite. O convite começa com ldi_ e é copiado na página Rede do computador que mantém a rede; o ID de 9 dígitos serve para conectar."),
+    p("VPN on (your administrator keeps it on)", "VPN ligada (o administrador a mantém ligada)"), p("Why turn the VPN off? Your administrator sees the reason.", "Por que desligar a VPN? O administrador vê o motivo."), p("Turning the VPN off. Your administrator sees the reason, and the VPN comes back by itself later.", "Desligando a VPN. O administrador vê o motivo, e a VPN volta sozinha mais tarde."),
     p("Join", "Entrar"), p("Test", "Testar"), p("VPN on (reach the other computers by name and IP)", "VPN ligada (alcançar os outros computadores pelo nome e IP)"),
     p("Invite code for another computer:", "Convite para outro computador:"),
     p("Connecting...", "Conectando..."), p("Sending", "Enviando"), p("Folders are not sent", "Pastas não são enviadas"), p("Drop files on this window to send them.", "Arraste os arquivos para esta janela para enviar."), p("They arrive in the LumeDesk folder, inside Downloads, on the other computer.", "Eles chegam na pasta LumeDesk, dentro de Downloads, no outro computador."), p("Transfers", "Transferências"),
@@ -152,6 +199,7 @@ priv fn dialogs() = [
     p("Close LumeDesk (remote access stays on)", "Fechar o LumeDesk (o acesso remoto continua ligado)"),
     p("LumeDesk keeps running", "O LumeDesk continua ligado"),
     p("It stays here, next to the clock. Click the icon to open it again.", "Ele fica aqui, ao lado do relógio. Clique no ícone para abrir de novo."),
+    p("connecting", "conectando"), p("connecting to", "conectando a"),
     p("Compare it with the fingerprint the agent shows. Trust this agent?", "Compare com a impressão digital que o outro computador mostra. Confiar neste computador?")]
 
 priv fn states() = [
@@ -166,10 +214,55 @@ priv fn prefixes() = [
     p("Files for ", "Arquivos para "), p("Connecting to ", "Conectando a "), p("Connected to ", "Conectado a "), p("Disconnected from ", "Desconectado de "), p("Found on the network: ", "Encontrado na rede: "),
     p("Could not connect to ", "Não foi possível conectar a "), p("Session with the other computer: ", "Sessão com o outro computador: "), p("State: ", "Estado: "),
     p("Some settings are set by your administrator: ", "Algumas configurações são definidas pelo administrador: "),
-    p("This computer: ", "Este computador: "), p("Network address: ", "Endereço na rede: "), p("Computers (", "Computadores ("),
+    p("This computer: ", "Este computador: "), p("Network address: ", "Endereço na rede: "), p("Internet through ", "Internet por "), p("Internet blocked, waiting for ", "Internet bloqueada, esperando "), p("New one: ", "Tamanho da nova: "), p("Computers (", "Computadores ("),
     p("Service ", "Serviço: "), p("Installation failed: ", "A instalação falhou: "), p("Copy ID ", "Copiar o ID "),
     p("New access password (write it down): ", "Nova senha de acesso (anote): "), p("Certificate fingerprint: ", "Impressão digital do certificado: "),
-    p("New agent at ", "Computador novo em "), p("Connected now (", "Conectados agora ("), p("Being viewed by ", "Sendo visto por "), p("Chat with ", "Chat com ")]
+    p("New agent at ", "Computador novo em "), p("Connected now (", "Conectados agora ("), p("Being viewed by ", "Sendo visto por "), p("Chat with ", "Chat com "), p("ports ", "portas ")]
+
+# What the server and the account commands answer when something fails: whole texts, then beginnings (the rest is a name or a number).
+priv fn errors() = [
+    p("the password needs at least 10 characters", "a senha precisa de pelo menos 10 caracteres"),
+    p("the new password needs at least 10 characters", "a senha nova precisa de pelo menos 10 caracteres"),
+    p("give a valid e-mail address", "digite um e-mail válido"),
+    p("the e-mail or the password is wrong", "o e-mail ou a senha está errado"),
+    p("wrong or expired code", "código errado ou vencido"),
+    p("that code is not right; check the clock of the phone", "o código não confere; veja se o relógio do celular está certo"),
+    p("that code is not right", "o código não confere"),
+    p("that code is unknown or expired; show a new one", "código desconhecido ou vencido; gere outro"),
+    p("too many lookups; try again in an hour", "buscas demais; tente de novo em uma hora"),
+    p("too many tries; try again in an hour", "tentativas demais; tente de novo em uma hora"),
+    p("try again later", "tente de novo mais tarde"),
+    p("log in again", "entre de novo na sua conta"),
+    p("log in first: lumedesk account login <e-mail>", "entre primeiro na sua conta"),
+    p("this server takes no new accounts", "este servidor não aceita contas novas"),
+    p("this server does not send e-mail, so accounts cannot be created here", "este servidor não envia e-mail, por isso não é possível criar contas nele"),
+    p("add a computer to this account first: lumedesk account join", "adicione antes um computador a esta conta"),
+    p("the server could not prove it holds this account (wrong server?)", "o servidor não provou que tem esta conta (servidor errado?)"),
+    p("the server key is not valid", "a chave do servidor não é válida"),
+    p("say which server: --invite <ldi_...> (from the Network page) or --server <host:port> --server-key <128 hex>", "falta o convite do servidor (ldi_...), que aparece na página Rede de um computador já conectado"),
+    p("the installer did not start (administrator rights are needed)", "o instalador não abriu (precisa de permissão de administrador)"),
+    p("invalid server address", "endereço do servidor inválido"),
+    p("cannot reach the server", "não foi possível chegar ao servidor"),
+    p("the handshake failed", "a conexão segura com o servidor falhou"),
+    p("cannot write to the server", "a conexão com o servidor caiu"),
+    p("the server did not answer", "o servidor não respondeu"),
+    p("the answer could not be read", "não foi possível entender a resposta do servidor"),
+    p("this machine cannot be lent: its network (VPN) is off, or its LumeDesk is too old", "este computador não pode ser emprestado: a rede (VPN) dele está desligada, ou o LumeDesk dele é antigo"),
+    p("this account has no network", "esta conta ainda não tem uma rede"),
+    p("that machine is gone", "esse computador não existe mais"),
+    p("that machine is already in this network", "esse computador já está nesta rede"),
+    p("the other network has no machine", "a outra rede não tem nenhum computador"),
+    p("no loan with that number", "não há empréstimo com esse número"),
+    p("this code is wrong, was used or is too old", "o código está errado, já foi usado ou venceu"),
+    p("too many open codes; try again later", "há códigos demais em aberto; tente de novo mais tarde"),
+    p("too many loans", "há empréstimos demais")]
+
+priv fn error_starts() = [
+    p("this network has no machine called ", "não há nesta rede um computador chamado "),
+    p("the server key does not match (", "a chave do servidor não confere ("),
+    p("the server refused: ", "o servidor recusou: "),
+    p("ports like 443,22,8000-8010, at most ", "escreva as portas assim: 443,22,8000-8010; no máximo "),
+    p("this account already has ", "esta conta chegou ao limite de computadores: ")]
 
 priv fn exact(xs, t) = match xs
     Nil        => ""
@@ -185,7 +278,8 @@ priv fn begins(xs, t) = match xs
 priv fn pt_or(t) = let e = exact(table(), t) in if e != "" then e else t
 
 fn lng_pt(t) =
-    let e = exact(table(), t) in
+    let e0 = exact(table(), t) in
+    let e = if e0 != "" then e0 else linux_pt(t) in
     if e != "" then
         e
     else
@@ -195,7 +289,58 @@ fn lng_pt(t) =
         else
             t
 
-fn lng_t(t) = if lng_now() == "pt" then lng_pt(t) else t
+fn lng_err_pt(t) =
+    let e = exact(errors(), t) in
+    let b = if e == "" then begins(error_starts(), t) else "" in
+    if e != "" then
+        e
+    else if b != "" then
+        b
+    else
+        lng_pt(t)
+
+# "Error: ..." in the window's language.
+fn lng_err(t) = lng_t("Error:") + " " + (if lng_now() == "pt" then lng_err_pt(t) else t)
+
+fn lng_t(t0) =
+    let t = if os_platform() == "linux" then lng_linux(t0) else t0 in
+    if lng_now() == "pt" then
+        lng_pt(t)
+    else
+        t
+
+# What a text about Windows says on Linux; the texts here have their Portuguese in the table below.
+fn lng_linux(t) = let f = seq_filter(linux_texts(), fn(e) => e.w == t) in if f == Nil then t else (seq_nth(f, 0)).en
+
+priv fn lx(w, en, pt) = {w: w, en: en, pt: pt}
+
+priv fn linux_texts() = [
+    lx("It is installed in Program Files and starts with Windows.", "It is installed for the whole computer and starts with it.", "Fica instalado no computador e inicia com ele."),
+    lx("Start with Windows (unattended access)", "Start with the computer (unattended access)", "Iniciar com o computador (acesso sem ninguém nele)"),
+    lx("Lock Windows when a session ends", "Lock the screen when a session ends", "Bloquear a tela quando a sessão terminar"),
+    lx("Ask for Windows Hello before connecting", "Ask for the password of this computer before connecting", "Pedir a senha deste computador antes de conectar"),
+    lx("Use Windows Hello", "Use the computer password", "Usar a senha do computador"),
+    lx("Adding this computer to the account (accept the Windows prompt).", "Adding this computer to the account (type the administrator password).", "Adicionando este computador à conta (digite a senha de administrador)."),
+    lx("The clock of this computer is wrong — set the date and time in Windows.", "The clock of this computer is wrong — set the date and time in the system settings.", "O relógio deste computador está errado — acerte a data e a hora nas configurações do sistema."),
+    lx("Other networks of this computer (the invite is kept in the Windows credential store):", "Other networks of this computer (the invite is kept where only you can read it):", "Outras redes deste computador (o convite fica guardado onde só você lê):"),
+    lx("Opening the Windows firewall for LumeDesk", "Opening the firewall for LumeDesk", "Liberando o LumeDesk no firewall")]
+
+priv fn plain_linux() = [
+    lx("", "Up one folder", "Pasta acima"), lx("", "Home folder", "Pasta pessoal"), lx("", "Downloads", "Downloads"), lx("", "chosen", "escolhido(s)"), lx("", "Yes", "Sim"), lx("", "No", "Não"), lx("", "Cancel", "Cancelar"),
+    lx("", "Creating the shortcuts", "Criando os atalhos")]
+
+priv fn linux_pt(t0) =
+    let t = t0 in
+    let p = seq_filter(plain_linux(), fn(e) => e.en == t) in
+    if p != Nil then
+        (seq_nth(p, 0)).pt
+    else
+        texts_pt(t)
+
+priv fn texts_pt(t) = let f = seq_filter(linux_texts(), fn(e) => e.en == t) in if f == Nil then "" else (seq_nth(f, 0)).pt
+
+# Every text of the list is one the pages really use: it has its Portuguese in the main table.
+fn test_lng_linux() = seq_all(linux_texts(), fn(e) => lng_pt(e.w) != e.w and lng_pt(e.en) == e.pt) == 1 and lng_linux("Open") == "Open"
 
 # The position after the last four spaces of a list row ("name    ip    direct, 31 ms"), where its state begins.
 priv fn state_at(t) = seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => if i + 4 <= count(t) and slice(t, i, i + 4) == "    " then i + 4 else acc)
@@ -209,7 +354,7 @@ fn lng_row_pt(t) =
     slice(t, 0, a) + pt_or(slice(st, 0, c)) + slice(st, c, count(st))
 
 # What the person typed, and the values shown as they are.
-priv fn value(k) = starts(k.id, "acct_v_") or starts(k.id, "chatline_") or starts(k.id, "pi_v_") or k.kind == "edit" or k.kind == "password" or k.kind == "side_title" or k.id == "me_id" or k.id == "net_name" or k.id == "me_pw" and k.text != "(set at installation)"
+priv fn value(k) = starts(k.id, "acct_v_") or starts(k.id, "pcpic_") or starts(k.id, "chatline_") or starts(k.id, "pi_v_") or k.kind == "edit" or k.kind == "password" or k.kind == "side_title" or k.id == "me_id" or k.id == "net_name" or k.id == "me_pw" and k.text != "(set at installation)"
 
 priv fn control_pt(k) =
     if value(k) then
@@ -221,7 +366,15 @@ priv fn control_pt(k) =
 
 fn lng_screen_pt(s) = {s with title: lng_pt(s.title), controls: seq_map(s.controls, fn(k) => control_pt(k))}
 
-fn lng_screen(s) = if lng_now() == "pt" then lng_screen_pt(s) else s
+# On Linux what a page says about Windows is said about this computer; what is typed or shown as a value stays.
+fn lng_screen_linux(s) = {s with title: lng_linux(s.title), controls: seq_map(s.controls, fn(k) => if k.kind == "edit" or k.kind == "password" or k.kind == "big" or k.kind == "list" then k else {k with text: lng_linux(k.text)})}
+
+fn lng_screen(s0) =
+    let s = if os_platform() == "linux" then lng_screen_linux(s0) else s0 in
+    if lng_now() == "pt" then
+        lng_screen_pt(s)
+    else
+        s
 
 # ---- Tests
 
@@ -236,6 +389,10 @@ fn test_lng_choose() = lng_choose("", "pt-BR") == "pt" and lng_choose("", "PT-pt
 
 fn test_lng_texts() = lng_pt("Connect") == "Conectar" and lng_pt("This computer: Home") == "Este computador: Início" and lng_pt("Service stopped") == "Serviço parado" and lng_pt("Service paused") == "Serviço: paused" and lng_pt("Installation failed: no entropy for the access password") == "A instalação falhou: não foi possível gerar a senha de acesso" and lng_pt("acer.lume") == "acer.lume" and lng_pt("") == ""
 
+fn test_lng_screen_linux() =
+    let m = {(uim_main_new("pc", "1", "2", "x")) with page: "settings"} in
+    seq_all((lng_screen_linux(uim_main(m))).controls, fn(k) => count(split(k.text, "Windows")) == 1) == 1
+
 fn test_lng_rows() = lng_row_pt("acer.lume    ID 987 654 321    100.64.0.2    direct") == "acer.lume    ID 987 654 321    100.64.0.2    direto" and lng_row_pt("a    1    relay, 31 ms") == "a    1    pelo relay, 31 ms" and lng_row_pt("a    1    offline") == "a    1    desconectado"
 
 # A computer named like a word of the table, and what is typed or shown as a value, stay as they are.
@@ -244,8 +401,12 @@ fn test_lng_values_untouched() =
     let s = lng_screen_pt(uim_main(m)) in
     (uim_control(s, "me_id")).text == "Files" and (uim_control(s, "me_pw")).text == "Copy" and (uim_control(s, "target")).text == "Connect" and (uim_control(s, "files")).text == "Arquivos" and (uim_control(s, "nav_home")).text == "Início"
 
+fn test_lng_errors() =
+    lng_err_pt("the e-mail or the password is wrong") == "o e-mail ou a senha está errado" and lng_err_pt("this network has no machine called nas") == "não há nesta rede um computador chamado nas" and lng_err_pt("the server refused: x") == "o servidor recusou: x" and lng_err_pt("ports like 443,22,8000-8010, at most 16") == "escreva as portas assim: 443,22,8000-8010; no máximo 16"
+        and lng_err_pt("something new") == "something new" and seq_all(errors(), fn(e) => e.pt != "" and e.pt != e.en) == 1
+
 # The table is whole: every text the screens show changes in Portuguese (the few words that are the same are listed).
-priv fn same_word(t) = seq_any(["", "E-mail", "Log", "Terminal", "Chat", "ID", "—", "Monitor 1", "Monitor 2", "Ctrl+Alt+Del", "-", "0/0", "pc", "Português", "English", "LumeDesk", "LumeDesk " + version.ver_text(), "online"], fn(w) => w == t) == 1
+priv fn same_word(t) = seq_any(["", "E-mail", "Log", "Terminal", "Chat", "ID", "—", "Monitor 1", "Monitor 2", "Ctrl+Alt+Del", "-", "0/0", "pc", "Proxy:", "Português", "English", "LumeDesk", "LumeDesk " + version.ver_text(), "online"], fn(w) => w == t) == 1
 
 priv fn missing(s) = seq_filter(s.controls, fn(k) => not value(k) and k.kind != "list" and not same_word(k.text) and lng_pt(k.text) == k.text)
 
@@ -256,5 +417,5 @@ fn test_lng_every_text() =
     let pages = seq_map(uim_pages(), fn(g) => uim_main({m with page: g})) in
     let setup = [uim_installer(i), uim_installer({i with update: true}), uim_installer({i with phase: "working", text: "Finishing"}), uim_installer({i with phase: "done"}), uim_installer({i with phase: "done", update: true}), uim_main({m with opts: {m.opts with paused: true}, password: ""}), uim_main(j)] in
     let lg = {m with page: "account", acct: {m.acct with who: "ana@example.com"}} in
-    let acc = [uim_main(lg), uim_main({lg with acct: {lg.acct with otp: "otpauth://totp/x"}})] in
+    let acc = [uim_main(lg), uim_main({lg with acct: {lg.acct with otp: "otpauth://totp/x"}}), uim_main({lg with acct: {lg.acct with lend: {(uim_lend_none()) with shown: true}}})] in
     seq_all(seq_concat(seq_concat(pages, setup), acc), fn(s) => missing(s) == Nil) == 1

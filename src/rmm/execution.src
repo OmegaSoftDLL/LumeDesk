@@ -13,8 +13,8 @@
 #   - o intérprete é procurado no PATH antes (um programa ausente não vira "exit 127" de script).
 #   - arquivo do script com 0600 numa pasta privada; apagado ao terminar.
 
-use seq
-use process
+use std/seq
+use std/process
 use ../codec/octets
 use agent
 
@@ -124,19 +124,23 @@ priv fn finish(j, now_ms) =
     let r = agent.agent_result_value(j.d, exit_status(j.status), {data_bytes: j.out, truncated: j.out_trunc or incomplete and not j.out_end}, {data_bytes: j.err, truncated: j.err_trunc or incomplete and not j.err_end}, j.timed_out, j.start_s, now_ms - j.start_ms, if j.timed_out then agent.error_timeout(j.timeout_s) else "") in
     {end: true, job: j, res: if j.exited or j.timed_out then r else {r with exit_code: 0 - 1}}
 
+# Takes the child's status. Only at the end: once it is taken, os_kill_tree cannot reach the script's group on Linux.
+priv fn collect(j) =
+    let w = os_wait_nohang(j.pid) in
+    if w.done == 1 then {j with exited: true, status: w.status} else {j with exited: false}
+
 fn execution_step(j0, now_ms) =
     let o = read_fd(j0.out_fd, j0.out, j0.out_trunc, j0.out_end, 0) in
     let e = read_fd(j0.err_fd, j0.err, j0.err_trunc, j0.err_end, 0) in
-    let w = if j0.exited then {done: 1, status: j0.status} else os_wait_nohang(j0.pid) in
-    let j1 = {j0 with out: o.buf, out_trunc: o.trunc, out_end: o.end, err: e.buf, err_trunc: e.trunc, err_end: e.end, exited: w.done == 1, status: if w.done == 1 and not j0.exited then w.status else j0.status} in
+    let j1 = {j0 with out: o.buf, out_trunc: o.trunc, out_end: o.end, err: e.buf, err_trunc: e.trunc, err_end: e.end, exited: j0.exited or os_child_exited(j0.pid) != 0} in
     let overdue = not j1.timed_out and now_ms >= j1.deadline and not j1.exited in
     let j2 = if overdue then (let k = os_kill_tree(j1.pid) in {j1 with timed_out: true, dead: true, end_drain: now_ms + drain_ms()}) else j1 in
     let j3 = if j2.exited and j2.end_drain < 0 and not (j2.out_end and j2.err_end) then {j2 with end_drain: now_ms + drain_ms()} else j2 in
     let pipes_ok = j3.out_end and j3.err_end in
     if j3.exited and pipes_ok then
-        finish(j3, now_ms)
+        finish(collect(j3), now_ms)
     else if j3.end_drain >= 0 and now_ms >= j3.end_drain then
-        (let k = if j3.dead then 0 else os_kill_tree(j3.pid) in let w2 = if j3.exited then {done: 1, status: j3.status} else os_wait_nohang(j3.pid) in finish({j3 with exited: w2.done == 1 or j3.exited, status: if w2.done == 1 and not j3.exited then w2.status else j3.status}, now_ms))
+        (let k = if j3.dead then 0 else os_kill_tree(j3.pid) in finish(collect(j3), now_ms))
     else
         {end: false, job: j3, res: agent.res_empty()}
 
@@ -187,11 +191,16 @@ fn test_exe_large_output() =
     let p = launch(disp(5, 3, "head -c 300000 /dev/zero | tr '\\0' 'x'; echo fim 1>&2", 10)) in
     p.res.exit_code == 0 and count(p.res.stdout) == 65536 + 19 and slice(p.res.stdout, 65536, count(p.res.stdout)) == "\n[output truncated]" and p.res.stderr == "fim\n"
 
-# Melhoria: um neto que segura o pipe depois que o script saiu não prende o agente (3 s de dreno).
+# Melhoria: um neto que segura o pipe depois que o script saiu não prende o agente (3 s de dreno) e morre no fim dele.
 fn test_exe_grandchild_holds_pipe() =
+    let m = ".tmp/t_execucao_neto_" + str(os_getpid()) in
+    let z = fs_write_sync(m, "") in
     let t0 = os_monotonic_ns() / 1000000 in
-    let p = launch(disp(6, 3, "sleep 20 & echo pronto; exit 0", 30)) in
+    let p = launch(disp(6, 3, "(sleep 5; echo vivo > " + m + ") & echo pronto; exit 4", 30)) in
     let t1 = os_monotonic_ns() / 1000000 in
-    p.res.exit_code == 0 and p.res.stdout == "pronto\n\n[output truncated]" and t1 - t0 < 6000 and not p.res.timed_out
+    let w = os_sleep_ms(3500) in
+    let alive = fs_read_file(m) in
+    let r = fs_remove(m) in
+    p.res.exit_code == 4 and p.res.stdout == "pronto\n\n[output truncated]" and t1 - t0 < 5000 and not p.res.timed_out and alive == ""
 
 fn test_exe_find_and_code() = find("sh", "/nao:/bin:/usr/bin", false) != "" and find("nao-existe-xyz", "/bin", false) == "" and find("/bin/sh", "", false) == "/bin/sh" and with_exe("pwsh", true) == "pwsh.exe" and with_exe("cmd.exe", true) == "cmd.exe" and exit_status(768) == 3 and exit_status(9) == 0 - 1 and exit_status(0) == 0

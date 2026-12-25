@@ -16,7 +16,7 @@
 # ficarem pendurados até a sessão atual acabar. Prompts são um por vez e linhas digitadas
 # antes do prompt são descartadas (10 §4.6). Clipboard e arquivos ficam desligados no QuickSupport (10 §3.5).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../codec/protobuf
@@ -34,6 +34,7 @@ use ../session/handshake
 use ../session/srp_flow
 use ../session/srp_limit
 use ../session/loop
+use ../session/qos
 use ../session/picture
 use ../session/encoders
 use ../session/dlp
@@ -66,6 +67,9 @@ priv fn now_ms() = node.now_ms()
 
 fn unix_ms() = os_unix_time() * 1000
 
+# The clock of captured_at and of the acks (qos.src).
+priv fn clock_us(h) = qos.qos_clock_us(h.epoch_us, os_monotonic_ns() / 1000)
+
 # The node is always ephemeral for the coordinator (released when support ends); the identity behind it is kept
 # between runs when cfg.keep_id.has, so the 9-digit ID stays the same (10 §9 item 2: it changed every run).
 fn enter(cfg) =
@@ -75,7 +79,7 @@ fn enter(cfg) =
     else
         let id = g.id in
         let prop = quicksupport.proposal(identity.device_id((identity.public(id)).sgn)) in
-        let cc = {(client.config(cfg.credential, cfg.display_name, Nil)) with has_qs: true, qs: prop, caps: ["session/2"]} in
+        let cc = {(client.config(cfg.credential, cfg.display_name, Nil)) with has_qs: true, qs: prop, caps: ["session/2"], proxy: cfg.proxy} in
         let a = node.open_mesh(id, cfg.server_pub, cfg.server, cc, cfg.bind, cfg.relay_only) in
         if not a.ok then
             {ok: false, err: a.err, code: a.code, message: a.message, h: 0}
@@ -91,7 +95,7 @@ fn enter(cfg) =
                     let z = node.node_shut(a.node) in
                     {ok: false, err: "the coordinator did not assign a QuickSupport ID", code: 0, message: "", h: 0}
                 else
-                    {ok: true, err: "", code: 0, message: "", h: {cfg: cfg, id: id, node: a.node, qm: q.qm, g: s.g, srp: srp_of(s.g.password), m: consent.consent_new(consent.consent_policy_default(cfg.consent_s)), amb: {g: mfa.keeps_agent(), v: mfa.verifier(), srp_lim: srp_limit.srp_limit_new(), trust: map_new()}, conns: Nil, prompts: Nil, prompt: {has: false, key: "", until: 0, t: 0}, console_ok: true, rotate_at: 0, shown: mq.qs, next_watchdog: now_ms() + watchdog_ms(), xs: [console.banner(mq.qs, s.g.password)], inputs: Nil, source: cfg.source.st, last: Nil, encs: encoders.enc_pool(), chat_n: 0}}
+                    {ok: true, err: "", code: 0, message: "", h: {epoch_us: qos.qos_epoch_us(os_unix_time(), os_monotonic_ns() / 1000), cfg: cfg, id: id, node: a.node, qm: q.qm, g: s.g, srp: srp_of(s.g.password), m: consent.consent_new(consent.consent_policy_default(cfg.consent_s)), amb: {g: mfa.keeps_agent(), v: mfa.verifier(), srp_lim: srp_limit.srp_limit_new(), trust: map_new()}, conns: Nil, prompts: Nil, prompt: {has: false, key: "", until: 0, t: 0}, console_ok: true, rotate_at: 0, shown: mq.qs, next_watchdog: now_ms() + watchdog_ms(), xs: [console.banner(mq.qs, s.g.password)], inputs: Nil, source: cfg.source.st, last: Nil, encs: encoders.enc_pool(), chat_n: 0}}
 
 fn id_current(h) = node.my_qs(h.node)
 
@@ -118,7 +122,7 @@ priv fn banner(h) = say(h, console.banner(h.shown, h.g.password) + console.banne
 
 priv fn conn_new(h, key, remote, now) = {key: key, remote: remote, ap: handshake.handshake_new(cfg_handshake(h, remote), now), phase: "aperto", ctrl: 0 - 1, video: 0 - 1, lac: loop.loop_agent(cfg_loop(h)), fr: fra_new(), deadline_end: 0, enc: {ok: false, w: 0, h: 0, st: 0, bps: 0}, next_frame: 0, seq: 0, last_size: 0, shown: 0, next_tick: 0, did: "", display_name: ""}
 
-fn cfg_loop(h) = {displays: seq_concat(h.cfg.source.displays, (h.cfg.source.windows)()), preferred: 0, bitrate_bps: h.cfg.bitrate_bps, max_fps: h.cfg.max_fps, pol: dlp.policy_default(), clipboard: false}
+fn cfg_loop(h) = {displays: seq_concat(h.cfg.source.displays, (h.cfg.source.windows)()), preferred: h.cfg.display, bitrate_bps: h.cfg.bitrate_bps, max_fps: h.cfg.max_fps, pol: dlp.policy_default(), clipboard: false}
 
 fn peer_ctx(p) =
     if not p.found then
@@ -128,7 +132,7 @@ fn peer_ctx(p) =
 
 fn cfg_handshake(h, remote) =
     let p = over_mesh.peer_of(h.node, remote) in
-    {password: h.g.password, display_name: h.cfg.display_name, key: (identity.public(h.id)).sgn, encoders: [ses_codec_h264()], gate: true, deadline_gate_ms: (h.cfg.consent_s + 600) * 1000, access: {mode: "mesh", policy_active: p.found and p.mesh_peer.has_session, peer: peer_ctx(p), remote_ip: remote.ip, remote_txt: address.socket_text(remote), has_dir_recording: false}, mfa: {has_key_material: false, key: "", goal: h.cfg.display_name}, session_id: "", skew_unix_ms: unix_ms() - now_ms(), srp: h.srp}
+    {password: h.g.password, display_name: h.cfg.display_name, key: (identity.public(h.id)).sgn, encoders: [ses_codec_h264()], gate: true, deadline_gate_ms: (h.cfg.consent_s + 600) * 1000, access: {mode: "mesh", policy_active: p.found and p.mesh_peer.has_session, peer: peer_ctx(p), remote_ip: remote.ip, remote_txt: address.socket_text(remote), has_dir_recording: false}, mfa: {has_key_material: false, key: "", goal: h.cfg.display_name}, session_id: "", skew_unix_ms: unix_ms() - now_ms(), srp: h.srp, drop_user: ""}
 
 fn find_conn(h, key) = seq_fold(h.conns, {found: false, x: 0}, fn(acc, x) => if not acc.found and x.key == key then {found: true, x: x} else acc)
 
@@ -240,7 +244,7 @@ priv fn host_control(h, x, now) =
         shutdown(swap_conn(h, {x with fr: p.d}), x, "error", now)
     else
         let lac0 = if loop.agt_is_select(p.msg) then loop.agt_with_windows(x.lac, (h.cfg.source.windows)()) else x.lac in
-        let r = loop.agt_envelope(lac0, p.msg, now, now * 1000) in
+        let r = loop.agt_envelope(lac0, p.msg, now, clock_us(h)) in
         let x1 = {x with fr: p.d, lac: r.st} in
         let h1 = chat_shown(inputs(envelopes(swap_conn(h, x1), x1, r.send), r.action_list), x1, r.action_list) in
         if r.st.end != "" then shutdown(h1, x1, "error", now) else host_control(h1, x1, now)
@@ -284,9 +288,9 @@ fn video(h, x, now) =
                         swap_conn(h1, {x0 with enc: {e1 with st: k.st}, shown: f.n})
                     else
                         let sq = x.seq + 1 in
-                        let vf = (fra_encode(ses_e_envelope(ses_video_frame(), ses_e_video_frame({sequence: sq, captured_at_micros: unix_ms() * 1000, host_processing_micros: os_monotonic_ns() / 1000 - t0, codec: ses_codec_h264(), keyframe: k.key, display_index: x.lac.monitor, width: f.w, height: f.h, data: k.data_bytes})))).frame in
+                        let vf = (fra_encode(ses_e_envelope(ses_video_frame(), ses_e_video_frame({sequence: sq, captured_at_micros: clock_us(h), host_processing_micros: os_monotonic_ns() / 1000 - t0, codec: ses_codec_h264(), keyframe: k.key, display_index: x.lac.monitor, width: f.w, height: f.h, data: k.data_bytes})))).frame in
                         let w = connection.connection_write(c, x.video, vf, false) in
-                        let lac = if k.key then loop.agt_probe_sent(loop.agt_keyframe_emitted(x.lac, now), sq, count(vf), unix_ms() * 1000) else x.lac in
+                        let lac = if k.key then loop.agt_probe_sent(loop.agt_keyframe_emitted(x.lac, now), sq, count(vf), clock_us(h)) else x.lac in
                         let x1 = {x0 with enc: {e1 with st: k.st}, seq: sq, shown: f.n, last_size: count(vf), lac: lac} in
                         qswap(swap_conn(h1, x1), x1, w.c)
 
@@ -482,7 +486,7 @@ priv fn test_frame(st, monitor, now) =
     let z = seq_loop(0, 64 * 48, 0, fn(i, acc) => let o = 4 * i in let a = buf_set(b, o, bit_and(i + st, 255)) in let c = buf_set(b, o + 1, bit_and(i / 64 * 5, 255)) in let d = buf_set(b, o + 2, 128) in let e = buf_set(b, o + 3, 255) in acc) in
     {st: st + 1, has: true, bgra: buf_to_str(b, 0, buf_len(b)), w: 64, h: 48, stride_px: 64}
 
-priv fn cfg_test(p) = {server_pub: identity.public(client.srv_id()), server: "127.0.0.1:" + str(qs_port(p)), credential: qs_token(), display_name: "Reception PC", bind: node.node_sk("127.0.0.1:0"), relay_only: false, size_password: 8, consent_s: 30, view_only: false, bitrate_bps: 1000000, max_fps: 30, source: {st: 0, displays: Nil, frame: test_frame, windows: fn() => Nil}, user_state: fn() => {user_logged_in: true, session_frozen: false}, keep_id: {has: false, id: (identity.fail("")).id}}
+priv fn cfg_test(p) = {server_pub: identity.public(client.srv_id()), server: "127.0.0.1:" + str(qs_port(p)), credential: qs_token(), display_name: "Reception PC", bind: node.node_sk("127.0.0.1:0"), proxy: "", relay_only: false, size_password: 8, consent_s: 30, view_only: false, display: 0 - 1, bitrate_bps: 1000000, max_fps: 30, source: {st: 0, displays: Nil, frame: test_frame, windows: fn() => Nil, cameras: fn() => Nil}, user_state: fn() => {user_logged_in: true, session_frozen: false}, keep_id: {has: false, id: (identity.fail("")).id}}
 
 fn handoff_file(p) = ".tmp/t_qs_handoff_" + str(p) + ".txt"
 
@@ -590,15 +594,15 @@ fn tech_flow(p) =
 fn four_qs(ms) =
     let p = test_ports.range(18) in
     let z0 = fs_remove(handoff_file(p)) in
-    let pr = os_fork() in
+    let pr = (unsafe os_fork()) in
     if pr == 0 then
         os_exit(test_ports.guarded(fn() => node.relay_alive(p, ms + 2000)))
     else
-        let pc = os_fork() in
+        let pc = (unsafe os_fork()) in
         if pc == 0 then
             os_exit(test_ports.guarded(fn() => coord_proc(p, ms + 2000)))
         else
-            let ph = os_fork() in
+            let ph = (unsafe os_fork()) in
             if ph == 0 then
                 os_exit(test_ports.guarded(fn() => host_proc(p, ms)))
             else

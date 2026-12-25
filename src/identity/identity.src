@@ -15,7 +15,7 @@
 #
 # Uso: use ../identidade/identidade e identidade.gerar().
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/wire
 use ../codec/base32

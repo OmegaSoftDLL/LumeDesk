@@ -16,7 +16,7 @@
 #   - §9 item 10: fingerprint SHA-256 estável (com comprimento antes de cada campo), não DefaultHasher.
 #   - timeout do script limitado a 24 h; o arquivo do script vai para uma pasta privada (nome_arquivo recebe a pasta).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/strings
 use ../codec/version
@@ -138,7 +138,8 @@ fn contents(c, script) =
     let msg_body = c.prelude + script in
     let end = if count(msg_body) > 0 and at(msg_body, count(msg_body) - 1) == "\n" then msg_body else msg_body + "\n" in
     if c.windows_text then
-        "\xef\xbb\xbf" + with_crlf(no_cr_lf(end))
+        # cmd.exe reads a BOM as part of the first command, so `@chcp 65001` failed on every script.
+        (if c.ext == ".cmd" then "" else "\xef\xbb\xbf") + with_crlf(no_cr_lf(end))
     else
         end
 
@@ -218,7 +219,7 @@ fn error_timeout(t) = "killed after " + str(t) + "s"
 # ---- Números (§4.2, critério 4)
 
 # round(100 * num / den), limitado a 0..100; den <= 0 dá 0.
-fn percentage(num0, den)
+fn percentage(num0: int, den: int)
   requires den >= 0
   ensures result >= 0 and result <= 100
 = let num1 = if num0 < 0 then 0 else if num0 > den then den else num0 in
@@ -281,12 +282,12 @@ fn test_agt_queue_results() =
     let large = seq_fold(seq_range(0, 3), st, fn(acc, i) => store(acc, {res_empty() with run_id: i, stdout: oct_repeat(65, 4000000)})) in
     (upcoming(one)).res.run_id == 1 and (upcoming(delivered(one))).has == false and count(filled.pending) == 64 and filled.lost == 6 and (upcoming(filled)).res.run_id == 6 and count(large.pending) == 2 and large.lost == 1 and (delivered(st)).pending == Nil
 
-# 10: cmd com BOM, chcp 65001 e CRLF sem \r\r\n; sh sem BOM; UNSPECIFIED sem intérprete; último candidato de POWERSHELL é pwsh.
+# 10: PowerShell com BOM; cmd sem BOM, chcp 65001 e CRLF sem \r\r\n; sh sem BOM; UNSPECIFIED sem intérprete; último candidato de POWERSHELL é pwsh.
 fn test_agt_file_script() =
     let cmd = contents(seq_nth(interpreters(4, true), 0), "echo a\r\necho b") in
     let sh = contents(seq_nth(interpreters(3, false), 0), "echo a") in
     let ps = interpreters(1, true) in
-    slice(cmd, 0, 3) == "\xef\xbb\xbf" and contains(cmd, "chcp 65001") and slice(cmd, count(cmd) - 16, count(cmd)) == "echo a\r\necho b\r\n" and not contains(cmd, "\r\r\n") and sh == "echo a\n" and interpreters(0, true) == Nil and (seq_nth(ps, count(ps) - 1)).program == "pwsh" and seq_map(interpreters(1, false), fn(c) => c.program) == ["pwsh"] and seq_map(interpreters(3, false), fn(c) => c.program) == ["bash", "sh"] and (seq_nth(interpreters(4, false), 0)).program == "cmd.exe"
+    slice(cmd, 0, 11) == "@chcp 65001" and slice(contents(seq_nth(ps, 0), "echo a"), 0, 3) == "\xef\xbb\xbf" and slice(cmd, count(cmd) - 16, count(cmd)) == "echo a\r\necho b\r\n" and not contains(cmd, "\r\r\n") and sh == "echo a\n" and interpreters(0, true) == Nil and (seq_nth(ps, count(ps) - 1)).program == "pwsh" and seq_map(interpreters(1, false), fn(c) => c.program) == ["pwsh"] and seq_map(interpreters(3, false), fn(c) => c.program) == ["bash", "sh"] and (seq_nth(interpreters(4, false), 0)).program == "cmd.exe"
 
 priv fn contains(t, x) = contains_go(t, x, 0)
 

@@ -12,7 +12,7 @@
 # (credentials belong in the vault). Names and targets have no tab or line break, at most max_field() bytes; at
 # most max_entries() entries; a line that does not parse is dropped.
 
-use seq
+use std/seq
 use ../codec/strings
 use connections
 

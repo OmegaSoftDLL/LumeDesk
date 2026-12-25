@@ -1,15 +1,15 @@
 # version.src — the version of LumeDesk, in one place
 #
-#   ver_text() -> "0.4.4"                          shown in the window, in Windows' list of programs and in the inventory
-#   ver_setup_name() -> "lumedesk-setup-0.4.4.exe" the name of the file handed to people, like Tailscale's
+#   ver_text() -> "0.4.11"                          shown in the window, in Windows' list of programs and in the inventory
+#   ver_setup_name() -> "lumedesk-setup-0.4.11.exe" the name of the file handed to people, like Tailscale's
 #
 # Raise it at every delivery, together with lume.toml.
 
-use seq
+use std/seq
 
-fn ver_text() = "0.4.4"
+fn ver_text() = "0.4.11"
 
-fn ver_setup_name() = "lumedesk-setup-" + ver_text() + ".exe"
+fn ver_setup_name() = "lumedesk-setup-" + ver_text() + (if os_platform() == "linux" then "" else ".exe")
 
 # Three numbers and two dots: it is part of a file name.
 priv fn valid(t) =
@@ -23,11 +23,11 @@ priv fn bump(n: int) -> int
 
 law version_only_grows(n: int) = if n >= 0 and n < 1000000 then bump(n) > n else 1 == 1
 
-fn test_ver_text() = valid(ver_text()) and not valid("0.2") and not valid("0.2.x") and ver_setup_name() == "lumedesk-setup-" + ver_text() + ".exe"
+fn test_ver_text() = valid(ver_text()) and not valid("0.2") and not valid("0.2.x") and slice(ver_setup_name(), 0, 15 + count(ver_text())) == "lumedesk-setup-" + ver_text()
 
 # The release public key built into the app (64 hex, Ed25519): with it every installed computer updates itself
 # through its own coordinator without any option (16 §9). The secret half never leaves the build PC
 # (`lumedesk coordinator release keygen`); empty = self-update only with --release-key.
-fn ver_release_key() = ""
+fn ver_release_key() = "65a849069a67c074c0dd1696af15c811d9c0970502b8aece5353e029e5d831a7"
 
 fn test_ver_release_key() = count(ver_release_key()) == 0 or count(ver_release_key()) == 64

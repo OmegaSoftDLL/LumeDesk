@@ -23,7 +23,7 @@
 # Prefixo dos nomes: jsn_.
 
 use protobuf
-use seq
+use std/seq
 
 type Jv = JNull | JBool(bool) | JNum(str, int, str) | JText(str) | JList(List[Jv]) | JObj(List[Jpair])
 
@@ -628,7 +628,7 @@ fn jsn_quotes_i(s, ini, i, acc) =
 fn jsn_u64_text(v) = if v >= 0 then str(v) else let q = oct_lsr(v, 1) / 5 in str(q) + str(v -% q *% 10)
 
 # Cada [ ou { consome um nível; com 1 nível restante a abertura é recusada.
-fn jsn_descend(prof)
+fn jsn_descend(prof: int)
   requires prof >= 2 and prof <= 128
   ensures result >= 1 and result < prof
 = prof - 1

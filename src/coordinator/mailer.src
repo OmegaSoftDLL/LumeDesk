@@ -1,21 +1,21 @@
-# mailer.src — e-mail of the accounts through the camaleão: Python's smtplib, over TLS only
+# mailer.src — e-mail of the accounts through std/smtp (Lume's own SMTP client), over TLS only
 #
-# The Lume standard library has no SMTP client; the camaleão runs Python's (chameleon_run, a separate process with a
-# time limit) instead of writing one here. The coordinator never waits for it: it starts `lumedesk-server mail <job>`
+# The coordinator never waits for it: it starts `lumedesk-server mail <job>`
 # as a child (like `fetch`, fetcher.src) and reads its answer in the same JSON shape, so fetcher.fetch_step follows it.
 #
 # --smtp-config <file> (readable only by its owner), one "key=value" per line:
 #   host=smtp.example.com   port=465   tls=ssl | starttls   user=...   password=...   from=LumeDesk <no-reply@example.com>
-# Only SMTPS (465) or STARTTLS with the system's certificate check (ssl.create_default_context): never plain SMTP.
+# Only SMTPS (465) or STARTTLS (587), TLS 1.3 with the certificate checked against the system's roots: never plain SMTP.
 # The password stays in that file: the child gets only the paths of the job and of the config.
 #
 #   mlr_config_ok(text) -> {ok, err}
 #   mlr_start(exe, dir, cfg_path, m, random8, now) -> {ok, err, job}    m = {to, subject, text}
 #   mlr_main(args) -> exit status of `lumedesk-server mail <job file>`
 
-use seq
-use lchameleon
-use process
+use std/seq
+use std/smtp
+use std/process
+use std/sysinfo
 use ../codec/octets
 use ../codec/json
 use ../codec/strings
@@ -29,7 +29,9 @@ law mlr_limits() = mlr_timeout_ms() <= 60000 and mlr_max_text() > 0
 
 priv fn pairs(text) = seq_filter(seq_map(mlr_lines(text), fn(l) => let t = strings.trim(l) in let k = seq_fold(seq_range(0, count(t)), 0 - 1, fn(acc, i) => if acc < 0 and at(t, i) == "=" then i else acc) in if k <= 0 or at(t, 0) == "#" then {k: "", v: ""} else {k: strings.trim(slice(t, 0, k)), v: strings.trim(slice(t, k + 1, count(t)))}), fn(p) => p.k != "")
 
-priv fn mlr_lines(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: Cons(acc.cur, acc.xs), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_rev(Cons(r.cur, r.xs))
+priv fn mlr_lines(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: Cons(acc.cur, acc.xs), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_rev(Cons(r.cur, r.xs))
 
 priv fn cfg_get(ps, k) = seq_fold(ps, "", fn(acc, p) => if p.k == k then p.v else acc)
 
@@ -59,44 +61,54 @@ fn mlr_start(exe, dir, cfg_path, m, random8, now) =
         if s.ok != 1 then (let z = fs_remove(f) in {ok: false, err: "cannot start the mail helper", job: fetcher.fetch_none()})
         else {ok: true, err: "", job: {pid: s.pid, out_fd: s.out_fd, err_fd: s.err_fd, out: "", deadline: now + mlr_timeout_ms() + 5000, file: f, exited: false, status: 0}}
 
-# The Python program the camaleão runs: the job path comes on standard input; it reads the job and the config itself.
-fn mlr_python() =
-    "import sys, json, smtplib, ssl" + chr(10) +
-    "from email.message import EmailMessage" + chr(10) +
-    "p = sys.stdin.read().strip()" + chr(10) +
-    "j = json.load(open(p, encoding='utf-8'))" + chr(10) +
-    "c = dict()" + chr(10) +
-    "for l in open(j['cfg'], encoding='utf-8'):" + chr(10) +
-    "    l = l.strip()" + chr(10) +
-    "    if '=' in l and not l.startswith('#'):" + chr(10) +
-    "        k, v = l.split('=', 1)" + chr(10) +
-    "        c[k.strip()] = v.strip()" + chr(10) +
-    "m = EmailMessage()" + chr(10) +
-    "m['From'] = c['from']" + chr(10) +
-    "m['To'] = j['to']" + chr(10) +
-    "m['Subject'] = j['subject']" + chr(10) +
-    "m.set_content(j['text'])" + chr(10) +
-    "ctx = ssl.create_default_context()" + chr(10) +
-    "port = int(c.get('port', '465'))" + chr(10) +
-    "if c.get('tls', 'ssl') == 'starttls':" + chr(10) +
-    "    s = smtplib.SMTP(c['host'], port, timeout=20)" + chr(10) +
-    "    s.starttls(context=ctx)" + chr(10) +
-    "else:" + chr(10) +
-    "    s = smtplib.SMTP_SSL(c['host'], port, context=ctx, timeout=20)" + chr(10) +
-    "if c.get('user'):" + chr(10) +
-    "    s.login(c['user'], c['password'])" + chr(10) +
-    "s.send_message(m)" + chr(10) +
-    "s.quit()" + chr(10) +
-    "print('sent')" + chr(10)
-
 priv fn answer(ok, err) = "{\"ok\":" + (if ok then "true" else "false") + ",\"status\":" + (if ok then "250" else "0") + ",\"body_b64\":\"\",\"err\":" + jsn_quotes(oct_take(err, 300)) + "}"
 
+# The SMTP server of the config: port 465 (TLS from the first byte) unless port= says another; tls=starttls on 587.
+fn mlr_server(cfg) =
+    let ps = pairs(cfg) in
+    let how = if cfg_get(ps, "tls") == "starttls" then "starttls" else "tls" in
+    let p = cfg_get(ps, "port") in
+    let s = smtp_server(cfg_get(ps, "host"), if p != "" then toint(p) else if how == "starttls" then 587 else 465, how, cfg_get(ps, "user"), cfg_get(ps, "password")) in
+    {s with ms: mlr_answer_ms()}
+
+# The longest wait for each answer of the server; the whole job stays under mlr_timeout_ms().
+fn mlr_answer_ms() = 20000
+
+fn test_mlr_server() =
+    let a = mlr_server("host=h\nfrom=f\ntls=starttls") in
+    let b = mlr_server("host=smtp.x.com\nport=2525\nfrom=f\nuser=u\npassword=p") in
+    a.port == 587 and a.how == "starttls" and b.port == 2525 and b.how == "tls" and b.user == "u" and b.ms == 20000 and (mlr_server("host=h\nfrom=f")).port == 465
+
+priv fn job_text(j, k) = (jsn_into_text((jsn_field(j, k)).v)).v
+
+# The job written by mlr_start: {to, subject, text} and the path of the config, read again here (it may have changed).
+fn mlr_job(job, cfg) =
+    let r = jsn_read(job) in
+    let k = mlr_config_ok(cfg) in
+    if not r.ok then
+        {ok: false, err: "the mail job cannot be read", m: mail_new("", Nil, "", "")}
+    else if not k.ok then
+        {ok: false, err: "--smtp-config: " + k.err, m: mail_new("", Nil, "", "")}
+    else
+        {ok: true, err: "", m: mail_new(cfg_get(pairs(cfg), "from"), [job_text(r.v, "to")], job_text(r.v, "subject"), job_text(r.v, "text"))}
+
+fn test_mlr_job() =
+    let cfg = "host=h\nfrom=LumeDesk <no-reply@x.com>" in
+    let a = mlr_job("{\"cfg\":\"/c\",\"to\":\"ana@x.com\",\"subject\":\"Oi\",\"text\":\"t\"}", cfg) in
+    a.ok and a.m.to == ["ana@x.com"] and a.m.subject == "Oi" and a.m.from == "LumeDesk <no-reply@x.com>" and not (mlr_job("{", cfg)).ok and not (mlr_job("{}", "from=f")).ok
+
+# The child `lumedesk-server mail <job>`: std/smtp sends it (TLS 1.3, the certificate checked against the roots of the
+# system); the answer has fetcher's shape. The error is the server's answer, never the password.
 fn mlr_main(args) =
     if count(args) != 1 or fs_is_private(seq_nth(args, 0)) != 1 then
         (let z = emit(answer(false, "usage: lumedesk-server mail <private job file>")) in 2)
     else
-        let r = chameleon_run("python", mlr_python(), seq_nth(args, 0), mlr_timeout_ms()) in
-        let ok = r.ok == 1 and strings.trim(r.out) == "sent" in
-        # Python's error text names the server and the reason; it never holds the password.
-        let z = emit(answer(ok, if ok then "" else if r.timed_out != 0 then "the SMTP server did not answer in time" else (let e = strings.trim(r.err) in let k = seq_fold(seq_range(0, count(e)), 0, fn(acc, i) => if at(e, i) == chr(10) then i + 1 else acc) in slice(e, k, count(e))))) in
+        let job = fs_read_file(seq_nth(args, 0)) in
+        let r = jsn_read(job) in
+        let path = if r.ok then job_text(r.v, "cfg") else "" in
+        let cfg = if path != "" and fs_is_private(path) == 1 and fs_size(path) <= 65536 then fs_read_file(path) else "" in
+        let j = mlr_job(job, cfg) in
+        let x = if j.ok then smtp_send(mlr_server(cfg), j.m) else {ok: 0, code: 0, err: j.err, refused: Nil, id: ""} in
+        let ok = x.ok == 1 in
+        let z = emit(answer(ok, if ok then "" else x.err)) in
         if ok then 0 else 1

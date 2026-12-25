@@ -9,14 +9,14 @@
 #
 # Uso: use ../codec/base32 e base32.codificar(x), base32.decodificar(t).
 
-use seq
+use std/seq
 use octets
 use ../crypto/rfc
 
 priv fn alphabet() = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
 # Caracteres na saída de n bytes: teto(8n / 5).
-fn size_encoded(n)
+fn size_encoded(n: int)
   requires n >= 0 and n <= 1048576
   ensures result >= n and result <= 2 * n
 = (8 * n + 4) / 5

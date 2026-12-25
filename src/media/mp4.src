@@ -11,7 +11,7 @@
 # The samples are one chunk right after the mdat header; moov comes first, so the file plays while it downloads.
 # A recording above mp4_max_frames() frames is refused (the 32-bit sizes and offsets of this layout stay valid).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/protobuf
 use ../codec/session

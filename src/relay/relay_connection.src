@@ -12,9 +12,9 @@
 # próprio epoll; cr.fd é o socket. A fila de saída tem teto de 8 MiB: acima
 # disso o pacote é recusado ("fila_cheia"), como o try_send do Rust.
 
-use seq
-use netctl
-use dns
+use std/seq
+use std/netctl
+use std/dns
 use ../codec/octets
 use ../codec/address
 use ../crypto/crypto
@@ -157,7 +157,7 @@ priv fn serve(p, ms) =
         0
 
 priv fn with_relay(p, ms, f) =
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => serve(p, ms)))
     else
@@ -263,7 +263,7 @@ fn serve_cfg(cfg, ms) =
         0
 
 fn with_cfg(cfg, ms, f) =
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => serve_cfg(cfg, ms)))
     else
@@ -390,7 +390,7 @@ priv fn tls_path(p) =
 
 fn test_rel_over_tls() =
     let p = port_test(8) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => serve_tls(p, 15000)))
     else

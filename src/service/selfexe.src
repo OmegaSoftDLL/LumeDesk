@@ -7,12 +7,41 @@
 # the path of a different file, which LumeDesk would then start as administrator or copy into Program Files. Windows
 # itself tells the path of the running module, so that is the one used.
 
-use winsys
+use std/winsys
 
-fn sxe_path() = sxe_choose(os_platform() == "windows", if os_platform() == "windows" then ws_self_exe() else "", os_arg_at(0))
+# On Linux /proc/self/exe names the running file, whatever word started it (a name found through PATH has no folder).
+fn sxe_path() =
+    if os_platform() == "linux" then
+        sxe_live(read_link("/proc/self/exe"))
+    else
+        sxe_choose(os_platform() == "windows", if os_platform() == "windows" then ws_self_exe() else "", os_arg_at(0))
+
+priv fn read_link(path) =
+    let p = buf_from_str(path + "\0") in
+    let b = buf_new(4096) in
+    let n = (unsafe sys_call(89, buf_addr(p), buf_addr(b), 4095, 0, 0)) in
+    if n > 0 and buf_len(p) > 0 then
+        buf_to_str(b, 0, n)
+    else
+        os_arg_at(0)
+
+# After an update the kernel says the old file is gone; the new one is under the same name.
+fn sxe_live(p) =
+    let gone = " (deleted)" in
+    let n = count(p) - count(gone) in
+    if n > 0 and slice(p, n, count(p)) == gone then
+        slice(p, 0, n)
+    else
+        p
+
+fn test_sxe_live() = sxe_live("/opt/l (deleted)") == "/opt/l" and sxe_live("/opt/l") == "/opt/l" and sxe_live("") == ""
 
 # On Windows the argument is never a substitute: without the real path nothing is started.
 fn sxe_choose(windows, real, arg) = if windows then real else arg
+
+# Linux: the running program itself, whatever name it was called by (a name found through PATH has no folder). The
+# number of this process and not "self", so another program can open it too.
+fn sxe_linux_source() = "/proc/" + str(os_getpid()) + "/exe"
 
 priv fn max_path(n: int) -> int
   requires n >= 0
@@ -27,4 +56,4 @@ fn test_sxe_path() =
     if os_platform() == "windows" then
         count(sxe_path()) > 3 and at(sxe_path(), 1) == ":" and fs_path_exists(sxe_path()) == 1
     else
-        sxe_path() == os_arg_at(0)
+        at(sxe_path(), 0) == "/" and fs_path_exists(sxe_path()) == 1

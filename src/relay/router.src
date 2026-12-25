@@ -28,12 +28,12 @@
 #   rajada; o pacote acima do saldo é descartado e contado). com_limite(r,
 #   taxa, rajada) liga; taxa 0 desliga.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../crypto/crypto
 use relay_frame
 use ticketing
-use map
+use std/map
 
 priv fn max_queue() = 256
 
@@ -199,13 +199,13 @@ priv fn forward(r, from, to, packet) =
 # sai da aritmética linear que o provador cobre.
 # Ganho do balde em dt ms à taxa de bytes/s. Provado sem overflow com os dois fatores limitados
 # (provador do Lume com produtos limitados, 17/11/2026): dt <= 60 s e taxa <= 10 GB/s.
-fn gain(dt, rate)
+fn gain(dt: int, rate: int)
   requires dt >= 0 and dt <= 60000 and rate >= 0 and rate <= 10000000000
   ensures result >= 0 and result <= 600000000000
 = dt * rate / 1000
 
 # O saldo fica sempre entre 0 e a rajada.
-priv fn limit(t, burst)
+priv fn limit(t: int, burst: int)
   requires burst >= 0
   ensures result >= 0 and result <= burst
 = if t > burst then burst else if t < 0 then 0 else t

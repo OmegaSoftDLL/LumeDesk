@@ -7,7 +7,7 @@
 # A camada de I/O abre o arquivo em modo append (nunca trunca), escreve a linha inteira e faz flush por
 # evento; erro de auditoria nunca derruba a operação auditada.
 
-use seq
+use std/seq
 use ../codec/json
 
 priv fn kinds() = ["node_enrolled", "node_disconnected", "enrollment_denied", "policy_loaded", "policy_rejected", "session_connected", "session_disconnected", "session_denied", "mfa_challenged", "mfa_ok", "mfa_failed", "dlp_blocked", "recording_started", "recording_finished"]

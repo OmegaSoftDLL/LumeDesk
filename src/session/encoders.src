@@ -2,6 +2,9 @@
 #
 #   enc_none() -> e ; enc_pool() -> p
 #   enc_take(p, e, w, h, bps, fps) -> {p, e}     the encoder for pictures of w x h; e = the one the session has now
+#   enc_take_codec(p, e, codec, w, h, bps, fps)  the same for codec "h264" or "hevc" (H.265: by the GPU only; when it
+#                                                cannot be opened e.ok is false, there is no Lume H.265 encoder)
+#   enc_take_session(p, e, hevc, w, h, bps, fps) the session's encoder: H.265 when agreed, H.264 when the GPU refuses it
 #   enc_give(p, e) -> p                          the session ended
 #   enc_pool_mode(p, mode) -> p                  --encoder: "auto" (the GPU when there is one), "hardware", "software"
 #   enc_encode(e, st, bgra, stride, w, h, now_us) -> {ok, err, st, data_bytes, key}    the frame, by the GPU or by Lume
@@ -17,11 +20,11 @@
 # one and stopped the agent (10/12/2026). So an encoder whose session ended waits here for the next picture of its
 # size, and when the shared buffers are over a new encoder works without helpers instead of stopping the agent.
 
-use seq
+use std/seq
 use ../media/h264
 use ../media/mf_encoder
 
-fn enc_none() = {ok: false, w: 0, h: 0, st: 0, bps: 0, hw: mf_encoder.mfe_none()}
+fn enc_none() = {ok: false, codec: "h264", w: 0, h: 0, st: 0, bps: 0, hw: mf_encoder.mfe_none()}
 
 fn enc_pool() = {spare: Nil, used: 0, mode: "auto"}
 
@@ -53,7 +56,9 @@ fn enc_threads(cpus, windows, used) =
     let c = if windows and b > room then room else b in
     if c < 2 then 1 else c
 
-priv fn fits(e, w, h) = e.ok and e.w == w and e.h == h
+priv fn fits(e, w, h) = e.ok and e.codec == "h264" and e.w == w and e.h == h
+
+priv fn fits_codec(e, codec, w, h) = e.ok and e.codec == codec and e.w == w and e.h == h
 
 priv fn spare_of(p, w, h) = seq_fold(p.spare, enc_none(), fn(acc, e) => if not acc.ok and fits(e, w, h) then e else acc)
 
@@ -75,11 +80,11 @@ priv fn fresh(p, w, h, bps, fps) =
     if not n.ok or (p.mode == "hardware" and not hw.ok) then
         {p: p, e: {(enc_none()) with w: w, h: h}}
     else if hw.ok then
-        {p: p, e: {ok: true, w: w, h: h, st: h264.with_bitrate(n.st, bps), bps: bps, hw: hw}}
+        {p: p, e: {ok: true, codec: "h264", w: w, h: h, st: h264.with_bitrate(n.st, bps), bps: bps, hw: hw}}
     else
         let k = enc_threads(os_cpu_count(), os_platform() == "windows", p.used) in
         let st = h264.with_threads(h264.with_bitrate(n.st, bps), k) in
-        {p: {p with used: p.used + (if st.par.k > 1 then enc_shared_base() + st.par.s else 0)}, e: {ok: true, w: w, h: h, st: st, bps: bps, hw: mf_encoder.mfe_none()}}
+        {p: {p with used: p.used + (if st.par.k > 1 then enc_shared_base() + st.par.s else 0)}, e: {ok: true, codec: "h264", w: w, h: h, st: st, bps: bps, hw: mf_encoder.mfe_none()}}
 
 fn enc_take(p0, e, w, h, bps, fps) =
     if fits(e, w, h) then
@@ -91,6 +96,31 @@ fn enc_take(p0, e, w, h, bps, fps) =
             {p: {p with spare: seq_filter(p.spare, fn(x) => not fits(x, w, h))}, e: {s with st: h264.ask_idr(h264.with_bitrate(s.st, bps)), bps: bps}}
         else
             fresh(p, w, h, bps, fps)
+
+# H.265 (item 17, codecs): the GPU encoder of Media Foundation; the h264 state only carries the keyframe and bitrate
+# requests the session steers, as for the H.264 GPU encoder. Never the Lume encoder, never a spare.
+fn enc_take_codec(p0, e, codec, w, h, bps, fps) =
+    if codec != "hevc" then
+        enc_take(p0, e, w, h, bps, fps)
+    else if fits_codec(e, codec, w, h) then
+        {p: p0, e: e}
+    else
+        let p = enc_give(p0, e) in
+        let n = h264.new(w, h, fps) in
+        let hw = if n.ok and p.mode != "software" then mf_encoder.mfe_open_codec("hevc", w, h, bps, fps) else mf_encoder.mfe_none() in
+        if not n.ok or not hw.ok then
+            {p: p, e: {(enc_none()) with codec: "hevc", w: w, h: h}}
+        else
+            {p: p, e: {ok: true, codec: "hevc", w: w, h: h, st: h264.with_bitrate(n.st, bps), bps: bps, hw: hw}}
+
+# The encoder of a session that agreed on H.265 (hevc true) or not. When the GPU refuses H.265 (at this size, or later)
+# the session goes on in H.264, which every client decodes, and stays there: e already in H.264 is kept that way.
+fn enc_take_session(p0, e, hevc, w, h, bps, fps) =
+    if not hevc or (e.ok and e.codec == "h264") then
+        enc_take(p0, e, w, h, bps, fps)
+    else
+        let t = enc_take_codec(p0, e, "hevc", w, h, bps, fps) in
+        if t.e.ok then t else enc_take(t.p, enc_none(), w, h, bps, fps)
 
 # Two encoders with helpers always fit in what Windows gives.
 law two_encoders_fit(a: int, b: int) = if a >= 0 and a <= 8 and b >= 0 and b <= 8 then 23 + a + 23 + b <= 64 else 1 == 1
@@ -118,3 +148,20 @@ fn test_enc_mode() =
     let t = enc_take(p, enc_none(), 64, 48, 1000000, 30) in
     let z = if t.e.ok then h264.close_threads(t.e.st) else 0 in
     p.mode == "software" and (enc_pool_mode(p, "gpu")).mode == "software" and (enc_pool()).mode == "auto" and t.e.ok and not t.e.hw.ok
+
+# H.265 is never made by the Lume encoder: in "software" mode, or without a GPU encoder, there is none; H.264 asked
+# through enc_take_codec is the plain enc_take.
+fn test_enc_hevc_only_gpu() =
+    let p = enc_pool_mode(enc_pool(), "software") in
+    let t = enc_take_codec(p, enc_none(), "hevc", 64, 48, 1000000, 30) in
+    let s = enc_take_codec(p, enc_none(), "h264", 64, 48, 1000000, 30) in
+    let z = if s.e.ok then h264.close_threads(s.e.st) else 0 in
+    not t.e.ok and t.e.codec == "hevc" and s.e.ok and s.e.codec == "h264" and not s.e.hw.ok
+
+# An H.265 session whose GPU encoder does not open goes on in H.264, and keeps that encoder at the next frame.
+fn test_enc_hevc_falls_back() =
+    let p = enc_pool_mode(enc_pool(), "software") in
+    let a = enc_take_session(p, enc_none(), true, 64, 48, 1000000, 30) in
+    let b = enc_take_session(a.p, a.e, true, 64, 48, 1000000, 30) in
+    let z = if b.e.ok then h264.close_threads(b.e.st) else 0 in
+    a.e.ok and a.e.codec == "h264" and b.e.ok and b.e.codec == "h264" and b.p.used == a.p.used

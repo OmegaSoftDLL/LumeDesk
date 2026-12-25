@@ -15,7 +15,7 @@
 # gravado no arquivo: quem lê o reconstrói pelas flags. O magic e o "magic" dos metadados são os do Rust
 # (fio.src), para que as gravações sejam legíveis nos dois sentidos.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/wire
 use ../codec/json

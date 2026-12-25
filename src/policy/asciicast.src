@@ -8,8 +8,9 @@
 # never break the file); a recording stops growing after max_bytes() (one last "o" event says so) and the command
 # index keeps at most max_commands() lines of at most max_command() bytes each.
 
-use seq
+use std/seq
 use ../codec/json
+use ../codec/octets
 
 priv fn max_bytes() = 268435456
 
@@ -19,30 +20,91 @@ fn max_command() = 4096
 
 law command_limited(n: int) = if n > 4096 then n > max_command() else 1 == 1
 
-fn cast_new(cols, rows, start, title) = {cols: cols, rows: rows, start: start, title: title, t0: 0 - 1, written: 0, full: false, line_buf: "", cmds: Nil}
+fn cast_new(cols, rows, start, title) = {cols: cols, rows: rows, start: start, title: title, t0: 0 - 1, written: 0, full: false, line_buf: "", cmds: Nil, n_cmds: 0}
 
 fn cast_header(c) = "{\"version\":2,\"width\":" + str(c.cols) + ",\"height\":" + str(c.rows) + ",\"timestamp\":" + str(c.start) + ",\"title\":" + jsn_quotes(c.title) + "}\n"
 
 priv fn secs(ms) = str(ms / 1000) + "." + (let f = ms % 1000 in if f < 10 then "00" + str(f) else if f < 100 then "0" + str(f) else str(f))
 
-priv fn printable(d) = seq_fold(seq_range(0, count(d)), "", fn(acc, i) => let o = ord(at(d, i)) in acc + (if o >= 32 and o < 127 then at(d, i) else if o == 10 or o == 13 or o == 9 or o == 27 then at(d, i) else "?"))
+# The end of a run of ordinary characters starting at i.
+priv fn run_end(d, i) =
+    if i >= count(d) then
+        i
+    else
+        let o = ord(at(d, i)) in
+        if o < 32 or o == 127 then
+            i
+        else
+            run_end(d, i + 1)
 
-priv fn index_input(c, now, data_bytes) =
-    seq_fold(seq_range(0, count(data_bytes)), c, fn(acc, i) => let ch = at(data_bytes, i) in if ch == "\r" or ch == "\n" then (if acc.line_buf == "" or count(acc.cmds) >= max_commands() then {acc with line_buf: ""} else {acc with line_buf: "", cmds: seq_concat(acc.cmds, [{at_ms: now, text: acc.line_buf}])}) else if ord(ch) == 127 or ord(ch) == 8 then {acc with line_buf: if count(acc.line_buf) > 0 then slice(acc.line_buf, 0, count(acc.line_buf) - 1) else ""} else if count(acc.line_buf) < max_command() and ord(ch) >= 32 then {acc with line_buf: acc.line_buf + ch} else acc)
+# The typed lines, a run of characters at a time; cmds is kept newest first, so a long input costs its own size only.
+priv fn index_from(c, now, d, i) =
+    if i >= count(d) then
+        c
+    else
+        let e = run_end(d, i) in
+        if e > i then
+            let room = max_command() - count(c.line_buf) in
+            index_from(if room <= 0 then c else {c with line_buf: c.line_buf + slice(d, i, if e - i < room then e else i + room)}, now, d, e)
+        else
+            let o = ord(at(d, i)) in
+            let c1 = if o == 10 or o == 13 then (if c.line_buf == "" or c.n_cmds >= max_commands() then {c with line_buf: ""} else {c with line_buf: "", cmds: Cons({at_ms: now, text: c.line_buf}, c.cmds), n_cmds: c.n_cmds + 1}) else if (o == 127 or o == 8) and c.line_buf != "" then {c with line_buf: slice(c.line_buf, 0, count(c.line_buf) - 1)} else c in
+            index_from(c1, now, d, i + 1)
+
+priv fn put_esc(b, k, o) = let z = buf_set(b, k, 92) in let y = buf_set(b, k + 1, o) in k + 2
+
+# One byte of an event's text as JSON writes it, at k; gives the next place. At most 6 bytes each.
+priv fn put_byte(b, k, o) =
+    if o == 34 or o == 92 then
+        put_esc(b, k, o)
+    else if o == 10 then
+        put_esc(b, k, 110)
+    else if o == 13 then
+        put_esc(b, k, 114)
+    else if o == 9 then
+        put_esc(b, k, 116)
+    else if o == 27 then
+        let z = buf_copy(b, k, buf_from_str("\\u001b"), 0, 6) in
+        k + 6
+    else
+        let z = buf_set(b, k, if o >= 32 and o < 127 then o else 63) in
+        k + 1
+
+priv fn put_text(d, i, b, k) = if i >= count(d) then k else put_text(d, i + 1, b, put_byte(b, k, ord(at(d, i))))
+
+# Into one buffer: joined byte by byte, 32 KB of output took 207 ms (measured on 19/12/2026).
+priv fn quoted_text(d) =
+    let b = buf_new(count(d) * 6 + 1) in
+    let k = put_text(d, 0, b, 0) in
+    "\"" + buf_to_str(b, 0, k) + "\""
+
+# The plain way, for the tests to compare with.
+priv fn printable(d) = seq_fold(seq_range(0, count(d)), "", fn(acc, i) => let o = ord(at(d, i)) in acc + (if o >= 32 and o < 127 or o == 10 or o == 13 or o == 9 or o == 27 then at(d, i) else "?"))
+
+fn test_cast_text() =
+    let d = seq_fold(seq_range(0, 1300), "", fn(acc, i) => acc + chr(i * 7 % 256)) in
+    quoted_text(d) == jsn_quotes(printable(d)) and quoted_text("") == jsn_quotes("") and quoted_text("\x1b\x1b\"\\") == jsn_quotes("\x1b\x1b\"\\")
+
+fn test_cast_index_limits() =
+    let c = cast_new(80, 24, 0, "") in
+    let long = (cast_event(c, 1, "i", oct_repeat(97, 5000) + "\rok\x7f\x08\x08\x08ls\x01 -l\r\r")).c in
+    let many = (cast_event(c, 1, "i", seq_fold(seq_range(0, 14), "x\n", fn(acc, i) => acc + acc))).c in
+    let l = cast_commands(long) in
+    count(l) == 2 and count((seq_nth(l, 0)).text) == max_command() and (seq_nth(l, 1)).text == "ls -l" and count(cast_commands(many)) == max_commands()
 
 fn cast_event(c0, now, kind, data_bytes) =
     let c = if c0.t0 < 0 then {c0 with t0: now} else c0 in
-    let c1 = if kind == "i" then index_input(c, now, data_bytes) else c in
+    let c1 = if kind == "i" then index_from(c, now, data_bytes, 0) else c in
     if c1.full then
         {c: c1, line: ""}
     else
-        let line = "[" + secs(now - c1.t0) + ", " + jsn_quotes(kind) + ", " + jsn_quotes(printable(data_bytes)) + "]\n" in
+        let line = "[" + secs(now - c1.t0) + ", " + jsn_quotes(kind) + ", " + quoted_text(data_bytes) + "]\n" in
         if c1.written + count(line) > max_bytes() then
             (let last = "[" + secs(now - c1.t0) + ", \"o\", \"\\r\\n[recording size limit reached]\\r\\n\"]\n" in {c: {c1 with full: true, written: c1.written + count(last)}, line: last})
         else
             {c: {c1 with written: c1.written + count(line)}, line: line}
 
-fn cast_commands(c) = c.cmds
+fn cast_commands(c) = seq_rev(c.cmds)
 
 # ---- Reading a recording back (16 §3: "the .cast replays the session")
 #

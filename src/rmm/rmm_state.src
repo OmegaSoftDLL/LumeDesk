@@ -16,10 +16,10 @@
 #   - o template de alerta é guardado por tenant (chave "tenant\0id", ver admin.src); um arquivo do Rust (chave = id)
 #     é migrado para o tenant dono de cada camada.
 
-use sysinfo
-use seq
-use map
-use fs
+use std/sysinfo
+use std/seq
+use std/map
+use std/fs
 use ../codec/octets
 use ../codec/strings
 use ../codec/json
@@ -341,7 +341,7 @@ fn read_sequence(x) =
 fn read_link(x, bs) =
     let id = txt(x, "link_id") in
     let bd = field(bs, id) in
-    let pk = keys.split(txt(bd, "preauth_key")) in
+    let pk = keys.keys_split(txt(bd, "preauth_key")) in
     if id == "" or jsn_kind(bd) != "obj" or not pk.ok or pk.prefix == "" then
         fail("invalid deployment link record")
     else

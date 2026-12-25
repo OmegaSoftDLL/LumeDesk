@@ -14,7 +14,7 @@
 # closed: A mod N == 0 or B mod N == 0 or u == 0 aborts the exchange (RFC 5054 §2.5.3, §2.5.4). The ephemeral a and
 # b are 32 random bytes (256 bits), as RFC 5054 recommends at least.
 
-use seq
+use std/seq
 use std/bignum
 use std/hash
 use ../codec/octets

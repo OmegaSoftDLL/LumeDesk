@@ -9,8 +9,8 @@
 #
 #   servir_ate(cfg, prazo_ms) com cfg = test_coordinator_config(id, ip, porta, relay_addr, relay_pub, segredo)
 
-use seq
-use netctl
+use std/seq
+use std/netctl
 use ../codec/octets
 use ../codec/strings
 use ../codec/wire

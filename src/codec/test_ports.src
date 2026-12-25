@@ -37,12 +37,12 @@ fn test_ports_below_ephemeral() = 10000 + (port_slots() - 1) * 220 + 219 < ephem
 # A forked test helper (relay, coordinator, echo node...) runs f() and dies with its parent: call it only in a forked child (never in the test runner itself, whose own death signal would follow the driver's thread); on Linux the kernel sends
 # it SIGTERM when the test process ends (prctl PR_SET_PDEATHSIG = 1, signal 15), so a helper stuck in a blocking
 # call can never outlive its test and pile up (22/11/2026: 33 leaked helpers held ~15 GB). Elsewhere it only runs f.
-fn guarded(f) = let g = if os_platform() == "linux" then sys_call(157, 1, 15, 0, 0, 0) else 0 in f()
+fn guarded(f) = let g = if os_platform() == "linux" then (unsafe sys_call(157, 1, 15, 0, 0, 0)) else 0 in f()
 
 # Called in a forked child only: in the test runner itself the death signal would follow the thread that started
 # it, which the test driver may end at any time (22/11/2026: that killed whole test runs).
 fn test_guarded_runs() =
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(guarded(fn() => 7))
     else

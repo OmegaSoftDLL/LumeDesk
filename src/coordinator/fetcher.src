@@ -11,8 +11,8 @@
 # read up to max_output() bytes (a larger answer is a failure). Only https:// URLs are accepted, here and in the
 # child (rule "no plain HTTP").
 
-use seq
-use process
+use std/seq
+use std/process
 use ../codec/octets
 use ../codec/json
 use ../codec/base64
@@ -75,7 +75,8 @@ fn fetch_step(job0, now) =
     let job = drain(job0) in
     let w = os_wait_nohang(job.pid) in
     if count(job.out) > max_output() then
-        let k = os_kill_tree(job.pid) in
+        # Already waited for: its number may belong to another process by now.
+        let k = if w.done == 1 then 0 else os_kill_tree(job.pid) in
         let z = close_job(job) in
         {done: true, job: job, result: result_fail("answer larger than " + str(max_output()) + " bytes")}
     else if w.done == 1 then

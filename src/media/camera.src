@@ -1,0 +1,403 @@
+# camera.src — a camera of this computer, seen like one more screen (16 §27)
+#
+#   cam_list() -> [name]                     the cameras of this computer, at most cam_max() (Windows, Linux)
+#   cam_catalog() -> [display]               the same as entries for the list of screens ("Camera: <name>")
+#   cam_off() -> l ; cam_frame(l, index, now_ms) -> {l, has, bgra, w, h}   never waits
+#   cam_idle(l, now_ms) -> l                 closes the camera when nobody looked at it for cam_idle_ms()
+#   cam_close(l) -> l
+#   cam_child_main(args) -> exit code        the child: args = [camera number, name of the shared memory]
+#
+# Reading a camera waits for its next picture, and opening it takes a second or more, so it runs in a child process of
+# the same program and a slow or broken camera never stops the agent. The pictures (BGRA) come through a block of
+# shared memory with a random name that only this account and the administrators can open. A counter in it is odd
+# while a picture is being written, so half a picture is never shown.
+#
+# The camera goes off by itself: the agent adds one to a counter whenever it takes a picture, and the child ends when
+# that counter stops for cam_idle_ms() (nobody looks, the session ended, the agent died).
+#
+# Media Foundation does the work (mf.dll, mfplat.dll and mfreadwrite.dll, signed by Microsoft, through std/winsys). It
+# converts what the camera gives (MJPEG, YUY2, NV12...) to 32-bit pictures.
+
+use std/seq
+use std/process
+use std/winsys
+use v4l2
+use ../codec/octets
+use ../codec/session
+use ../crypto/crypto
+use ../service/selfexe
+
+fn cam_max() = 8
+
+fn cam_max_w() = 1920
+
+fn cam_max_h() = 1080
+
+fn cam_idle_ms() = 3000
+
+priv fn retry_ms() = 5000
+
+priv fn head() = 64
+
+fn cam_arg() = "__camera"
+
+fn cam_block() = head() + 4 * cam_max_w() * cam_max_h()
+
+law cam_block_bounded() = cam_block() <= 8294464
+
+# The size a picture says it has, checked before a byte of it is copied.
+fn cam_size_ok(w, h) = w >= 16 and h >= 16 and w <= cam_max_w() and h <= cam_max_h() and w % 2 == 0 and h % 2 == 0
+
+law cam_picture_fits(w: int, h: int) =
+    if w >= 16 and w <= 1920 and h >= 16 and h <= 1080 then 4 * w * 1 <= 7680 and h <= 1080 else 1 == 1
+
+# ---- GUIDs (Windows SDK 10.0.26100: mfidl.h, mfreadwrite.h, mfapi.h)
+
+priv fn g_media(d1) = ws_guid(d1, 0, 16, [128, 0, 0, 170, 0, 56, 155, 113])
+
+priv fn k_source_type() = ws_guid(3322594814, 9514, 18319, [160, 239, 188, 143, 165, 247, 202, 211])
+
+priv fn k_video_capture() = ws_guid(2328057978, 19175, 17112, [153, 224, 10, 96, 19, 238, 249, 15])
+
+priv fn k_name() = ws_guid(1624302937, 21240, 20386, [187, 206, 172, 219, 52, 168, 236, 1])
+
+priv fn k_processing() = ws_guid(4214837053, 52465, 17134, [187, 179, 249, 184, 69, 213, 104, 29])
+
+priv fn i_source() = ws_guid(664436877, 44743, 16584, [156, 107, 166, 180, 146, 199, 138, 102])
+
+priv fn k_major() = ws_guid(1223401870, 63689, 18055, [191, 17, 10, 116, 201, 249, 106, 143])
+
+priv fn k_subtype() = ws_guid(4158868634, 17128, 18196, [183, 75, 203, 41, 215, 44, 53, 229])
+
+priv fn k_size() = ws_guid(374522685, 54962, 16402, [184, 52, 114, 3, 8, 73, 163, 125])
+
+priv fn k_stride() = ws_guid(1682656840, 7682, 17686, [176, 235, 192, 28, 169, 212, 154, 198])
+
+# MF_SOURCE_READER_FIRST_VIDEO_STREAM
+priv fn stream() = 4294967292
+
+# ---- COM helpers (a buffer handed to Windows is used again after the call, so it stays alive)
+
+priv fn started() =
+    let c = (unsafe ws_call("ole32.dll", "CoInitializeEx", ws_l2(0, 0))) in
+    (unsafe ws_call("mfplat.dll", "MFStartup", ws_l2(131184, 0))) == 0
+
+priv fn attributes(n) =
+    let p = buf_new(8) in
+    let hr = (unsafe ws_call("mfplat.dll", "MFCreateAttributes", ws_l2(buf_addr(p), n))) in
+    if hr != 0 then
+        0
+    else
+        ws_u64(p, 0)
+
+priv fn set_guid(obj, key, v) =
+    let hr = (unsafe ws_vcall(obj, 24, ws_l2(buf_addr(key), buf_addr(v)))) in
+    if buf_len(key) + buf_len(v) == 32 then
+        hr
+    else
+        1
+
+priv fn set_u32(obj, key, v) = let hr = (unsafe ws_vcall(obj, 21, ws_l2(buf_addr(key), v))) in if buf_len(key) == 16 then hr else 1
+
+# The cameras as IMFActivate pointers; the caller releases each one.
+priv fn activates() =
+    let a = attributes(1) in
+    if a == 0 then
+        Nil
+    else
+        let z = set_guid(a, k_source_type(), k_video_capture()) in
+        let pp = buf_new(8) in
+        let pn = buf_new(8) in
+        let hr = if z != 0 then 1 else (unsafe ws_call("mf.dll", "MFEnumDeviceSources", ws_l3(a, buf_addr(pp), buf_addr(pn)))) in
+        let y = (unsafe ws_release(a)) in
+        let arr = if hr != 0 then 0 else ws_u64(pp, 0) in
+        let xs = if arr == 0 then Nil else seq_map(seq_range(0, ws_u32(pn, 0)), fn(i) => (unsafe ws_rd64(arr + 8 * i))) in
+        let f = if arr == 0 then 0 else (unsafe ws_call("ole32.dll", "CoTaskMemFree", ws_l1(arr))) in
+        xs
+
+priv fn release_all(xs) = seq_fold(xs, 0, fn(acc, o) => (unsafe ws_release(o)))
+
+priv fn name_of(act) =
+    let key = k_name() in
+    let ps = buf_new(8) in
+    let pn = buf_new(8) in
+    let hr = (unsafe ws_vcall(act, 13, ws_l3(buf_addr(key), buf_addr(ps), buf_addr(pn)))) in
+    let s = if hr != 0 or buf_len(key) != 16 then 0 else ws_u64(ps, 0) in
+    let t = (unsafe ws_wtext_at(s)) in
+    let f = if s == 0 then 0 else (unsafe ws_call("ole32.dll", "CoTaskMemFree", ws_l1(s))) in
+    t
+
+fn cam_list() =
+    if os_platform() == "linux" then
+        seq_take(seq_map(v4l_names(), fn(x) => x.name), cam_max())
+    else
+        windows_list()
+
+priv fn windows_list() =
+    if ws_win() == 0 or not started() then
+        Nil
+    else
+        let xs = activates() in
+        let names = seq_map(seq_take(xs, cam_max()), fn(a) => name_of(a)) in
+        let z = release_all(xs) in
+        names
+
+# No control characters and at most 60 bytes: the name comes from the device.
+fn cam_clean(t) = seq_fold(seq_range(0, if count(t) > 60 then 60 else count(t)), "", fn(acc, i) => let o = ord(at(t, i)) in if o < 32 or o == 127 then acc else acc + at(t, i))
+
+fn cam_entry(i, name) = {index: ses_camera_base() + i, name: "Camera: " + utf8_whole(cam_clean(name)), width: 1280, height: 720, origin_x: 0, origin_y: 0, scale_percent: 100, primary: false}
+
+# Drops the bytes of a character cut at the end.
+priv fn utf8_whole(t) =
+    let n = count(t) in
+    let k = seq_fold(seq_range(0, if n < 3 then n else 3), 0 - 1, fn(acc, i) => if acc < 0 and ord(at(t, n - 1 - i)) >= 192 then i else acc) in
+    let o = if k < 0 then 0 else ord(at(t, n - 1 - k)) in
+    let need = if o >= 240 then 3 else if o >= 224 then 2 else 1 in
+    if k >= 0 and k < need then slice(t, 0, n - 1 - k) else t
+
+fn cam_catalog() =
+    let xs = cam_list() in
+    seq_map(seq_range(0, count(xs)), fn(i) => cam_entry(i, seq_nth(xs, i)))
+
+# ---- The shared memory: 0 counter of pictures (odd = being written), 4 width, 8 height, 12 the agent's counter
+
+priv fn wr32(addr, v) =
+    let b = ws_put32(buf_new(4), 0, v) in
+    let c = (unsafe ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(addr, buf_addr(b), 4))) in
+    buf_len(b)
+
+priv fn rd32(addr) = ws_u32((unsafe ws_copyx(addr, 8)), 0)
+
+# create: the agent makes it, the child only opens it. {map, at}, at = 0 when it failed.
+priv fn shared(name, create) =
+    let w = ws_wstr(name) in
+    let m = if create then (unsafe ws_callq("kernel32.dll", "CreateFileMappingW", [0 - 1, 0, 4, 0, cam_block(), buf_addr(w)])) else (unsafe ws_callq("kernel32.dll", "OpenFileMappingW", ws_l3(6, 0, buf_addr(w)))) in
+    let p = if m == 0 or buf_len(w) < 4 then 0 else (unsafe ws_callq("kernel32.dll", "MapViewOfFile", ws_l5(m, 6, 0, 0, cam_block()))) in
+    if m != 0 and p == 0 then (let z = (unsafe ws_callq("kernel32.dll", "CloseHandle", ws_l1(m))) in {map: 0, at: 0}) else {map: m, at: p}
+
+priv fn unshare(s) =
+    let a = if s.at != 0 then (unsafe ws_callq("kernel32.dll", "UnmapViewOfFile", ws_l1(s.at))) else 0 in
+    if s.map != 0 then
+        (unsafe ws_callq("kernel32.dll", "CloseHandle", ws_l1(s.map)))
+    else
+        0
+
+fn cam_name_ok(t) = count(t) == 56 and slice(t, 0, 24) == "Local\\LumeDesk-camera-v1" and seq_all(seq_range(24, 56), fn(i) => let o = ord(at(t, i)) in (o >= 48 and o <= 57) or (o >= 97 and o <= 102)) == 1
+
+# ---- The agent's side
+
+fn cam_off() = {i: 0 - 1, pid: 0 - 1, out: 0 - 1, err: 0 - 1, sh: {map: 0, at: 0}, seen: 0, beat: 0, used: 0, again: 0, v: v4l_none()}
+
+fn cam_close(l) = drop(l, false)
+
+# dead: the child was already seen to have ended (its number may belong to another program by now).
+priv fn drop(l, dead) = if os_platform() == "linux" then let z = v4l_close(l.v) in cam_off() else drop_child(l, dead)
+
+priv fn drop_child(l, dead) =
+    if l.i < 0 then
+        l
+    else
+        let k = if l.pid > 0 and not dead and not ended(l.pid) then os_kill_tree(l.pid) else 0 in
+        let f = (if l.out >= 0 then os_fd_close(l.out) else 0) + (if l.err >= 0 then os_fd_close(l.err) else 0) in
+        let z = unshare(l.sh) in
+        cam_off()
+
+priv fn ended(pid) = let w = os_wait_nohang(pid) in w.done == 1 or w.done == true
+
+fn cam_idle(l, now) = if l.i >= 0 and now - l.used > cam_idle_ms() then cam_close(l) else l
+
+priv fn open(i, now) =
+    let r = crypto.random(16) in
+    let name = "Local\\LumeDesk-camera-v1" + oct_to_hex(r.data_bytes) in
+    let sh = if r.ok and cam_name_ok(name) then shared(name, true) else {map: 0, at: 0} in
+    let s = if sh.at == 0 then {ok: 0, pid: 0 - 1, out_fd: 0 - 1, err_fd: 0 - 1} else os_spawn_pipes(selfexe.sxe_path(), [cam_arg(), str(i), name], true) in
+    if s.ok == 1 then {(cam_off()) with i: i, pid: s.pid, out: s.out_fd, err: s.err_fd, sh: sh, used: now, again: now + retry_ms()}
+    else (let z = unshare(sh) in {(cam_off()) with i: i, used: now, again: now + retry_ms()})
+
+priv fn nothing(l) = {l: l, has: false, bgra: "", w: 0, h: 0}
+
+fn cam_frame(l, index, now) =
+    if os_platform() == "linux" then
+        linux_frame(l, index - ses_camera_base(), now)
+    else
+        child_frame(l, index, now)
+
+# Linux gives pictures without waiting: no child process. A camera that fails is tried again after retry_ms().
+priv fn linux_frame(l0, i, now) =
+    let l1 = if l0.i >= 0 and l0.i != i then cam_close(l0) else l0 in
+    if i < 0 or i >= cam_max() then
+        nothing(l1)
+    else if not l1.v.ok and now < l1.again then
+        nothing({l1 with used: now})
+    else
+        let ns = if l1.v.ok then Nil else v4l_names() in
+        let l = if l1.v.ok then l1 else {(cam_off()) with i: i, again: now + retry_ms(), v: if i < count(ns) then v4l_open((seq_nth(ns, i)).path) else v4l_none()} in
+        let f = v4l_frame(l.v) in
+        {l: {l with used: now, v: f.s}, has: f.has, bgra: f.bgra, w: f.w, h: f.h}
+
+priv fn child_frame(l0, index, now) =
+    let i = index - ses_camera_base() in
+    let dead = l0.i >= 0 and now >= l0.again and (l0.pid <= 0 or ended(l0.pid)) in
+    let l1 = if dead then drop(l0, true) else if l0.i >= 0 and l0.i != i then cam_close(l0) else l0 in
+    if ws_win() == 0 or i < 0 or i >= cam_max() then
+        nothing(l1)
+    else if l1.i < 0 then
+        nothing(open(i, now))
+    else if l1.sh.at == 0 then
+        nothing({l1 with used: now})
+    else
+        let l = {l1 with used: now, beat: bit_and(l1.beat + 1, 1073741823)} in
+        let z = wr32(l.sh.at + 12, l.beat) in
+        let n = rd32(l.sh.at) in
+        let w = rd32(l.sh.at + 4) in
+        let h = rd32(l.sh.at + 8) in
+        if n == l.seen or n % 2 == 1 or not cam_size_ok(w, h) then
+            nothing(l)
+        else
+            let pic = (unsafe ws_copyx(l.sh.at + head(), 4 * w * h)) in
+            if rd32(l.sh.at) != n then nothing(l) else {l: {l with seen: n}, has: true, bgra: buf_to_str(pic, 0, 4 * w * h), w: w, h: h}
+
+# ---- The child
+
+# A reader that gives 32-bit pictures: 1280 x 720 when the camera has it, else 640 x 480, else what it gives.
+priv fn reader_of(act) =
+    let iid = i_source() in
+    let ps = buf_new(8) in
+    let h1 = (unsafe ws_vcall(act, 33, ws_l2(buf_addr(iid), buf_addr(ps)))) in
+    let src = if h1 != 0 or buf_len(iid) != 16 then 0 else ws_u64(ps, 0) in
+    let at1 = if src == 0 then 0 else attributes(1) in
+    let y = if at1 == 0 then 1 else set_u32(at1, k_processing(), 1) in
+    let pr = buf_new(8) in
+    let h2 = if y != 0 then 1 else (unsafe ws_call("mfreadwrite.dll", "MFCreateSourceReaderFromMediaSource", ws_l3(src, at1, buf_addr(pr)))) in
+    let z = (unsafe ws_release(at1)) in
+    let rd = if h2 != 0 then 0 else ws_u64(pr, 0) in
+    let ok = rd != 0 and seq_fold([{w: 1280, h: 720}, {w: 640, h: 480}, {w: 0, h: 0}], false, fn(acc, s) => acc or ask_size(rd, s)) in
+    {ok: ok, rd: rd, src: src}
+
+# Asks for 32-bit pictures of that size (0 = any): 1935960438 = "vids", 22 = RGB32 (blue, green, red, unused).
+priv fn ask_size(rd, s) =
+    let pt = buf_new(8) in
+    let hr = (unsafe ws_call("mfplat.dll", "MFCreateMediaType", ws_l1(buf_addr(pt)))) in
+    let t = if hr != 0 then 0 else ws_u64(pt, 0) in
+    if t == 0 then
+        false
+    else
+        let a = set_guid(t, k_major(), g_media(1935960438)) + set_guid(t, k_subtype(), g_media(22)) in
+        let key = k_size() in
+        let b = if s.w == 0 then 0 else (unsafe ws_vcall(t, 22, ws_l2(buf_addr(key), s.w * 4294967296 + s.h))) in
+        let c = if a + b != 0 or buf_len(key) != 16 then 1 else (unsafe ws_vcall(rd, 7, ws_l3(stream(), 0, t))) in
+        let z = (unsafe ws_release(t)) in
+        let g = if c == 0 then format_of(rd) else {w: 0, h: 0, stride: 0} in
+        cam_size_ok(g.w, g.h)
+
+# What the reader gives now: the size and the bytes from one line to the next (negative = the last line comes first).
+priv fn format_of(rd) =
+    let pt = buf_new(8) in
+    let hr = (unsafe ws_vcall(rd, 6, ws_l2(stream(), buf_addr(pt)))) in
+    let t = if hr != 0 then 0 else ws_u64(pt, 0) in
+    if t == 0 then
+        {w: 0, h: 0, stride: 0}
+    else
+        let ks = k_size() in
+        let sz = buf_new(8) in
+        let h1 = (unsafe ws_vcall(t, 8, ws_l2(buf_addr(ks), buf_addr(sz)))) in
+        let kt = k_stride() in
+        let st = buf_new(8) in
+        let h2 = (unsafe ws_vcall(t, 7, ws_l2(buf_addr(kt), buf_addr(st)))) in
+        let z = (unsafe ws_release(t)) in
+        let w = if h1 != 0 or buf_len(ks) != 16 then 0 else ws_u32(sz, 4) in
+        let s = if h2 != 0 or buf_len(kt) != 16 then 4 * w else ws_u32(st, 0) in
+        {w: w, h: if h1 != 0 then 0 else ws_u32(sz, 0), stride: if s >= 2147483648 then s - 4294967296 else s}
+
+# Where line y of a picture starts in its buffer, which must hold all the lines (cam_lines_ok).
+fn cam_line_at(stride, h, y) = if stride >= 0 then y * stride else (h - 1 - y) * (0 - stride)
+
+fn cam_lines_ok(w, h, stride, size) =
+    let s = if stride < 0 then 0 - stride else stride in
+    cam_size_ok(w, h) and s >= 4 * w and s <= 65536 and s * h <= size
+
+priv fn store(sh, smp, f) =
+    let pb = buf_new(8) in
+    let h1 = (unsafe ws_vcall(smp, 41, ws_l1(buf_addr(pb)))) in
+    let b = if h1 != 0 then 0 else ws_u64(pb, 0) in
+    if b == 0 then
+        0
+    else
+        let pp = buf_new(8) in
+        let pm = buf_new(8) in
+        let pc = buf_new(8) in
+        let h2 = (unsafe ws_vcall(b, 3, ws_l3(buf_addr(pp), buf_addr(pm), buf_addr(pc)))) in
+        let good = h2 == 0 and cam_lines_ok(f.w, f.h, f.stride, ws_u32(pc, 0)) in
+        let z = if good then publish(sh.at, ws_u64(pp, 0), f) else 0 in
+        let u = if h2 == 0 then (unsafe ws_vcall(b, 4, Nil)) else 0 in
+        let r = (unsafe ws_release(b)) in
+        if good then
+            1
+        else
+            0
+
+priv fn publish(at0, pic, f) =
+    let n = rd32(at0) in
+    let n1 = bit_and(n - n % 2, 1073741822) + 1 in
+    let a = wr32(at0, n1) in
+    let b = wr32(at0 + 4, f.w) + wr32(at0 + 8, f.h) in
+    let c = seq_fold(seq_range(0, f.h), 0, fn(acc, y) => let m = (unsafe ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(at0 + head() + 4 * f.w * y, pic + cam_line_at(f.stride, f.h, y), 4 * f.w))) in acc + 1) in
+    wr32(at0, n1 + 1)
+
+# One picture after the other until nobody looks (the agent's counter stops) or the camera fails.
+# Flags 1 and 2 of a read: the camera failed or was unplugged.
+priv fn read_loop(rd, sh, beat, beat_at, bad) =
+    let now = os_monotonic_ns() / 1000000 in
+    let b = rd32(sh.at + 12) in
+    let t = if b != beat then now else beat_at in
+    if now - t > cam_idle_ms() then
+        0
+    else if bad > 100 then
+        3
+    else
+        let ix = buf_new(8) in
+        let fl = buf_new(8) in
+        let ts = buf_new(8) in
+        let ps = buf_new(8) in
+        let hr = (unsafe ws_vcall(rd, 9, ws_l6(stream(), 0, buf_addr(ix), buf_addr(fl), buf_addr(ts), buf_addr(ps)))) in
+        let smp = if hr != 0 then 0 else ws_u64(ps, 0) in
+        if hr != 0 or bit_and(ws_u32(fl, 0), 3) != 0 then
+            let z = (unsafe ws_release(smp)) in
+            3
+        else
+            let ok = if smp == 0 then 0 else store(sh, smp, format_of(rd)) in
+            let z = (unsafe ws_release(smp)) in
+            let w = if smp == 0 then os_sleep_ms(5) else 0 in
+            read_loop(rd, sh, b, t, if ok == 1 then 0 else bad + 1)
+
+fn cam_child_main(args) =
+    if count(args) != 2 or ws_win() == 0 then
+        1
+    else
+        let i = toint(seq_nth(args, 0)) in
+        let name = seq_nth(args, 1) in
+        let sh = if i < 0 or i >= cam_max() or not cam_name_ok(name) then {map: 0, at: 0} else shared(name, false) in
+        if sh.at == 0 or not started() then
+            1
+        else
+            let xs = activates() in
+            let r = if i >= count(xs) then {ok: false, rd: 0, src: 0} else reader_of(seq_nth(xs, i)) in
+            let code = if r.ok then read_loop(r.rd, sh, 0 - 1, os_monotonic_ns() / 1000000, 0) else 2 in
+            let a = (unsafe ws_release(r.rd)) in
+            let b = if r.src == 0 then 0 else (unsafe ws_vcall(r.src, 12, Nil)) + (unsafe ws_release(r.src)) in
+            let c = release_all(xs) in
+            let d = unshare(sh) in
+            code
+
+# ---- Tests (no camera is opened)
+
+fn test_cam_guids() = buf_to_str(k_source_type(), 0, 4) == "\xfe\xc5\x0a\xc6" and buf_to_str(k_video_capture(), 0, 4) == "\x7a\x58\xc3\x8a" and buf_to_str(k_name(), 0, 4) == "\x59\xe5\xd0\x60" and buf_to_str(k_processing(), 0, 4) == "\x3d\x4f\x39\xfb" and buf_to_str(i_source(), 0, 4) == "\x8d\x80\x9a\x27"
+
+fn test_cam_sizes() = cam_size_ok(1280, 720) and cam_size_ok(1920, 1080) and not cam_size_ok(1922, 1080) and not cam_size_ok(0, 0) and not cam_size_ok(641, 480) and cam_lines_ok(640, 480, 2560, 1228800) and cam_lines_ok(640, 480, 0 - 2560, 1228800) and not cam_lines_ok(640, 480, 2560, 1228799) and not cam_lines_ok(640, 480, 2556, 9999999) and cam_line_at(10, 4, 1) == 10 and cam_line_at(0 - 10, 4, 0) == 30
+
+fn test_cam_names() =
+    let ok = "Local\\LumeDesk-camera-v1" + oct_to_hex(oct_repeat(171, 16)) in
+    let e = cam_entry(1, "USB\nCam " + oct_repeat(97, 80)) in
+    cam_name_ok(ok) and not cam_name_ok(ok + "0") and not cam_name_ok("Global\\x") and e.index == ses_camera_base() + 1 and slice(e.name, 0, 15) == "Camera: USBCam " and count(e.name) <= 68 and utf8_whole("ab" + chr(195)) == "ab" and utf8_whole("ab" + chr(195) + chr(167)) == "ab" + chr(195) + chr(167) and cam_child_main(Nil) == 1 and cam_child_main(["0", "x"]) == 1
+
+fn test_cam_off() = (cam_close(cam_off())).i == 0 - 1 and (cam_idle(cam_off(), 99999)).i == 0 - 1 and not (cam_frame(cam_off(), 5, 0)).has

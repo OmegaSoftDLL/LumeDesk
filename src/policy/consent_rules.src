@@ -13,7 +13,7 @@
 # request; an approved request is usable only until its expiry (at most max_ttl_ms()); every step is returned as an
 # audit entry by the caller.
 
-use seq
+use std/seq
 
 fn ask_ms() = 30000
 

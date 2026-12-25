@@ -8,11 +8,13 @@
 # Melhoria sobre o Rust: o prompt mostra o DeviceId do técnico sempre que há chave válida e
 # avisa quando não há ("unverified"), já que o nome é declarado pelo próprio técnico.
 
-use seq
+use std/seq
 use ../codec/invite
+use ../codec/proxy
 use ../codec/strings
 use ../identity/quicksupport
 use ../codec/qr
+use password
 
 fn banner(id, password) = "\n  LumeDesk QuickSupport\n  Give the technician these two values:\n    Your ID:   " + quicksupport.show(id) + "\n    Password:  " + password + "\n  You will be asked before anyone sees your screen. Close this window to end support.\n  Type /view for a new password that only shows the screen, or /full for one with full control.\n  Type /admin if the technician needs administrator rights (Windows asks first; the ID stays the same).\n\n"
 
@@ -63,14 +65,15 @@ fn name_default(env) =
 
 # ---- Opções (§6.2)
 
-priv fn defaults() = {join: "", new_id: false, handoff: "", handoff_key: "", server: "", server_key: "", preauth: "", listen: "0.0.0.0:0", relay_only: false, display_name: "", display: 0, encoder: "auto", bitrate_mbps: 8, fps: "60.0", view_only: false, consent_timeout_s: 30}
+priv fn defaults() = {proxy: "", join: "", new_id: false, handoff: "", handoff_key: "", server: "", server_key: "", preauth: "", listen: "0.0.0.0:0", relay_only: false, display_name: "", display: 0 - 1, encoder: "auto", bitrate_mbps: 8, fps: "60.0", view_only: false, consent_timeout_s: 30, password_length: password.size_default()}
 
-priv fn asks_value(a) = a == "--join" or a == "--handoff" or a == "--handoff-key" or a == "--server" or a == "--server-key" or a == "--preauth-key" or a == "--listen" or a == "--name" or a == "--display" or a == "--encoder" or a == "--bitrate-mbps" or a == "--fps" or a == "--consent-timeout-secs"
+priv fn asks_value(a) = a == "--join" or a == "--proxy" or a == "--handoff" or a == "--handoff-key" or a == "--server" or a == "--server-key" or a == "--preauth-key" or a == "--listen" or a == "--name" or a == "--display" or a == "--encoder" or a == "--bitrate-mbps" or a == "--fps" or a == "--consent-timeout-secs" or a == "--password-length"
 
 priv fn digits(s) = count(s) > 0 and count(s) <= 9 and seq_all(seq_range(0, count(s)), fn(i) => let c = ord(at(s, i)) in c >= 48 and c <= 57) == 1
 
 fn having(c, a, v) =
     if a == "--join" then {ok: true, c: {c with join: v}}
+    else if a == "--proxy" then {ok: (proxy.prx_parse(v)).ok, c: {c with proxy: v}}
     else if a == "--handoff" then {ok: v != "", c: {c with handoff: v}}
     else if a == "--handoff-key" then {ok: count(v) == 64, c: {c with handoff_key: v}}
     else if a == "--server" then {ok: true, c: {c with server: v}}
@@ -83,7 +86,12 @@ fn having(c, a, v) =
     else if not digits(v) then {ok: false, c: c}
     else if a == "--display" then {ok: true, c: {c with display: toint(v)}}
     else if a == "--bitrate-mbps" then {ok: toint(v) >= 1 and toint(v) <= 1000, c: {c with bitrate_mbps: toint(v)}}
+    else if a == "--password-length" then {ok: toint(v) >= password.size_min() and toint(v) <= password.size_max(), c: {c with password_length: toint(v)}}
     else {ok: toint(v) >= 1 and toint(v) <= 600, c: {c with consent_timeout_s: toint(v)}}
+
+fn test_console_password_length() =
+    let l = fn(v) => having(defaults(), "--password-length", v) in
+    (l("12")).ok and (l("12")).c.password_length == 12 and (l("6")).ok and (l("16")).ok and not (l("5")).ok and not (l("17")).ok and not (l("x")).ok and (defaults()).password_length == 8
 
 priv fn read_go(xs, c) = match xs
     Nil        => {ok: true, err: "", c: c}
@@ -104,13 +112,13 @@ priv fn read_value(a, t, c) = match t
         if r.ok then
             read_go(t2, r.c)
         else
-            {ok: false, err: "invalid value '" + v + "' for '" + a + "'", c: c}
+            {ok: false, err: if a == "--proxy" then "invalid value for '--proxy' (like http://host:3128 or socks5://user:password@host:1080)" else "invalid value '" + v + "' for '" + a + "'", c: c}
 
 priv fn or_else(a, b) = if a != "" then a else b
 
 fn read_args(args, env) =
     let r = read_go(args, defaults()) in
-    let c1 = {r.c with server: or_else(r.c.server, env("LUMEDESK_SERVER")), server_key: or_else(r.c.server_key, env("LUMEDESK_SERVER_KEY")), preauth: or_else(r.c.preauth, env("LUMEDESK_PREAUTH_KEY")), display_name: or_else(r.c.display_name, name_default(env))} in
+    let c1 = {r.c with proxy: or_else(r.c.proxy, env("LUMEDESK_PROXY")), server: or_else(r.c.server, env("LUMEDESK_SERVER")), server_key: or_else(r.c.server_key, env("LUMEDESK_SERVER_KEY")), preauth: or_else(r.c.preauth, env("LUMEDESK_PREAUTH_KEY")), display_name: or_else(r.c.display_name, name_default(env))} in
     let j = invite.invite_apply(c1.join, c1.server, c1.server_key, c1.preauth) in
     let c = {c1 with server: j.server, server_key: j.server_key, preauth: j.preauth} in
     if not r.ok then

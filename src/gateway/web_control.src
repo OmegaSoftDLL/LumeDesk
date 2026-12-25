@@ -6,7 +6,7 @@
 #   connected(agent, device_id) ; video_config(codec, w, h) ; web_control_pong(sent_at) ; stats(...) ; erro(msg)
 # Erro: "invalid control message: <motivo>".
 
-use seq
+use std/seq
 use ../codec/json
 
 priv fn max_msg() = 4096

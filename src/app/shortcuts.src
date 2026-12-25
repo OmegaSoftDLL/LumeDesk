@@ -13,7 +13,7 @@
 # / P (pick a monitor). The file lives in the person's own LumeDesk folder (installer.ins_user_path) and is read when
 # a session window opens; nothing in it is ever run.
 
-use seq
+use std/seq
 
 priv fn k(act, ctrl, alt, shift, vk) = {act: act, ctrl: ctrl, alt: alt, shift: shift, vk: vk}
 

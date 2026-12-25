@@ -23,9 +23,9 @@
 # Uso: use ../identidade/armazenamento e armazenamento.resolver("agent", "").
 
 use tpm_seal
-use seq
-use keychain
-use text
+use std/seq
+use std/keychain
+use std/text
 use ../codec/octets
 use ../codec/wire
 use identity
@@ -148,7 +148,12 @@ fn load_keyring(st) =
 # never a reason to make a new identity.
 priv fn load(st) = let r = load_raw(st) in if r.ok and r.has and tpm_seal.tpm_sealed(r.data_bytes) then unsealed(r) else r
 
-priv fn unsealed(r) = let u = tpm_seal.tpm_unseal(r.data_bytes) in if u.ok then {r with data_bytes: u.plain} else {ok: false, err: "TPM: " + u.err, has: false, data_bytes: ""}
+priv fn unsealed(r) =
+    let u = tpm_seal.tpm_unseal(r.data_bytes) in
+    if u.ok then
+        {r with data_bytes: u.plain}
+    else
+        {ok: false, err: "TPM: " + u.err, has: false, data_bytes: ""}
 
 # `lumedesk tpm on|off|status`: seals the stored identity to this computer's TPM, or opens it back to the plain form.
 fn storage_tpm(r, cmd) =
@@ -311,7 +316,7 @@ fn save_identity(st, g, origin) =
         error_ide(st, s.err)
 
 # O segredo (65 bytes) cabe no limite do keychain (2560 bytes, o do Credential Manager).
-fn fits_keychain(n)
+fn fits_keychain(n: int)
   requires n >= 0 and n <= 2560
   ensures result <= 2560
 = n

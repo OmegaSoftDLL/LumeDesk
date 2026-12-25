@@ -21,8 +21,8 @@
 # O log vai para quem chama (registrar(linha)); o binário escreve em stdout no
 # formato "<RFC 3339 UTC> NÍVEL lumedesk_relay: mensagem campo=valor" (11 §4.x).
 
-use sysinfo
-use seq
+use std/sysinfo
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../codec/strings
@@ -34,7 +34,7 @@ use ticketing
 use server
 use relay_connection
 use ../gateway/certificate
-use netctl
+use std/netctl
 use ../codec/test_ports
 
 priv fn tally() = "relay"
@@ -404,7 +404,7 @@ fn test_pri_check_only() =
 fn port_pri() = test_ports.range(2)
 
 fn pid_relay(k, p, ms) =
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => execute_until(["--listen", "127.0.0.1:" + str(p), "--no-stun", "--key-file", k, "--ticket-secret-hex", key_material_hex(), "--replay-file", ""], no_env, store(), server.relay_srv_now_ms() + ms)))
     else

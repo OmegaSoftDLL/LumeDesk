@@ -1,7 +1,7 @@
 # viewer_io_e2e.src — end-to-end test of the client's network layer, kept
 # apart from viewer_io.src so the client binary does not carry the QuickSupport host.
 
-use seq
+use std/seq
 use ../identity/identity
 use ../mesh/node
 use ../mesh/socket
@@ -42,7 +42,7 @@ priv fn run_viewer(s, deadline, got) =
 
 fn client_flow(p) =
     let hd = host.read_handoff(p, now_ms() + 8000) in
-    let cfg = {server_pub: identity.public(client.srv_id()), server: "127.0.0.1:" + str(host.qs_port(p)), preauth: host.tech_token(), hostname: "tech-client", bind: node.node_sk("127.0.0.1:0"), relay_only: false, target: nine(hd.qs)} in
+    let cfg = {server_pub: identity.public(client.srv_id()), server: "127.0.0.1:" + str(host.qs_port(p)), preauth: host.tech_token(), hostname: "tech-client", bind: node.node_sk("127.0.0.1:0"), relay_only: false, proxy: "", lock_pin: "", target: nine(hd.qs)} in
     let o = viewer_io.io_open_mesh(cfg, viewer_io.mesh_target(cfg.target), socket.ide(31), now_ms()) in
     if not hd.ok or not o.ok then
         false
@@ -56,15 +56,15 @@ fn test_vio_end_to_end_quicksupport() =
     let p = test_ports.range(1) in
     let ms = 20000 in
     let z0 = fs_remove(host.handoff_file(p)) in
-    let pr = os_fork() in
+    let pr = (unsafe os_fork()) in
     if pr == 0 then
         os_exit(test_ports.guarded(fn() => node.relay_alive(p, ms + 2000)))
     else
-        let pc = os_fork() in
+        let pc = (unsafe os_fork()) in
         if pc == 0 then
             os_exit(test_ports.guarded(fn() => host.coord_proc(p, ms + 2000)))
         else
-            let ph = os_fork() in
+            let ph = (unsafe os_fork()) in
             if ph == 0 then
                 os_exit(test_ports.guarded(fn() => host.host_proc(p, ms)))
             else

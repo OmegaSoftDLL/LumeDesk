@@ -10,7 +10,7 @@
 # Corpo GF(2^8) com polinômio 0x11d; inverso por a^254 (inv(0) = 0). Paridade p, dado d:
 # cauchy(p, d) = inv(p XOR (m + d)). Bloco = be32(len) ‖ payload, com zeros até k × tam.
 
-use seq
+use std/seq
 use ../codec/octets
 
 fn max_shards() = 128

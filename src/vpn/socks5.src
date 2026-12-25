@@ -14,7 +14,7 @@
 #   sk5_request(buf) -> {more, ok, code, ip, host, port, used}     ip = 4 bytes, or "" with host = a name
 #   sk5_reply(code) -> bytes
 
-use seq
+use std/seq
 use ../codec/octets
 
 fn sk5_ok() = 0
@@ -53,14 +53,18 @@ fn sk5_greeting(b, open) =
             {more: false, ok: pick != 255, method: pick, used: 2 + n, answer: "\x05" + chr(pick)}
 
 fn sk5_auth(b, user, pass) =
-    if count(b) < 2 then {more: true, ok: false, used: 0, answer: ""}
-    else if ord(at(b, 0)) != 1 then {more: false, ok: false, used: 0, answer: "\x01\x01"}
+    if count(b) < 2 then
+        {more: true, ok: false, used: 0, answer: ""}
+    else if ord(at(b, 0)) != 1 then
+        {more: false, ok: false, used: 0, answer: "\x01\x01"}
     else
         let ul = ord(at(b, 1)) in
-        if count(b) < 3 + ul then {more: true, ok: false, used: 0, answer: ""}
+        if count(b) < 3 + ul then
+            {more: true, ok: false, used: 0, answer: ""}
         else
             let pl = ord(at(b, 2 + ul)) in
-            if count(b) < 3 + ul + pl then {more: true, ok: false, used: 0, answer: ""}
+            if count(b) < 3 + ul + pl then
+                {more: true, ok: false, used: 0, answer: ""}
             else
                 let u = slice(b, 2, 2 + ul) in
                 let p = slice(b, 3 + ul, 3 + ul + pl) in

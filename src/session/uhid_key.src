@@ -1,0 +1,214 @@
+# uhid_key.src: a security key that exists only while a session lends one (Linux, /dev/uhid)
+#
+#   uhk_new() -> u;  uhk_open(u) -> u;  uhk_close(u) -> u          root only; u.fd < 0 = not there
+#   uhk_turn(u) -> {u, reqs: [{cid, kind ("make" | "get"), data}], stops: [cid]}
+#   uhk_answer(u, cid, status, data) -> u      the answer of the real key; status 0 = data is its CBOR
+#   uhk_waiting(u) -> u                        "touch the key": sent every 100 ms while a request waits
+#   uhk_feed(u, pkt, nonce) -> {u, out, reqs, stops}      the protocol alone, no device
+#
+# The kernel shows the computer one more USB security key, so the browsers use it as they use a real one, with no
+# driver. The rules of systemd give the person at the screen the right to it. What is asked goes to the technician's
+# key (seckey.src); nothing secret is kept here. CTAPHID of FIDO CTAP 2.1, section 11.2.
+
+use std/seq
+use std/ctap
+use ../codec/octets
+use ../codec/session
+use ../crypto/crypto
+
+priv fn all_channels() = "\xff\xff\xff\xff"
+
+fn uhk_max_channels() = 32
+
+fn uhk_new() = {fd: 0 - 1, chans: Nil, part: {cid: "", st: {ok: 0, cmd: 0, total: 0, data: "", seq: 0}}, busy: Nil}
+
+# The HID report descriptor of a security key: usage page F1D0, 64 bytes each way.
+fn uhk_descriptor() = "\x06\xd0\xf1\x09\x01\xa1\x01\x09\x20\x15\x00\x26\xff\x00\x75\x08\x95\x40\x81\x02\x09\x21\x15\x00\x26\xff\x00\x75\x08\x95\x40\x91\x02\xc0"
+
+priv fn pad(s, n) = s + oct_repeat(0, n - count(s))
+
+priv fn le16(n) = chr(n % 256) + chr(n / 256 % 256)
+
+# struct uhid_event with uhid_create2_req; USB, vendor and product 0.
+fn uhk_create_event() = "\x0b\0\0\0" + pad("LumeDesk security key", 128) + pad("lumedesk", 64) + pad("", 64) + le16(count(uhk_descriptor())) + "\x03\0" + pad("", 16) + pad(uhk_descriptor(), 4096)
+
+fn uhk_input_event(pkt) = "\x0c\0\0\0" + le16(count(pkt)) + pkt
+
+priv fn write(fd, s) =
+    let b = buf_from_str(s) in
+    let n = (unsafe sys_call(1, fd, buf_addr(b), count(s), 0, 0)) in
+    if buf_len(b) > 0 and n == count(s) then
+        1
+    else
+        0
+
+fn uhk_open(u) =
+    if u.fd >= 0 or os_platform() != "linux" then
+        u
+    else
+        let p = buf_from_str("/dev/uhid\0") in
+        let fd = (unsafe sys_call(2, buf_addr(p), 526338, 0, 0, 0)) in
+        if fd < 0 or buf_len(p) == 0 then u
+        else if write(fd, uhk_create_event()) != 1 then (let c = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in u)
+        else {(uhk_new()) with fd: fd}
+
+fn uhk_close(u) = let c = if u.fd >= 0 then (unsafe sys_call(3, u.fd, 0, 0, 0, 0)) else 0 in uhk_new()
+
+# ---- The protocol
+
+priv fn error_pkt(cid, code) = ctaphid_packets(cid, 63, chr(code))
+
+priv fn nothing(u, out) = {u: u, out: out, reqs: Nil, stops: Nil}
+
+priv fn known(u, cid) = seq_any(u.chans, fn(c) => c == cid) == 1
+
+priv fn waits(u, cid) = seq_any(u.busy, fn(c) => c == cid) == 1
+
+fn uhk_info() = chr(0) + cbor_encode(CbMap([{k: CbInt(1), v: CbArr([CbText("FIDO_2_0")])}, {k: CbInt(3), v: CbBytes("\x4c\x44\x50\x4b\x8f\x4a\x2c\x61\x3d\x7b\x4e\x15\xa9\xc2\x6b\x1e")}, {k: CbInt(4), v: CbMap([{k: CbText("rk"), v: CbBool(1)}, {k: CbText("up"), v: CbBool(1)}, {k: CbText("uv"), v: CbBool(1)}])}, {k: CbInt(5), v: CbInt(uhk_max_message())}]))
+
+fn uhk_max_message() = if session.ses_seckey_max() < 7609 then session.ses_seckey_max() else 7609
+
+priv fn start_channel(u, cid, nonce8, nonce) =
+    let fresh = cid == all_channels() in
+    let id = if fresh then nonce else cid in
+    let ok = count(nonce8) == 8 and count(id) == 4 and id != all_channels() and id != "\0\0\0\0" in
+    if not ok then nothing(u, error_pkt(cid, 1))
+    else nothing({u with chans: seq_take(Cons(id, seq_filter(u.chans, fn(c) => c != id)), uhk_max_channels())}, ctaphid_packets(cid, 6, nonce8 + id + "\x02\x01\0\0\x0c"))
+
+priv fn command(u, cid, st, nonce) =
+    let d = slice(st.data, 0, st.total) in
+    if st.cmd == 6 then
+        start_channel(u, cid, d, nonce)
+    else if not known(u, cid) then
+        nothing(u, error_pkt(cid, 11))
+    else if st.cmd == 17 then
+        {u: {u with busy: seq_filter(u.busy, fn(c) => c != cid)}, out: if waits(u, cid) then ctaphid_packets(cid, 16, "\x2d") else Nil, reqs: Nil, stops: if waits(u, cid) then [cid] else Nil}
+    else if waits(u, cid) then
+        nothing(u, error_pkt(cid, 6))
+    else if st.cmd == 1 then
+        nothing(u, ctaphid_packets(cid, 1, d))
+    else if st.cmd != 16 or d == "" then
+        nothing(u, error_pkt(cid, 1))
+    else
+        let op = ord(at(d, 0)) in
+        if op == 4 then nothing(u, ctaphid_packets(cid, 16, uhk_info()))
+        else if (op == 1 or op == 2) and count(d) > 1 and count(d) - 1 <= session.ses_seckey_max() then
+            {u: {u with busy: Cons(cid, u.busy)}, out: Nil, reqs: [{cid: cid, kind: if op == 1 then "make" else "get", data: slice(d, 1, count(d))}], stops: Nil}
+        else nothing(u, ctaphid_packets(cid, 16, if op == 1 or op == 2 then "\x39" else if op == 7 or op == 8 then "\x30" else "\x01"))
+
+priv fn no_part(u) = {u with part: (uhk_new()).part}
+
+fn uhk_feed(u, pkt, nonce) =
+    let cid = slice(pkt, 0, 4) in
+    if count(pkt) != 64 or cid == "\0\0\0\0" then
+        nothing(u, Nil)
+    else if ord(at(pkt, 4)) >= 128 then
+        let st = ctaphid_start(cid, pkt) in
+        if u.part.cid != "" and u.part.cid != cid and st.cmd != 6 then nothing(u, error_pkt(cid, 6))
+        else if st.total > uhk_max_message() then nothing(no_part(u), error_pkt(cid, 3))
+        else if ctaphid_done(st) then command(if u.part.cid == cid then no_part(u) else u, cid, st, nonce)
+        else if not known(u, cid) then nothing(u, error_pkt(cid, 11))
+        else nothing({u with part: {cid: cid, st: st}}, Nil)
+    else if u.part.cid != cid then
+        nothing(u, Nil)
+    else
+        let st = ctaphid_more(cid, u.part.st, pkt) in
+        if st.ok != 1 then nothing(no_part(u), error_pkt(cid, 4))
+        else if ctaphid_done(st) then command(no_part(u), cid, st, nonce)
+        else nothing({u with part: {cid: cid, st: st}}, Nil)
+
+# The key says how many accounts match (5); this one gives only the first, so nobody asks for the next.
+priv fn one_account(data) =
+    let d = cbor_decode(data) in
+    if d.ok != 1 then data
+    else match d.v
+        CbMap(ps) => cbor_encode(CbMap(seq_filter(ps, fn(p) => p.k != CbInt(5))))
+        _         => data
+
+fn uhk_answer_packets(cid, status, data) = ctaphid_packets(cid, 16, if status == 0 and data != "" and count(data) < 7608 then chr(0) + one_account(data) else chr(if status > 0 and status < 256 then status else 39))
+
+# ---- The device
+
+priv fn send(fd, pkts) = seq_fold(pkts, 0, fn(acc, p) => write(fd, uhk_input_event(p)))
+
+fn uhk_answer(u, cid, status, data) =
+    if not waits(u, cid) then
+        u
+    else
+        let z = if u.fd >= 0 then send(u.fd, uhk_answer_packets(cid, status, data)) else 0 in
+        {u with busy: seq_filter(u.busy, fn(c) => c != cid)}
+
+fn uhk_waiting(u) =
+    let z = if u.fd >= 0 then seq_fold(u.busy, 0, fn(acc, cid) => send(u.fd, ctaphid_packets(cid, 59, "\x02"))) else 0 in
+    u
+
+# What the browser wrote is in an event of type 6: 4096 bytes, then their number. hidraw puts a zero before them.
+fn uhk_output_of(ev) =
+    let n = if count(ev) >= 4102 and slice(ev, 0, 4) == "\x06\0\0\0" then ord(at(ev, 4100)) + 256 * ord(at(ev, 4101)) else 0 in
+    if n == 65 then
+        slice(ev, 5, 69)
+    else if n == 64 then
+        slice(ev, 4, 68)
+    else
+        ""
+
+fn uhk_turn(u) = if u.fd < 0 then {u: u, reqs: Nil, stops: Nil} else turn_go(u, buf_new(4380), Nil, Nil, 64)
+
+# A report asked for by name is refused, so nobody waits for it.
+priv fn turn_go(u, b, reqs, stops, left) =
+    let n = if left > 0 then (unsafe sys_call(0, u.fd, buf_addr(b), 4380, 0, 0)) else 0 in
+    if n < 4 then
+        {u: u, reqs: reqs, stops: stops}
+    else
+        let ev = buf_to_str(b, 0, n) in
+        let id = slice(ev, 4, 8) in
+        let a = if slice(ev, 0, 4) == "\x09\0\0\0" then write(u.fd, "\x0a\0\0\0" + id + "\x05\0\0\0") else if slice(ev, 0, 4) == "\x0d\0\0\0" then write(u.fd, "\x0e\0\0\0" + id + "\x05\0") else 0 in
+        let pkt = uhk_output_of(ev) in
+        if pkt == "" then
+            turn_go(u, b, reqs, stops, left - 1)
+        else
+            let r = crypto.random(4) in
+            let f = uhk_feed(u, pkt, if r.ok then r.data_bytes else "") in
+            let s = send(u.fd, f.out) in
+            turn_go(f.u, b, seq_concat(reqs, f.reqs), seq_concat(stops, f.stops), left - 1)
+
+law uhk_channels_few(x: int) = uhk_max_channels() <= 64
+
+priv fn feed_all(u, pkts) = seq_fold(pkts, nothing(u, Nil), fn(acc, p) => let r = uhk_feed(acc.u, p, "\x01\x02\x03\x04") in {u: r.u, out: seq_concat(acc.out, r.out), reqs: seq_concat(acc.reqs, r.reqs), stops: seq_concat(acc.stops, r.stops)})
+
+fn test_uhk_events() = count(uhk_create_event()) == 4376 and slice(uhk_create_event(), 280, 283) == "\x06\xd0\xf1" and count(uhk_input_event(oct_repeat(1, 64))) == 70 and uhk_output_of("\x06\0\0\0" + "\0" + oct_repeat(7, 64) + oct_repeat(0, 4031) + "\x41\0\x01") == oct_repeat(7, 64) and uhk_output_of("\x06\0\0\0") == "" and (uhk_turn(uhk_new())).reqs == Nil
+
+fn test_uhk_channel_and_info() =
+    let a = feed_all(uhk_new(), ctaphid_packets(all_channels(), 6, "12345678")) in
+    let r = ctaphid_start(all_channels(), seq_nth(a.out, 0)) in
+    let c = "\x01\x02\x03\x04" in
+    let i = feed_all(a.u, ctaphid_packets(c, 16, "\x04")) in
+    let st = seq_fold(i.out, ctaphid_start(c, seq_nth(i.out, 0)), fn(acc, p) => if ord(at(p, 4)) >= 128 then acc else ctaphid_more(c, acc, p)) in
+    let info = ctap_info_of(slice(st.data, 1, st.total)) in
+    r.cmd == 6 and slice(r.data, 0, 12) == "12345678" + c and ctaphid_done(st) and at(st.data, 0) == "\0" and info.ok == 1 and info.versions == ["FIDO_2_0"] and (ctaphid_start("abcd", seq_nth((feed_all(a.u, ctaphid_packets("abcd", 16, "\x04"))).out, 0))).cmd == 63
+
+fn test_uhk_request() =
+    let c = "\x01\x02\x03\x04" in
+    let u = {(uhk_new()) with chans: [c]} in
+    let long = "\x01" + oct_repeat(65, 300) in
+    let a = feed_all(u, ctaphid_packets(c, 16, long)) in
+    let again = feed_all(a.u, ctaphid_packets(c, 16, "\x04")) in
+    let stop = feed_all(a.u, ctaphid_packets(c, 17, "")) in
+    let q = seq_nth(a.reqs, 0) in
+    count(a.reqs) == 1 and q.kind == "make" and q.data == oct_repeat(65, 300) and (ctaphid_start(c, seq_nth(again.out, 0))).cmd == 63 and stop.stops == [c] and stop.u.busy == Nil and (uhk_answer(a.u, c, 0, "x")).busy == Nil and (uhk_answer(a.u, "zzzz", 0, "x")).busy == [c]
+
+# A part out of order, a message too long and a packet of another channel are refused.
+fn test_uhk_bad_packets() =
+    let c = "\x01\x02\x03\x04" in
+    let u = {(uhk_new()) with chans: [c]} in
+    let ps = ctaphid_packets(c, 16, "\x01" + oct_repeat(65, 300)) in
+    let one = uhk_feed(u, seq_nth(ps, 0), "") in
+    let bad = uhk_feed(one.u, seq_nth(ps, 2), "") in
+    let big = uhk_feed(u, c + "\x90\xff\xff" + oct_repeat(0, 57), "") in
+    bad.u.part.cid == "" and count(bad.out) == 1 and count(big.out) == 1 and big.reqs == Nil and (uhk_feed(u, "abc", "")).out == Nil and (uhk_feed(u, seq_nth(ps, 1), "")).out == Nil
+
+fn test_uhk_one_account() =
+    let m = CbMap([{k: CbInt(1), v: CbInt(9)}, {k: CbInt(5), v: CbInt(2)}]) in
+    let p = seq_nth(uhk_answer_packets("abcd", 0, cbor_encode(m)), 0) in
+    let e = seq_nth(uhk_answer_packets("abcd", 0 - 1, ""), 0) in
+    (ctaphid_start("abcd", p)).data == "\0" + cbor_encode(CbMap([{k: CbInt(1), v: CbInt(9)}])) and (ctaphid_start("abcd", e)).data == "\x27"

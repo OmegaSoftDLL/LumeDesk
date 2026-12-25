@@ -1,0 +1,129 @@
+# lend.src — machines lent to another network of the same server (16 §35, item T11); pure, no I/O
+#
+#   lnd_ports(text) -> {ok, err, ports, text}     "443,22,8000-8010"; "" or "*" = every port
+#   lnd_new() -> st = {next, xs, offers}          xs = [{id, did, tenant, ports, at}], ports as written ("" = all)
+#   lnd_offer(st, did, ports, random, now) -> {ok, err, st, code}      a code used once, good for 7 days
+#   lnd_take(st, code, now) -> {ok, err, st, did, ports}
+#   lnd_add(st, did, tenant, ports, now) -> {ok, err, st, id} ; lnd_remove(st, id) -> st
+#   lnd_rules(ports, srcs, dsts) -> [wire rule]   what the packet filter of the lent machine lets in
+#
+# The server keeps only the SHA-256 of a code. A wrong, used or late code gives one same answer.
+
+use std/seq
+use std/map
+use ../codec/octets
+use ../codec/strings
+use ../crypto/crypto
+
+fn lnd_max() = 1000
+
+fn lnd_per_machine() = 50
+
+fn lnd_offer_s() = 604800
+
+fn lnd_max_ports() = 16
+
+law lnd_machine_fits(n: int) = if n <= lnd_per_machine() then n <= lnd_max() else 1 == 1
+
+fn lnd_new() = {next: 1, xs: Nil, offers: map_new()}
+
+priv fn cut(t, sep) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, from: 0}, fn(acc, i) => if at(t, i) == sep then {xs: Cons(slice(t, acc.from, i), acc.xs), from: i + 1} else acc) in
+    seq_rev(Cons(slice(t, r.from, count(t)), r.xs))
+
+priv fn port(t) =
+    let n = if count(t) < 1 or count(t) > 5 then 0 else seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => let o = oct_on(t, i) in if acc < 0 or o < 48 or o > 57 then 0 - 1 else acc * 10 + o - 48) in
+    if n < 1 or n > 65535 then 0 else n
+
+priv fn range_of(t) =
+    let w = cut(t, "-") in
+    let a = port(strings.trim(seq_nth(w, 0))) in
+    let b = if count(w) == 2 then port(strings.trim(seq_nth(w, 1))) else a in
+    {ok: count(w) <= 2 and a > 0 and b >= a, first: a, last: b}
+
+fn lnd_ports(t0) =
+    let t = strings.trim(t0) in
+    if t == "" or t == "*" then
+        {ok: true, err: "", ports: [{first: 0, last: 65535}], text: ""}
+    else
+        let rs = if count(t) > 200 then Nil else seq_map(cut(t, ","), fn(x) => range_of(x)) in
+        if rs == Nil or count(rs) > lnd_max_ports() or seq_any(rs, fn(r) => not r.ok) == 1 then
+            {ok: false, err: "ports like 443,22,8000-8010, at most " + str(lnd_max_ports()), ports: Nil, text: ""}
+        else
+            {ok: true, err: "", ports: seq_map(rs, fn(r) => {first: r.first, last: r.last}), text: seq_fold(rs, "", fn(acc, r) => (if acc == "" then "" else acc + ",") + str(r.first) + (if r.last == r.first then "" else "-" + str(r.last)))}
+
+priv fn no_take(e, st) = {ok: false, err: e, st: st, did: "", ports: ""}
+
+priv fn alive(offers, now) = map_fold(offers, offers, fn(m, k, o) => if now > o.until then map_remove(m, k) else m)
+
+# 80 bits as 16 letters and digits with no look-alikes (Crockford base32).
+priv fn letters(b) = oct_unite(seq_map(seq_range(0, 16), fn(i) =>
+    let bit = i * 5 in
+    let w = oct_on(b, bit / 8) * 256 + (if bit / 8 + 1 < count(b) then oct_on(b, bit / 8 + 1) else 0) in
+    let v = bit_and(bit_shr(w, 11 - bit % 8), 31) in
+    slice("0123456789ABCDEFGHJKMNPQRSTVWXYZ", v, v + 1)))
+
+priv fn plain(code) = strings.uppercase(oct_unite(seq_filter(seq_map(seq_range(0, if count(code) > 40 then 0 else count(code)), fn(i) => at(code, i)), fn(c) => c != "-" and c != " ")))
+
+priv fn digest(code) = oct_to_hex(crypto.crypto_sha256("lumedesk-lend-v1" + plain(code)))
+
+fn lnd_offer(st0, did, ports, random, now) =
+    let st = {st0 with offers: alive(st0.offers, now)} in
+    let p = lnd_ports(ports) in
+    let c = if count(random) == 10 then letters(random) else "" in
+    if not p.ok then {ok: false, err: p.err, st: st, code: ""}
+    else if c == "" then {ok: false, err: "no randomness", st: st, code: ""}
+    else if map_size(st.offers) >= lnd_max() or map_fold(st.offers, 0, fn(acc, k, o) => if o.did == did then acc + 1 else acc) >= lnd_per_machine() then {ok: false, err: "too many open codes; try again later", st: st, code: ""}
+    else {ok: true, err: "", st: {st with offers: map_put(st.offers, digest(c), {did: did, ports: p.text, until: now + lnd_offer_s()})}, code: slice(c, 0, 4) + "-" + slice(c, 4, 8) + "-" + slice(c, 8, 12) + "-" + slice(c, 12, 16)}
+
+fn lnd_peek(st, code, now) =
+    let k = digest(code) in
+    let o = map_get_or(st.offers, k, {did: "", ports: "", until: 0 - 1}) in
+    if o.did == "" or now > o.until then no_take("this code is wrong, was used or is too old", st) else {ok: true, err: "", st: {st with offers: map_remove(st.offers, k)}, did: o.did, ports: o.ports}
+
+fn lnd_take(st, code, now) = lnd_peek(st, code, now)
+
+# The same machine lent again to the same network changes its ports and keeps its number.
+fn lnd_add(st, did, tenant, ports, now) =
+    let p = lnd_ports(ports) in
+    let old = seq_filter(st.xs, fn(x) => x.did == did and x.tenant == tenant) in
+    if not p.ok then {ok: false, err: p.err, st: st, id: 0}
+    else if old != Nil then
+        let id = (seq_nth(old, 0)).id in
+        {ok: true, err: "", st: {st with xs: seq_map(st.xs, fn(x) => if x.id == id then {x with ports: p.text} else x)}, id: id}
+    else if count(st.xs) >= lnd_max() or count(seq_filter(st.xs, fn(x) => x.did == did)) >= lnd_per_machine() then {ok: false, err: "too many loans", st: st, id: 0}
+    else {ok: true, err: "", st: {st with next: st.next + 1, xs: seq_concat(st.xs, [{id: st.next, did: did, tenant: tenant, ports: p.text, at: now}])}, id: st.next}
+
+fn lnd_remove(st, id) = {st with xs: seq_filter(st.xs, fn(x) => x.id != id)}
+
+# A machine that left takes its loans and its codes with it.
+fn lnd_forget(st, did) = {st with xs: seq_filter(st.xs, fn(x) => x.did != did), offers: map_fold(st.offers, st.offers, fn(m, k, o) => if o.did == did then map_remove(m, k) else m)}
+
+fn lnd_rules(ports, srcs, dsts) =
+    if srcs == Nil then Nil
+    else [{srcs: srcs, dsts: seq_flatten(seq_map(dsts, fn(d) => seq_map((lnd_ports(ports)).ports, fn(p) => {cidr: d, first: p.first, last: p.last}))), protos: Nil}]
+
+# ---- Tests
+
+fn test_lnd_ports() =
+    let a = lnd_ports(" 443, 22,8000-8010 ") in
+    a.ok and a.text == "443,22,8000-8010" and (seq_nth(a.ports, 2)).last == 8010 and (lnd_ports("*")).text == "" and (seq_nth((lnd_ports("")).ports, 0)).last == 65535 and seq_all(["0", "65536", "a", "9-8", "1,,2", "1-2-3", "-5", "443;22"], fn(t) => not (lnd_ports(t)).ok) == 1 and not (lnd_ports(oct_repeat(49, 300))).ok
+
+fn test_lnd_codes() =
+    let o = lnd_offer(lnd_new(), "d1", "443", "0123456789", 1000) in
+    let t = lnd_take(o.st, strings.lowercase(o.code), 2000) in
+    let again = lnd_take(t.st, o.code, 2000) in
+    let wrong = lnd_take(o.st, "AAAA-AAAA-AAAA-AAAA", 2000) in
+    let late = lnd_take(o.st, o.code, 1000 + lnd_offer_s() + 1) in
+    o.ok and count(o.code) == 19 and t.ok and t.did == "d1" and t.ports == "443" and not again.ok and again.err == wrong.err and late.err == wrong.err and map_fold(o.st.offers, true, fn(acc, k, v) => acc and k != o.code and count(k) == 64) and not (lnd_offer(lnd_new(), "d1", "443", "short", 1)).ok and letters("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff") == "ZZZZZZZZZZZZZZZZ" and letters("\x08\x42\x10\x84\x21\x08\x42\x10\x84\x21") == "1111111111111111"
+
+fn test_lnd_list() =
+    let a = lnd_add(lnd_new(), "d1", "acct-2", "443", 5) in
+    let b = lnd_add(a.st, "d1", "acct-2", "22", 6) in
+    let c = lnd_add(b.st, "d1", "acct-3", "", 6) in
+    let full = seq_fold(seq_range(0, 60), c.st, fn(st, i) => (lnd_add(st, "d1", "t" + str(i), "", 1)).st) in
+    a.id == 1 and b.id == 1 and count(b.st.xs) == 1 and (seq_nth(b.st.xs, 0)).ports == "22" and c.id == 2 and count((lnd_remove(c.st, 1)).xs) == 1 and count(full.xs) == lnd_per_machine() and (lnd_forget(full, "d1")).xs == Nil
+
+fn test_lnd_rules() =
+    let r = lnd_rules("443,22", ["198.19.0.9/32"], ["198.19.0.1/32", "fd00::1/128"]) in
+    count(r) == 1 and count((seq_nth(r, 0)).dsts) == 4 and lnd_rules("443", Nil, ["198.19.0.1/32"]) == Nil

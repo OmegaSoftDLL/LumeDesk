@@ -14,7 +14,7 @@
 # reason. Every declared length is checked before anything is buffered: SetEncodings at most max_encodings() entries,
 # ClientCutText at most max_cut() bytes.
 
-use seq
+use std/seq
 use ../codec/octets
 
 fn max_cut() = 1048576

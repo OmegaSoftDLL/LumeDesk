@@ -14,7 +14,7 @@
 # Erros: "curto_demais", "versao_nao_suportada", "cabecalho_ipv4_invalido",
 # "tamanho_divergente", "checksum_invalido", "carga_grande_demais", "nao_udp".
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../crypto/rfc
@@ -29,7 +29,7 @@ priv fn size_udp() = 8
 
 # ---- Contratos
 
-fn total_ipv4(payload_data)
+fn total_ipv4(payload_data: int)
   requires payload_data >= 0 and payload_data <= 65507
   ensures result <= 65535 and result >= 28
 = 20 + 8 + payload_data

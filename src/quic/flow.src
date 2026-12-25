@@ -14,7 +14,7 @@
 #   faixas_do_ack(maior, primeira, faixas) -> [{lo, hi}]   (§19.3.1)
 # No máximo 32 faixas são guardadas; as mais antigas saem.
 
-use seq
+use std/seq
 use ../codec/octets
 use codec
 

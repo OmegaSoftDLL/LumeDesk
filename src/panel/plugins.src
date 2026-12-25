@@ -13,8 +13,8 @@
 #   plg_allowed(p, user) -> bool          plg_find(xs, plugin_id, action_id, user) -> {ok, a}
 #   plg_forms(xs, user, csrf_html, device_html) -> HTML of the buttons (labels already escaped by the caller's esc)
 
-use sysinfo
-use seq
+use std/sysinfo
+use std/seq
 use ../codec/json
 
 fn plg_max_plugins() = 64
@@ -51,7 +51,9 @@ fn plg_parse(text) =
     else if seq_any(acts, fn(x) => not x.ok) == 1 then {ok: false, err: "an action needs id (a-z, 0-9, -), label (up to 80), shell (powershell, pwsh, sh, cmd), content (up to 64 KiB) and timeout 1 to 3600", p: p}
     else {ok: true, err: "", p: p}
 
-priv fn split_lines_plg(t) = let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in seq_concat(r.xs, [r.cur])
+priv fn split_lines_plg(t) =
+    let r = seq_fold(seq_range(0, count(t)), {xs: Nil, cur: ""}, fn(acc, i) => if at(t, i) == chr(10) then {xs: seq_concat(acc.xs, [acc.cur]), cur: ""} else {acc with cur: acc.cur + at(t, i)}) in
+    seq_concat(r.xs, [r.cur])
 
 priv fn ends_with(s, x) = count(s) >= count(x) and slice(s, count(s) - count(x), count(s)) == x
 

@@ -13,9 +13,13 @@
 # max_log() bytes next to the options; when the child ends it is started again after a growing pause (1 s, 2 s, 4 s
 # ... up to max_backoff_ms()); stopping the worker kills the child's whole process tree.
 
-use seq
-use process
-use winsys
+use std/seq
+use std/process
+use std/winsys
+use std/sysinfo
+use ../vpn/doh
+use arg_file
+use ../rmm/swap
 
 fn max_log() = 1048576
 
@@ -23,11 +27,18 @@ fn max_backoff_ms() = 60000
 
 law backoff_bounded(n: int) = if n >= 0 and n <= 60000 then n <= max_backoff_ms() else 1 == 1
 
-fn child_dir() = (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDesk"
+# On Linux the service is a systemd unit (linux_service.src) with the same options, log and supervisor.
+fn child_dir() =
+    if os_platform() != "windows" then
+        "/var/lib/lumedesk"
+    else
+        (if os_getenv("ProgramData") != "" then os_getenv("ProgramData") else "C:\\ProgramData") + "\\LumeDesk"
 
-fn child_options_path() = child_dir() + "\\agent-options.txt"
+fn child_path(name) = child_dir() + (if os_platform() == "windows" then "\\" else "/") + name
 
-priv fn log_path() = child_dir() + "\\agent.log"
+fn child_options_path() = child_path("agent-options.txt")
+
+priv fn log_path() = child_path("agent.log")
 
 priv fn lines_of(t) = seq_filter(seq_fold(seq_range(0, count(t)), [""], fn(acc, i) => let ch = at(t, i) in if ch == chr(10) then seq_concat(acc, [""]) else if ch == chr(13) then acc else seq_concat(seq_drop_last(acc), [seq_last_or(acc) + ch])), fn(l) => l != "")
 
@@ -50,7 +61,7 @@ fn child_options_load() =
 # data folder (SYSTEM and Administrators only). No options file = the role is off.
 fn child_roles() = ["coordinator", "relay"]
 
-fn child_role_options_path(role) = child_dir() + "\\" + role + "-options.txt"
+fn child_role_options_path(role) = child_path(role + "-options.txt")
 
 fn child_role_save(role, opts) =
     let m = fs_mkdir_service(child_dir()) in
@@ -60,11 +71,113 @@ fn child_role_new(exe, role, now) =
     if fs_path_exists(child_role_options_path(role)) == 0 then
         {on: false, c: child_new(exe, Nil, now)}
     else
-        {on: true, c: {(child_new(exe, Cons(role, lines_of(fs_read_file(child_role_options_path(role)))), now)) with log: child_dir() + "\\" + role + ".log", role: role}}
+        {on: true, c: {(child_new(exe, Cons(role, lines_of(fs_read_file(child_role_options_path(role)))), now)) with log: child_path(role + ".log"), role: role}}
 
 fn child_next_backoff(b) = if b * 2 > max_backoff_ms() then max_backoff_ms() else b * 2
 
-fn child_new(exe, opts, now) = {exe: exe, opts: opts, pid: 0 - 1, out: 0 - 1, err: 0 - 1, next_start: now, backoff: 1000, logged: 0, log: log_path(), role: "agent"}
+# The node ends with this code when the server refuses it: trying again every minute changes nothing, so the pause goes
+# 1, 2, 4 ... 30 minutes. A new invitation restarts the service, which starts at once.
+fn child_refused_code() = 77
+
+fn child_refused(status) = status == child_refused_code() * 256
+
+fn child_refused_pause(n) = if n >= 5 then 1800000 else 60000 * bit_shl(1, n)
+
+fn test_child_refused() = child_refused(77 * 256) and not child_refused(256) and not child_refused(0) and seq_map([0, 1, 4, 5, 900], fn(n) => child_refused_pause(n)) == [60000, 120000, 960000, 1800000, 1800000]
+
+fn child_new(exe, opts, now) = {exe: exe, opts: opts, pid: 0 - 1, out: 0 - 1, err: 0 - 1, next_start: now, backoff: 1000, logged: 0, log: log_path(), role: "agent", back: 0, full: Nil, hand: "", plain: false, refused: 0}
+
+# ---- 16 §29 (T14): the VPN that stays on. managed-settings.txt (administrators only) with "vpn=on" adds the VPN to the
+# saved options of a computer that is in a network. With "vpn_reason=on" it may be turned off for vpn_off_hours (8 when
+# absent, 1 to 720) by someone who says why: vpn-off.txt keeps until, at, who and reason, the node reports it to the
+# coordinator once, and this worker turns the VPN on again by itself. The saved options never change, so the exit node
+# and the routes come back too.
+fn child_vpn_off_path() = child_path("vpn-off.txt")
+
+priv fn line_value(text, key) =
+    let k = key + "=" in
+    seq_fold(lines_of(text), "", fn(acc, l) => if acc == "" and count(l) > count(k) and slice(l, 0, count(k)) == k then slice(l, count(k), count(l)) else acc)
+
+priv fn small_number(t) =
+    if count(t) < 1 or count(t) > 11 or seq_any(seq_range(0, count(t)), fn(i) => ord(at(t, i)) < 48 or ord(at(t, i)) > 57) == 1 then
+        0
+    else
+        toint(t)
+
+fn child_vpn_always(managed) = line_value(managed, "vpn") == "on"
+
+fn child_vpn_may_stop(managed) = child_vpn_always(managed) and line_value(managed, "vpn_reason") == "on"
+
+fn child_vpn_off_hours(managed) =
+    let n = small_number(line_value(managed, "vpn_off_hours")) in
+    if n >= 1 and n <= 720 then
+        n
+    else
+        8
+
+priv fn clean(t, cap) = seq_fold(seq_range(0, if count(t) > cap then cap else count(t)), "", fn(acc, i) => let o = ord(at(t, i)) in acc + (if o < 32 or o == 127 then " " else at(t, i)))
+
+fn child_vpn_off_text(p) = "until=" + str(p.until) + chr(10) + "at=" + str(p.at) + chr(10) + "who=" + clean(p.who, 128) + chr(10) + "reason=" + clean(p.reason, 128) + chr(10) + (if p.sent then "sent=1" + chr(10) else "")
+
+fn child_vpn_off_parse(t) =
+    let r = line_value(t, "reason") in
+    if count(t) > 4096 or r == "" then
+        {ok: false, until: 0, at: 0, who: "", reason: "", sent: true}
+    else
+        {ok: true, until: small_number(line_value(t, "until")), at: small_number(line_value(t, "at")), who: line_value(t, "who"), reason: r, sent: line_value(t, "sent") == "1"}
+
+fn child_vpn_off_load() =
+    let p = child_vpn_off_path() in
+    child_vpn_off_parse(if os_platform() == "windows" and fs_path_exists(p) == 1 and fs_size(p) <= 4096 then fs_read_file(p) else "")
+
+fn child_vpn_off_save(p) = fs_write_service(child_vpn_off_path(), child_vpn_off_text(p)) == 1
+
+# The end of the leave to be without the VPN (unix seconds), 0 when there is none; never further than 720 hours.
+fn child_vpn_back(managed, p, now_s) =
+    if child_vpn_may_stop(managed) and p.ok and p.until > now_s and p.until - now_s <= 2592000 then
+        p.until
+    else
+        0
+
+# The options without the VPN and without those that need it (the node refuses to start with them alone).
+fn child_no_vpn(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h == "--exit-node" or h == "--advertise-routes" or h == "--cert-dir" or h == "--share" then
+            child_no_vpn(seq_drop(t, 1))
+        else if h == "--tun" or h == "--advertise-exit-node" or h == "--vnc" or h == "--ssh" or h == "--tcp-proxy" or starts(h, "--exit-node=") or starts(h, "--cert-dir=") or starts(h, "--share=") or starts(h, "--advertise-routes=") then
+            child_no_vpn(t)
+        else
+            Cons(h, child_no_vpn(t))
+
+priv fn starts(t, p) = count(t) >= count(p) and slice(t, 0, count(p)) == p
+
+fn child_vpn_opts(opts, always, off) =
+    let in_net = seq_any(opts, fn(o) => o == "--join" or o == "--server" or starts(o, "--join=") or starts(o, "--server=")) == 1 in
+    if not always or not in_net then opts else if off then child_no_vpn(opts) else if seq_any(opts, fn(o) => o == "--tun") == 1 then opts else seq_concat(opts, ["--tun"])
+
+# The agent of the installed service: the saved options under the rules above.
+fn child_agent(exe, opts, now) =
+    let p = child_path("managed-settings.txt") in
+    let m = if fs_path_exists(p) == 1 and fs_size(p) <= 65536 then fs_read_file(p) else "" in
+    let back = child_vpn_back(m, child_vpn_off_load(), os_unix_time()) in
+    {(child_new(exe, child_vpn_opts(opts, child_vpn_always(m), back > 0), now)) with back: back, full: opts}
+
+# The leave is over: the node starts again with the VPN.
+priv fn vpn_back(c, now) =
+    let k = child_stop(c) in
+    note({c with back: 0, opts: child_vpn_opts(c.full, true, false), pid: 0 - 1, out: 0 - 1, err: 0 - 1, next_start: now + 1000}, "the VPN is on again")
+
+fn test_child_vpn_managed() =
+    let o = ["--join", "ldi_x", "--tun", "--exit-node", "gw", "--vnc", "--advertise-routes=10.0.0.0/8", "--name", "pc"] in
+    child_vpn_opts(["--name", "pc"], true, false) == ["--name", "pc"] and child_vpn_opts(["--join", "i"], true, false) == ["--join", "i", "--tun"] and child_vpn_opts(["--join", "i"], false, false) == ["--join", "i"] and child_vpn_opts(o, true, false) == o and child_vpn_opts(o, true, true) == ["--join", "ldi_x", "--name", "pc"]
+
+fn test_child_vpn_off() =
+    let m = "vpn=on\r\nvpn_reason=on\r\nvpn_off_hours=2\r\n" in
+    let p = {ok: true, until: 8000, at: 800, who: "PC\\ana", reason: "bank site\nuntil=9", sent: false} in
+    let r = child_vpn_off_parse(child_vpn_off_text(p)) in
+    r.ok and r.until == 8000 and r.who == "PC\\ana" and r.reason == "bank site until=9" and not r.sent and (child_vpn_off_parse(child_vpn_off_text({p with sent: true}))).sent and not (child_vpn_off_parse("")).ok and
+    child_vpn_back(m, r, 1000) == 8000 and child_vpn_back(m, r, 8000) == 0 and child_vpn_back("vpn=on", r, 1000) == 0 and child_vpn_back(m, {r with until: 1000 + 2592001}, 1000) == 0 and
+    child_vpn_off_hours(m) == 2 and child_vpn_off_hours("vpn_off_hours=900") == 8 and child_vpn_off_hours("") == 8 and child_vpn_always(m) and not child_vpn_always("vpn=off") and not child_vpn_may_stop("vpn_reason=on")
 
 # Each start, end and failed start goes to the log too (without them a child that died at once left no trace).
 priv fn note(c, text) =
@@ -81,14 +194,16 @@ fn child_orphan(text, alive) = text != "" and text != "0" and not alive
 
 fn child_is_orphan() =
     let t = os_getenv(parent_env()) in
-    os_platform() == "windows" and t != "" and child_orphan(t, process_session_id(toint(t)) >= 0)
+    t != "" and child_orphan(t, if os_platform() == "windows" then process_session_id(toint(t)) >= 0 else fs_path_exists("/proc/" + str(toint(t))) == 1)
 
-fn test_child_orphan() = child_orphan("12", false) and not child_orphan("12", true) and not child_orphan("", false) and not child_orphan("0", false) and (os_platform() == "windows" or not child_is_orphan())
+fn test_child_orphan() = child_orphan("12", false) and not child_orphan("12", true) and not child_orphan("", false) and not child_orphan("0", false) and not child_is_orphan()
 
 priv fn start(c, now) =
     let pe = os_setenv(parent_env(), str(os_getpid())) in
-    let s = os_spawn_pipes(c.exe, c.opts, true) in
-    if s.ok != 1 then note({c with next_start: now + c.backoff, backoff: child_next_backoff(c.backoff)}, "cannot start " + c.exe + "; next try in " + str(c.backoff) + " ms") else note({c with pid: s.pid, out: s.out_fd, err: s.err_fd}, c.role + " started (pid " + str(s.pid) + ")")
+    let h = if c.plain then {ok: false, xs: Nil, path: ""} else arg_file.arf_put(c.opts, child_dir(), true) in
+    let s = os_spawn_pipes(c.exe, if h.ok then h.xs else c.opts, true) in
+    let z = if s.ok != 1 then arg_file.arf_drop(h.path) else 0 in
+    if s.ok != 1 then note({c with next_start: now + c.backoff, backoff: child_next_backoff(c.backoff)}, "cannot start " + c.exe + "; next try in " + str(c.backoff) + " ms") else note({c with pid: s.pid, out: s.out_fd, err: s.err_fd, hand: h.path}, c.role + " started (pid " + str(s.pid) + ")")
 
 # os_wait_nohang answers done as an int (0 / 1): `not w.done` read 0 as finished, so the worker closed the pipes of a
 # child it had just started, the child died on its first log line and was started again forever (29/11/2026).
@@ -102,7 +217,19 @@ priv fn drain(c, fd) =
         if r.n <= 0 then c else if c.logged + r.n > max_log() then drain({c with logged: c.logged + r.n}, fd) else (let w = fs_append_sync(c.log, r.data) in drain({c with logged: c.logged + r.n}, fd))
 
 # One turn: read what the child wrote, notice when it ended, start it again when its pause is over.
-fn child_turn(c0, now) =
+# An update whose program cannot even open is undone here (rmm/swap.src); the previous one knows --args-file.
+priv fn undo_stuck(c, now) =
+    if c.role != "agent" or not swap.swp_stuck(c.exe, c.pid >= 0, os_unix_time()) then
+        c
+    else
+        let k = child_stop(c) in
+        let w = if c.pid >= 0 then os_sleep_ms(500) else 0 in
+        let u = swap.swp_undo(c.exe, os_unix_time()) in
+        note({c with pid: 0 - 1, out: 0 - 1, err: 0 - 1, hand: "", plain: false, next_start: now, backoff: 1000}, if u then "update rolled back by the service: the new version did not start" else "update not rolled back: the previous program is missing")
+
+fn child_turn(c01, now) =
+    let c00 = undo_stuck(c01, now) in
+    let c0 = if c00.back > 0 and os_unix_time() >= c00.back then vpn_back(c00, now) else c00 in
     let c = drain(drain(c0, c0.out), c0.err) in
     if c.pid < 0 then
         (if now >= c.next_start then start(c, now) else c)
@@ -113,9 +240,24 @@ fn child_turn(c0, now) =
         else
             let c2 = drain(drain(c, c.out), c.err) in
             let z = os_fd_close(c2.out) + os_fd_close(c2.err) in
-            note({c2 with pid: 0 - 1, out: 0 - 1, err: 0 - 1, next_start: now + c2.backoff, backoff: child_next_backoff(c2.backoff)}, c.role + " ended (status " + str(w.status) + "); next start in " + str(c2.backoff) + " ms")
+            # A file nobody took: the program there is an older one (an update that was undone), which only knows the
+            # command line; without this it would never start again.
+            let left = c2.hand != "" and fs_path_exists(c2.hand) == 1 in
+            let zh = arg_file.arf_drop(c2.hand) in
+            let no = child_refused(w.status) in
+            let pause = if no then child_refused_pause(c2.refused) else c2.backoff in
+            note({c2 with pid: 0 - 1, out: 0 - 1, err: 0 - 1, hand: "", plain: c2.plain or left, refused: if no then c2.refused + 1 else 0, next_start: now + pause, backoff: if no then 1000 else child_next_backoff(c2.backoff)}, c.role + (if no then " was refused by the network server (the invitation expired or this computer is blocked)" else " ended (status " + str(w.status) + ")") + "; next start in " + str(pause) + " ms")
 
-fn child_stop(c) = if c.pid < 0 then 0 else os_kill_tree(c.pid) + os_fd_close(c.out) + os_fd_close(c.err)
+# Ending the tree also ends the encrypted DNS process (vpn/doh.src) before it can take its rule away, and Windows would go
+# on asking nobody: the rule is removed here too.
+fn child_stop(c) =
+    if c.pid < 0 then
+        0
+    else
+        let k = os_kill_tree(c.pid) + os_fd_close(c.out) + os_fd_close(c.err) in
+        let zh = arg_file.arf_drop(c.hand) in
+        let z = if c.role == "agent" then doh.doh_clean() else 0 in
+        k
 
 fn test_child_lines() = lines_of("--listen\r\n0.0.0.0:7070\n\n--password\nx y\n") == ["--listen", "0.0.0.0:7070", "--password", "x y"] and lines_of("") == Nil
 

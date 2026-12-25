@@ -11,8 +11,8 @@
 #   wgn_out(t, pkt, gw, now_ms) -> {t, pkt, why}    gw = the gateway's IPv4 (4 bytes); pkt "" when dropped
 #   wgn_in(t, pkt, now_ms) -> {t, hit, pkt}          hit = the packet answers a phone's flow (pkt rewritten for it)
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 
 fn wgn_first() = 61000
@@ -34,7 +34,13 @@ priv fn be16(n) = chr(bit_and(n / 256, 255)) + chr(bit_and(n, 255))
 priv fn u16(s, i) = ord(at(s, i)) * 256 + ord(at(s, i + 1))
 
 # Internet checksum of s[a..b) (b - a even or odd), folded, not inverted.
-priv fn sum16(s, a, b, acc) = if a >= b then acc else if a + 1 == b then acc + ord(at(s, a)) * 256 else sum16(s, a + 2, b, acc + u16(s, a))
+priv fn sum16(s, a, b, acc) =
+    if a >= b then
+        acc
+    else if a + 1 == b then
+        acc + ord(at(s, a)) * 256
+    else
+        sum16(s, a + 2, b, acc + u16(s, a))
 
 priv fn fold(x) = if x > 65535 then fold(bit_and(x, 65535) + x / 65536) else x
 
@@ -57,23 +63,31 @@ fn wgn_fix(pkt) =
 
 priv fn parse(pkt) =
     let bad = {ok: false, ihl: 0, proto: 0, sport: 0, dport: 0, icmp: false} in
-    if count(pkt) < 20 or bit_shr(ord(at(pkt, 0)), 4) != 4 then bad
+    if count(pkt) < 20 or bit_shr(ord(at(pkt, 0)), 4) != 4 then
+        bad
     else
         let ihl = 4 * bit_and(ord(at(pkt, 0)), 15) in
         let proto = ord(at(pkt, 9)) in
         let frag = bit_and(u16(pkt, 6), 16383) != 0 in
-        if ihl < 20 or u16(pkt, 2) != count(pkt) or frag then bad
-        else if (proto == 6 and count(pkt) >= ihl + 20) or (proto == 17 and count(pkt) >= ihl + 8) then {ok: true, ihl: ihl, proto: proto, sport: u16(pkt, ihl), dport: u16(pkt, ihl + 2), icmp: false}
-        else if proto == 1 and count(pkt) >= ihl + 8 and (ord(at(pkt, ihl)) == 8 or ord(at(pkt, ihl)) == 0) then {ok: true, ihl: ihl, proto: 1, sport: u16(pkt, ihl + 4), dport: 0, icmp: true}
-        else bad
+        if ihl < 20 or u16(pkt, 2) != count(pkt) or frag then
+            bad
+        else if proto == 6 and count(pkt) >= ihl + 20 or proto == 17 and count(pkt) >= ihl + 8 then
+            {ok: true, ihl: ihl, proto: proto, sport: u16(pkt, ihl), dport: u16(pkt, ihl + 2), icmp: false}
+        else if proto == 1 and count(pkt) >= ihl + 8 and (ord(at(pkt, ihl)) == 8 or ord(at(pkt, ihl)) == 0) then
+            {ok: true, ihl: ihl, proto: 1, sport: u16(pkt, ihl + 4), dport: 0, icmp: true}
+        else
+            bad
 
 priv fn idle(proto) = if proto == 6 then wgn_tcp_idle_ms() else wgn_udp_idle_ms()
 
 # The next free translated port, skipping live ones (at most one pass over the range).
 priv fn free_port(t, p, left) =
-    if left <= 0 then 0 - 1
-    else if map_has(t.back, str(p)) == 0 then p
-    else free_port(t, if p >= wgn_last() then wgn_first() else p + 1, left - 1)
+    if left <= 0 then
+        0 - 1
+    else if map_has(t.back, str(p)) == 0 then
+        p
+    else
+        free_port(t, if p >= wgn_last() then wgn_first() else p + 1, left - 1)
 
 priv fn expire(t, now) =
     let live = map_fold(t.back, map_new(), fn(acc, k, e) => if now - e.at > idle(e.proto) then acc else map_put(acc, k, e)) in

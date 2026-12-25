@@ -20,7 +20,7 @@ The same `lumedesk` executable is installed on every computer. With no command i
 Everything is written in the [Lume](#why-lume) programming language: cryptography, TLS 1.3, QUIC, Noise, protobuf, JSON, H.264, the VPN and the GUI, with no third-party libraries.
 
 > [!NOTE]
-> LumeDesk is young (version 0.4.x). Windows is the main desktop platform today; the coordinator and the relay also run on Linux x86_64. Expect rough edges, and please report them.
+> LumeDesk is young (version 0.4.x). The same app runs on Windows and on Linux x86_64 (X11 desktops): remote access, the VPN, the tray icon and the coordinator and relay. Expect rough edges, and please report them.
 
 ## Features
 
@@ -50,11 +50,15 @@ The only code that is not Lume is what the operating system already provides (sy
 
 ## Download
 
-Prebuilt binaries will be published on the [Releases](../../releases) page. Until then, build from source.
+Prebuilt packages are on the [Releases](../../releases) page:
+
+- `lumedesk-setup-<version>.exe`: Windows installer, signed.
+- `lumedesk-<version>-linux-x86_64.tar.gz`: the Linux app (one static binary). Run `sudo ./lumedesk install` to install the service, the menu entry and the tray icon.
+- `SHA256SUMS`: check the files with `sha256sum -c SHA256SUMS`.
 
 ## Building
 
-You need the Lume toolchain (Lume 1.2.0, edition 2026 or later). Run `lume` from PowerShell or cmd on Windows, or from a Linux shell.
+You need the Lume toolchain (Lume 1.2.0, edition 2026, delivery 2026.51.30 or later). Run `lume` from PowerShell or cmd on Windows, or from a Linux shell.
 
 Check, test, prove and format every module:
 
@@ -70,9 +74,10 @@ Build the Windows app:
 lume build --subsystem windows --manifest assets/lumedesk.manifest --icon assets/lumedesk.ico src/bin/lumedesk.src -o lumedesk.exe
 ```
 
-Build the server and the relay for Linux x86_64 (static binaries, no dependencies):
+Build the app for Linux x86_64 (one static binary, no dependencies), or only the server and the relay:
 
 ```sh
+lume build --profile release src/bin/lumedesk.src -o lumedesk
 lume build src/bin/lumedesk-server.src -o lumedesk-server
 lume build src/bin/lumedesk-relay.src -o lumedesk-relay
 ```

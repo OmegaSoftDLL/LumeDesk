@@ -19,9 +19,9 @@
 # O connect TCP usa o que resta do prazo de 15 s (netctl do Lume, desde o
 # commit 90ccb78), e o socket recebe TCP_NODELAY, como no Rust (06 §4.1 item 1).
 
-use seq
-use dns
-use netctl
+use std/seq
+use std/dns
+use std/netctl
 use ../codec/octets
 use ../codec/address
 use ../codec/wire
@@ -54,7 +54,7 @@ fn connect_tcp(host, port, ms) =
 
 # ---- E/S com prazo
 
-priv fn non_negative(ms)
+priv fn non_negative(ms: int)
   ensures result >= 0
 = if ms < 0 then 0 else ms
 
@@ -92,18 +92,18 @@ fn cxn_empty() = {fd: 0 - 1, ep: 0 - 1, est: client.est_empty()}
 
 fn fail_con(e, code, msg) = {ok: false, err: e, code: code, message: msg, cxn: cxn_empty(), enr: client.enr_empty(), event_list: Nil}
 
-priv fn drop(fd, ep, e, code, msg) = let a = net_close(ep) in let b = net_close(fd) in fail_con(e, code, msg)
+priv fn close_fail(fd, ep, e, code, msg) = let a = net_close(ep) in let b = net_close(fd) in fail_con(e, code, msg)
 
 fn wait_enrollment(fd, ep, session, buf, deadline, idle) =
     let i = client.read_enrollment(session, buf, now_ms(), idle) in
     if i.st == 1 then
         {ok: true, err: "", code: 0, message: "", cxn: {fd: fd, ep: ep, est: i.est}, enr: i.enr, event_list: i.event_list}
     else if i.st == 2 then
-        drop(fd, ep, i.err, i.code, i.message)
+        close_fail(fd, ep, i.err, i.code, i.message)
     else
         let r = read_until(fd, ep, buf, count(buf) + 1, deadline) in
         if not r.ok then
-            drop(fd, ep, r.err, 0, "")
+            close_fail(fd, ep, r.err, 0, "")
         else
             wait_enrollment(fd, ep, session, r.buf, deadline, idle)
 
@@ -112,19 +112,19 @@ fn after_tcp(fd, id, server, cfg, deadline, idle) =
     let z = epoll_add_in(ep, fd, 7) in
     let h = client.client_begin(id, server, cfg) in
     if not h.ok then
-        drop(fd, ep, h.err, 0, "")
+        close_fail(fd, ep, h.err, 0, "")
     else if not dialer.write_until(fd, h.output, deadline) then
-        drop(fd, ep, "escrita_falhou", 0, "")
+        close_fail(fd, ep, "escrita_falhou", 0, "")
     else
         let r = read_until(fd, ep, "", size_msg2(), deadline) in
         if not r.ok then
-            drop(fd, ep, r.err, 0, "")
+            close_fail(fd, ep, r.err, 0, "")
         else
             let a = client.after_handshake(h.hs, oct_take(r.buf, size_msg2()), cfg) in
             if not a.ok then
-                drop(fd, ep, a.err, 0, "")
+                close_fail(fd, ep, a.err, 0, "")
             else if not dialer.write_until(fd, a.output, deadline) then
-                drop(fd, ep, "escrita_falhou", 0, "")
+                close_fail(fd, ep, "escrita_falhou", 0, "")
             else
                 wait_enrollment(fd, ep, a.session, oct_drop(r.buf, size_msg2()), deadline, idle)
 
@@ -168,11 +168,11 @@ fn con_account_open(id, server, ender) =
             let ep = epoll_create_fd() in
             let z = epoll_add_in(ep, fd, 7) in
             let h = client.client_begin(id, server, 0) in
-            if not h.ok or not dialer.write_until(fd, h.output, deadline) then (let q = drop(fd, ep, "", 0, "") in {ok: false, err: "the handshake failed", ch: ch_none()})
+            if not h.ok or not dialer.write_until(fd, h.output, deadline) then (let q = close_fail(fd, ep, "", 0, "") in {ok: false, err: "the handshake failed", ch: ch_none()})
             else
                 let r = read_until(fd, ep, "", size_msg2(), deadline) in
                 let c = if r.ok then noise.noise_finish(h.hs, oct_take(r.buf, size_msg2())) else {ok: false, err: r.err, session: noise.session_empty()} in
-                if not c.ok then (let q = drop(fd, ep, "", 0, "") in {ok: false, err: "the server key does not match (" + c.err + ")", ch: ch_none()})
+                if not c.ok then (let q = close_fail(fd, ep, "", 0, "") in {ok: false, err: "the server key does not match (" + c.err + ")", ch: ch_none()})
                 else {ok: true, err: "", ch: {fd: fd, ep: ep, session: c.session, buf: oct_drop(r.buf, size_msg2())}}
 
 fn con_account_ask(ch, req) =
@@ -192,7 +192,7 @@ priv fn con_account_wait(ch, deadline) =
         else if e.n == ctl_error() then {ok: false, err: "the server refused: " + (ctl_d_error(pb_open(e.msg_body))).message, ch: ch1, resp: con_account_none()}
         else con_account_wait(ch1, deadline)
 
-fn con_account_close(ch) = if ch.fd < 0 then 0 else (let a = net_close(ch.ep) in let b = net_close(ch.fd) in 0)
+fn con_account_close(ch) = if ch.fd < 0 then 0 else let a = net_close(ch.ep) in let b = net_close(ch.fd) in 0
 
 fn event_fall(cxn, cause) =
     let e = cxn.est in
@@ -291,7 +291,7 @@ fn srv_serve(p, mode) =
     rc
 
 priv fn with_server(p, mode, f) =
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         os_exit(test_ports.guarded(fn() => srv_serve(p, mode)))
     else
@@ -368,7 +368,7 @@ fn test_con_split() = split("coord.example:8080") == {ok: true, host: "coord.exa
 # forever.
 fn test_con_write_stalled_peer() =
     let p = port_test(5) in
-    let pid = os_fork() in
+    let pid = (unsafe os_fork()) in
     if pid == 0 then
         (let gq = test_ports.guarded(fn() => 0) in let l = net_tcp_listen_addr("127.0.0.1", p) in let fd = net_tcp_accept(l) in let s = os_sleep_ms(3000) in let c = net_close(fd) in os_exit(0))
     else

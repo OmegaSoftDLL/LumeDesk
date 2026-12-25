@@ -10,9 +10,9 @@
 # At most max_conns() clients; full-screen Raw updates at most frame_interval_ms() apart, skipped while the client's
 # output queue is above max_out() or when the picture did not change since the last one sent to that client.
 
-use seq
-use map
-use netctl
+use std/seq
+use std/map
+use std/netctl
 use ../codec/octets
 use ../crypto/crypto
 use ../gateway/keyboard
@@ -49,10 +49,34 @@ fn keysym_hid(ks) =
 # RFB mask: bit 0 left, bit 1 middle, bit 2 right, bits 3/4 wheel up/down; the session's: 1 left, 2 right, 4 middle.
 priv fn buttons_of(mask) = bit_or(bit_or(if bit_and(mask, 1) != 0 then 1 else 0, if bit_and(mask, 4) != 0 then 2 else 0), if bit_and(mask, 2) != 0 then 4 else 0)
 
-priv fn norm(v, size) = if size <= 1 then 0 else (if v >= size then size - 1 else v) * 65535 / (size - 1)
+priv fn norm(v, size) = if size <= 1 then 0 else ((if v >= size then size - 1 else v) * 131070 + size) / (2 * size)
 
-priv fn to_inputs(a, w, h) =
-    if a.kind == "key" then
+# A character goes as the character, whatever keyboard this computer has; with Ctrl, Alt or the Windows key held it is a
+# shortcut and goes as the key. held = those keys now down.
+priv fn shortcut_key(ks) = ks == 65507 or ks == 65508 or ks == 65513 or ks == 65515 or ks == 65516
+
+fn vnc_held(held, a) =
+    if a.kind != "key" or not shortcut_key(a.keysym) then
+        held
+    else if a.down then
+        (if seq_any(held, fn(k) => k == a.keysym) == 1 then held else Cons(a.keysym, held))
+    else
+        seq_filter(held, fn(k) => k != a.keysym)
+
+fn vnc_char(ks) =
+    if ks >= 32 and ks < 127 or ks >= 160 and ks < 256 then
+        ks
+    else if ks > 16777216 + 255 and ks <= 16777216 + 1114111 then
+        ks - 16777216
+    else
+        0
+
+priv fn typed_char(cp) = {type_tag: "entrada", text: "", n: ses_key_event(), msg_body: ses_e_key_event({hid_usage: 0, keysym: injector.inj_unicode_base() + cp, pressed: true, modifiers: 0})}
+
+priv fn to_inputs(a, held, w, h) =
+    if a.kind == "key" and held == Nil and vnc_char(a.keysym) > 0 then
+        (if a.down then [typed_char(vnc_char(a.keysym))] else Nil)
+    else if a.kind == "key" then
         (let hid = keysym_hid(a.keysym) in if hid == 0 then Nil else [injector.key_action(hid, a.down, 0)])
     else if a.kind == "pointer" then
         [injector.pointer_action(0, norm(a.x, w), norm(a.y, h), buttons_of(a.mask), 0, if bit_and(a.mask, 8) != 0 then 120 else if bit_and(a.mask, 16) != 0 then 0 - 120 else 0)]
@@ -61,7 +85,7 @@ priv fn to_inputs(a, w, h) =
 
 # ---- Server
 
-priv fn conn_new(fd) = {fd: fd, st: (rfb.rfb_new("", 1, 1)).st, pend: "", out: false, want: false, last: 0, sent_hash: ""}
+priv fn conn_new(fd) = {fd: fd, st: (rfb.rfb_new("", 1, 1)).st, pend: "", out: false, want: false, last: 0, sent_hash: "", held: Nil}
 
 fn vnc_open(ip, port, name, source_st, w, h) =
     let lfd = net_tcp_listen_addr(ip, port) in
@@ -112,8 +136,9 @@ priv fn read_conn(v, x, size) =
         {v: close_conn(v, x), inputs: Nil, log: ["VNC client disconnected"]}
     else
         let f = rfb.rfb_feed(rfb.rfb_resize(x.st, size.w, size.h), r.data) in
-        let ins = seq_fold(f.actions, Nil, fn(acc, a) => seq_concat(acc, to_inputs(a, size.w, size.h))) in
-        let x1 = {x with st: f.st, want: x.want or seq_any(f.actions, fn(a) => a.kind == "update") == 1} in
+        let g = seq_fold(f.actions, {held: x.held, ins: Nil}, fn(acc, a) => {held: vnc_held(acc.held, a), ins: seq_concat(acc.ins, to_inputs(a, acc.held, size.w, size.h))}) in
+        let ins = g.ins in
+        let x1 = {x with held: g.held, st: f.st, want: x.want or seq_any(f.actions, fn(a) => a.kind == "update") == 1} in
         if f.close then
             {v: close_conn(send_raw(v, x1, f.send), x1), inputs: Nil, log: ["VNC client closed: " + f.why]}
         else
@@ -147,6 +172,11 @@ fn vnc_close(v) = map_fold(v.conns, 0, fn(acc, fd, x) => acc + net_close(fd)) + 
 
 fn test_vnc_keys() = keysym_hid(65293) == 40 and keysym_hid(97) == 4 and keysym_hid(65) == 4 and keysym_hid(33) == 30 and keysym_hid(65470) == 58 and keysym_hid(65505) == 225 and keysym_hid(12345678) == 0
 
+fn test_vnc_typed() =
+    let k = fn(ks, down) => {kind: "key", incremental: false, x: 0, y: 0, w: 0, h: 0, down: down, keysym: ks, mask: 0, text: ""} in
+    let c = vnc_held(Nil, k(65507, true)) in
+    count(to_inputs(k(64, true), Nil, 10, 10)) == 1 and to_inputs(k(64, false), Nil, 10, 10) == Nil and c == [65507] and to_inputs(k(99, true), c, 10, 10) == [injector.key_action(6, true, 0)] and vnc_held(c, k(65507, false)) == Nil and vnc_char(16777216 + 8364) == 8364 and vnc_char(65293) == 0
+
 fn test_vnc_pointer() =
-    let p = to_inputs({kind: "pointer", incremental: false, x: 1919, y: 0, w: 0, h: 0, down: false, keysym: 0, mask: 4 + 8, text: ""}, 1920, 1080) in
+    let p = to_inputs({kind: "pointer", incremental: false, x: 1919, y: 0, w: 0, h: 0, down: false, keysym: 0, mask: 4 + 8, text: ""}, Nil, 1920, 1080) in
     count(p) == 1 and (seq_nth(p, 0)).n == 21 and buttons_of(1) == 1 and buttons_of(2) == 4 and buttons_of(4) == 2

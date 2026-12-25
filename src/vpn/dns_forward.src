@@ -1,0 +1,126 @@
+# dns_forward.src: questions of this computer that belong to other DNS servers (Linux)
+#
+#   dfw_new() -> f
+#   dfw_set(f, split, all) -> f              split = ["corp.local|10.0.0.53,10.0.0.54"]; all = the server of every other
+#                                            name ("" = none), used for the encrypted DNS
+#   dfw_domains(f) -> ["~lume", "~corp.local", "~."]    what systemd-resolved must send here
+#   dfw_ask(f, q, back, now) -> {f, hit}     q = one question; back = what the caller needs to answer it
+#   dfw_turn(f, now) -> {f, out: [{back, data}]}
+#   dfw_close(f) -> dfw_new()
+#
+# Windows has one rule per domain, each with its own servers. systemd-resolved has one list of servers for a network
+# card, so on Linux those names come to the node's own DNS and it asks the right server. An answer counts only when it
+# comes from the server that was asked, with the random number and the same question.
+
+use std/seq
+use std/netctl
+use ../codec/octets
+use ../codec/strings
+use ../codec/address
+use ../crypto/crypto
+use dns_server
+
+priv fn max_waiting() = 256
+
+fn dfw_try_ms() = 1500
+
+fn dfw_new() = {fd: 0 - 1, rules: Nil, all: "", split: Nil, wait: Nil}
+
+priv fn rule(x) =
+    let p = split(x, "|") in
+    if count(p) != 2 or seq_nth(p, 0) == "" then
+        {domain: "", exact: false, servers: Nil}
+    else
+        let d = seq_nth(p, 0) in
+        let e = at(d, 0) == "=" in
+        let ss = seq_filter(split(seq_nth(p, 1), ","), fn(s) => let a = address.read_ip(strings.trim(s)) in a.ok and a.ip.v == 4) in
+        {domain: strings.lowercase(if e then slice(d, 1, count(d)) else d), exact: e, servers: seq_take(seq_map(ss, fn(s) => strings.trim(s)), 4)}
+
+fn dfw_set(f, names, all) =
+    if names == f.split and all == f.all then
+        f
+    else
+        {f with split: names, all: all, rules: seq_filter(seq_map(names, rule), fn(r) => r.domain != "" and r.servers != Nil)}
+
+fn dfw_domains(f) = seq_concat(Cons("~lume", seq_map(f.rules, fn(r) => "~" + r.domain)), if f.all != "" then ["~."] else Nil)
+
+priv fn covers(r, name) = name == r.domain or not r.exact and count(name) > count(r.domain) and slice(name, count(name) - count(r.domain) - 1, count(name)) == "." + r.domain
+
+# The servers of a name: the longest domain wins; Nil = the node answers it by itself.
+fn dfw_servers(f, name) =
+    let best = seq_fold(f.rules, {n: 0, xs: Nil}, fn(acc, r) => if covers(r, name) and count(r.domain) > acc.n then {n: count(r.domain), xs: r.servers} else acc) in
+    let mine = name == "lume" or count(name) > 5 and slice(name, count(name) - 5, count(name)) == ".lume" in
+    if best.n > 0 then seq_filter(best.xs, fn(s) => s != "198.19.0.53") else if mine or f.all == "" then Nil else [f.all]
+
+priv fn opened(f) =
+    if f.fd >= 0 then
+        f
+    else
+        (let u = net_udp_bind_addr("0.0.0.0", 0) in let n = if u >= 0 then net_set_nonblocking(u, 1) else 0 in {f with fd: u})
+
+priv fn send(f, w) = net_udp_send_to(f.fd, seq_nth(w.servers, w.turn % count(w.servers)), 53, w.id + slice(w.q, 2, count(w.q)))
+
+fn dfw_ask(f0, q, back, now) =
+    let n = dns_question(q) in
+    let ss = if n.ok then dfw_servers(f0, n.name) else Nil in
+    let f = if ss != Nil then opened(f0) else f0 in
+    let r = if ss != Nil and f.fd >= 0 and count(f.wait) < max_waiting() then crypto.random(2) else {ok: false, data_bytes: ""} in
+    if ss == Nil or f.fd < 0 then
+        {f: f, hit: false}
+    else if not r.ok then
+        {f: f, hit: true}
+    else
+        let w = {id: r.data_bytes, q: q, qend: n.end, servers: ss, turn: 0, next: now + dfw_try_ms(), until: now + 5000, back: back} in
+        let z = send(f, w) in
+        {f: {f with wait: Cons(w, f.wait)}, hit: true}
+
+priv fn same_text(a, b) = strings.lowercase(a) == strings.lowercase(b)
+
+# Is d the answer to w?
+fn dfw_answers(w, d, ip, port) = port == 53 and count(d) >= w.qend and slice(d, 0, 2) == w.id and bit_and(ord(at(d, 2)), 128) != 0 and same_text(slice(d, 12, w.qend), slice(w.q, 12, w.qend)) and seq_any(w.servers, fn(s) => s == ip) == 1
+
+priv fn drain(f, out, left) =
+    let d = if left > 0 then net_udp_recv_from(f.fd, 4096) else "" in
+    if d == "" then
+        {f: f, out: out}
+    else
+        let ip = net_last_peer_ip() in
+        let port = net_last_peer_port() in
+        let hit = seq_filter(f.wait, fn(w) => dfw_answers(w, d, ip, port)) in
+        if hit == Nil then
+            drain(f, out, left - 1)
+        else
+            let w = seq_nth(hit, 0) in
+            drain({f with wait: seq_filter(f.wait, fn(x) => x.id != w.id)}, Cons({back: w.back, data: slice(w.q, 0, 2) + slice(d, 2, count(d))}, out), left - 1)
+
+fn dfw_turn(f0, now) =
+    if f0.wait == Nil or f0.fd < 0 then
+        {f: f0, out: Nil}
+    else
+        let r = drain(f0, Nil, 64) in
+        let f = r.f in
+        let live = seq_filter(f.wait, fn(w) => now < w.until) in
+        let wait = seq_map(live, fn(w) => if now < w.next then w else (let w1 = {w with turn: w.turn + 1, next: now + dfw_try_ms()} in let z = send(f, w1) in w1)) in
+        {f: {f with wait: wait}, out: r.out}
+
+fn dfw_close(f) = let z = if f.fd >= 0 then net_close(f.fd) else 0 in dfw_new()
+
+law dfw_tries(x: int) = 3 * dfw_try_ms() < 5000
+
+priv fn t_query(name) = "\x12\x34\x01\0\0\x01\0\0\0\0\0\0" + seq_fold(split(name, "."), "", fn(acc, l) => acc + chr(count(l)) + l) + "\0\0\x01\0\x01"
+
+fn test_dfw_servers() =
+    let f = dfw_set(dfw_new(), ["corp.local|10.0.0.53, 10.0.0.54", "lab.corp.local|10.9.0.1", "=app.x.com|198.19.0.53", "bad", "z|notip"], "") in
+    let g = dfw_set(f, f.split, "127.53.0.53") in
+    dfw_servers(f, "a.corp.local") == ["10.0.0.53", "10.0.0.54"] and dfw_servers(f, "corp.local") == ["10.0.0.53", "10.0.0.54"] and dfw_servers(f, "a.lab.corp.local") == ["10.9.0.1"] and dfw_servers(f, "xcorp.local") == Nil and dfw_servers(f, "app.x.com") == Nil and dfw_servers(g, "app.x.com") == Nil and dfw_servers(g, "example.com") == ["127.53.0.53"] and dfw_servers(g, "g3.lume") == Nil and dfw_domains(g) == ["~lume", "~corp.local", "~lab.corp.local", "~app.x.com", "~."]
+
+fn test_dfw_answers() =
+    let q = t_query("a.corp.local") in
+    let w = {id: "\x77\x88", q: q, qend: count(q), servers: ["10.0.0.53"]} in
+    let good = "\x77\x88\x81\x80" + slice(q, 4, count(q)) + "rest" in
+    dfw_answers(w, good, "10.0.0.53", 53) and not dfw_answers(w, good, "10.0.0.9", 53) and not dfw_answers(w, good, "10.0.0.53", 54) and not dfw_answers(w, "\x77\x89" + slice(good, 2, count(good)), "10.0.0.53", 53) and not dfw_answers(w, "\x77\x88\x01" + slice(good, 3, count(good)), "10.0.0.53", 53) and not dfw_answers(w, slice(good, 0, 20), "10.0.0.53", 53) and not dfw_answers(w, "\x77\x88\x81\x80" + slice(t_query("b.corp.local"), 4, count(q)), "10.0.0.53", 53)
+
+# What the node knows is not sent anywhere, and without a server nothing opens.
+fn test_dfw_ask() =
+    let a = dfw_ask(dfw_new(), t_query("g3.lume"), 1, 0) in
+    not a.hit and a.f.fd < 0 and (dfw_turn(dfw_new(), 5)).out == Nil and not (dfw_ask(dfw_set(dfw_new(), Nil, "127.53.0.53"), "junk", 1, 0)).hit

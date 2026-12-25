@@ -25,8 +25,9 @@
 #   abrir_mesh(id, servidor_pub, endereco, cfg, bind, relay_only) -> {ok, err, code, message, no}
 #   eventos_app(no) -> {xs, no}
 
-use seq
-use netctl
+use std/seq
+use std/sysinfo
+use std/netctl
 use ../codec/octets
 use ../codec/address
 use ../vpn/routes
@@ -34,6 +35,7 @@ use ../codec/dialer
 use ../crypto/crypto
 use ../crypto/mlkem
 use ../identity/identity
+use ../identity/netlock
 use ../relay/relay_client
 use ../relay/relay_connection
 use ../relay/relay_tls
@@ -42,7 +44,7 @@ use ../relay/server
 use ../relay/region
 use socket
 use engine
-use dns
+use std/dns
 use ../codec/wire
 use ../noise/noise
 use ../control/client
@@ -69,7 +71,7 @@ fn max_pend_ctl() = 4194304
 
 # ---- Contratos
 
-fn node_wait(max_allowed, deadline, now)
+fn node_wait(max_allowed: int, deadline: int, now: int)
   requires max_allowed >= 0
   ensures result >= 0 and result <= max_allowed
 = if deadline < 0 then
@@ -85,7 +87,7 @@ law relay_back_on_until_30s(b: int) = if b >= 1000 and b <= 15000 then b * 2 <= 
 
 # ---- Abertura
 
-priv fn fail(e) = {ok: false, err: e, node: {fd: 0 - 1, ep: 0 - 1, id: (identity.fail("")).id, ms: socket.socket_new((identity.fail("")).id, client.peer_empty(), Nil, Nil, 0, false), relays: Nil, home: region.region_new(), ctl: ctl_none(), app: Nil, bind_ip: address.ip_empty(), port: 0, next_ifaces: 0, skip: Nil}}
+priv fn fail(e) = {ok: false, err: e, node: {fd: 0 - 1, ep: 0 - 1, id: (identity.fail("")).id, ms: socket.socket_new((identity.fail("")).id, client.peer_empty(), Nil, Nil, 0, false), relays: Nil, home: region.region_new(), ctl: ctl_none(), app: Nil, bind_ip: address.ip_empty(), port: 0, next_ifaces: 0, skip: Nil, lock: {path: "", pin: "", held: nlk_none(), refused: Nil}}}
 
 fn tag_ctl() = 2
 
@@ -98,8 +100,10 @@ fn ctl_none() = {pq: false, pqdk: "", ab: dialer.dialer_fail(""), phase: "nenhum
 
 # A conexão ao relay abre sem bloquear o laço (codec/abertura): o slot fica "abrindo" até o connect
 # concluir pelo epoll (auditoria de 16/11/2026: o connect bloqueante congelava o nó por até 10 s).
-fn slot_relay(g, i, now) =
-    let ab = dialer.dialer_open(g.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
+fn slot_relay(g, i, now) = slot_relay_by("", g, i, now)
+
+priv fn slot_relay_by(by, g, i, now) =
+    let ab = dialer.dialer_open_by(by, g.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
     {i: i, grant: g, ok: false, cr: relay_connection.cr_empty(), out: false, following: if ab.phase == "falhou" then now + relay_client.backoff_min_ms() else 0 - 1, backoff: relay_client.backoff_min_ms(), start: now, waiting: false, opening: ab.phase != "falhou", ab: ab}
 
 # Registra no epoll o fd da fase atual da abertura.
@@ -108,6 +112,8 @@ fn register_ab(ep, i, ab) =
         epoll_add(ep, ab.rs.fd, tag_dns(i), epoll_in())
     else if ab.phase == "conectando" then
         epoll_add(ep, ab.fd, tag_relay(i), epoll_out())
+    else if ab.phase == "proxy" then
+        epoll_mod(ep, ab.fd, tag_relay(i), epoll_in())
     else
         0
 
@@ -144,7 +150,7 @@ fn node_open(id, me, bind0, grants, stun_srv, relay_only) =
         let now = now_ms() in
         let rs = seq_map(seq_range(0, seq_len(grants)), fn(i) => slot_relay(node_nth(grants, i), i, now)) in
         let rs2 = seq_map(rs, fn(r) => if r.opening then (let z = register_ab(ep, r.i, r.ab) in r) else r) in
-        {ok: true, err: "", node: {fd: fd, ep: ep, id: id, ms: socket.socket_new(id, me, if relay_only then Nil else lan.xs, stun_srv, seq_len(grants), relay_only), relays: rs2, home: region.region_new(), ctl: ctl_none(), app: Nil, bind_ip: bind.ip, port: port, next_ifaces: now + interval_interfaces(), skip: Nil}}
+        {ok: true, err: "", node: {fd: fd, ep: ep, id: id, ms: socket.socket_new(id, me, if relay_only then Nil else lan.xs, stun_srv, seq_len(grants), relay_only), relays: rs2, home: region.region_new(), ctl: ctl_none(), app: Nil, bind_ip: bind.ip, port: port, next_ifaces: now + interval_interfaces(), skip: Nil, lock: {path: "", pin: "", held: nlk_none(), refused: Nil}}}
 
 priv fn node_nth(xs, i) = match xs
     Cons(h, t) => if i == 0 then h else node_nth(t, i - 1)
@@ -201,7 +207,7 @@ priv fn read_relay(node, r, now) =
         node2
 
 fn reconnect(node, r, now) =
-    let ab = dialer.dialer_open(r.grant.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
+    let ab = dialer.dialer_open_by(node.ctl.sup.cfg.proxy, r.grant.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
     if ab.phase == "falhou" then
         swap_relay(node, {r with following: now + r.backoff, backoff: relay_client.next_backoff(r.backoff)})
     else
@@ -246,8 +252,12 @@ priv fn write(node) =
     let z = seq_fold(s.udp, 0, fn(acc, u) => acc + net_udp_send_to(node.fd, address.address_send_text(u.to.ip, node.bind_ip.v == 6 and socket.non_specified(node.bind_ip)), u.to.port, u.data_bytes)) in
     let node1 = seq_fold(s.relay, {node with ms: s.ms}, fn(acc, x) => let a = find_relay(acc, x.index) in if not a.found or not a.r.ok then acc else let r = a.r in let e = relay_connection.relay_connection_send(r.cr, x.key, x.data_bytes) in swap_relay(acc, {r with cr: e.cr})) in
     let node2 = seq_fold(node1.relays, node1, fn(acc, r) => if not r.ok then acc else let e = relay_connection.drain_out(r.cr) in let m = if e.wants_out != r.out then epoll_mod(acc.ep, r.cr.fd, tag_relay(r.i), if e.wants_out then bit_or(epoll_in(), epoll_out()) else epoll_in()) else 1 in swap_relay(acc, {r with cr: e.cr, out: e.wants_out})) in
+    # Said once for each change. Until 21/12/2026 the note stayed in the state, and every turn of the loop sent the same
+    # addresses again: 44 messages a second to the coordinator, which passed each one on to the other computers. While
+    # this computer is still joining, the note waits: the request already sent carries the old addresses.
+    let joining = node2.ctl.phase != "nenhum" and node2.ctl.phase != "ativo" in
     let m2 = node2.ms in
-    ctl_write({node2 with ms: {m2 with has_eps: s.has_eps or m2.has_eps, eps: if s.has_eps then s.eps else m2.eps}}, s.has_eps, s.eps)
+    ctl_write(if s.has_eps and joining then {node2 with ms: {m2 with has_eps: true, eps: s.eps}} else node2, s.has_eps, s.eps)
 
 # ---- Laço
 
@@ -267,6 +277,12 @@ fn step(node, wait_max) =
 # Item 74 (choose the addresses to announce): candidates inside these networks are never announced (a guest Wi-Fi,
 # a VPN of another company). The interfaces are read again at the next tick.
 fn node_with_skip(node, cidrs) = {node with skip: cidrs, next_ifaces: 0}
+
+# --map-port: the router of this network opened the mesh's port at ip:port, or closed it.
+fn node_mapped(node, has, ip, port, now) =
+    let router = (address.read_socket("0.0.0.0:5351")).sock in
+    let e = address.read_socket((if has then ip else "0.0.0.0") + ":" + str(if has then port else 0)) in
+    {node with ms: socket.socket_mapped(node.ms, router, has and e.ok, e.sock, now)}
 
 # Item 70: "backup", "redundant" or "off" (engine_set_links).
 fn node_with_links(node, mode) = {node with ms: socket.socket_set_links(node.ms, mode)}
@@ -317,10 +333,6 @@ fn node_send_ip(node, dest, packet, now) =
     {ok: e.ok, err: e.err, node: if e.ok then write({node with ms: e.ms}) else {node with ms: e.ms}}
 
 fn node_recv_ip(node) = let e = socket.vpn_input(node.ms) in {xs: e.xs, node: {node with ms: e.ms}}
-
-fn endpoints_new(node) =
-    let m = node.ms in
-    {has: m.has_eps, eps: m.eps, node: {node with ms: {m with has_eps: false, eps: Nil}}}
 
 fn node_shut(node) =
     let a = seq_fold(node.relays, 0, fn(acc, r) => if r.ok then acc + relay_connection.relay_connection_shut(r.cr) else if r.opening then acc + dialer.dialer_shut(r.ab) else acc) in
@@ -394,7 +406,7 @@ fn ctl_schedule(node, cause, now) =
 # começa o handshake Noise (ctl_conectado).
 fn ctl_start(node, now) =
     let c = node.ctl in
-    let ab = dialer.dialer_open(c.address, 1500, now) in
+    let ab = dialer.dialer_open_by(c.sup.cfg.proxy, c.address, 1500, now) in
     if ab.phase == "falhou" then
         ctl_schedule(node, ab.err, now)
     else
@@ -406,6 +418,8 @@ fn register_ab_ctl(ep, ab) =
         epoll_add(ep, ab.rs.fd, tag_ctl_dns(), epoll_in())
     else if ab.phase == "conectando" then
         epoll_add(ep, ab.fd, tag_ctl(), epoll_out())
+    else if ab.phase == "proxy" then
+        epoll_mod(ep, ab.fd, tag_ctl(), epoll_in())
     else
         0
 
@@ -437,9 +451,59 @@ fn ctl_connected(node, ab, now) =
 fn stun_of(gs) = seq_fold(gs, Nil, fn(acc, g) => if not g.has_stun then acc else let s = address.split_host_port(g.stun) in if not s.ok then acc else let ip = if (address.read_ipv4(s.host)).ok then s.host else dns_resolve_first(s.host) in let v = address.read_ipv4(ip) in if not v.ok then acc else let k = address.address_socket(v.ip, s.port) in if socket.contains(acc, k) then acc else socket.snoc(acc, k))
 
 # Primeira inscrição: relays e STUN do coordenador, netmap inteira.
-priv fn first_one(node, enr, now) =
+# ---- 16 §31: the network lock. Every peer of a netmap passes here before it exists for the mesh, the DNS or the VPN.
+# lock.path = where the document is kept; "" = this connection has no lock (quick support, which is its own program).
+priv fn lock_peer(p) = {sgn: p.pub.sgn, exchange: p.pub.exchange, pq_key: p.vpn.pq_key, sequence: p.vpn.proof_seq, proof: p.vpn.proof}
+
+priv fn lock_say(node, text) = snoc_app(node, let e = client.ev("netlock_log") in {e with cause: text})
+
+priv fn lock_write(l) =
+    if l.path == "" then
+        0
+    else if fs_write_private(l.path + ".new", nlk_save(l.held)) == 1 and fs_rename(l.path + ".new", l.path) == 1 then
+        1
+    else
+        0
+
+# {node, ok}: a refused peer leaves the mesh when it was there.
+fn node_lock_admit(node, p) =
+    let l = node.lock in
+    if l.path == "" or (not l.held.has and l.pin == "") or (l.held.has and not l.held.doc.on) then
+        {node: node, ok: true}
+    else
+        let why = if not l.held.has then "waiting for the list signed by the key of --lock-key" else nlk_refusal(l.held, lock_peer(p)) in
+        let others = seq_filter(l.refused, fn(r) => r.id != p.id) in
+        if why == "" then
+            (let h = nlk_seen(l.held, lock_peer(p)) in let l2 = {l with held: h, refused: others} in let z = if h.seen != l.held.seen then lock_write(l2) else 0 in {node: {node with lock: l2}, ok: true})
+        else
+            let known = seq_any(l.refused, fn(r) => r.id == p.id and r.why == why) == 1 in
+            let n1 = {node with lock: {l with refused: seq_take(Cons({id: p.id, name: p.fqdn, why: why, sgn: p.pub.sgn}, others), 64)}, ms: socket.remove_per_key(node.ms, p.pub.sgn)} in
+            {node: if known then n1 else lock_say(n1, "refused " + p.fqdn + ": " + why), ok: false}
+
+fn node_lock_admit_all(node, ps) = seq_fold(ps, {node: node, xs: Nil}, fn(acc, p) => let a = node_lock_admit(acc.node, p) in {node: a.node, xs: if a.ok then socket.snoc(acc.xs, p) else acc.xs})
+
+# A new document: kept first, then the peers already here are judged again. When some were refused before, the whole
+# netmap is asked for again, since this document may let them in.
+fn node_lock_take(node, data, now) =
+    let l = node.lock in
+    if l.path == "" or (l.held.has and l.held.data == data) then
+        node
+    else
+        let r = nlk_take(l.held, data, l.pin) in
+        if not r.ok then
+            lock_say(node, "a list of machines from the coordinator was refused: " + r.err)
+        else
+            let l2 = {l with held: r.held, refused: Nil} in
+            let w = lock_write(l2) in
+            let n1 = lock_say({node with lock: l2}, (if r.held.doc.on then "the network lock is on" else "the network lock is off") + " (version " + str(r.held.doc.version) + ", key " + nlk_code((nlk_read(data)).key) + ")" + (if w == 1 then "" else "; WARNING: it could not be saved")) in
+            let a = node_lock_admit_all(n1, node.ms.mesh_peers) in
+            if l.refused == Nil then a.node else ctl_schedule(a.node, "netlock", now)
+
+priv fn first_one(node0, enr, now) =
+    let adm = node_lock_admit_all(node0, enr.peers) in
+    let node = adm.node in
     let gs = seq_map(enr.relays, fn(g) => grant_of_ctl(g)) in
-    let rs = seq_map(seq_range(0, seq_len(gs)), fn(i) => slot_relay(node_nth(gs, i), i, now)) in
+    let rs = seq_map(seq_range(0, seq_len(gs)), fn(i) => slot_relay_by(node.ctl.sup.cfg.proxy, node_nth(gs, i), i, now)) in
     # Each slot is still opening: its descriptor must be in the epoll now, or nobody notices that it connected and the
     # relay only comes up at the second attempt, 10 s later (the session gave up first; 09/12/2026).
     let rs2 = seq_map(rs, fn(r) => if r.opening then (let z = register_ab(node.ep, r.i, r.ab) in r) else r) in
@@ -447,16 +511,19 @@ priv fn first_one(node, enr, now) =
     let m = ms.m in
     let st = if m.relay_only then Nil else stun_of(enr.relays) in
     let ms1 = {ms with relays: seq_map(seq_range(0, seq_len(gs)), fn(i) => socket.relay_slot(i)), m: {m with stun_srv: st}} in
-    {node with relays: rs2, ms: socket.apply_snapshot(ms1, enr.self, enr.peers, now)}
+    {node with relays: rs2, ms: socket.apply_snapshot(ms1, enr.self, adm.xs, now)}
 
 # Grants novos para os relays que já existem (mesma chave do relay).
 fn update_grants(node, grants) =
     let gs = seq_map(grants, fn(g) => grant_of_ctl(g)) in
     {node with relays: seq_map(node.relays, fn(r) => {r with grant: relay_client.choose_grant(gs, r.grant)})}
 
-fn finalize_snap(node, now) =
+fn finalize_snap(node0, now) =
+    let res0 = client.snapshot_result_value(node0.ctl.snap.s) in
+    let adm = node_lock_admit_all(node0, res0.peers) in
+    let node = adm.node in
+    let res = {res0 with peers: adm.xs} in
     let c = node.ctl in
-    let res = client.snapshot_result_value(c.snap.s) in
     let ms = if res.destructive then socket.apply_snapshot(node.ms, res.self, res.peers, now) else seq_fold(res.peers, node.ms, fn(acc, p) => socket.socket_upsert(acc, p, now)) in
     let node1 = snoc_app(with_ctl({node with ms: ms}, {c with snap: {active: false, s: c.snap.s}}), client.ev("inscrito")) in
     let node2 = seq_fold(res.deferred_list, node1, fn(acc, e) => apply_event(acc, e, now)) in
@@ -494,7 +561,9 @@ fn apply_event(node, e, now) =
         # Our own NodeInfo (vpn/1 nodes only, 15 §4.2): new packet filter or routes for this node, never a peer.
         snoc_app({node with ms: {node.ms with me: {node.ms.me with vpn: e.peer.vpn}}}, client.ev("vpn_self"))
     else if e.type_tag == "upsert" then
-        {node with ms: socket.socket_upsert(node.ms, e.peer, now)}
+        (let a = node_lock_admit(node, e.peer) in if a.ok then (let n1 = a.node in {n1 with ms: socket.socket_upsert(n1.ms, e.peer, now)}) else a.node)
+    else if e.type_tag == "netlock" then
+        node_lock_take(node, e.cause, now)
     else if e.type_tag == "endpoints" then
         {node with ms: socket.endpoints_of_peer(node.ms, e.key, e.endpoints, now)}
     else if e.type_tag == "removido" then
@@ -674,6 +743,66 @@ fn node_cache_read(text, now_s, server_pub) =
     let same = count(server_pub) > 0 and count(rest) > count(k) and slice(rest, 0, count(k)) == k in
     if ok and same and t <= now_s + 300 and now_s - t <= node_cache_max_s() then {ok: true, raw: slice(rest, count(k), count(rest))} else {ok: false, raw: ""}
 
+# ---- The network lock (16 §31). No socket: the coordinator's word arrives as events.
+
+priv fn lock_seed(n) = oct_repeat(n, 32)
+
+priv fn lock_doc(v, on, ms) = (nlk_sign(lock_seed(71), {tenant: "acme", version: v, on: on, keys: [(crypto.ed25519_public(lock_seed(71))).key], machines: seq_map(ms, fn(m) => m.pub_sig), reason: "t"})).data
+
+priv fn lock_file(tag) = ".tmp-netlock-" + tag + "-" + str(os_monotonic_ns())
+
+priv fn lock_node(path, pin) =
+    let n = (fail("")).node in
+    {n with ms: socket.socket_new(socket.forth(), socket.pa(), Nil, Nil, 0, false), lock: {path: path, pin: pin, held: nlk_none(), refused: Nil}}
+
+priv fn lock_up(id, sequence) =
+    let p = socket.mesh_peer(id, "pc" + str(sequence), 9, Nil) in
+    let v = p.vpn in
+    let e = client.ev("upsert") in
+    {e with peer: {p with vpn: {v with proof: nlk_proof(id, id.pub_exchange, "", sequence), proof_seq: sequence}}}
+
+priv fn lock_list(data) = let e = client.ev("netlock") in {e with cause: data}
+
+priv fn lock_has(n, id) = seq_any(n.ms.mesh_peers, fn(p) => p.id == identity.id_of(id)) == 1
+
+fn test_node_lock() =
+    let good = socket.ide(21) in
+    let evil = socket.ide(31) in
+    let f = lock_file("a") in
+    let open0 = apply_events(lock_node(f, ""), [lock_up(good, 1), lock_up(evil, 1)], 0) in
+    let on = apply_events(open0, [lock_list(lock_doc(1, true, [good]))], 0) in
+    let again = apply_events(on, [lock_up(evil, 2), lock_up(good, 3), lock_up(good, 2)], 0) in
+    let disk = nlk_load(fs_read_file(f)) in
+    let old = apply_events(on, [lock_list(lock_doc(1, false, Nil))], 0) in
+    let off = apply_events(on, [lock_list(lock_doc(2, false, Nil)), lock_up(evil, 1)], 0) in
+    let gone = apply_events(on, [lock_list(lock_doc(2, true, [evil]))], 0) in
+    let z = fs_remove(f) in
+    lock_has(open0, good) and lock_has(open0, evil) and lock_has(on, good) and not lock_has(on, evil) and seq_len(on.lock.refused) == 1 and not lock_has(again, evil) and not lock_has(again, good) and disk.has and disk.doc.version == 1 and old.lock.held.doc.on and lock_has(off, evil) and not lock_has(gone, good)
+
+# With the owner's key given at the join, nobody is a peer before the list signed by it arrives.
+fn test_node_lock_pin() =
+    let good = socket.ide(21) in
+    let f = lock_file("b") in
+    let pin = (crypto.ed25519_public(lock_seed(71))).key in
+    let w = apply_events(lock_node(f, pin), [lock_up(good, 1)], 0) in
+    let other = apply_events(lock_node(f, lock_seed(9)), [lock_list(lock_doc(1, true, [good])), lock_up(good, 1)], 0) in
+    let on = apply_events(w, [lock_list(lock_doc(1, true, [good])), lock_up(good, 1)], 0) in
+    let z = fs_remove(f) in
+    not lock_has(w, good) and not lock_has(other, good) and not other.lock.held.has and lock_has(on, good) and on.ctl.phase == "desligado"
+
+# A node restarted without the coordinator keeps the lock, and a damaged file stops it.
+fn test_node_lock_disk() =
+    let f = lock_file("c") in
+    let on = apply_events(lock_node(f, ""), [lock_list(lock_doc(1, true, Nil))], 0) in
+    let q = {node: lock_node("", ""), cfg: client.config("ldk_t", "pc", Nil)} in
+    let back = with_lock(q, socket.forth(), f) in
+    let refused = apply_events(back.node, [lock_up(socket.ide(21), 1)], 0) in
+    let w = fs_write_sync(f, "damaged") in
+    let bad = with_lock(q, socket.forth(), f) in
+    let z = fs_remove(f) in
+    let none = with_lock(q, socket.forth(), f) in
+    back.ok and back.node.lock.held.doc.on and not lock_has(refused, socket.ide(21)) and not bad.ok and none.ok and count(none.cfg.proof) == 64
+
 fn test_node_cache_server_key() =
     let k = node_cache_key(identity.public(socket.ide(21))) in
     let t = node_cache_text("ENV", 1000, k) in
@@ -708,10 +837,26 @@ priv fn with_pq(node, cfg, path) =
     let k = node_pq_keys(path, os_unix_time()) in
     if not k.ok then {node: node, cfg: cfg} else {node: {node with ms: socket.socket_set_pq(node.ms, k.dk)}, cfg: {cfg with pq_key: k.ek}}
 
+# 16 §31: every node vouches for its own exchange key; one with a place to keep the list of machines also obeys it.
+# A file that exists and is not a good list stops the node (fail closed): only the owner may turn the lock off.
+priv fn with_lock(q, id, path) =
+    let cfg = {q.cfg with proof: nlk_proof(id, id.pub_exchange, q.cfg.pq_key, q.cfg.key_seq)} in
+    if path == "" then
+        {ok: true, node: q.node, cfg: cfg}
+    else
+        let n = q.node in
+        let there = fs_path_exists(path) == 1 in
+        let h = if there and fs_size(path) <= nlk_max_bytes() * 2 then nlk_load(fs_read_file(path)) else nlk_none() in
+        {ok: h.has or not there, node: {n with lock: {path: path, pin: cfg.lock_pin, held: h, refused: Nil}}, cfg: {cfg with caps: seq_concat(cfg.caps, [ctl_netlock_cap()])}}
+
+priv fn lock_unreadable(path) = "the signed list of machines cannot be read: " + path + " (an administrator may delete it, which turns the network lock off here)"
+
+priv fn lock_path(cfg, cache) = if cfg.lock_path != "" then cfg.lock_path else if cache != "" then cache + ".netlock" else ""
+
 fn open_mesh_cached(id, server, ender, cfg0, bind, relay_only, cache) =
     let a0 = node_open(id, client.peer_empty(), bind, Nil, Nil, relay_only) in
-    let wq = with_pq(a0.node, cfg0, if cache != "" then cache + ".mlkem" else "") in
-    let a = {a0 with node: wq.node} in
+    let wq = if a0.ok then with_lock(with_pq(a0.node, cfg0, if cache != "" then cache + ".mlkem" else ""), id, lock_path(cfg0, cache)) else {ok: true, node: a0.node, cfg: cfg0} in
+    let a = {a0 with node: wq.node, ok: a0.ok and wq.ok, err: if wq.ok then a0.err else lock_unreadable(lock_path(cfg0, cache))} in
     let cfg = wq.cfg in
     if not a.ok then
         {ok: false, err: a.err, code: 0, message: "", node: a.node, cached: false}
@@ -736,8 +881,8 @@ fn open_mesh_cached(id, server, ender, cfg0, bind, relay_only, cache) =
 
 fn open_mesh(id, server, ender, cfg0, bind, relay_only) =
     let a0 = node_open(id, client.peer_empty(), bind, Nil, Nil, relay_only) in
-    let wq = with_pq(a0.node, cfg0, "") in
-    let a = {a0 with node: wq.node} in
+    let wq = if a0.ok then with_lock(with_pq(a0.node, cfg0, ""), id, lock_path(cfg0, "")) else {ok: true, node: a0.node, cfg: cfg0} in
+    let a = {a0 with node: wq.node, ok: a0.ok and wq.ok, err: if wq.ok then a0.err else lock_unreadable(lock_path(cfg0, ""))} in
     let cfg = wq.cfg in
     if not a.ok then
         {ok: false, err: a.err, code: 0, message: "", node: a.node}
@@ -822,11 +967,11 @@ fn do_ping(node, n, deadline) =
 
 fn three_processes(relay_only_a, f) =
     let p = if relay_only_a then test_ports.range(5) else port_base() in
-    let pr = os_fork() in
+    let pr = (unsafe os_fork()) in
     if pr == 0 then
         os_exit(test_ports.guarded(fn() => relay_alive(p, 7000)))
     else
-        let pbid = os_fork() in
+        let pbid = (unsafe os_fork()) in
         if pbid == 0 then
             os_exit(test_ports.guarded(fn() => node_b(p, false, 6000)))
         else
@@ -860,13 +1005,13 @@ fn fluxo_relay(node) =
 
 fn test_node_relay_only() = three_processes(true, fluxo_relay)
 
-# Bind genérico 0.0.0.0:0: a porta vem do sistema e os candidatos das interfaces (sem loopback).
+# Generic bind 0.0.0.0:0: the system picks the port, and the candidates come from the interfaces by the node's own rule (no loopback; IPv6 too when the socket is dual).
 fn test_node_bind_generic() =
     let a = node_open(forth(), peer_a(1), node_sk("0.0.0.0:0"), Nil, Nil, false) in
     let p = net_local_port(a.node.fd) in
     let c = a.node.ms.m.lan in
     let z = node_shut(a.node) in
-    a.ok and p > 0 and seq_all(c, fn(s) => s.port == p and not socket.e_loopback(s.ip)) == 1 and seq_len(c) == seq_len(socket.candidates((address.read_ipv4("0.0.0.0")).ip, p, os_ipv4_interfaces()))
+    a.ok and p > 0 and seq_all(c, fn(s) => s.port == p and not socket.e_loopback(s.ip)) == 1 and seq_len(c) == seq_len(socket.candidates(a.node.bind_ip, p, socket.interfaces()))
 
 # ---- Testes com o plano de controle: relay + coordenador de teste + nós
 
@@ -915,15 +1060,15 @@ fn kinds_app(node) = seq_map(node.app, fn(e) => e.type_tag)
 
 fn four_processes(ms, f) =
     let p = test_ports.range(6) in
-    let pr = os_fork() in
+    let pr = (unsafe os_fork()) in
     if pr == 0 then
         os_exit(test_ports.guarded(fn() => relay_alive(p, ms + 1000)))
     else
-        let pc = os_fork() in
+        let pc = (unsafe os_fork()) in
         if pc == 0 then
             os_exit(test_ports.guarded(fn() => coord_alive(p, ms + 1000)))
         else
-            let pb = os_fork() in
+            let pb = (unsafe os_fork()) in
             if pb == 0 then
                 os_exit(test_ports.guarded(fn() => eco_mesh(p, ms)))
             else
@@ -972,7 +1117,7 @@ priv fn key_wrong(p) =
 
 fn test_node_mesh_wrong_key() =
     let p = test_ports.range(7) in
-    let pc = os_fork() in
+    let pc = (unsafe os_fork()) in
     if pc == 0 then
         os_exit(test_ports.guarded(fn() => 0) + test_coordinator.test_coordinator_serve_until(test_coordinator.test_coordinator_config(coord_id(), "127.0.0.1", port_coord(p), "127.0.0.1:" + str(p), rel().pub, node_key_material()), now_ms() + 2000))
     else
@@ -1005,16 +1150,17 @@ fn reenrolls(p) =
         let z = node_shut(n2) in
         dropped and n2.ctl.phase == "ativo" and count_enrolled(n2) == 2
 
+# The second coordinator outlives the test by seconds: the check at the end must never race its exit.
 fn test_node_reenrollment() =
     let p = test_ports.range(8) in
-    let pc = os_fork() in
+    let pc = (unsafe os_fork()) in
     if pc == 0 then
         os_exit(test_ports.guarded(fn() => coord_alive(p, 1800)))
     else
         let s = os_sleep_ms(300) in
-        let pid2 = os_fork() in
+        let pid2 = (unsafe os_fork()) in
         if pid2 == 0 then
-            os_exit(test_ports.guarded(fn() => let t = os_sleep_ms(2500) in coord_alive(p, 5000)))
+            os_exit(test_ports.guarded(fn() => let t = os_sleep_ms(2500) in coord_alive(p, 8000)))
         else
             let r = reenrolls(p) in
             let w1 = os_waitpid(pc) in
@@ -1027,10 +1173,11 @@ fn test_node_network_change() =
     let n0 = a.node in
     let p = n0.port in
     let n1 = reread_interfaces(n0, ["192.168.50.7", "10.1.2.3"], 1000) in
-    let e = endpoints_new(write(n1)) in
-    let n2 = reread_interfaces(e.node, ["192.168.50.7", "10.1.2.3"], 7000) in
+    let e = socket.outputs(n1.ms) in
+    let w = write(n1) in
+    let n2 = reread_interfaces(w, ["192.168.50.7", "10.1.2.3"], 7000) in
     let z = node_shut(n2) in
-    a.ok and n1.ms.m.lan == [node_sk("192.168.50.7:" + str(p)), node_sk("10.1.2.3:" + str(p))] and e.has and e.eps == n1.ms.m.lan and n1.next_ifaces == 6000 and not (endpoints_new(n2)).has
+    a.ok and n1.ms.m.lan == [node_sk("192.168.50.7:" + str(p)), node_sk("10.1.2.3:" + str(p))] and e.has_eps and e.eps == n1.ms.m.lan and n1.next_ifaces == 6000 and not (socket.outputs(w.ms)).has_eps and not (socket.outputs(n2.ms)).has_eps
 
 # Bind 0.0.0.0 vira socket duplo: candidatos com IPv4 e (se houver) IPv6 global/ULA, nunca enlace local.
 fn test_node_dual_socket() =
@@ -1057,11 +1204,11 @@ fn node_b6(p, ms) =
 
 fn test_node_direct_path_ipv6() =
     let p = test_ports.range(9) in
-    let pr = os_fork() in
+    let pr = (unsafe os_fork()) in
     if pr == 0 then
         os_exit(test_ports.guarded(fn() => relay_alive(p, 7000)))
     else
-        let pbid = os_fork() in
+        let pbid = (unsafe os_fork()) in
         if pbid == 0 then
             os_exit(test_ports.guarded(fn() => node_b6(p, 6000)))
         else

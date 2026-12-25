@@ -16,7 +16,7 @@
 # Erros: "nao_stun", "nao_e_o_tipo_esperado", "atributos_malformados".
 # Sem prefixo: stun.pedido, stun.ler_resposta...
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../codec/wire
@@ -46,7 +46,7 @@ fn xor_fingerprint() = 1398035790
 # ---- Contratos
 
 # Comprimento de atributo com o acolchoamento de 4 bytes.
-fn padded(l)
+fn padded(l: int)
   requires l >= 0 and l <= 65535
   ensures result >= l and result <= l + 3
 = l + (4 - l % 4) % 4

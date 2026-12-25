@@ -14,8 +14,8 @@
 #   - o template de alerta é guardado por tenant: dois tenants com o mesmo template_id não se sobrescrevem
 #     (um tenant nunca dispara scripts do template de outro).
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use ../codec/address
 use ../codec/strings
@@ -33,6 +33,12 @@ use ../crypto/crypto
 
 fn lim() = 4611686018427387903
 
+priv fn lim_number(t) =
+    if count(t) < 1 or count(t) > 9 then
+        0
+    else
+        seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => let o = ord(at(t, i)) in if acc < 0 or o < 48 or o > 57 then 0 - 1 else acc * 10 + o - 48)
+
 fn max_start() = 253402300799
 
 fn random_bytes() = 38
@@ -46,7 +52,7 @@ fn ip_loopback(t) =
     r.ok and (ip.v == 4 and oct_on(ip.b, 0) == 127 or ip.v == 6 and ip.b == oct_repeat(0, 15) + "\x01")
 
 # agora + em, saturando; em < 0 é um u64 acima de 2^63 vindo da rede.
-fn sum_up_sat(now, on)
+fn sum_up_sat(now: int, on: int)
   requires now >= 0 and now <= 4611686018427387903
   ensures result >= now
 = if on < 0 or on > 4611686018427387903 - now then 4611686018427387903 else now + on
@@ -308,7 +314,7 @@ fn op_link(st, m, now, random) =
         if not k.ok then
             failed(st, ia(k.err))
         else
-            let l = links.links_create(st.links, st.key_links, t, si, (keys.split(k.token)).prefix, exp, q.max_uses, oct_slice_part(random, 0, 6)) in
+            let l = links.links_create(st.links, st.key_links, t, si, (keys.keys_split(k.token)).prefix, exp, q.max_uses, oct_slice_part(random, 0, 6)) in
             if not l.ok then failed(st, l.err) else done({st with c: k.c, links: l.ls, rmm: service.dirty(st.rmm)}, ctl_resp_deployment_link(), ctl_e_link({link_id: l.link.link_id, token: l.token, tenant: t, site_id: si, expires_at_unix_secs: exp, max_uses: q.max_uses}), true)
 
 fn op_preauth(st, m, now, random) =
@@ -439,7 +445,7 @@ priv fn execute(st, n, m, now, random) =
     else if n == ctl_req_list_sessions() or n == ctl_req_terminate_session() then
         op_sessions(st, n, m)
     else if n == ctl_req_remove_device() then
-        (let r = coordinator.coordinator_remove_node(st.c, strings.trim(ctl_d_text1(m)), now * 1000) in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_done(), ctl_e_text1("removed " + r.fqdn), true))
+        (let w = coordinator.coordinator_resolve(st.c, strings.trim(ctl_d_text1(m))) in let r = coordinator.coordinator_remove_node(st.c, strings.trim(ctl_d_text1(m)), now * 1000) in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c, rmm: service.service_forget(st.rmm, w.did)}, ctl_resp_done(), ctl_e_text1("removed " + r.fqdn), true))
     else if n == ctl_req_user_message() then
         (let q = ctl_d_user_message_req(m) in let w = coordinator.coordinator_resolve(st.c, strings.trim(q.device)) in let t = strings.trim(q.text) in if not w.found then failed(st, ia("unknown device: " + q.device)) else if t == "" or count(t) > ctl_message_max() then failed(st, ia("the message must have 1 to " + str(ctl_message_max()) + " bytes")) else done({st with ends: seq_concat(st.ends, [{did: w.did, id: "", reason: t, kind: "message"}])}, ctl_resp_done(), ctl_e_text1("message queued for " + q.device), false))
     else if n == ctl_req_revoke_key() then
@@ -450,6 +456,12 @@ priv fn execute(st, n, m, now, random) =
         (let r = coordinator.coordinator_unblock(st.c, strings.trim(ctl_d_text1(m))) in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_done(), ctl_e_text1("unblocked " + r.did), true))
     else if n == ctl_req_list_blocked() then
         done(st, ctl_resp_done(), ctl_e_text1(coordinator.coordinator_blocked_text(st.c)), false)
+    else if n == ctl_req_lend_device() then
+        (let q = ctl_d_lend_req(m) in let w = coordinator.coordinator_resolve(st.c, strings.trim(q.device)) in let r = if w.found then coordinator.coordinator_lend_add(st.c, w.did, strings.trim(q.tenant), q.ports, now) else {ok: false, err: "unknown device: " + q.device, c: st.c, text: ""} in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_done(), ctl_e_text1("lent as " + r.text), true))
+    else if n == ctl_req_unlend_device() then
+        (let r = coordinator.coordinator_lend_remove(st.c, "", lim_number(ctl_d_text1(m))) in if not r.ok then failed(st, ia(r.err)) else done({st with c: r.c}, ctl_resp_done(), ctl_e_text1("ended the loan of " + r.text), true))
+    else if n == ctl_req_list_loans() then
+        done(st, ctl_resp_done(), ctl_e_text1(coordinator.coordinator_lends_text(st.c, "")), false)
     else if n == ctl_req_list_keys() then
         done(st, ctl_resp_done(), ctl_e_text1(adm_keys_text(st.c, now)), false)
     else
@@ -495,6 +507,12 @@ fn name_op(n) =
         "unblock_device"
     else if n == 216 then
         "list_blocked"
+    else if n == 217 then
+        "lend_add"
+    else if n == 218 then
+        "lend_remove"
+    else if n == 219 then
+        "list_loans"
     else
         "none"
 
@@ -521,11 +539,16 @@ fn admin_ro_ok(st, received) = st.ro_token != "" and token_checks(st.ro_token, r
 # routes, updates, blocking, removal, messages), access (invitations, deployment links, access requests, sessions),
 # all. The hash is compared in constant time against every client, and an expired client is refused like a wrong one.
 fn admin_scope_of(op) =
-    if op == "scim" then "scim"
-    else if (count(op) > 5 and slice(op, 0, 5) == "list_") or op == "show_device" then "read"
-    else if op == "save_script" or op == "run_script" or op == "add_schedule" or op == "add_check" or op == "add_alert_template" then "scripts"
-    else if op == "create_deployment_link" or op == "create_preauth_key" or op == "revoke_key" or op == "request_create" or op == "request_approve" or op == "request_deny" or op == "terminate_session" then "access"
-    else "devices"
+    if op == "scim" then
+        "scim"
+    else if count(op) > 5 and slice(op, 0, 5) == "list_" or op == "show_device" then
+        "read"
+    else if op == "save_script" or op == "run_script" or op == "add_schedule" or op == "add_check" or op == "add_alert_template" then
+        "scripts"
+    else if op == "create_deployment_link" or op == "create_preauth_key" or op == "revoke_key" or op == "request_create" or op == "request_approve" or op == "request_deny" or op == "terminate_session" or op == "lend_add" or op == "lend_remove" then
+        "access"
+    else
+        "devices"
 
 fn admin_client_line(t) =
     let r = seq_fold(seq_range(0, count(t)), {cur: "", xs: Nil}, fn(acc, i) => if at(t, i) == "|" then {cur: "", xs: Cons(acc.cur, acc.xs)} else {acc with cur: acc.cur + at(t, i)}) in
@@ -666,7 +689,7 @@ fn test_adm_link_e_preauth() =
     let k = map_get_or(l.st.c.keys, lk.prefix, keys.key_empty()) in
     let p = ask(st0(), ctl_req_create_preauth_key(), ctl_e_create_preauth({tenant: "acme", reusable: false, ephemeral: true, tags: Nil, expires_in_secs: 0})) in
     let tok = ctl_d_text1(resp_body(p)) in
-    let pk = map_get_or(p.st.c.keys, (keys.split(tok)).prefix, keys.key_empty()) in
+    let pk = map_get_or(p.st.c.keys, (keys.keys_split(tok)).prefix, keys.key_empty()) in
     slice(li.token, 0, 4) == "ldl_" and li.expires_at_unix_secs == 4600 and li.tenant == "acme" and li.max_uses == 2 and k.is_reusable and k.tags == ["tag:loja"] and k.expires == 4600 and slice(tok, 0, 4) == "ldk_" and pk.ephem and pk.expires == 0 - 1 and error_of(ask(st0(), ctl_req_create_deployment_link(), ctl_e_create_link({tenant: "acme", site_id: " ", expires_in_secs: 0, max_uses: 0, tags: Nil, ephemeral: false}))) == "invalid argument: deployment link needs a tenant and a site"
 
 # Expiração enorme (u64 acima de 2^63) satura; tag inválida vira invalid argument e não cria chave nem link.
@@ -769,7 +792,7 @@ fn test_adm_change() =
 fn test_adm_list_keys() =
     let a = ask(st0(), ctl_req_create_preauth_key(), ctl_e_create_preauth({tenant: "acme", reusable: true, ephemeral: false, tags: ["tag:default"], expires_in_secs: 600})) in
     let tok = ctl_d_text1(resp_body(a)) in
-    let pre = (keys.split(tok)).prefix in
+    let pre = (keys.keys_split(tok)).prefix in
     let l = ask(a.st, ctl_req_list_keys(), "") in
     let txt = ctl_d_text1(resp_body(l)) in
     let r = ask(l.st, ctl_req_revoke_key(), ctl_e_text1(pre)) in

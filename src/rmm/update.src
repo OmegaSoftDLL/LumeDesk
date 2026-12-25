@@ -14,7 +14,8 @@
 # max_chunk() bytes; the file is only swapped after size, hash and signature all match; an older or equal version is
 # refused (no downgrade to a vulnerable build). The swap itself and the service restart are the caller's I/O.
 
-use seq
+use std/seq
+use std/text
 use ../codec/octets
 use ../crypto/crypto
 
@@ -63,6 +64,56 @@ priv fn cmp_parts(a, b) =
 
 fn version_newer(a, b) = version_ok(a) and version_ok(b) and cmp_parts(parts(a), parts(b)) > 0
 
+# The version a Windows program carries ("" = none found), read from its own resource section only: the program also
+# carries other programs inside it (wintun.dll 0.14, seen 20/12/2026), each with a version block of its own. The PE
+# header (offset at 0x3C, "PE\0\0") gives the section table; in ".rsrc" the VS_VERSIONINFO block holds the UTF-16 key
+# "VS_VERSION_INFO", its end mark and padding, then the VS_FIXEDFILEINFO: the signature 0xFEEF04BD exactly 34 bytes
+# after the key, the structure version, FileVersionMS (major << 16 | minor) and FileVersionLS (build << 16 | revision),
+# little-endian.
+priv fn vs_key() = "V\0S\0_\0V\0E\0R\0S\0I\0O\0N\0_\0I\0N\0F\0O\0"
+
+priv fn le16(b, i) = if i < 0 or i + 2 > count(b) then 0 else ord(at(b, i)) + ord(at(b, i + 1)) * 256
+
+priv fn le32(b, i) = if i < 0 or i + 4 > count(b) then 0 else le16(b, i) + le16(b, i + 2) * 65536
+
+# {from, to} of the bytes of ".rsrc" in the file ({0, 0} = not a PE file, or no such section).
+priv fn rsrc_of(b) =
+    let pe = le32(b, 60) in
+    if count(b) < 64 or slice(b, 0, 2) != "MZ" or pe <= 0 or pe + 24 > count(b) or slice(b, pe, pe + 4) != "PE\0\0" then
+        {from: 0, to: 0}
+    else
+        let n = le16(b, pe + 6) in
+        let table = pe + 24 + le16(b, pe + 20) in
+        seq_fold(seq_range(0, if n <= 96 then n else 96), {from: 0, to: 0}, fn(acc, i) =>
+            let h = table + i * 40 in
+            if acc.to == 0 and h + 40 <= count(b) and slice(b, h, h + 6) == ".rsrc\0" then
+                (let f = le32(b, h + 20) in let z = le32(b, h + 16) in if f > 0 and z > 0 and f + z <= count(b) then {from: f, to: f + z} else acc)
+            else
+                acc)
+
+priv fn fixed_at(b, from, to) =
+    let key = str_find(b, vs_key(), from) in
+    if key < 0 or key + 50 > to then
+        0 - 1
+    else if slice(b, key + 34, key + 38) == "\xbd\x04\xef\xfe" then
+        key + 34
+    else
+        fixed_at(b, key + 2, to)
+
+fn upd_file_version(b) =
+    let r = rsrc_of(b) in
+    let s = if r.to == 0 then 0 - 1 else fixed_at(b, r.from, r.to) in
+    if s < 0 then
+        ""
+    else
+        str(le16(b, s + 10)) + "." + str(le16(b, s + 8)) + "." + str(le16(b, s + 14)) + "." + str(le16(b, s + 12))
+
+# A Windows file that says which version it is must be the version it is published as (0.4.9 = 0.4.9.0). A file that
+# says nothing, or another platform's file, cannot be checked here and is taken on its signature alone.
+fn upd_version_fits(b, platform, version) =
+    let f = upd_file_version(b) in
+    f == "" or slice(platform, 0, 8) != "windows-" or (not version_newer(f, version) and not version_newer(version, f))
+
 fn manifest_check(m, signature, release_key, current) =
     if m.product != "lumedesk-agent" then
         {ok: false, err: "update for another product"}
@@ -110,6 +161,20 @@ priv fn m() = {product: "lumedesk-agent", platform: "windows-x86_64", version: "
 fn test_upd_manifest() =
     let s = manifest_sign(m(), seed()) in
     (manifest_check(m(), s, rkey(), "1.2.9")).ok and (manifest_check(m(), s, rkey(), "1.3.0")).err == "update is not newer than 1.3.0" and (manifest_check({(m()) with size: count(body()) + 1}, s, rkey(), "1.0")).err == "update signature invalid" and (manifest_check(m(), s, (crypto.ed25519_public(oct_repeat(1, 32))).key, "1.0")).err == "update signature invalid" and (manifest_check({(m()) with product: "x"}, s, rkey(), "1.0")).err == "update for another product"
+
+priv fn zeros(n) = oct_repeat(0, n)
+
+priv fn fake_exe(major, minor, build) =
+    let block = vs_key() + "\0\0\0\0" + "\xbd\x04\xef\xfe" + "\0\0\x01\0" + chr(minor) + "\0" + chr(major) + "\0" + "\0\0" + chr(build) + "\0" + zeros(8) in
+    let decoy = vs_key() + "\0\0\0\0" + "\xbd\x04\xef\xfe" + "\0\0\x01\0" + "\x0e\0\0\0\0\0\0\0" + zeros(8) in
+    let head = "MZ" + zeros(58) + "\x40\0\0\0" + "PE\0\0" + "\x64\x86\x01\0" + zeros(12) + "\0\0\0\0" in
+    let section = ".rsrc\0\0\0" + zeros(8) + chr(count(block)) + "\0\0\0" + "\xc8\0\0\0" + zeros(16) in
+    let pre = head + section in
+    pre + decoy + zeros(200 - count(pre) - count(decoy)) + block + "tail"
+
+fn test_upd_file_version() =
+    let b = fake_exe(0, 4, 9) in
+    upd_file_version(b) == "0.4.9.0" and upd_file_version("no version here") == "" and upd_version_fits(b, "windows-x86_64", "0.4.9") and upd_version_fits(b, "windows-x86_64", "0.4.9.0") and not upd_version_fits(b, "windows-x86_64", "0.4.10") and not upd_version_fits(fake_exe(0, 4, 8), "windows-x86_64", "0.4.9") and upd_version_fits(fake_exe(0, 4, 8), "linux-x86_64", "0.4.9") and upd_version_fits("ELF", "windows-x86_64", "0.4.9") and upd_file_version(fake_exe(0, 4, 9)) != "0.14.0.0"
 
 fn test_upd_versions() = version_newer("1.2.10", "1.2.9") and not version_newer("1.2", "1.2.0") and version_newer("2", "1.99.99") and not version_newer("1.2.x", "1.0") and not version_newer("1.0", "1.0-beta")
 

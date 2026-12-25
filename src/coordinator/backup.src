@@ -12,12 +12,12 @@
 # backups, owner SYSTEM and Administrators) and are written with fs_write_service; copying them elsewhere is the
 # administrator's decision. A restore never deletes a file the backup does not have.
 
-use seq
-use sysinfo
-use winsys
+use std/seq
+use std/sysinfo
+use std/winsys
 use ../codec/octets
 use ../crypto/crypto
-use text
+use std/text
 
 fn bku_names() = ["coordinator-state.json", "mesh-range.txt", "rmm-state.json", "server.key", "relay.key", "ticket.secret", "admin.token", "release.key", "panel-users.txt", "relay-replay.txt", "relay-control.txt", "agent-options.txt", "roles.txt"]
 

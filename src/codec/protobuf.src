@@ -98,7 +98,7 @@ fn pb_length_ok(len, resto) = len >= 0 and len <= resto
 
 # Bytes que sobram depois de consumir um comprimento aceito: nunca negativo,
 # nunca maior que o que havia.
-fn pb_resto_after(len, resto)
+fn pb_resto_after(len: int, resto: int)
   requires len >= 0 and len <= resto
   ensures result >= 0 and result <= resto
 = resto - len

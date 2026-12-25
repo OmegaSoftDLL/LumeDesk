@@ -10,9 +10,9 @@
 # alert. One request per connection (Connection: close), 10 s to send it, at most max_conns() connections (the oldest
 # waiting one leaves), Host must be one of the allowed names. No randomness from the system = no connection.
 
-use seq
-use map
-use netctl
+use std/seq
+use std/map
+use std/netctl
 use ../codec/octets
 use ../crypto/crypto
 use ../gateway/web_tls

@@ -1,0 +1,136 @@
+# file_box.src: choosing files on Linux, the counterpart of the "open file" window of Windows (file_pick.src)
+#
+#   fbx_files(title) -> [full path]     Nil when the person cancels
+#
+# A click on a folder opens it, a click on a file marks it; the wheel and the page buttons go through a long folder.
+
+use std/seq
+use std/utf8
+use ../media/x11_win
+use ui_model
+use ui_render
+use ../service/linux_desktop
+use lang
+
+fn fbx_rows() = 16
+
+fn fbx_max() = 5000
+
+priv fn sc(v, s) = (v * s + 50) / 100
+
+priv fn ctl(id, kind, text, x, y, w, h) = {id: id, kind: kind, text: text, x: x, y: y, w: w, h: h, enabled: true, checked: false, items: Nil}
+
+fn fbx_join(dir, name) = if dir == "/" then "/" + name else dir + "/" + name
+
+fn fbx_up(dir) =
+    let k = seq_fold(seq_range(0, count(dir)), 0, fn(acc, i) => if at(dir, i) == "/" then i else acc) in
+    if k < 1 then "/" else slice(dir, 0, k)
+
+# Merge sort by the name in small letters.
+priv fn merged(xs) =
+    let n = count(xs) in
+    if n < 2 then
+        xs
+    else
+        join_two(merged(seq_take(xs, n / 2)), merged(seq_drop(xs, n / 2)), Nil)
+
+priv fn join_two(a, b, acc) = match a
+    Nil        => seq_concat(seq_rev(acc), b)
+    Cons(x, r) => match b
+        Nil        => seq_concat(seq_rev(acc), a)
+        Cons(y, q) => if y.k < x.k then join_two(a, q, Cons(y, acc)) else join_two(r, b, Cons(x, acc))
+
+# Folders first, each part by name, hidden ones left out.
+fn fbx_sorted(xs) =
+    let by = fn(ys) => seq_map(merged(seq_map(ys, fn(y) => {k: utf8_lower(y.name), y: y})), fn(p) => p.y) in
+    seq_concat(by(seq_filter(xs, fn(x) => x.dir)), by(seq_filter(xs, fn(x) => not x.dir)))
+
+priv fn read_folder(dir) =
+    let names = seq_take(seq_filter(split(fs_read_dir(dir), chr(10)), fn(n) => n != "" and at(n, 0) != "."), fbx_max()) in
+    fbx_sorted(seq_map(names, fn(n) => {name: n, dir: fs_is_dir(fbx_join(dir, n)) == 1}))
+
+fn fbx_open(dir) = {dir: dir, xs: read_folder(dir), top: 0, sel: Nil}
+
+fn fbx_scroll(st, n) =
+    let last = count(st.xs) - fbx_rows() in
+    let t = st.top + n in
+    {st with top: if t > last then (if last < 0 then 0 else last) else if t < 0 then 0 else t}
+
+fn fbx_marked(st, p) = seq_any(st.sel, fn(s) => s == p) == 1
+
+fn fbx_pick(st, row) =
+    let i = st.top + row in
+    if row < 0 or row >= fbx_rows() or i >= count(st.xs) then
+        st
+    else
+        let e = seq_nth(st.xs, i) in
+        let p = fbx_join(st.dir, e.name) in
+        if e.dir then {(fbx_open(p)) with sel: st.sel}
+        else if fbx_marked(st, p) then {st with sel: seq_filter(st.sel, fn(s) => s != p)}
+        else {st with sel: seq_concat(st.sel, [p])}
+
+fn fbx_screen(title, st) =
+    let page = seq_take(seq_drop(st.xs, st.top), fbx_rows()) in
+    let rows = seq_map(page, fn(e) => if e.dir then e.name + "/" else (if fbx_marked(st, fbx_join(st.dir, e.name)) then "[x]  " else "[  ]  ") + e.name) in
+    {title: title, w: 640, h: 508, controls: [
+        ctl("up", "button", lang.lng_t("Up one folder"), 16, 12, 150, 30), ctl("home", "button", lang.lng_t("Home folder"), 174, 12, 140, 30), ctl("down", "button", lang.lng_t("Downloads"), 322, 12, 130, 30),
+        ctl("dir", "muted", st.dir, 16, 50, 608, 20),
+        {(ctl("list", "list", "", 16, 74, 608, 24 * fbx_rows() + 2)) with items: rows},
+        ctl("n", "muted", str(count(st.sel)) + " " + lang.lng_t("chosen"), 16, 470, 180, 24),
+        ctl("prev", "button", "<", 204, 466, 40, 30), ctl("next", "button", ">", 250, 466, 40, 30),
+        ctl("cancel", "button", lang.lng_t("Cancel"), 398, 466, 108, 30), {(ctl("ok", "default_button", "OK", 516, 466, 108, 30)) with enabled: st.sel != Nil}]}
+
+priv fn act(st, e) =
+    if e.kind == "select" and e.id == "list" then fbx_pick(st, e.n)
+    else if e.kind != "click" then st
+    else if e.id == "up" then {(fbx_open(fbx_up(st.dir))) with sel: st.sel}
+    else if e.id == "home" and os_getenv("HOME") != "" then {(fbx_open(os_getenv("HOME"))) with sel: st.sel}
+    else if e.id == "down" and fs_is_dir(ldt_downloads()) == 1 then {(fbx_open(ldt_downloads())) with sel: st.sel}
+    else if e.id == "prev" then fbx_scroll(st, 0 - fbx_rows())
+    else if e.id == "next" then fbx_scroll(st, fbx_rows())
+    else st
+
+priv fn turn(win, title, st, ui, s, dirty) =
+    let sn = fbx_screen(title, st) in
+    let size = xw_client_size(win) in
+    let fit = uir_fit(sn, s, size.width, size.height) in
+    let ui1 = if dirty then (let d = uir_draw(sn, ui, fit, fn(t, f, p, c) => xw_text(t, f, p, c)) in let z = xw_draw_rect(win, d.buf, d.w, d.h, 4 * d.w, 0, 0, d.w, d.h) in d.ui) else ui in
+    let evs = xw_events(win) in
+    let r = uir_input(sn, ui1, evs, fit, fn() => "") in
+    let hit = fn(k, id) => seq_any(r.out, fn(e) => e.kind == k and (id == "" or e.id == id)) == 1 in
+    if xw_alive(win) == 0 or hit("close", "") or hit("click", "cancel") then
+        Nil
+    else if hit("click", "ok") and st.sel != Nil then
+        st.sel
+    else
+        let wheel = seq_fold(evs, 0, fn(acc, e) => if e.kind == "wheel" then acc - 3 * e.delta / 120 else acc) in
+        let a = seq_fold(r.out, st, act) in
+        let b = if wheel == 0 then a else fbx_scroll(a, wheel) in
+        let z = if evs == Nil then os_sleep_ms(15) else 0 in
+        turn(win, title, b, r.ui, s, b != st or r.ui.hover != ui1.hover or seq_any(evs, fn(e) => e.kind == "other" and e.msg == 15) == 1)
+
+fn fbx_files(title) =
+    let home = os_getenv("HOME") in
+    let st = fbx_open(if home != "" and fs_is_dir(home) == 1 then home else "/") in
+    let s = (xw_screen()).dpi * 100 / 96 in
+    let sn = fbx_screen(title, st) in
+    let win = xw_open(title, sc(sn.w, s), sc(sn.h, s)) in
+    if win == 0 then
+        Nil
+    else
+        let r = turn(win, title, st, uir_new(), s, true) in
+        let z = xw_destroy(win) in
+        r
+
+fn test_fbx_paths() = fbx_up("/home/a") == "/home" and fbx_up("/home") == "/" and fbx_up("/") == "/" and fbx_join("/", "a") == "/a" and fbx_join("/a", "b") == "/a/b"
+
+fn test_fbx_pick() =
+    let st = {dir: "/d", xs: fbx_sorted([{name: "b", dir: false}, {name: "Z", dir: true}, {name: "A", dir: false}]), top: 0, sel: Nil} in
+    let a = fbx_pick(fbx_pick(st, 1), 2) in
+    seq_map(st.xs, fn(x) => x.name) == ["Z", "A", "b"] and a.sel == ["/d/A", "/d/b"] and (fbx_pick(a, 1)).sel == ["/d/b"] and fbx_pick(st, 9) == st and fbx_pick(st, 0 - 1) == st
+
+fn test_fbx_scroll() =
+    let st = {dir: "/", xs: seq_map(seq_range(0, 40), fn(i) => {name: str(i), dir: false}), top: 0, sel: Nil} in
+    (fbx_scroll(st, 0 - 5)).top == 0 and (fbx_scroll(st, 100)).top == 24 and (fbx_scroll({st with xs: Nil}, 3)).top == 0 and count((seq_nth((fbx_screen("t", st)).controls, 4)).items) == 16
+
+law fbx_page(n: int) = fbx_rows() * 24 <= 400

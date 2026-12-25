@@ -14,7 +14,7 @@
 #     quadros em voo como queue_depth): a QoS do agente funciona também nas sessões web;
 #   - "ping" antes do "connect" recebe "pong" (o Rust ignorava).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/session
 use ../codec/protobuf

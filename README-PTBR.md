@@ -20,7 +20,7 @@ O mesmo `lumedesk` é instalado em todo computador. Sem comando, ele vira um nó
 Tudo é escrito na linguagem [Lume](#por-que-lume): criptografia, TLS 1.3, QUIC, Noise, protobuf, JSON, H.264, a VPN e a interface, sem bibliotecas de terceiros.
 
 > [!NOTE]
-> O LumeDesk é novo (versão 0.4.x). Hoje a plataforma principal de desktop é o Windows; o coordenador e o relay também rodam em Linux x86_64. Espere arestas, e relate o que achar.
+> O LumeDesk é novo (versão 0.4.x). O mesmo aplicativo roda no Windows e no Linux x86_64 (desktops X11): acesso remoto, a VPN, o ícone perto do relógio, o coordenador e o relay. Espere arestas, e relate o que achar.
 
 ## Recursos
 
@@ -50,11 +50,15 @@ O único código que não é Lume é o que o sistema operacional já oferece (DL
 
 ## Download
 
-Os binários prontos serão publicados na página de [Releases](../../releases). Até lá, compile a partir do código.
+Os pacotes prontos estão na página de [Releases](../../releases):
+
+- `lumedesk-setup-<versão>.exe`: instalador do Windows, assinado.
+- `lumedesk-<versão>-linux-x86_64.tar.gz`: o aplicativo para Linux (um binário estático). Rode `sudo ./lumedesk install` para instalar o serviço, a entrada no menu e o ícone perto do relógio.
+- `SHA256SUMS`: confira os arquivos com `sha256sum -c SHA256SUMS`.
 
 ## Compilando
 
-Você precisa do toolchain da Lume (Lume 1.2.0, edição 2026 ou mais nova). Rode o `lume` pelo PowerShell ou cmd no Windows, ou por um shell Linux.
+Você precisa do toolchain da Lume (Lume 1.2.0, edição 2026, entrega 2026.51.30 ou mais nova). Rode o `lume` pelo PowerShell ou cmd no Windows, ou por um shell Linux.
 
 Checar, testar, provar e conferir a formatação de todos os módulos:
 
@@ -70,9 +74,10 @@ Compilar o aplicativo para Windows:
 lume build --subsystem windows --manifest assets/lumedesk.manifest --icon assets/lumedesk.ico src/bin/lumedesk.src -o lumedesk.exe
 ```
 
-Compilar o servidor e o relay para Linux x86_64 (binários estáticos, sem dependências):
+Compilar o aplicativo para Linux x86_64 (um binário estático, sem dependências), ou só o servidor e o relay:
 
 ```sh
+lume build --profile release src/bin/lumedesk.src -o lumedesk
 lume build src/bin/lumedesk-server.src -o lumedesk-server
 lume build src/bin/lumedesk-relay.src -o lumedesk-relay
 ```

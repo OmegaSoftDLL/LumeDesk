@@ -16,10 +16,10 @@
 #   tip_send(dir, args, now_wall) -> bool      true when a live host took the arguments
 #   tip_encode(args) / tip_decode(t) -> {ok, args}
 
-use sysinfo
-use netctl
-use seq
-use map
+use std/sysinfo
+use std/netctl
+use std/seq
+use std/map
 use ../codec/octets
 use ../crypto/crypto
 

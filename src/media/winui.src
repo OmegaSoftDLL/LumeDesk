@@ -1,0 +1,77 @@
+# winui.src: the windows of LumeDesk on whatever system it runs: winsys on Windows, x11_win.src on Linux
+#
+# wui_<name> asks the same as win_<name> of the Lume's winsys and answers the same; the pages use only these, so there
+# is one code for both systems. Menus and message boxes are in app/dialogs.src.
+
+use std/winsys
+use x11_win
+
+priv fn linux() = os_platform() == "linux"
+
+fn wui_open(title, w, h) = if linux() then xw_open(title, w, h) else win_window_open(title, w, h)
+
+fn wui_destroy(h) = if linux() then xw_destroy(h) else win_window_destroy(h)
+
+fn wui_alive(h) = if linux() then xw_alive(h) else win_window_alive(h)
+
+fn wui_client_size(h) = if linux() then xw_client_size(h) else win_window_client_size(h)
+
+fn wui_set_title(h, t) = if linux() then xw_title(h, t) else win_window_set_title(h, t)
+
+fn wui_events(h) = if linux() then xw_events(h) else win_window_events(h)
+
+fn wui_draw_rect(h, b, w, hh, stride, dx, dy, dw, dh) =
+    if linux() then
+        xw_draw_rect(h, b, w, hh, stride, dx, dy, dw, dh)
+    else
+        win_window_draw_rect(h, b, w, hh, stride, dx, dy, dw, dh)
+
+fn wui_text(text, font, pt, color) =
+    if linux() then
+        xw_text(text, font, pt, color)
+    else
+        win_text_render(text, font, pt, color)
+
+fn wui_show(h, on) = if linux() then xw_show(h, on) else win_window_show(h, on)
+
+# ShowWindow numbers: 3 = maximized, 6 = small, 9 = as it was.
+fn wui_state(h, how) = if linux() then xw_state(h, how) else win_show(h, how)
+
+fn wui_hold_close(on) = if linux() then xw_hold_close(on) else win_window_hold_close(on)
+
+fn wui_front() = if linux() then xw_front() else win_get_foreground()
+
+fn wui_key(vk) = if linux() then xw_key(vk) else win_key_state(vk)
+
+fn wui_held(vk) = if linux() then xw_held(vk) else win_async_key_down(vk)
+
+# The scale of the first monitor in percent (96 dots per inch = 100).
+fn wui_scale() = if linux() then (xw_screen()).dpi * 100 / 96 else first_scale(win_displays())
+
+priv fn first_scale(xs) = match xs
+    Nil        => 100
+    Cons(d, r) => if (d.primary == 1 or d.primary == true) and d.dpi > 0 then d.dpi * 100 / 96 else first_scale(r)
+
+fn wui_cursor() =
+    if linux() then
+        let p = xw_pointer() in
+        {ok: p.ok, x: p.x, y: p.y}
+    else
+        let b = buf_new(8) in
+        let r = win_cursor_pos() in
+        {ok: buf_len(b) == 8, x: r.x, y: r.y}
+
+fn wui_clip_text() = if linux() then xw_clip_text() else clipboard_get_text()
+
+fn wui_clip_set(t) = if linux() then xw_clip_set(t) else clipboard_set_text(t)
+
+fn wui_clip_seq() = if linux() then xw_clip_seq() else clipboard_sequence()
+
+# A picture as a packed DIB, "" = none.
+fn wui_clip_image() = if linux() then xw_clip_image() else let b = clipboard_get_image() in buf_to_str(b, 0, buf_len(b))
+
+fn wui_clip_set_image(dib) = if linux() then xw_clip_set_image(dib) else clipboard_set_image(buf_from_str(dib))
+
+fn wui_clip_files() = if linux() then xw_clip_files() else clipboard_get_files()
+
+fn test_wui_scale() = first_scale([{primary: 0, dpi: 192}, {primary: 1, dpi: 144}]) == 150 and first_scale(Nil) == 100

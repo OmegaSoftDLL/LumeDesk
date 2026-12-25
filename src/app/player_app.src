@@ -6,9 +6,10 @@
 # title shows the position, the length and the speed. Files above max_file() bytes are refused before anything is
 # read; a file that is not a recording, or has no keyframe, exits with code 1 and the reason; bad arguments exit 2.
 
-use seq
+use std/seq
 use ../session/disk
 use ../media/viewer_window
+use ../media/winui
 use ../policy/player
 use ../policy/asciicast
 use ../media/mp4
@@ -57,14 +58,14 @@ priv fn player_key(p, vk, now) =
     else {p: p, close: false}
 
 priv fn events(st, now) =
-    let evs = win_window_events(st.win.hwnd) in
-    let size = win_window_client_size(st.win.hwnd) in
+    let evs = wui_events(st.win.hwnd) in
+    let size = wui_client_size(st.win.hwnd) in
     seq_fold(evs, st, fn(acc, e) => if e.kind == "quit" then {acc with close: true} else if e.kind == "button_down" and player_on_bar(e.y, size.height) then {acc with p: player.player_seek(acc.p, player_bar_target(e.x, size.width, player.player_length(acc.p)), now)} else if e.kind == "key_down" then (let a = player_key(acc.p, e.key, now) in {acc with p: a.p, close: acc.close or a.close}) else acc)
 
 priv fn play(st, last_title) =
     let now = now_ms() in
     let e = events(st, now) in
-    if e.close or win_window_alive(e.win.hwnd) == 0 then
+    if e.close or wui_alive(e.win.hwnd) == 0 then
         0
     else
         let s = player.player_step(e.p, now) in

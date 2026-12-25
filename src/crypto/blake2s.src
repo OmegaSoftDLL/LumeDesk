@@ -6,7 +6,7 @@
 # Words are 32-bit little-endian kept in 0..2^32-1; additions are masked to 32 bits, rotations use bit_shr on those
 # non-negative words. Ten rounds, block 64 bytes, the 64-bit byte counter as two words.
 
-use seq
+use std/seq
 use ../codec/octets
 
 priv fn b2s_iv() = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
@@ -52,11 +52,17 @@ priv fn compress(h, blk, t, last) =
 
 # Full blocks while more than 64 bytes are left; the last block (padded with zeros) has the final flag.
 priv fn blocks(h, data, off) =
-    if count(data) - off > 64 then blocks(compress(h, slice(data, off, off + 64), off + 64, false), data, off + 64)
-    else (let rest = slice(data, off, count(data)) in compress(h, rest + oct_repeat(0, 64 - count(rest)), count(data), true))
+    if count(data) - off > 64 then
+        blocks(compress(h, slice(data, off, off + 64), off + 64, false), data, off + 64)
+    else
+        let rest = slice(data, off, count(data)) in
+        compress(h, rest + oct_repeat(0, 64 - count(rest)), count(data), true)
+
+# The output length used: 0 (an empty answer) when the one asked for is outside 1..32.
+fn b2s_out_len(n: int) = if n < 1 or n > 32 then 0 else n
 
 fn b2s_hash(data, out_len, key) =
-    if out_len < 1 or out_len > 32 or count(key) > 32 then ""
+    if b2s_out_len(out_len) == 0 or count(key) > 32 then ""
     else
         let iv = b2s_iv() in
         let h0 = Cons(bit_xor(seq_nth(iv, 0), bit_xor(16842752, bit_or(bit_shl(count(key), 8), out_len))), seq_drop(iv, 1)) in
@@ -71,7 +77,7 @@ fn b2s_hmac(key, data) =
     let opad = oct_unite(seq_map(seq_range(0, 64), fn(i) => chr(bit_xor(ord(at(k0, i)), 92)))) in
     b2s_hash(opad + b2s_hash(ipad + data, 32, ""), 32, "")
 
-law b2s_out_bounded(n: int) = if n > 32 then count(b2s_hash("", n, "")) == 0 else 1 == 1
+law b2s_out_bounded(n: int) = b2s_out_len(n) >= 0 and b2s_out_len(n) <= 32
 
 fn test_b2s_rfc7693() = oct_to_hex(b2s_hash("abc", 32, "")) == "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982" and oct_to_hex(b2s_hash("", 32, "")) == "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
 

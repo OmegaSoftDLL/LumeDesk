@@ -1,0 +1,327 @@
+# pipe_proc.src — a program with its input, output and error on pipes, started as a user of the computer (16, T6)
+#
+#   ppr_start(cmdline, acc) -> {ok, err, p}    acc = {uid, gid, change, sid}: on Linux change = drop to that user first
+#                                              (the caller is root); on Windows the program runs as the person logged in
+#                                              to session sid when the caller is the service, else as the caller
+#   ppr_session(user) -> id                    Windows: the session of the person logged in, -1 = none, or more than one and
+#                                              no name to choose by. The agent may sit in the session of the console, with
+#                                              nobody in it, while the person works over Remote Desktop
+#   ppr_write(p, data) -> n                    bytes taken now (0 = its input is full, try later), -1 = it stopped reading
+#   ppr_close_in(p) -> p                       end of its input
+#   ppr_read(p, is_err, max) -> {n, data}      n > 0 bytes, 0 the end, -2 nothing now
+#   ppr_wait(p) -> {done, code}                128 + signal when a signal ended it, as a shell says
+#   ppr_close(p) -> 0                          ends it, and what it started, and closes everything
+#
+# Nothing here waits. The input is a socket pair on Linux, so a program that closed it never ends this process with
+# SIGPIPE, and a pipe that does not wait on Windows. On Windows the program is in a job object that ends with it.
+
+use std/seq
+use std/process
+use std/netctl
+use std/pty
+use std/winsys
+use ../codec/strings
+
+priv fn chunk() = 4096
+
+law ppr_chunk_small(n: int) = if n > 4096 then n > chunk() else 1 == 1
+
+priv fn none(e) = {ok: false, err: e, p: {pid: 0 - 1, fin: 0 - 1, fout: 0 - 1, ferr: 0 - 1, hproc: 0, job: 0}}
+
+priv fn win() = os_platform() == "windows"
+
+# ---- Linux
+
+priv fn close_from(fd) = if fd >= 1024 then 0 else let z = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in close_from(fd + 1)
+
+priv fn child_linux(cmd, acc, i, o, e) =
+    let s0 = pty_usual_signals() in
+    let sid = (unsafe sys_call(112, 0, 0, 0, 0, 0)) in
+    let d = (unsafe sys_call(33, i, 0, 0, 0, 0)) + (unsafe sys_call(33, o, 1, 0, 0, 0)) + (unsafe sys_call(33, e, 2, 0, 0, 0)) in
+    let c = close_from(3) in
+    let sg = if acc.change then (unsafe sys_call(116, 0, 0, 0, 0, 0)) else 0 in
+    let dg = if acc.change then (unsafe sys_call(106, acc.gid, 0, 0, 0, 0)) else 0 in
+    let du = if acc.change then (unsafe sys_call(105, acc.uid, 0, 0, 0, 0)) else 0 in
+    if sg != 0 or dg != 0 or du != 0 then
+        os_exit(126)
+    else
+        let x = os_exec("/bin/sh", ["-c", cmd]) in
+        os_exit(127)
+
+priv fn pair_linux() =
+    let b = buf_new(8) in
+    let r = (unsafe sys_call(53, 1, 1, 0, buf_addr(b), 0)) in
+    if r < 0 then
+        {ok: 0, r: 0 - 1, w: 0 - 1}
+    else
+        {ok: 1, r: ws_u32(b, 0), w: ws_u32(b, 4)}
+
+priv fn start_linux(cmd, acc) =
+    let i = pair_linux() in
+    let o = prc_pipe() in
+    let e = prc_pipe() in
+    let both = fn(x) => if x.ok == 1 then os_fd_close(x.r) + os_fd_close(x.w) else 0 in
+    if i.ok == 0 or o.ok == 0 or e.ok == 0 then
+        (let z = both(i) + both(o) + both(e) in none("no more pipes"))
+    else
+        let pid = (unsafe sys_call(57, 0, 0, 0, 0, 0)) in
+        if pid == 0 then
+            child_linux(cmd, acc, i.r, o.w, e.w)
+        else if pid < 0 then
+            (let z = both(i) + both(o) + both(e) in none("the program could not be started"))
+        else
+            let c = os_fd_close(i.r) + os_fd_close(o.w) + os_fd_close(e.w) in
+            let n = net_set_nonblocking(i.w, 1) + net_set_nonblocking(o.r, 1) + net_set_nonblocking(e.r, 1) in
+            {ok: true, err: "", p: {pid: pid, fin: i.w, fout: o.r, ferr: e.r, hproc: 0, job: 0}}
+
+# ---- Windows
+
+priv fn shut_h(h) = if h <= 0 then 0 else (unsafe ws_call("kernel32.dll", "CloseHandle", ws_l1(h)))
+
+# child_end 0 = the program reads this pipe, 1 = it writes; only that end is inherited.
+priv fn pipe_win(child_end) =
+    let r = buf_new(8) in
+    let w = buf_new(8) in
+    let ok = (unsafe ws_call("kernel32.dll", "CreatePipe", ws_l4(buf_addr(r), buf_addr(w), 0, 65536))) in
+    if ok == 0 then
+        {ok: 0, mine: 0, his: 0}
+    else
+        let hr = ws_u64(r, 0) in
+        let hw = ws_u64(w, 0) in
+        let his = if child_end == 0 then hr else hw in
+        let z = (unsafe ws_call("kernel32.dll", "SetHandleInformation", ws_l3(his, 1, 1))) in
+        {ok: 1, mine: if child_end == 0 then hw else hr, his: his}
+
+priv fn nowait(h) =
+    let m = ws_put64(buf_new(8), 0, 1, 0) in
+    (unsafe ws_call("kernel32.dll", "SetNamedPipeHandleState", ws_l4(h, buf_addr(m), 0, 0)))
+
+# A job whose programs all end when its handle closes (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+priv fn job_new() =
+    let j = (unsafe ws_callq("kernel32.dll", "CreateJobObjectW", ws_l2(0, 0))) in
+    let b = ws_put64(buf_new(144), 16, 8192, 0) in
+    let z = if j > 0 then (unsafe ws_call("kernel32.dll", "SetInformationJobObject", ws_l4(j, 9, buf_addr(b), 144))) else 0 in
+    if j > 0 and z != 0 then
+        j
+    else
+        let c = shut_h(j) in
+        0
+
+priv fn create_win(cmd, token, i, o, e, job) =
+    let line = ws_wstr(cmd) in
+    let eb = buf_new(8) in
+    let ce = if token == 0 then 0 else (unsafe ws_call("userenv.dll", "CreateEnvironmentBlock", ws_l3(buf_addr(eb), token, 0))) in
+    let envp = if ce == 0 then 0 else ws_u64(eb, 0) in
+    let dir = buf_new(1040) in
+    let dlen = ws_put64(buf_new(8), 0, 260, 0) in
+    let gp = if token == 0 then 0 else (unsafe ws_call("userenv.dll", "GetUserProfileDirectoryW", ws_l3(token, buf_addr(dir), buf_addr(dlen)))) in
+    let sz = buf_new(8) in
+    let z0 = (unsafe ws_call("kernel32.dll", "InitializeProcThreadAttributeList", ws_l4(0, 1, 0, buf_addr(sz)))) in
+    let need = ws_u64(sz, 0) in
+    if need <= 0 or need > 65536 then
+        {pid: 0, hproc: 0}
+    else
+        let al = buf_new(need) in
+        let z1 = (unsafe ws_call("kernel32.dll", "InitializeProcThreadAttributeList", ws_l4(buf_addr(al), 1, 0, buf_addr(sz)))) in
+        # PROC_THREAD_ATTRIBUTE_HANDLE_LIST: the program inherits these three handles and no other of the agent.
+        let hs = ws_put64(ws_put64(ws_put64(buf_new(24), 0, i, 0), 8, o, 0), 16, e, 0) in
+        let z2 = (unsafe ws_call("kernel32.dll", "UpdateProcThreadAttribute", [buf_addr(al), 0, 131074, buf_addr(hs), 24, 0, 0])) in
+        let s1 = ws_put64(ws_put64(ws_put64(buf_set(buf_set(buf_new(112), 0, 112), 61, 1), 80, i, 0), 88, o, 0), 96, e, 0) in
+        let si = ws_put64(s1, 104, buf_addr(al), 0) in
+        let pi = buf_new(24) in
+        # EXTENDED_STARTUPINFO_PRESENT, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT
+        let fl = 524288 + 134217728 + 4 + (if envp == 0 then 0 else 1024) in
+        let dp = if gp == 0 then 0 else buf_addr(dir) in
+        let ok = if z1 == 0 or z2 == 0 then 0 else if token == 0 then (unsafe ws_call("kernel32.dll", "CreateProcessW", [0, buf_addr(line), 0, 0, 1, fl, envp, dp, buf_addr(si), buf_addr(pi)])) else (unsafe ws_call("advapi32.dll", "CreateProcessAsUserW", [token, 0, buf_addr(line), 0, 0, 1, fl, envp, dp, buf_addr(si), buf_addr(pi)])) in
+        let z3 = if envp == 0 then 0 else (unsafe ws_call("userenv.dll", "DestroyEnvironmentBlock", ws_l1(envp))) in
+        let z4 = if z1 == 0 then 0 else (unsafe ws_call("kernel32.dll", "DeleteProcThreadAttributeList", ws_l1(buf_addr(al)))) in
+        if ok == 0 then
+            {pid: 0, hproc: 0}
+        else
+            let hp = ws_u64(pi, 0) in
+            let ht = ws_u64(pi, 8) in
+            let aj = (unsafe ws_call("kernel32.dll", "AssignProcessToJobObject", ws_l2(job, hp))) in
+            if aj == 0 then
+                (let k = (unsafe ws_call("kernel32.dll", "TerminateProcess", ws_l2(hp, 1))) in let c = shut_h(ht) + shut_h(hp) in {pid: 0, hproc: 0})
+            else
+                let g = (unsafe ws_call("kernel32.dll", "ResumeThread", ws_l1(ht))) in
+                let c = shut_h(ht) in
+                {pid: ws_u32(pi, 16), hproc: hp}
+
+# sessions = [{id, state, who (domain\\user), user}]. The agent's own session first, then the active ones, then those of
+# a person who left the programs open. Two different people in the same group: nobody is chosen.
+fn ppr_pick_session(mine, want, sessions) =
+    let xs = seq_filter(sessions, fn(s) => s.user != "" and (want == "" or strings.lowercase(s.user) == strings.lowercase(want))) in
+    let only = fn(g) => if g == Nil or seq_any(g, fn(s) => strings.lowercase(s.who) != strings.lowercase((seq_nth(g, 0)).who)) == 1 then 0 - 1 else (seq_nth(g, 0)).id in
+    let active = seq_filter(xs, fn(s) => s.state == "active") in
+    if seq_any(xs, fn(s) => s.id == mine) == 1 then mine else if active != Nil then only(active) else only(seq_filter(xs, fn(s) => s.state == "disconnected"))
+
+fn ppr_session(want) =
+    if not win() then 0 - 1 else ppr_pick_session(process_session_id(os_getpid()), want, seq_map(wts_sessions(), fn(s) => let u = wts_session_user(s.id) in {id: s.id, state: s.state, who: u.domain + "\\" + u.user, user: u.user}))
+
+fn test_ppr_pick_session() =
+    let s = fn(id, state, user) => {id: id, state: state, who: "PC\\" + user, user: user} in
+    let rdp = [s(0, "disconnected", ""), s(1, "active", "Ana"), s(5, "connected", "")] in
+    ppr_pick_session(5, "", rdp) == 1 and ppr_pick_session(0, "ana", rdp) == 1 and ppr_pick_session(5, "bia", rdp) == 0 - 1 and ppr_pick_session(5, "", Nil) == 0 - 1
+        and ppr_pick_session(5, "", [s(1, "active", "ana"), s(2, "active", "bia")]) == 0 - 1 and ppr_pick_session(5, "bia", [s(1, "active", "ana"), s(2, "active", "bia")]) == 2 and ppr_pick_session(2, "", [s(1, "active", "ana"), s(2, "active", "bia")]) == 2
+        and ppr_pick_session(5, "", [s(1, "active", "ana"), s(2, "disconnected", "bia")]) == 1 and ppr_pick_session(5, "", [s(2, "disconnected", "bia")]) == 2
+        and ppr_pick_session(5, "ana", [s(1, "active", "ana"), {(s(2, "active", "ana")) with who: "CORP\\ana"}]) == 0 - 1
+
+priv fn start_win(cmd, direct_ok, sid) =
+    let tk = buf_new(8) in
+    let q = if direct_ok or sid < 0 then 0 else (unsafe ws_call("wtsapi32.dll", "WTSQueryUserToken", ws_l2(sid, buf_addr(tk)))) in
+    let token = if q == 0 then 0 else ws_u64(tk, 0) in
+    if token == 0 and not direct_ok then
+        none("nobody is logged in to this computer; nothing runs as SYSTEM")
+    else
+        let i = pipe_win(0) in
+        let o = pipe_win(1) in
+        let e = pipe_win(1) in
+        let job = job_new() in
+        let r = if i.ok == 1 and o.ok == 1 and e.ok == 1 and job != 0 then create_win(cmd, token, i.his, o.his, e.his, job) else {pid: 0, hproc: 0} in
+        let c = shut_h(i.his) + shut_h(o.his) + shut_h(e.his) + shut_h(token) in
+        if r.hproc == 0 then
+            (let z = shut_h(i.mine) + shut_h(o.mine) + shut_h(e.mine) + shut_h(job) in none("the program could not be started"))
+        else
+            let n = nowait(i.mine) in
+            {ok: true, err: "", p: {pid: r.pid, fin: i.mine, fout: o.mine, ferr: e.mine, hproc: r.hproc, job: job}}
+
+priv fn write_win(h, data) =
+    let b = buf_from_str(data) in
+    let n = buf_new(8) in
+    let ok = (unsafe ws_call("kernel32.dll", "WriteFile", [h, buf_addr(b), count(data), buf_addr(n), 0])) in
+    if ok == 0 then 0 - 1 else ws_u32(n, 0)
+
+priv fn read_win(h, max) =
+    let av = buf_new(8) in
+    let pk = (unsafe ws_call("kernel32.dll", "PeekNamedPipe", [h, 0, 0, 0, buf_addr(av), 0])) in
+    let n = ws_u32(av, 0) in
+    if pk == 0 then
+        {n: 0, data: ""}
+    else if n == 0 then
+        {n: 0 - 2, data: ""}
+    else
+        let k = if n < max then n else max in
+        let b = buf_new(k) in
+        let got = buf_new(8) in
+        let ok = (unsafe ws_call("kernel32.dll", "ReadFile", [h, buf_addr(b), k, buf_addr(got), 0])) in
+        let g = ws_u32(got, 0) in
+        if ok == 0 or g <= 0 then {n: 0, data: ""} else {n: g, data: buf_to_str(b, 0, g)}
+
+# ---- Both
+
+fn ppr_start(cmdline, acc) = if win() then start_win(cmdline, not acc.change, acc.sid) else start_linux(cmdline, acc)
+
+priv fn write_go(p, data, done) =
+    if done >= count(data) or p.fin < 0 then
+        done
+    else
+        let part = slice(data, done, if done + chunk() < count(data) then done + chunk() else count(data)) in
+        let n = if win() then write_win(p.fin, part) else net_send_some(p.fin, part) in
+        if n < 0 then
+            0 - 1
+        else if n < count(part) then
+            done + n
+        else
+            write_go(p, data, done + n)
+
+fn ppr_write(p, data) = if p.fin < 0 then 0 - 1 else write_go(p, data, 0)
+
+fn ppr_close_in(p) =
+    if p.fin < 0 then
+        p
+    else
+        let z = if win() then shut_h(p.fin) else os_fd_close(p.fin) in
+        {p with fin: 0 - 1}
+
+fn ppr_read(p, is_err, max) =
+    let h = if is_err then p.ferr else p.fout in
+    if h < 0 or max <= 0 then
+        {n: 0, data: ""}
+    else if win() then
+        read_win(h, max)
+    else
+        let r = os_fd_read_some(h, max) in
+        if r.n == 0 - 1 then
+            {n: 0, data: ""}
+        else
+            r
+
+# Looking does not take the status: the number stays ours until ppr_close ends the group and waits.
+fn ppr_wait(p) =
+    if win() then
+        let b = buf_new(8) in
+        let r = (unsafe ws_call("kernel32.dll", "WaitForSingleObject", ws_l2(p.hproc, 0))) in
+        if r == 258 then
+            {done: false, code: 0}
+        else
+            let z = (unsafe ws_call("kernel32.dll", "GetExitCodeProcess", ws_l2(p.hproc, buf_addr(b)))) in
+            {done: true, code: ws_u32(b, 0)}
+    else
+        let e = os_child_exited(p.pid) in
+        if e == 0 then
+            {done: false, code: 0}
+        else
+            let w = buf_new(128) in
+            let r = (unsafe sys_call(247, 1, p.pid, buf_addr(w), 16777216 + 4 + 1, 0)) in
+            let st = ws_u32(w, 24) in
+            {done: true, code: if r < 0 then 255 else if ws_u32(w, 8) == 1 then st else 128 + st}
+
+fn ppr_close(p) =
+    if p.pid < 0 then
+        0
+    else if win() then
+        shut_h(p.fin) + shut_h(p.fout) + shut_h(p.ferr) + shut_h(p.job) + shut_h(p.hproc)
+    else
+        let k = if os_child_exited(p.pid) >= 0 then (unsafe sys_call(62, 0 - p.pid, 9, 0, 0, 0)) + (unsafe sys_call(62, p.pid, 9, 0, 0, 0)) else 0 in
+        let w = os_wait_child(p.pid) in
+        (if p.fin < 0 then 0 else os_fd_close(p.fin)) + os_fd_close(p.fout) + os_fd_close(p.ferr)
+
+# ---- Tests, with real programs
+
+priv fn here() = {uid: 0, gid: 0, change: false, sid: 0 - 1}
+
+priv fn sh(t_win, t_lin) = if win() then "cmd.exe /d /s /c \"" + t_win + "\"" else t_lin
+
+priv fn collect(p, acc, tries) =
+    let o = ppr_read(p, false, 65536) in
+    let e = ppr_read(p, true, 65536) in
+    let a = {out: acc.out + o.data, err: acc.err + e.data, code: acc.code, done: false} in
+    if o.n == 0 and e.n == 0 and (ppr_wait(p)).done then {a with code: (ppr_wait(p)).code, done: true}
+    else if tries <= 0 then a
+    else let z = if o.n > 0 or e.n > 0 then 0 else os_sleep_ms(20) in collect(p, a, tries - 1)
+
+priv fn empty() = {out: "", err: "", code: 0 - 1, done: false}
+
+fn test_ppr_output_and_code() =
+    let s = ppr_start(sh("echo one& echo two 1>&2& exit 3", "echo one; echo two 1>&2; exit 3"), here()) in
+    let r = collect(s.p, empty(), 500) in
+    let z = ppr_close(s.p) in
+    s.ok and r.done and r.code == 3 and slice(r.out, 0, 3) == "one" and slice(r.err, 0, 3) == "two"
+
+priv fn feed(p, data, acc, tries) =
+    let n = if data == "" then 0 else ppr_write(p, data) in
+    let o = ppr_read(p, false, 65536) in
+    let rest = if n > 0 then slice(data, n, count(data)) else data in
+    if tries <= 0 or n < 0 or rest == "" and n > 0 then
+        {p: if rest == "" then ppr_close_in(p) else p, out: acc + o.data, left: rest}
+    else
+        let z = if n > 0 or o.n > 0 then 0 else os_sleep_ms(5) in
+        feed(p, rest, acc + o.data, tries - 1)
+
+# 300 KB in and out again: more than the pipes hold, so the input is refused for a while and nothing waits.
+fn test_ppr_input() =
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n" in
+    let big = seq_fold(seq_range(0, 12), line, fn(acc, i) => acc + acc) in
+    let s = ppr_start(sh("findstr 0", "cat"), here()) in
+    let f = feed(s.p, big, "", 4000) in
+    let r = collect(f.p, {(empty()) with out: f.out}, 2000) in
+    let z = ppr_close(f.p) in
+    s.ok and f.left == "" and r.done and r.code == 0 and count(r.out) >= count(big) and slice(r.out, 0, 63) == slice(line, 0, 63)
+
+fn test_ppr_close_ends_it() =
+    let s = ppr_start(sh("ping -n 30 127.0.0.1 >nul", "sleep 30"), here()) in
+    let t = os_monotonic_ns() in
+    let w = ppr_wait(s.p) in
+    let z = ppr_close(s.p) in
+    s.ok and not w.done and os_monotonic_ns() - t < 5000000000

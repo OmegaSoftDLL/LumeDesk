@@ -9,7 +9,7 @@
 # another server cannot impersonate this one. Lowercase base32 without padding: no characters that break in URLs,
 # chat or e-mail. At most max_invite() characters are read.
 
-use seq
+use std/seq
 use octets
 use base32
 
@@ -25,9 +25,17 @@ priv fn upper(s) = seq_fold(seq_range(0, count(s)), "", fn(acc, i) => let o = or
 
 fn invite_encode(server, server_key, token) = invite_prefix() + lower(no_padding(base32_encode("1\n" + server + "\n" + oct_to_hex(server_key) + "\n" + token)))
 
+# 16 §31: version 2, only when the owner's lock key (32 bytes) goes along; older programs refuse it instead of joining
+# without the lock.
+fn invite_encode_lock(server, server_key, token, lock_key) =
+    if lock_key == "" then
+        invite_encode(server, server_key, token)
+    else
+        invite_prefix() + lower(no_padding(base32_encode("2\n" + server + "\n" + oct_to_hex(server_key) + "\n" + token + "\n" + oct_to_hex(lock_key))))
+
 priv fn parts(t) = seq_fold(seq_range(0, count(t)), {acc: Nil, cur: ""}, fn(st, i) => if at(t, i) == "\n" then {acc: seq_concat(st.acc, [st.cur]), cur: ""} else {st with cur: st.cur + at(t, i)})
 
-priv fn bad(e) = {ok: false, err: e, server: "", server_key: "", token: ""}
+priv fn bad(e) = {ok: false, err: e, server: "", server_key: "", token: "", lock_key: ""}
 
 fn invite_decode(text) =
     let t = if count(text) > max_invite() then "" else text in
@@ -40,16 +48,21 @@ fn invite_decode(text) =
         else
             let p = parts(d.data_bytes) in
             let xs = seq_concat(p.acc, [p.cur]) in
-            let k = if count(xs) == 4 then oct_of_hex(seq_nth(xs, 2)) else {ok: false, v: ""} in
-            if count(xs) != 4 or seq_nth(xs, 0) != "1" then bad("unknown invite version")
-            else if seq_nth(xs, 1) == "" or not k.ok or count(k.v) != 64 then bad("the invite is damaged (copy it again)")
-            else {ok: true, err: "", server: seq_nth(xs, 1), server_key: k.v, token: seq_nth(xs, 3)}
+            let k = if count(xs) == 4 or count(xs) == 5 then oct_of_hex(seq_nth(xs, 2)) else {ok: false, v: ""} in
+            let l = if count(xs) == 5 then oct_of_hex(seq_nth(xs, 4)) else {ok: true, v: ""} in
+            if not ((count(xs) == 4 and seq_nth(xs, 0) == "1") or (count(xs) == 5 and seq_nth(xs, 0) == "2")) then bad("unknown invite version")
+            else if seq_nth(xs, 1) == "" or not k.ok or count(k.v) != 64 or not l.ok or (count(xs) == 5 and count(l.v) != 32) then bad("the invite is damaged (copy it again)")
+            else {ok: true, err: "", server: seq_nth(xs, 1), server_key: k.v, token: seq_nth(xs, 3), lock_key: l.v}
 
 fn test_invite_round_trip() =
     let k = oct_repeat(7, 64) in
     let i = invite_encode("coord.example.com:8080", k, "ldk_abc_def") in
     let d = invite_decode(i) in
     slice(i, 0, 4) == "ldi_" and d.ok and d.server == "coord.example.com:8080" and d.server_key == k and d.token == "ldk_abc_def" and lower(i) == i
+
+fn test_invite_lock() =
+    let d = invite_decode(invite_encode_lock("c:1", oct_repeat(7, 64), "ldk_x", oct_repeat(3, 32))) in
+    d.ok and d.lock_key == oct_repeat(3, 32) and d.token == "ldk_x" and (invite_decode(invite_encode_lock("c:1", oct_repeat(7, 64), "ldk_x", ""))).lock_key == "" and not (invite_decode(invite_encode_lock("c:1", oct_repeat(7, 64), "ldk_x", "short"))).ok
 
 fn test_invite_refusals() =
     let i = invite_encode("c:1", oct_repeat(7, 64), "ldk_x") in
@@ -58,11 +71,11 @@ fn test_invite_refusals() =
 # For a parser with --server / --server-key (hex) / --preauth-key: fills what is still empty from the invite.
 fn invite_apply(join, server, server_key_hex, preauth) =
     if join == "" then
-        {ok: true, err: "", server: server, server_key: server_key_hex, preauth: preauth}
+        {ok: true, err: "", server: server, server_key: server_key_hex, preauth: preauth, lock_key: ""}
     else
         let d = invite_decode(join) in
-        if not d.ok then {ok: false, err: "invalid --join: " + d.err, server: server, server_key: server_key_hex, preauth: preauth}
-        else {ok: true, err: "", server: if server == "" then d.server else server, server_key: if server_key_hex == "" then oct_to_hex(d.server_key) else server_key_hex, preauth: if preauth == "" then d.token else preauth}
+        if not d.ok then {ok: false, err: "invalid --join: " + d.err, server: server, server_key: server_key_hex, preauth: preauth, lock_key: ""}
+        else {ok: true, err: "", server: if server == "" then d.server else server, server_key: if server_key_hex == "" then oct_to_hex(d.server_key) else server_key_hex, preauth: if preauth == "" then d.token else preauth, lock_key: oct_to_hex(d.lock_key)}
 
 fn test_invite_apply() =
     let i = invite_encode("c:1", oct_repeat(7, 64), "ldk_t") in

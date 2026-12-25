@@ -13,7 +13,7 @@
 # Erros: {tipo, indice, msg} com tipo "nao_encontrado", "acesso_perdido", "sem_suporte" ou "os".
 # Quadros BGRA compactos (w * 4 bytes por linha) em buffers do Lume.
 
-use seq
+use std/seq
 
 fn cap_error_os(msg) = {type_tag: "os", index: 0, msg: msg}
 

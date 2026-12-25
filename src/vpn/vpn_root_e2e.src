@@ -11,7 +11,7 @@
 # Without root (or on Windows, pending Wintun) the TUN cannot open: test_vpn_root_end_to_end then reports the reason
 # through vpn_root_why() and fails, so a run without privileges never looks like a pass.
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../codec/control
@@ -111,15 +111,15 @@ fn alice_flow(p) =
 fn vpn_root_run() =
     let p = test_ports.range(20) in
     let ms = 12000 in
-    let pr = os_fork() in
+    let pr = (unsafe os_fork()) in
     if pr == 0 then
         os_exit(test_ports.guarded(fn() => node.relay_alive(p, ms + 1000)))
     else
-        let pc = os_fork() in
+        let pc = (unsafe os_fork()) in
         if pc == 0 then
             os_exit(test_ports.guarded(fn() => coord_proc(p, ms + 1000)))
         else
-            let pb = os_fork() in
+            let pb = (unsafe os_fork()) in
             if pb == 0 then
                 os_exit(test_ports.guarded(fn() => echo_proc(p, ms)))
             else

@@ -1,5 +1,5 @@
-use seq
-use fs
+use std/seq
+use std/fs
 use h264
 
 fn lcg(s) = (s *% 1664525 +% 1013904223) % 4294967296

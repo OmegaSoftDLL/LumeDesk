@@ -5,7 +5,7 @@
 #   tecla(code, key, pressed, modifiers) -> {ok, hid, keysym, pressed, modifiers}   (ok false: code desconhecido)
 #   ponteiro(x, y, buttons, wx, wy) -> {display_index 0, x, y, buttons & 0x1F, wheel limitado a ±6000}
 
-use seq
+use std/seq
 
 fn mods_known() = 191
 
@@ -110,7 +110,7 @@ fn keypress(code, key_name, pressed, mods) =
     let f = physical(code) in
     {ok: f.ok, hid: f.hid, keysym: if f.ok then keysym(code, key_name) else 0, pressed: pressed, modifiers: bit_and(mods, mods_known())}
 
-fn limit(v, m)
+fn limit(v: int, m: int)
   requires m >= 0
   ensures result >= 0 - m and result <= m
 = if v > m then m else if v < 0 - m then 0 - m else v

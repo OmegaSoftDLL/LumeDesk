@@ -1,0 +1,175 @@
+# net_ca.src — certificates for the names of the private network (16 §33, item T8)
+#
+#   nca_ca(material, tenant) -> {ok, priv, der}    the network's own authority, always the same for the same coordinator
+#   nca_leaf(ca, fqdn, pub, serial, now) -> der    90 days, TLS server only, for that one name
+#   nca_request_sign(priv, machine), nca_request_ok(pub, sig, machine)   the asker holds the private key
+#   nca_check(leaf, ca_der, pub, fqdn) -> text     "" when the machine may keep what the coordinator sent
+#   nca_expires(der) -> unix seconds, or 0         nca_pem(label, der), nca_first_der(pem), nca_key_pem(priv)
+#   nca_name_ok(fqdn)                              only letters, digits, "-" and ".", so it can also name a file
+#
+# The private key of a machine is made on it and never leaves it. The authority's key comes from the coordinator's own
+# secret, so there is no other file to keep. Whoever trusts this authority trusts it only for names that end in .lume:
+# the limit (RFC 5280 name constraints) is in its certificate, and addresses are excluded.
+
+use std/seq
+use std/text
+use ../codec/octets
+use ../codec/base64
+use ../codec/wire
+use ../crypto/crypto
+use ../quic/x509
+use certificate
+
+priv fn day_s() = 86400
+
+fn nca_days() = 90
+
+fn nca_renew_days() = 30
+
+law nca_renews_in_time(d: int) = if d >= nca_renew_days() then d > 0 and nca_renew_days() < nca_days() else 1 == 1
+
+fn nca_name_ok(n) =
+    count(n) >= 6 and count(n) <= 253 and slice(n, count(n) - count(wire.suffix_dns()) - 1, count(n)) == "." + wire.suffix_dns() and at(n, 0) != "." and at(n, 0) != "-" and str_find(n, "..", 0) < 0 and seq_all(seq_range(0, count(n)), fn(i) => let o = oct_on(n, i) in o >= 97 and o <= 122 or o >= 48 and o <= 57 or o == 45 or o == 46) == 1
+
+# ---- The authority
+
+priv fn ca_key(material, tenant, i) =
+    let k = crypto.crypto_hmac_sha256(material, wire.domain_net_ca() + "\0" + tenant + "\0" + str(i)) in
+    if certificate.scalar_ok(k) or i > 8 then k else ca_key(material, tenant, i + 1)
+
+priv fn ext(oid, critical, value) = x509.seq_der(oid + (if critical then "\x01\x01\xff" else "") + x509.tlv(4, value))
+
+priv fn key_id(pub) = oct_take(crypto.crypto_sha256(pub), 20)
+
+priv fn spki_of(pub) = x509.seq_der(x509.alg_ec_p256() + x509.tlv(3, "\x00" + pub))
+
+priv fn signed(priv_key, tbs) = x509.seq_der(tbs + x509.alg_ecdsa_sha256() + x509.tlv(3, "\x00" + crypto.p256_sign(priv_key, tbs)))
+
+priv fn ca_name(tenant) = certificate.subj("LumeDesk network (" + oct_take(seq_fold(seq_range(0, count(tenant)), "", fn(acc, i) => let o = oct_on(tenant, i) in acc + (if o >= 32 and o < 127 then at(tenant, i) else "?")), 40) + ")")
+
+# Only names under .lume; every IPv4 and IPv6 address is excluded.
+priv fn only_lume() =
+    let names = x509.tlv(160, x509.seq_der(x509.tlv(130, wire.suffix_dns()))) in
+    let addresses = x509.tlv(161, x509.seq_der(x509.tlv(135, oct_repeat(0, 8))) + x509.seq_der(x509.tlv(135, oct_repeat(0, 32)))) in
+    x509.seq_der(names + addresses)
+
+# From 2026-01-01 to 2046-01-01, always the same bytes: a computer that trusted it once goes on trusting it.
+fn nca_ca(material, tenant) =
+    let k = ca_key(material, tenant, 0) in
+    if count(material) < 16 or not certificate.scalar_ok(k) then
+        {ok: false, priv: "", der: "", name: "", pub: ""}
+    else
+        let pub = crypto.p256_public(k) in
+        let nm = ca_name(tenant) in
+        let exts = ext("\x06\x03\x55\x1d\x13", true, x509.seq_der("\x01\x01\xff\x02\x01\x00")) + ext("\x06\x03\x55\x1d\x0f", true, "\x03\x02\x01\x06") + ext("\x06\x03\x55\x1d\x1e", true, only_lume()) + ext("\x06\x03\x55\x1d\x0e", false, x509.tlv(4, key_id(pub))) in
+        let val = x509.seq_der(certificate.time(1767225600) + certificate.time(2398377600)) in
+        let tbs = x509.seq_der(x509.tlv(160, "\x02\x01\x02") + x509.serial(oct_take(crypto.crypto_sha256("serial" + pub), 16)) + x509.alg_ecdsa_sha256() + nm + val + nm + spki_of(pub) + x509.tlv(163, x509.seq_der(exts))) in
+        {ok: true, priv: k, der: signed(k, tbs), name: nm, pub: pub}
+
+fn nca_leaf(ca, fqdn, pub, serial, now) =
+    let exts = ext("\x06\x03\x55\x1d\x13", true, x509.seq_der("")) + ext("\x06\x03\x55\x1d\x0f", true, "\x03\x02\x07\x80") + ext("\x06\x03\x55\x1d\x25", false, x509.seq_der("\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01")) + ext("\x06\x03\x55\x1d\x11", false, x509.seq_der(x509.tlv(130, fqdn))) + ext("\x06\x03\x55\x1d\x23", false, x509.seq_der(x509.tlv(128, key_id(ca.pub)))) in
+    let val = x509.seq_der(certificate.time(now - day_s()) + certificate.time(now + nca_days() * day_s())) in
+    # A common name has at most 64 characters (RFC 5280); the name that counts is the subjectAltName.
+    let cn = certificate.subj(if count(fqdn) <= 64 then fqdn else "lumedesk") in
+    signed(ca.priv, x509.seq_der(x509.tlv(160, "\x02\x01\x02") + x509.serial(serial) + x509.alg_ecdsa_sha256() + ca.name + val + cn + spki_of(pub) + x509.tlv(163, x509.seq_der(exts))))
+
+# ---- The request
+
+priv fn request_text(pub, machine) = wire.domain_cert_request() + machine + pub
+
+fn nca_request_sign(priv_key, machine) = crypto.p256_sign(priv_key, request_text(crypto.p256_public(priv_key), machine))
+
+fn nca_request_ok(pub, sig, machine) = count(pub) == 65 and count(sig) >= 8 and count(sig) <= 80 and crypto.p256_verify(pub, request_text(pub, machine), sig)
+
+# ---- Reading
+
+priv fn none() = {ok: false, tag: 0, ini: 0, end: 0}
+
+priv fn next(d, t, lim) = if t.ok then x509.read_tlv(d, t.end, lim) else none()
+
+# The parts of a certificate: what was signed, its signature and when it ends.
+priv fn parts(d) =
+    let s = if count(d) > 0 and count(d) <= 4096 then x509.read_tlv(d, 0, count(d)) else none() in
+    let t = if s.ok and s.tag == 48 and s.end == count(d) then x509.read_tlv(d, s.ini, s.end) else none() in
+    let g = next(d, next(d, t, s.end), s.end) in
+    let v = if t.ok and t.tag == 48 then x509.read_tlv(d, t.ini, t.end) else none() in
+    let w = next(d, next(d, next(d, next(d, v, t.end), t.end), t.end), t.end) in
+    let a = if w.ok and w.tag == 48 then x509.read_tlv(d, w.ini, w.end) else none() in
+    let b = next(d, a, w.end) in
+    let ok = g.ok and g.tag == 3 and g.end - g.ini > 1 and b.ok and (b.tag == 23 or b.tag == 24) in
+    {ok: ok, tbs: if ok then slice(d, s.ini, t.end) else "", sig: if ok then slice(d, g.ini + 1, g.end) else "", until: if ok then (if b.tag == 23 then "20" else "") + slice(d, b.ini, b.end) else ""}
+
+priv fn num(t) = seq_fold(seq_range(0, count(t)), 0, fn(acc, i) => let o = oct_on(t, i) in if o < 48 or o > 57 then acc else acc * 10 + o - 48)
+
+# Days from 1970 of a civil date.
+priv fn days_of(y0, m, d) =
+    let y = if m <= 2 then y0 - 1 else y0 in
+    let era = y / 400 in
+    let yoe = y - era * 400 in
+    let doy = (153 * (if m > 2 then m - 3 else m + 9) + 2) / 5 + d - 1 in
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+
+fn nca_expires(der) =
+    let p = parts(der) in
+    let t = p.until in
+    if not p.ok or count(t) != 15 then 0 else days_of(num(slice(t, 0, 4)), num(slice(t, 4, 6)), num(slice(t, 6, 8))) * day_s() + num(slice(t, 8, 10)) * 3600 + num(slice(t, 10, 12)) * 60 + num(slice(t, 12, 14))
+
+fn nca_check(leaf, ca_der, pub, fqdn) =
+    let l = parts(leaf) in
+    let c = parts(ca_der) in
+    let lk = x509.key_p256_of_certificate(leaf) in
+    let ck = x509.key_p256_of_certificate(ca_der) in
+    if not l.ok or not c.ok or not lk.ok or not ck.ok then "it is not a valid certificate"
+    else if lk.key != pub then "it is for another key"
+    else if str_find(leaf, x509.seq_der(x509.tlv(130, fqdn)), 0) < 0 then "it is for another name"
+    else if not crypto.p256_verify(ck.key, l.tbs, l.sig) or not crypto.p256_verify(ck.key, c.tbs, c.sig) then "its signature is wrong"
+    else ""
+
+# ---- Files
+
+priv fn lines64(t) = oct_unite(seq_map(seq_range(0, (count(t) + 63) / 64), fn(i) => slice(t, i * 64, if i * 64 + 64 < count(t) then i * 64 + 64 else count(t)) + "\n"))
+
+fn nca_pem(label, der) = "-----BEGIN " + label + "-----\n" + lines64(b64_encode(der)) + "-----END " + label + "-----\n"
+
+fn nca_key_pem(k) =
+    let sec1 = x509.seq_der("\x02\x01\x01" + x509.tlv(4, k) + x509.tlv(161, x509.tlv(3, "\x00" + crypto.p256_public(k)))) in
+    nca_pem("PRIVATE KEY", x509.seq_der("\x02\x01\x00" + x509.alg_ec_p256() + x509.tlv(4, sec1)))
+
+# The first certificate of a PEM text, "" when there is none.
+fn nca_first_der(t) =
+    let a = "-----BEGIN CERTIFICATE-----" in
+    let i = str_find(t, a, 0) in
+    let j = if i < 0 then 0 - 1 else str_find(t, "-----END CERTIFICATE-----", i) in
+    if j < 0 then
+        ""
+    else
+        let d = b64_decode(seq_fold(seq_range(i + count(a), j), "", fn(acc, k) => let c = at(t, k) in if c == "\n" or c == "\r" then acc else acc + c)) in
+        if d.ok then d.data_bytes else ""
+
+# ---- Tests
+
+priv fn t_key(i) = crypto.crypto_sha256("net ca test " + str(i))
+
+priv fn t_ca() = nca_ca(oct_repeat(7, 32), "acme")
+
+fn test_nca_same_authority() =
+    let a = t_ca() in
+    a.ok and a.der == (t_ca()).der and a.priv != (nca_ca(oct_repeat(7, 32), "other")).priv and a.priv != (nca_ca(oct_repeat(8, 32), "acme")).priv and not (nca_ca("", "acme")).ok and nca_expires(a.der) == 2398377600
+
+fn test_nca_leaf() =
+    let a = t_ca() in
+    let pub = crypto.p256_public(t_key(1)) in
+    let now = 1797600000 in
+    let l = nca_leaf(a, "nas.lume", pub, oct_repeat(9, 16), now) in
+    let other = nca_ca(oct_repeat(8, 32), "acme") in
+    let bent = slice(l, 0, count(l) - 3) + chr(bit_xor(oct_on(l, count(l) - 3), 1)) + slice(l, count(l) - 2, count(l)) in
+    nca_check(l, a.der, pub, "nas.lume") == "" and nca_expires(l) == now + 90 * 86400 and nca_check(l, a.der, pub, "as.lume") != "" and nca_check(l, a.der, crypto.p256_public(t_key(2)), "nas.lume") != "" and nca_check(l, other.der, pub, "nas.lume") != "" and nca_check(bent, a.der, pub, "nas.lume") != "" and nca_check("", a.der, pub, "nas.lume") != ""
+
+fn test_nca_request() =
+    let pub = crypto.p256_public(t_key(1)) in
+    let s = nca_request_sign(t_key(1), oct_repeat(3, 32)) in
+    nca_request_ok(pub, s, oct_repeat(3, 32)) and not nca_request_ok(pub, s, oct_repeat(4, 32)) and not nca_request_ok(crypto.p256_public(t_key(2)), s, oct_repeat(3, 32)) and not nca_request_ok("", s, oct_repeat(3, 32)) and not nca_request_ok(oct_repeat(4, 65), s, oct_repeat(3, 32))
+
+fn test_nca_names_and_pem() =
+    let d = (t_ca()).der in
+    nca_first_der("x\n" + nca_pem("CERTIFICATE", d) + nca_pem("CERTIFICATE", "zz")) == d and nca_first_der("") == "" and (certificate.key_pem(nca_key_pem(t_key(1)))).k == t_key(1) and nca_name_ok("nas-1.lume") and not nca_name_ok("../x.lume") and not nca_name_ok("a/b.lume") and not nca_name_ok("nas.com") and not nca_name_ok(".lume") and not nca_name_ok("A.lume")

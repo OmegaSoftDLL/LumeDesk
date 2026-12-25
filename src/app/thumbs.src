@@ -1,0 +1,127 @@
+# thumbs.src — the last picture of each computer, shown on its card in the main window (item 10)
+#
+# When a session started from the window ends, the client keeps a small copy of the last picture of the other
+# computer (at most thb_max_w() x thb_max_h(), aspect kept) as a PNG in the person's folder. The file is named by the
+# SHA-256 of the target, so its name says nothing about the computer. The window draws it on the card in place of the
+# drawn computer, and "Forget" deletes it. The file is read back as untrusted: at most png.png_max_file() bytes and
+# thb_max_w() pixels on each side, checked before anything is allocated (png_decode).
+#
+#   thb_file(target) -> "thumb-<32 hex>.png"         same name for "PC.lume" and " pc.lume"
+#   thb_size(w, h) -> {w, h}                          the size of the copy of a w x h picture
+#   thb_reduce(img, w, h) -> {w, h, bgra}             img = buffer of w x h BGRA pixels; each pixel of the copy is the
+#                                                     average of 4 points of its block (sharper than one point)
+#   thb_png(img, w, h) -> bytes                       the reduced copy as PNG ("" when there is no picture)
+#   thb_load(bytes) -> {ok, err, w, h, bgra}          a saved copy read back
+#   thb_fit(pw, ph, w, h) -> {x, y, w, h}             where a pw x ph picture goes inside w x h (centred, aspect kept)
+#   thb_scaled(pic, w, h) -> {w, h, buf}              nearest-pixel copy at w x h, ready for ui_render.uir_blit
+
+use std/seq
+use ../crypto/crypto
+use ../codec/octets
+use ../codec/strings
+use ../media/png
+
+fn thb_max_w() = 320
+
+fn thb_max_h() = 180
+
+# The largest frame side accepted (8K is 7680); a bigger one is not reduced.
+fn thb_max_side() = 16384
+
+# A PNG of the largest copy, even stored without compression (3 bytes per pixel and a filter byte per row, plus
+# zlib, chunk and signature overhead), stays under the limit the reader accepts.
+law thb_png_fits() = thb_max_h() * (3 * thb_max_w() + 1) + 4096 <= 262144
+
+law thb_copy_small() = thb_max_w() <= 320 and thb_max_h() <= 180 and thb_max_w() > 0 and thb_max_h() > 0
+
+fn thb_file(target) = "thumb-" + slice(oct_to_hex(crypto.crypto_sha256(strings.lowercase(strings.trim(target)))), 0, 32) + ".png"
+
+priv fn at_least_one(v) = if v < 1 then 1 else v
+
+fn thb_size(w, h) =
+    if w <= 0 or h <= 0 or w > thb_max_side() or h > thb_max_side() then
+        {w: 0, h: 0}
+    else if w * thb_max_h() >= h * thb_max_w() then
+        let ww = if w < thb_max_w() then w else thb_max_w() in
+        {w: ww, h: at_least_one(h * ww / w)}
+    else
+        let hh = if h < thb_max_h() then h else thb_max_h() in
+        {w: at_least_one(w * hh / h), h: hh}
+
+priv fn px(img, w, x, y, ch) = buf_get(img, 4 * (y * w + x) + ch)
+
+priv fn one_px(img, w, out, t, tx, ty, ya, yb) =
+    let xa = (4 * tx + 1) * w / (4 * t.w) in
+    let xb = (4 * tx + 3) * w / (4 * t.w) in
+    let o = 4 * (ty * t.w + tx) in
+    let z = seq_fold([0, 1, 2], 0, fn(acc, ch) => buf_set(out, o + ch, (px(img, w, xa, ya, ch) + px(img, w, xb, ya, ch) + px(img, w, xa, yb, ch) + px(img, w, xb, yb, ch) + 2) / 4)) in
+    buf_set(out, o + 3, 255)
+
+priv fn one_row(img, w, h, out, t, ty) =
+    let ya = (4 * ty + 1) * h / (4 * t.h) in
+    let yb = (4 * ty + 3) * h / (4 * t.h) in
+    seq_fold(seq_range(0, t.w), 0, fn(acc, tx) => one_px(img, w, out, t, tx, ty, ya, yb))
+
+fn thb_reduce(img, w, h) =
+    let t = thb_size(w, h) in
+    if t.w == 0 or buf_len(img) < 4 * w * h then
+        {w: 0, h: 0, bgra: ""}
+    else
+        let out = buf_new(4 * t.w * t.h) in
+        let z = seq_fold(seq_range(0, t.h), 0, fn(acc, ty) => one_row(img, w, h, out, t, ty)) in
+        {w: t.w, h: t.h, bgra: buf_to_str(out, 0, 4 * t.w * t.h)}
+
+fn thb_png(img, w, h) = let r = thb_reduce(img, w, h) in if r.w == 0 then "" else png.png_of_bgra(r.bgra, r.w, r.h, r.w)
+
+fn thb_load(p) = png.png_decode(p, thb_max_w())
+
+fn thb_max_file() = png.png_max_file()
+
+fn thb_none() = {ok: false, err: "", w: 0, h: 0, bgra: ""}
+
+fn thb_fit(pw, ph, w, h) =
+    if pw <= 0 or ph <= 0 or w <= 0 or h <= 0 then
+        {x: 0, y: 0, w: 0, h: 0}
+    else if pw * h >= ph * w then
+        let fh = at_least_one(ph * w / pw) in
+        {x: 0, y: (h - fh) / 2, w: w, h: fh}
+    else
+        let fw = at_least_one(pw * h / ph) in
+        {x: (w - fw) / 2, y: 0, w: fw, h: h}
+
+fn thb_scaled(pic, w, h) =
+    if w <= 0 or h <= 0 or pic.w <= 0 or pic.h <= 0 or count(pic.bgra) < 4 * pic.w * pic.h then
+        {w: 0, h: 0, buf: buf_new(0)}
+    else
+        let src = buf_from_str(pic.bgra) in
+        let out = buf_new(4 * w * h) in
+        let z = seq_fold(seq_range(0, h), 0, fn(acc, y) => let sy = y * pic.h / h in seq_fold(seq_range(0, w), 0, fn(a2, x) => buf_copy(out, 4 * (y * w + x), src, 4 * (sy * pic.w + x * pic.w / w), 4))) in
+        {w: w, h: h, buf: out}
+
+# ---- Tests
+
+fn test_thb_file() =
+    let f = thb_file("PC.lume ") in
+    f == thb_file("pc.lume") and slice(f, 0, 6) == "thumb-" and count(f) == 42 and slice(f, 38, 42) == ".png" and f != thb_file("pc2.lume")
+
+fn test_thb_size() = thb_size(1920, 1080) == {w: 320, h: 180} and thb_size(1080, 1920) == {w: 101, h: 180} and thb_size(100, 50) == {w: 100, h: 50} and thb_size(0, 5) == {w: 0, h: 0} and thb_size(20000, 10) == {w: 0, h: 0} and thb_size(3840, 1) == {w: 320, h: 1}
+
+# A 640 x 2 picture with blue 0 on even columns and 200 on odd ones becomes 320 x 1 with blue 100 (the average).
+fn test_thb_reduce() =
+    let img = buf_new(4 * 640 * 2) in
+    let z = seq_fold(seq_range(0, 1280), 0, fn(acc, i) => buf_set(img, 4 * i, if i % 2 == 1 then 200 else 0)) in
+    let r = thb_reduce(img, 640, 2) in
+    let b = buf_from_str(r.bgra) in
+    r.w == 320 and r.h == 1 and buf_get(b, 0) == 100 and buf_get(b, 3) == 255 and buf_get(b, 4 * 319) == 100 and (thb_reduce(buf_new(8), 640, 2)).w == 0
+
+fn test_thb_png_round_trip() =
+    let img = buf_new(4 * 64 * 36) in
+    let z = seq_fold(seq_range(0, 64 * 36), 0, fn(acc, i) => buf_set(img, 4 * i + 2, 180)) in
+    let d = thb_load(thb_png(img, 64, 36)) in
+    d.ok and d.w == 64 and d.h == 36 and ord(at(d.bgra, 2)) == 180 and not (thb_load("not a picture")).ok and thb_png(buf_new(0), 0, 0) == ""
+
+fn test_thb_fit() = thb_fit(320, 180, 206, 82) == {x: 30, y: 0, w: 145, h: 82} and thb_fit(320, 180, 100, 100) == {x: 0, y: 22, w: 100, h: 56} and thb_fit(0, 180, 206, 82) == {x: 0, y: 0, w: 0, h: 0}
+
+fn test_thb_scaled() =
+    let s = thb_scaled({w: 2, h: 1, bgra: "\x01\x02\x03\xff\x04\x05\x06\xff"}, 4, 1) in
+    s.w == 4 and buf_get(s.buf, 0) == 1 and buf_get(s.buf, 4) == 1 and buf_get(s.buf, 8) == 4 and buf_get(s.buf, 12) == 4 and (thb_scaled({w: 2, h: 1, bgra: "x"}, 4, 1)).w == 0

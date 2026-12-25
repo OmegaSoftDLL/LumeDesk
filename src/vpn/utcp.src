@@ -26,8 +26,8 @@
 # connection. Bounded: utcp_max_conns() connections, utcp_max_buf() bytes each way per connection, a connection
 # idle for utcp_idle_ms() is dropped. Only IPv4 (the mesh's 198.19.0.0/16 and subnet routes).
 
-use seq
-use map
+use std/seq
+use std/map
 use ../codec/octets
 use wg_nat
 

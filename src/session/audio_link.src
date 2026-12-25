@@ -18,9 +18,9 @@
 #           alk_agent_close(a) -> a
 #   viewer: alk_viewer_new(), alk_viewer_frame(v, body) -> v, alk_viewer_close(v) -> v, alk_opus_available()
 
-use seq
-use audio
-use opus
+use std/seq
+use ../media/sound
+use std/opus
 use ../codec/protobuf
 use ../codec/session
 use ../media/adpcm
@@ -50,16 +50,22 @@ fn alk_opus_path() =
     let cut = seq_fold(seq_range(0, count(p)), 0 - 1, fn(acc, i) => if at(p, i) == "\\" or at(p, i) == "/" then i else acc) in
     (if cut < 0 then "" else slice(p, 0, cut + 1)) + "opus.dll"
 
-fn alk_opus_lib() = if os_platform() != "windows" then {ok: 0, lib: 0, version: "", err: "windows only"} else if alk_opus_sha256() == "" then opus_lib_open(alk_opus_path()) else opus_lib_open_pinned(alk_opus_path(), alk_opus_sha256())
+fn alk_opus_lib() =
+    if os_platform() != "windows" then
+        {ok: 0, lib: 0, version: "", err: "windows only"}
+    else if alk_opus_sha256() == "" then
+        opus_lib_open(alk_opus_path())
+    else
+        opus_lib_open_pinned(alk_opus_path(), alk_opus_sha256())
 
 fn alk_opus_available() = (alk_opus_lib()).ok == 1
 
 fn alk_agent_off() = {on: false, h: 0, ch: 2, seq: 0, prev: "", pend: "", mute_was: 0 - 1, opus: false, enc: {st: 0, ch: 0, f_encode: 0, f_ctl: 0, f_destroy: 0}}
 
-priv fn restore_mute(a) = if a.mute_was >= 0 then audio_set_mute(a.mute_was) else 0
+priv fn restore_mute(a) = if a.mute_was >= 0 then snd_set_mute(a.mute_was) else 0
 
 fn alk_agent_close(a) =
-    let z = if a.on then audio_capture_close(a.h) else 0 in
+    let z = if a.on then snd_capture_close(a.h) else 0 in
     let e = if a.opus then opus_encoder_close(a.enc) else 0 in
     let m = restore_mute(a) in
     alk_agent_off()
@@ -80,8 +86,8 @@ fn alk_agent_control(a0, ctl, may_mute) =
     let a = if a0.on and (a0.ch != ch or a0.opus != (ctl.opus and ch == 2)) then alk_agent_close(a0) else if not ctl.on then alk_agent_close(a0) else a0 in
     if not ctl.on then a
     else
-        let o = if a.on then {ok: 1, h: a.h} else audio_capture_open("loopback", alk_rate(), ch) in
-        let mw = if ctl.mute_host and may_mute and a.mute_was < 0 then (let was = audio_get_mute() in let s = audio_set_mute(1) in was) else if not ctl.mute_host and a.mute_was >= 0 then (let r = audio_set_mute(a.mute_was) in 0 - 1) else a.mute_was in
+        let o = if a.on then {ok: 1, h: a.h} else snd_capture("loopback", alk_rate(), ch) in
+        let mw = if ctl.mute_host and may_mute and a.mute_was < 0 then (let was = snd_get_mute() in let s = snd_set_mute(1) in was) else if not ctl.mute_host and a.mute_was >= 0 then (let r = snd_set_mute(a.mute_was) in 0 - 1) else a.mute_was in
         if o.ok != 1 then {a with mute_was: mw}
         else if a.on then {a with mute_was: mw}
         else opus_start({a with on: true, h: o.h, ch: ch, mute_was: mw}, ctl.opus)
@@ -89,7 +95,7 @@ fn alk_agent_control(a0, ctl, may_mute) =
 fn alk_agent_turn(a, now_us) =
     if not a.on then {a: a, frames: Nil}
     else
-        let got = audio_capture_read(a.h, alk_queue_max_frames()) in
+        let got = snd_read(a.h, alk_queue_max_frames()) in
         let p0 = a.pend + buf_to_str(got, 0, buf_len(got)) in
         let p = if count(p0) > pending_max(a.ch) then slice(p0, count(p0) - pending_max(a.ch), count(p0)) else p0 in
         cut(a, p, now_us, Nil)
@@ -113,7 +119,7 @@ priv fn cut(a, p, now_us, acc) =
 fn alk_viewer_new() = {h: 0, ch: 0, rate: 0, last: 0 - 1, codec: 0 - 1, dec: {st: 0, ch: 0, f_decode: 0, f_destroy: 0}}
 
 fn alk_viewer_close(v) =
-    let z = if v.ch > 0 then audio_play_close(v.h) else 0 in
+    let z = if v.ch > 0 then snd_play_close(v.h) else 0 in
     let d = if v.dec.st != 0 then opus_decoder_close(v.dec) else 0 in
     alk_viewer_new()
 
@@ -124,9 +130,14 @@ fn alk_frame_ok(f) =
     let n = alk_frames_of(f) in
     f.sample_rate >= 8000 and f.sample_rate <= 96000 and n >= 1 and n <= adpcm.adp_frames_max() and ((f.codec == alk_codec_adpcm() and f.channels >= 1 and f.channels <= adpcm.adp_channels_max()) or (f.codec == alk_codec_opus() and f.channels >= 1 and f.channels <= 2 and count(f.opus_data) <= 4000))
 
-priv fn submit(v, pcm, rate) = if buf_len(pcm) == 0 or audio_play_queued(v.h) > rate * 3 / 10 then 0 else audio_play_write(v.h, pcm)
+priv fn submit(v, pcm, rate) = if buf_len(pcm) == 0 or snd_queued(v.h) > rate * 3 / 10 then 0 else snd_write(v.h, pcm)
 
-priv fn play_adpcm(v, data, f) = let d = adpcm.adp_decode(data, f.channels, alk_frames_of(f)) in if d.ok then submit(v, d.pcm, f.sample_rate) else 0
+priv fn play_adpcm(v, data, f) =
+    let d = adpcm.adp_decode(data, f.channels, alk_frames_of(f)) in
+    if d.ok then
+        submit(v, d.pcm, f.sample_rate)
+    else
+        0
 
 priv fn play_opus(v, f, lost_one) =
     let pk = buf_from_str(f.opus_data) in
@@ -136,15 +147,21 @@ priv fn play_opus(v, f, lost_one) =
 
 # Opens (or reopens, when the format changes) the player and, for Opus, the decoder.
 priv fn ready(v0, f) =
-    if v0.ch == f.channels and v0.rate == f.sample_rate and v0.codec == f.codec then v0
+    if v0.ch == f.channels and v0.rate == f.sample_rate and v0.codec == f.codec then
+        v0
     else
         let c = alk_viewer_close(v0) in
         let l = if f.codec == alk_codec_opus() then alk_opus_lib() else {ok: 0, lib: 0, version: "", err: ""} in
         let d = if f.codec == alk_codec_opus() and l.ok == 1 then opus_decoder_open(l.lib, f.sample_rate, f.channels) else {ok: 0, dec: c.dec, err: ""} in
-        if f.codec == alk_codec_opus() and d.ok != 1 then c
+        if f.codec == alk_codec_opus() and d.ok != 1 then
+            c
         else
-            let o = audio_play_open(f.sample_rate, f.channels) in
-            if o.ok == 1 then {h: o.h, ch: f.channels, rate: f.sample_rate, last: v0.last, codec: f.codec, dec: d.dec} else (let x = if d.ok == 1 then opus_decoder_close(d.dec) else 0 in c)
+            let o = snd_play(f.sample_rate, f.channels) in
+            if o.ok == 1 then
+                {h: o.h, ch: f.channels, rate: f.sample_rate, last: v0.last, codec: f.codec, dec: d.dec}
+            else
+                let x = if d.ok == 1 then opus_decoder_close(d.dec) else 0 in
+                c
 
 fn alk_viewer_frame(v0, body) =
     let f = ses_d_audio_frame_ext(pb_open(body)) in

@@ -14,9 +14,9 @@
 #   discos(mounts, statvfs) -> [{name, filesystem, total_bytes, used_bytes}]   pontos de /proc/mounts com statvfs
 #   proc_interfaces(lista) -> [{name, mac_address, addresses}]                      de net_interfaces (sysinfo)
 
-use seq
-use fs
-use sysinfo
+use std/seq
+use std/fs
+use std/sysinfo
 use ../codec/octets
 use ../codec/strings
 use agent

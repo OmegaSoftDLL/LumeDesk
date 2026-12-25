@@ -22,20 +22,22 @@
 #   - assinante com mais de 64 lotes pendentes é descartado (§4.5), e a sessão dele cai.
 
 use geoip
-use seq
-use text
-use map
+use std/seq
+use std/text
+use std/map
 use ../codec/octets
 use ../codec/address
 use ../codec/control
 use ../codec/protobuf
 use ../identity/identity
+use ../identity/machine
 use ../identity/quicksupport
 use ../relay/ticketing
 use ../crypto/crypto
 use ../policy/policy
 use keys
 use names
+use lend
 use ../vpn/packet_rules
 use ../vpn/routes
 use ../vpn/approvers
@@ -51,7 +53,7 @@ fn max_endpoints() = 32
 
 fn random_picks_qs() = 64
 
-fn coordinator_new(key_material) = {guests: Nil, geo: geoip.geo_none(), blocked: map_new(), presence: map_new(), maint: map_new(), v6: names.names_default_v6(), v6_mark: false, key_material: key_material, keys: map_new(), nodes: map_new(), sessions: map_new(), enrolled_having: map_new(), next_generation: 1, pool: names.pool(), dns: names.dns(), relays: Nil, qs: map_new(), has_policy: false, policy: policy.empty(), views: map_new(), queues: map_new(), release: release_none(), requests: map_new(), next_request: 1, help: map_new()}
+fn coordinator_new(key_material) = {lends: lend.lnd_new(), guests: Nil, geo: geoip.geo_none(), blocked: map_new(), presence: map_new(), maint: map_new(), v6: names.names_default_v6(), v6_mark: false, key_material: key_material, keys: map_new(), nodes: map_new(), sessions: map_new(), enrolled_having: map_new(), next_generation: 1, pool: names.pool(), dns: names.dns(), relays: Nil, qs: map_new(), has_policy: false, policy: policy.empty(), views: map_new(), queues: map_new(), release: release_none(), requests: map_new(), next_request: 1, help: map_new()}
 
 # 16 §7: access requests (JumpServer tickets). A session rule with action "request" grants nothing until a request of
 # that user for that device has been approved by enough different people (consent_rules.src); expired requests are
@@ -132,11 +134,18 @@ fn endpoints(xs) = seq_take(seq_map(seq_filter(seq_map(xs, fn(t) => address.read
 
 fn did_of(pub) = identity.id_text(identity.device_id(pub.sgn))
 
-priv fn node_empty() = {did: "", sgn: "", exchange: "", tenant: "", hostname: "", fqdn: "", ipv4: "", ipv6: "", index: 0, endpoints: Nil, tags: Nil, is_ephemeral: false, qs: "", user_name: "", caps: Nil, advertised: Nil, approved: Nil, auto: Nil, nk: {sequence: 0, expires: 0}, geo: geoip.geo_nowhere(), pq_key: ""}
+priv fn node_empty() = {did: "", sgn: "", exchange: "", tenant: "", hostname: "", fqdn: "", ipv4: "", ipv6: "", index: 0, endpoints: Nil, tags: Nil, is_ephemeral: false, qs: "", user_name: "", caps: Nil, advertised: Nil, approved: Nil, auto: Nil, nk: {sequence: 0, expires: 0, keep: false}, geo: geoip.geo_nowhere(), pq_key: "", proof: "", proof_seq: 0}
 
 fn node_by_did(c, did) = map_get_or(c.nodes, did, node_empty())
 
-fn info(n, has_grant, grant) = {signing_key: n.sgn, exchange_key: n.exchange, tenant: n.tenant, hostname: n.hostname, fqdn: n.fqdn, ipv4: n.ipv4, ipv6: n.ipv6, endpoints: n.endpoints, tags: n.tags, ephemeral: n.is_ephemeral, quicksupport_id: n.qs, user: n.user_name, has_session: has_grant, session_grant: grant, vpn: {capabilities: n.caps, primary_routes: primary(n), packet_filter: Nil, resources: Nil, split_dns: Nil, pq_key: n.pq_key}}
+# Whose machine it is. An account is a network of its own (16 §15), so the machines that joined through it belong to the
+# same person even though their keys name no user; a machine that came by an invitation is a guest and has no owner.
+fn coordinator_owner(n) =
+    if n.user_name != "" then n.user_name
+    else if ctl_is_account(n.tenant) and (n.tags == ["tag:account"] or n.tags == [coordinator_remote_only_tag()]) then n.tenant
+    else ""
+
+fn info(n, has_grant, grant) = {signing_key: n.sgn, exchange_key: n.exchange, tenant: n.tenant, hostname: n.hostname, fqdn: n.fqdn, ipv4: n.ipv4, ipv6: n.ipv6, endpoints: n.endpoints, tags: n.tags, ephemeral: n.is_ephemeral, quicksupport_id: n.qs, user: coordinator_owner(n), has_session: has_grant, session_grant: grant, vpn: {capabilities: n.caps, primary_routes: primary(n), packet_filter: Nil, resources: Nil, split_dns: Nil, dns_records: Nil, pq_key: n.pq_key, proof: n.proof, proof_seq: n.proof_seq, secure_dns: "", ssh_rules: Nil, certificates: false, share_rules: Nil, lent: 0}}
 
 # The same for another node, with "offline/1" among its capabilities while it has no session here. Every node that is
 # not ephemeral stays in the map while it is away, so without the mark it would look connected.
@@ -146,7 +155,7 @@ priv fn info_of(c, n, has_grant, grant) =
     let i = info(n, has_grant, grant) in
     if map_has(c.sessions, n.did) == 1 then i else {i with vpn: {i.vpn with capabilities: seq_concat(i.vpn.capabilities, [crd_offline()])}}
 
-fn node_policy(n) = {id: n.did, user: n.user_name, ips: seq_map(seq_filter([n.ipv4, n.ipv6], fn(t) => t != ""), fn(t) => (address.read_ip(t)).ip), tags: n.tags, country: n.geo.country}
+fn node_policy(n) = {id: n.did, user: coordinator_owner(n), ips: seq_map(seq_filter([n.ipv4, n.ipv6], fn(t) => t != ""), fn(t) => (address.read_ip(t)).ip), tags: n.tags, country: n.geo.country, nets: seq_flatten(seq_map(primary(n), fn(t) => let c = routes.cidr_parse(t) in if c.ok then [c.c] else Nil))}
 
 # ---- General VPN
 #
@@ -168,11 +177,14 @@ fn with_auto(c) = {c with nodes: map_fold(c.nodes, c.nodes, fn(acc, d, n) => if 
 
 fn vpn_node(n) = ctl_vpn_capable(n.caps)
 
-# Capabilities and advertised routes of an enrolled node (already checked with routes.advertised_check).
-# Item 96, tunnel-pq/1: the ML-KEM key the node sent in its EnrollRequest goes to its peers in NodeInfo field 205.
-# It lives only while the node is connected (each enrollment brings a new one); it is not saved with the state.
-fn set_pq(c, did, k) = if map_has(c.nodes, did) == 0 or (node_by_did(c, did)).pq_key == k then c else reconcile({c with nodes: map_put(c.nodes, did, {(node_by_did(c, did)) with pq_key: k})})
+# What comes in the EnrollRequest beside the basic fields: capabilities, advertised routes (already checked with
+# routes.advertised_check), the ML-KEM key (item 96, tunnel-pq/1; NodeInfo field 205; it lives only while the node is
+# connected and is not saved) and the proof (16 §31: this server only carries it; it is what it protects them from).
+# It enters with the enrollment itself: announced in a second step, a machine coming back would be, for an instant, one
+# without a proof, and a network with the lock on would drop it and its sessions.
+fn coordinator_extra_none() = {caps: Nil, advertised: Nil, pq_key: "", proof: "", proof_seq: 0}
 
+# New capabilities and routes of a node already enrolled.
 fn set_vpn(c, did, caps, advertised) = if map_has(c.nodes, did) == 0 then c else let n = {(node_by_did(c, did)) with caps: caps, advertised: advertised} in reconcile({c with nodes: map_put(c.nodes, did, {n with auto: auto_routes(c, n)})})
 
 # A device by DeviceId, FQDN or hostname: {found, did}.
@@ -218,7 +230,7 @@ fn routes_revoke(c, who, cidr0) =
 fn routes_list(c) = map_fold(c.nodes, Nil, fn(acc, d, n) => if n.advertised == Nil and n.approved == Nil then acc else Cons({fqdn: n.fqdn, advertised: n.advertised, approved: n.approved}, acc))
 
 # The node's own NodeInfo with its inbound packet filter (only for vpn/1 nodes): the coordinator compiles the
-# tenant's acls for it; a policy error gives no rule at all (fail closed).
+# tenant's acls for it; no rule or a policy error closes it (packet_rules.deny_all).
 fn self_info(c, did) =
     let n = node_by_did(c, did) in
     let i = info(n, false, ctl_grant_empty()) in
@@ -226,8 +238,9 @@ fn self_info(c, did) =
         i
     else
         let all = seq_map(of_tenant(c, n.tenant), fn(x) => node_policy(x)) in
-        let r = packet_rules.rules_for(c.policy, c.has_policy, node_policy(n), all) in
-        {i with vpn: {i.vpn with packet_filter: if r.ok then r.wire else Nil, split_dns: if c.has_policy then seq_map(c.policy.split_dns, fn(x) => x.domain + "|" + seq_fold(x.servers, "", fn(acc, s) => if acc == "" then s else acc + "," + s)) else Nil, resources: if c.has_policy then seq_map(policy.policy_resources_for(c.policy, node_policy(n)), fn(x) => x.name + "|" + x.address + "|" + x.ports) else Nil}}
+        let strangers = loans_of(c, did, n) != Nil or seq_any(guests_of(c, did), fn(g) => g.tenant != n.tenant) == 1 in
+        let r = if strangers and not c.has_policy then {ok: true, err: "", wire: packet_rules.rules_of_peers(node_policy(n), seq_filter(all, fn(x) => x.id != did))} else packet_rules.rules_for(c.policy, c.has_policy, node_policy(n), all) in
+        {i with vpn: {i.vpn with certificates: true, share_rules: (policy.policy_shares_for(c.policy, c.has_policy, node_policy(n), all)).xs, packet_filter: seq_concat(r.wire, loan_rules(c, n)), split_dns: if c.has_policy then seq_map(c.policy.split_dns, fn(x) => x.domain + "|" + seq_fold(x.servers, "", fn(acc, s) => if acc == "" then s else acc + "," + s)) else Nil, ssh_rules: if c.has_policy then (policy.policy_ssh_for(c.policy, node_policy(n), all)).xs else Nil, secure_dns: if c.has_policy then c.policy.secure_dns else "", dns_records: if c.has_policy then seq_map(c.policy.dns_records, fn(x) => x.name + "|" + x.address) else Nil, resources: if c.has_policy then seq_map(policy.policy_resources_for(c.policy, node_policy(n)), fn(x) => x.name + "|" + x.address + "|" + x.ports) else Nil}}
 
 fn of_tenant(c, tenant) = map_fold(c.nodes, Nil, fn(acc, d, n) => if n.tenant == tenant then Cons(n, acc) else acc)
 
@@ -240,19 +253,112 @@ fn coordinator_remote_only(n) = seq_any(n.tags, fn(t) => t == coordinator_remote
 
 # Guest pairs: {a, b, until}: a logged-in account looked up b by its ID; the two
 # nodes see each other until "until" (unix seconds), without joining each other's network. At most 10000.
-fn coordinator_guest_add(c, a, b, until) = if a == b or count(c.guests) >= 10000 then c else reconcile({c with guests: seq_concat(seq_filter(c.guests, fn(g) => not (g.a == a and g.b == b)), [{a: a, b: b, until: until}])})
+fn coordinator_guest_add(c, a, b, until) =
+    if a == b or count(c.guests) >= 10000 then
+        c
+    else
+        reconcile({c with guests: seq_concat(seq_filter(c.guests, fn(g) => not (g.a == a and g.b == b)), [{a: a, b: b, until: until}])})
 
-fn coordinator_guest_sweep(c, now_s) = if seq_any(c.guests, fn(g) => g.until <= now_s) == 0 then c else reconcile({c with guests: seq_filter(c.guests, fn(g) => g.until > now_s)})
+fn coordinator_guest_sweep(c, now_s) =
+    if seq_any(c.guests, fn(g) => g.until <= now_s) == 0 then
+        c
+    else
+        reconcile({c with guests: seq_filter(c.guests, fn(g) => g.until > now_s)})
 
 priv fn guests_of(c, did) = seq_fold(c.guests, Nil, fn(acc, g) => let o = if g.a == did then g.b else if g.b == did then g.a else "" in if o == "" or map_has(c.nodes, o) == 0 or seq_any(acc, fn(x) => x.did == o) == 1 then acc else seq_concat(acc, [node_by_did(c, o)]))
+
+# How the machine did calls the machine n of another network: by name, or by address when its own network has that name.
+fn coordinator_address_for(c, did, n) =
+    let taken = map_has(c.dns.names, names.names_key((node_by_did(c, did)).tenant, n.fqdn)) == 1 in
+    if n.ipv4 != "" and (taken or n.fqdn == "") then n.ipv4 else if n.fqdn != "" then n.fqdn else n.hostname
 
 # The node of a nine-digit ID in any tenant (for the guest pair): {found, did}.
 fn coordinator_find_id(c, id) = map_fold(c.nodes, {found: false, did: ""}, fn(acc, d, n) => if acc.found or n.qs == "" or n.qs != id then acc else {found: true, did: d})
 
+# ---- Loans (16 §35, item T11): a machine of one network shown to the machines of another
+
+fn coordinator_can_lend(n) = vpn_node(n) and seq_any(n.caps, fn(x) => x == ctl_cap_lend()) == 1 and not n.is_ephemeral and not coordinator_remote_only(n)
+
+priv fn lent_ones(c) = seq_filter(c.lends.xs, fn(x) => map_has(c.nodes, x.did) == 1 and (node_by_did(c, x.did)).tenant != x.tenant and coordinator_can_lend(node_by_did(c, x.did)))
+
+priv fn borrowers(c, tenant) = seq_filter(of_tenant(c, tenant), fn(n) => coordinator_can_lend(n))
+
+# What the machine did sees because of loans: {did, i}. A loan with a list of ports leaves the remote session closed.
+priv fn loans_of(c, did, me) =
+    if c.lends.xs == Nil or not coordinator_can_lend(me) then
+        Nil
+    else
+        let ones = lent_ones(c) in
+        let shape = fn(n, has, how) => let i = info_of(c, n, has, ctl_grant_empty()) in {i with vpn: {i.vpn with primary_routes: Nil, lent: how}} in
+        let mine = seq_map(seq_filter(ones, fn(x) => x.tenant == me.tenant), fn(x) => let n = node_by_did(c, x.did) in {did: x.did, i: {(shape(n, false, 1)) with fqdn: coordinator_loan_name(c, me.tenant, n)}}) in
+        let theirs = seq_flatten(seq_map(seq_filter(ones, fn(x) => x.did == did), fn(x) => seq_map(borrowers(c, x.tenant), fn(n) => {did: n.did, i: shape(n, x.ports != "", 2)}))) in
+        seq_concat(mine, theirs)
+
+# The machine keeps its name in the other network, unless that network already has one with it.
+fn coordinator_loan_name(c, tenant, n) =
+    if map_has(c.dns.names, names.names_key(tenant, n.fqdn)) == 0 then n.fqdn
+    else let k = seq_fold(seq_range(0, count(n.fqdn)), 0 - 1, fn(acc, i) => if acc < 0 and at(n.fqdn, i) == "." then i else acc) in if k < 1 then n.fqdn else slice(n.fqdn, 0, if k > 57 then 57 else k) + "-" + slice(oct_to_hex(crypto.crypto_sha256(n.did)), 0, 4) + slice(n.fqdn, k, count(n.fqdn))
+
+priv fn cidrs_of(n) = seq_map((node_policy(n)).ips, fn(ip) => address.ip_text(ip) + (if ip.v == 4 then "/32" else "/128"))
+
+priv fn loan_rules(c, n) =
+    if c.lends.xs == Nil then Nil
+    else seq_flatten(seq_map(seq_filter(lent_ones(c), fn(x) => x.did == n.did), fn(x) => lend.lnd_rules(x.ports, seq_flatten(seq_map(borrowers(c, x.tenant), cidrs_of)), cidrs_of(n))))
+
+priv fn lend_fail(c, e) = {ok: false, err: e, c: c, text: ""}
+
+priv fn lendable(c, did) =
+    if map_has(c.nodes, did) == 1 and coordinator_can_lend(node_by_did(c, did)) then
+        ""
+    else
+        "this machine cannot be lent: its network (VPN) is off, or its LumeDesk is too old"
+
+# The owner asks for a code for a machine of the own network.
+fn coordinator_lend_offer(c, tenant, who, ports, random, now_s) =
+    let w = coordinator_resolve_in(c, tenant, who) in
+    if tenant == "" or not w.found then lend_fail(c, "this network has no machine called " + who)
+    else if lendable(c, w.did) != "" then lend_fail(c, lendable(c, w.did))
+    else let o = lend.lnd_offer(c.lends, w.did, ports, random, now_s) in if not o.ok then lend_fail(c, o.err) else {ok: true, err: "", c: {c with lends: o.st}, text: o.code}
+
+# Someone of another network brings the code.
+fn coordinator_lend_accept(c, tenant, code, now_s) =
+    let t = lend.lnd_take(c.lends, code, now_s) in
+    if tenant == "" or not t.ok then lend_fail(c, if t.err == "" then "this account has no network" else t.err)
+    else if map_has(c.nodes, t.did) == 0 then lend_fail(c, "that machine is gone")
+    else if (node_by_did(c, t.did)).tenant == tenant then lend_fail(c, "that machine is already in this network")
+    else coordinator_lend_add({c with lends: t.st}, t.did, tenant, t.ports, now_s)
+
+fn coordinator_lend_add(c, did, tenant, ports, now_s) =
+    let n = node_by_did(c, did) in
+    if tenant == "" or of_tenant(c, tenant) == Nil then lend_fail(c, "the other network has no machine")
+    else if lendable(c, did) != "" then lend_fail(c, lendable(c, did))
+    else if n.tenant == tenant then lend_fail(c, "that machine is already in this network")
+    else
+        let a = lend.lnd_add(c.lends, did, tenant, ports, now_s) in
+        if not a.ok then lend_fail(c, a.err) else {ok: true, err: "", c: reconcile({c with lends: a.st}), text: coordinator_loan_name(c, tenant, n)}
+
+# Ends a loan: the network that lent it or the one that borrowed it ("" = the operator).
+fn coordinator_lend_remove(c, tenant, id) =
+    let w = seq_filter(c.lends.xs, fn(x) => x.id == id and (tenant == "" or x.tenant == tenant or (node_by_did(c, x.did)).tenant == tenant)) in
+    if w == Nil then lend_fail(c, "no loan with that number")
+    else {ok: true, err: "", c: reconcile({c with lends: lend.lnd_remove(c.lends, id)}), text: (node_by_did(c, (seq_nth(w, 0)).did)).fqdn}
+
+fn coordinator_lends_text(c, tenant) =
+    let line = fn(x) =>
+        let n = node_by_did(c, x.did) in
+        str(x.id) + "  " + (if tenant == "" then (if n.fqdn == "" then x.did else n.fqdn) + "  " + n.tenant + " -> " + x.tenant else if x.tenant == tenant then "borrowed  " + coordinator_loan_name(c, tenant, n) else "lent      " + n.fqdn) + "  ports " + (if x.ports == "" then "all" else x.ports) + (if map_has(c.nodes, x.did) == 1 and coordinator_can_lend(n) then "" else "  (not working now: its network is off)") in
+    let xs = seq_filter(c.lends.xs, fn(x) => tenant == "" or x.tenant == tenant or (node_by_did(c, x.did)).tenant == tenant) in
+    if xs == Nil then "no loans" else seq_fold(seq_take(xs, 200), "", fn(acc, x) => acc + (if acc == "" then "" else chr(10)) + line(x))
+
+# A machine of another network is there for a remote session only: no VPN, no routes of its network.
+priv fn guest_info(i) = {i with vpn: {i.vpn with primary_routes: Nil, capabilities: seq_filter(i.vpn.capabilities, fn(x) => x != ctl_cap_vpn())}}
+
 fn visible_list(c, did) =
     let me = node_by_did(c, did) in
-    let guests = seq_map(seq_filter(guests_of(c, did), fn(n) => n.tenant != me.tenant or coordinator_remote_only(n) or coordinator_remote_only(me)), fn(n) => {did: n.did, i: info_of(c, n, false, ctl_grant_empty())}) in
-    seq_concat(visible_tenant(c, did, me), guests)
+    let guests = seq_map(seq_filter(guests_of(c, did), fn(n) => n.tenant != me.tenant or coordinator_remote_only(n) or coordinator_remote_only(me)), fn(n) => {did: n.did, i: guest_info(info_of(c, n, false, ctl_grant_empty()))}) in
+    # a machine both lent and looked up by its ID is shown once, with the VPN of the loan and the password of the lookup
+    let loans = seq_map(loans_of(c, did, me), fn(l) => if seq_any(guests, fn(g) => g.did == l.did) == 1 then {l with i: {l.i with has_session: false, session_grant: ctl_grant_empty()}} else l) in
+    seq_concat(visible_tenant(c, did, me), seq_concat(loans, seq_filter(guests, fn(g) => seq_any(loans, fn(l) => l.did == g.did) == 0)))
 
 priv fn visible_tenant(c, did, me) =
     let others = if coordinator_remote_only(me) then Nil else seq_filter(of_tenant(c, me.tenant), fn(n) => n.did != did and not coordinator_remote_only(n)) in
@@ -355,10 +461,16 @@ fn find_qs(c, did, text) =
 priv fn rejects(c, code, err) = {ok: false, code: code, err: err, c: c, generation: 0, me: ctl_node_empty(), mesh_peers: Nil, relays: Nil, audit: [{kind: "enrollment_denied", outcome: "denied", detail: err}]}
 
 # Inscrição pela pré-chave (token ldk_/odk_ com o segredo).
-fn enroll(c, req, pub, now_ms) = enroll_having(c, keys.split(req.preauth_key), false, req, pub, now_ms)
+fn enroll(c, req, pub, now_ms) = enroll_having(c, keys.keys_split(req.preauth_key), false, req, pub, now_ms)
 
 # Inscrição por link de implantação já resgatado (rmm/links.src): só o prefixo da pré-chave, sem o segredo.
 fn enroll_per_link(c, prefix, req, pub, now_ms) = enroll_having(c, {ok: prefix != "", prefix: prefix, key_material: ""}, true, req, pub, now_ms)
+
+# 16 §36: the server checked the identity token; the one-use key made from the rule exists only inside this call.
+fn coordinator_enroll_identity(c, rule, req, pub, random, now_ms) =
+    let k = create_key(c, rule.tenant, "", false, rule.ephemeral, rule.tags, 0 - 1, random) in
+    if not k.ok then rejects(c, ctl_error_internal(), k.err)
+    else let r = enroll(k.c, {req with preauth_key: k.token}, pub, now_ms) in {r with c: {r.c with keys: c.keys}}
 
 # Whether this key lets a new device in: {ok, err, k}.
 priv fn enroll_key(c, s, trust, now_ms) =
@@ -370,6 +482,12 @@ priv fn enroll_key(c, s, trust, now_ms) =
         let k = map_get_or(c.keys, s.prefix, keys.key_empty()) in
         let u = keys.usable(k, now_ms / 1000) in
         if not trust and not keys.does_check(k, s.key_material) then {ok: false, err: keys.e_invalid(), k: k} else {ok: u.ok, err: u.err, k: k}
+
+# The key the peers get when a known device enrolls again: one that expired stays marked as expired until the device
+# rotates it. Coming back with the old key must not make it valid again, not even until the next check.
+priv fn key_shown(n, key, now_s) =
+    let stale = machine.mark_as_key_stale(key) in
+    if n.nk.sequence > 0 and (n.exchange == stale or (n.nk.expires > 0 and not n.nk.keep and now_s >= n.nk.expires)) then stale else key
 
 fn enroll_having(c, s, trust, req, pub, now_ms) =
     let did = identity.id_text(identity.device_id(pub.sgn)) in
@@ -406,7 +524,8 @@ fn enroll_having(c, s, trust, req, pub, now_ms) =
                     let c1 = release_qs({c with pool: a.p, keys: keys1, dns: if exists then names.remove(c.dns, previous.tenant, previous.fqdn) else c.dns}, did) in
                     let g = c1.next_generation in
                     let r = names.names_register(c1.dns, k.tenant, did, req.hostname, e.ipv4, e.ipv6) in
-                    let n = {did: did, sgn: pub.sgn, exchange: pub.exchange, tenant: k.tenant, hostname: r.label, fqdn: r.fqdn, ipv4: e.ipv4, ipv6: e.ipv6, index: a.index, endpoints: endpoints(req.endpoints), tags: k.tags, is_ephemeral: k.ephem, qs: qa.id, user_name: k.user_name, caps: Nil, advertised: Nil, approved: if exists then previous.approved else Nil, auto: Nil, nk: if exists then previous.nk else {sequence: 0, expires: 0}, geo: geoip.geo_of_endpoints(c.geo, endpoints(req.endpoints)), pq_key: ""} in
+                    let n0 = {did: did, sgn: pub.sgn, exchange: key_shown(previous, pub.exchange, now_ms / 1000), tenant: k.tenant, hostname: r.label, fqdn: r.fqdn, ipv4: e.ipv4, ipv6: e.ipv6, index: a.index, endpoints: endpoints(req.endpoints), tags: k.tags, is_ephemeral: k.ephem, qs: qa.id, user_name: k.user_name, caps: req.extra.caps, advertised: req.extra.advertised, approved: if exists then previous.approved else Nil, auto: Nil, nk: if exists then previous.nk else {sequence: 0, expires: 0, keep: false}, geo: geoip.geo_of_endpoints(c.geo, endpoints(req.endpoints)), pq_key: req.extra.pq_key, proof: req.extra.proof, proof_seq: req.extra.proof_seq} in
+                    let n = {n0 with auto: auto_routes(c1, n0)} in
                     let c2 = {c1 with next_generation: g + 1, sessions: map_put(c1.sessions, did, g), enrolled_having: map_put(c1.enrolled_having, did, used_prefix), qs: if qa.id != "" then map_put(c1.qs, key_qs(k.tenant, qa.id), did) else c1.qs, dns: r.d, nodes: map_put(c1.nodes, did, n)} in
                     let c3 = sign(reconcile(unsubscribe(c2, did)), did) in
                     {ok: true, code: 0, err: "", c: c3, generation: g, me: info(n, false, ctl_grant_empty()), mesh_peers: shown(c3, did), relays: tickets(c3, did, now_ms), audit: [{kind: "node_enrolled", outcome: "ok", detail: n.fqdn + " (" + n.ipv4 + ")"}]}
@@ -435,7 +554,7 @@ fn coordinator_remove_node(c, who, now_ms) =
         let did = w.did in
         let n = node_by_did(c, did) in
         let c1 = release_qs(unsubscribe({c with sessions: map_remove(c.sessions, did)}, did), did) in
-        {ok: true, err: "", fqdn: n.fqdn, c: reconcile({c1 with nodes: map_remove(c1.nodes, did), enrolled_having: map_remove(c1.enrolled_having, did), dns: names.remove(c1.dns, n.tenant, n.fqdn), pool: names.release(c1.pool, n.index, now_ms)})}
+        {ok: true, err: "", fqdn: n.fqdn, c: reconcile({c1 with lends: lend.lnd_forget(c1.lends, did), nodes: map_remove(c1.nodes, did), enrolled_having: map_remove(c1.enrolled_having, did), dns: names.remove(c1.dns, n.tenant, n.fqdn), pool: names.release(c1.pool, n.index, now_ms)})}
 
 # ---- Blocking a device (infra review, 11/12/2026)
 # A blocked device is refused by its identity, whatever key it brings, until it is unblocked. Blocking takes it out of
@@ -515,10 +634,19 @@ fn coordinator_with_geo(c, db) = reconcile({c with geo: db, nodes: map_fold(c.no
 fn coordinator_set_exchange(c, did, key) = if map_has(c.nodes, did) == 0 then c else reconcile({c with nodes: map_put(c.nodes, did, {(node_by_did(c, did)) with exchange: key})})
 
 # An accepted rotation: the new key and its sequence and expiry, kept in the persisted state.
-fn coordinator_set_node_key(c, did, key, sequence, expires) = if map_has(c.nodes, did) == 0 then c else reconcile({c with nodes: map_put(c.nodes, did, {(node_by_did(c, did)) with exchange: key, nk: {sequence: sequence, expires: expires}})})
+fn coordinator_set_node_key(c, did, key, sequence, expires) = if map_has(c.nodes, did) == 0 then c else reconcile({c with nodes: map_put(c.nodes, did, {(node_by_did(c, did)) with exchange: key, nk: {sequence: sequence, expires: expires, keep: (node_by_did(c, did)).nk.keep}})})
+
+# 01 §4.8 (T12): a machine whose key does not expire, for servers nobody logs in to. Only the expiry is ignored: the
+# machine still rotates its key, and blocking or removing it works as always. The mark lives in the machine's record,
+# so removing the machine drops it. Taking the mark away applies an expiry that has already passed. {ok, c}
+fn coordinator_key_keep(c, did, on) =
+    let n = node_by_did(c, did) in
+    if map_has(c.nodes, did) == 0 then {ok: false, c: c} else {ok: true, c: {c with nodes: map_put(c.nodes, did, {n with nk: {n.nk with keep: on}})}}
+
+fn coordinator_key_kept(c, did) = (node_by_did(c, did)).nk.keep
 
 # Nodes whose rotated key expired and is still published as valid (the server marks them with the expired prefix).
-fn coordinator_expired_keys(c, now_s) = map_fold(c.nodes, Nil, fn(acc, d, n) => if n.nk.expires > 0 and now_s >= n.nk.expires and oct_take(n.exchange, 6) != "\x6d\xa7\x74\xd5\xd7\x74" then Cons(d, acc) else acc)
+fn coordinator_expired_keys(c, now_s) = map_fold(c.nodes, Nil, fn(acc, d, n) => if n.nk.expires > 0 and not n.nk.keep and now_s >= n.nk.expires and oct_take(n.exchange, 6) != "\x6d\xa7\x74\xd5\xd7\x74" then Cons(d, acc) else acc)
 
 fn set_up_policy(c, has, p) = reconcile(with_auto({c with has_policy: has, policy: p}))
 
@@ -547,7 +675,7 @@ fn base() = (create_key((create_key(coordinator_new(oct_repeat(9, 32)), "acme", 
 
 fn tok(b) = (keys.create("acme", "", true, false, ["tag:default"], 0 - 1, oct_repeat(b, 32))).token
 
-fn enroll_req(t, h) = {preauth_key: t, hostname: h, endpoints: ["192.168.1.10:41641", "0.0.0.0:1", "224.0.0.1:5", "10.0.0.1:0"], quicksupport_id: ""}
+fn enroll_req(t, h) = {preauth_key: t, hostname: h, endpoints: ["192.168.1.10:41641", "0.0.0.0:1", "224.0.0.1:5", "10.0.0.1:0"], quicksupport_id: "", extra: coordinator_extra_none()}
 
 # 1: "Runner 01!" -> runner-01.lume, primeiro IP 100.64.0.1; chave de uso único na segunda máquina é recusada;
 # o efêmero desconectado sai do netmap e do DNS.
@@ -578,7 +706,7 @@ fn test_crd_reconnect() =
 fn test_crd_revoked() =
     let c0 = base() in
     let a = enroll(c0, enroll_req(tok(1), "pc"), pub(10), 0) in
-    let s = keys.split(tok(1)) in
+    let s = keys.keys_split(tok(1)) in
     let r = enroll(revoke_key(a.c, s.prefix), enroll_req(tok(1), "pc"), pub(10), 0) in
     let o = enroll(revoke_key(a.c, s.prefix), enroll_req(tok(1), "pc2"), pub(11), 0) in
     a.ok and r.ok and r.me.ipv4 == a.me.ipv4 and r.me.fqdn == a.me.fqdn and not o.ok and o.err == "invalid pre-auth key"
@@ -594,7 +722,7 @@ fn test_crd_block_device() =
     let refused = enroll(k.c, enroll_req(tok(1), "b"), pub(11), 6000) in
     let other = enroll(k.c, enroll_req(tok(1), "a"), pub(10), 6000) in
     let third = enroll(k.c, enroll_req(tok(1), "c"), pub(12), 6000) in
-    let u = coordinator_unblock(revoke_key(k.c, (keys.split(tok(1))).prefix), did(11)) in
+    let u = coordinator_unblock(revoke_key(k.c, (keys.keys_split(tok(1))).prefix), did(11)) in
     let back = enroll(u.c, enroll_req(tok(1), "b"), pub(11), 7000) in
     k.ok and k.did == did(11) and not signed(k.c, did(11)) and map_has(k.c.nodes, did(11)) == 0 and (seq_nth(seq_nth(l.batches, 0), 0)).n == ctl_delta_peer_removed() and not refused.ok and refused.err == e_blocked() and other.ok and third.ok and third.me.ipv4 != b.me.ipv4 and u.ok and back.ok and back.me.ipv4 == b.me.ipv4 and back.me.fqdn == b.me.fqdn and not (coordinator_block(k.c, did(11), 0)).ok and not (coordinator_unblock(s, "b")).ok
 
@@ -642,7 +770,7 @@ fn test_crd_tenant_change() =
 # 7: QuickSupport: ID atribuído, visível só no tenant, expira com o host; solicitante removido recebe vazio (§9.2-10).
 fn test_crd_quicksupport() =
     let a = enroll(with_beta(base()), enroll_req(tok(1), "tecnico"), pub(10), 0) in
-    let r = {preauth_key: (keys.create("acme", "", false, true, ["tag:qs"], 0 - 1, oct_repeat(2, 32))).token, hostname: "host", endpoints: Nil, quicksupport_id: "123456789"} in
+    let r = {preauth_key: (keys.create("acme", "", false, true, ["tag:qs"], 0 - 1, oct_repeat(2, 32))).token, hostname: "host", endpoints: Nil, quicksupport_id: "123456789", extra: coordinator_extra_none()} in
     let h = enroll(a.c, r, pub(11), 0) in
     let x = enroll(h.c, enroll_req(tok_b(), "x"), pub(12), 0) in
     let found = find_qs(x.c, did(10), "123 456 789") in
@@ -654,7 +782,7 @@ fn test_crd_quicksupport() =
 # Melhoria do 10 §9 item 7: o registro de IDs é por tenant. Dois tenants recebem o mesmo número proposto; um segundo
 # host do mesmo tenant recebe outro; cada técnico acha só o host do próprio tenant.
 fn test_crd_quicksupport_per_tenant() =
-    let qs = fn(t, h) => {preauth_key: t, hostname: h, endpoints: Nil, quicksupport_id: "123456789"} in
+    let qs = fn(t, h) => {preauth_key: t, hostname: h, endpoints: Nil, quicksupport_id: "123456789", extra: coordinator_extra_none()} in
     let a = enroll(with_beta(base()), qs((keys.create("acme", "", false, true, ["tag:qs"], 0 - 1, oct_repeat(2, 32))).token, "acme-host"), pub(11), 0) in
     let b = enroll(a.c, qs(tok_b(), "beta-host"), pub(12), 0) in
     let a2 = enroll(b.c, qs(tok(1), "acme-host2"), pub(13), 0) in
@@ -704,6 +832,90 @@ fn test_crd_vpn_routes_and_filter() =
     let me = self_info(ap.c, did(10)) in
     let rv = routes_revoke(ap.c, "router", "192.168.1.0/24") in
     before.capabilities == ["vpn/1"] and before.primary_routes == Nil and ap.ok and not bad.ok and after.primary_routes == ["192.168.1.0/24"] and count(sent) == 1 and count(me.vpn.packet_filter) == 1 and (seq_nth(me.vpn.packet_filter, 0)).srcs == ["198.19.0.0/16", "fd87:5ff5:7a5a::/48"] and (seq_nth(shown(rv.c, did(12)), 0)).vpn.primary_routes == Nil and (seq_nth(routes_list(ap.c), 0)).approved == ["192.168.1.0/24"]
+
+# 15 (T9): the extra DNS records of the policy reach a vpn/1 machine; without a policy there is none.
+# 16 (T6): who may enter a machine by SSH reaches only that machine, with the addresses the policy names.
+fn test_crd_ssh_rules() =
+    let p = (policy.policy_parse("{\"ssh\":[{\"action\":\"accept\",\"src\":[\"*\"],\"dst\":[\"*\"],\"users\":[\"ana\"]}]}")).p in
+    let a = enroll(set_up_policy(base(), true, p), enroll_req(tok(1), "laptop"), pub(10), 0) in
+    let b = enroll(a.c, enroll_req(tok(1), "server"), pub(11), 0) in
+    let c = set_vpn(set_vpn(b.c, did(10), ["vpn/1"], Nil), did(11), ["vpn/1"], Nil) in
+    let of_11 = (self_info(c, did(11))).vpn.ssh_rules in
+    let ip = map_get_or(map_fold(c.nodes, map_new(), fn(acc, d, n) => map_put(acc, n.did, n.ipv4)), did(10), "") in
+    count(of_11) == 1 and slice(seq_nth(of_11, 0), count(ip), count(seq_nth(of_11, 0))) == "|ana|accept|0|" and (self_info(set_up_policy(c, false, p), did(11))).vpn.ssh_rules == Nil
+
+# 16 (T5): without "shares" in the policy only the machines of the same person open a shared folder.
+fn test_crd_share_rules() =
+    let p = (policy.policy_parse("{\"shares\":[{\"src\":[\"*\"],\"dst\":[\"*\"],\"names\":[\"docs\"],\"access\":\"rw\"}]}")).p in
+    let a = enroll(set_up_policy(base(), true, p), enroll_req(tok(1), "laptop"), pub(10), 0) in
+    let b = enroll(a.c, enroll_req(tok(1), "server"), pub(11), 0) in
+    let c = set_vpn(set_vpn(b.c, did(10), ["vpn/1"], Nil), did(11), ["vpn/1"], Nil) in
+    let of_11 = fn(x) => (self_info(x, did(11))).vpn.share_rules in
+    let ip = map_get_or(map_fold(c.nodes, map_new(), fn(acc, d, n) => map_put(acc, n.did, n.ipv4)), did(10), "") in
+    of_11(c) == [ip + "|docs|rw"]
+
+# Machines of one account are of one person: they open each other's folders and send files; a guest with an invitation
+# of that network and a machine of a common network without a user do not.
+fn test_crd_account_owner() =
+    let t = "acct-00112233aabbccdd" in
+    let join = fn(c, tenant, tag, b, name, p) => let k = create_key(c, tenant, "", false, false, [tag], 0 - 1, oct_repeat(b, 32)) in (enroll(k.c, enroll_req(k.token, name), pub(p), 0)).c in
+    let c0 = join(join(join(join(base(), t, "tag:account", 5, "home", 10), t, "tag:account", 6, "laptop", 11), t, "tag:default", 7, "guest", 12), t, coordinator_remote_only_tag(), 8, "shop", 13) in
+    let c1 = set_vpn(set_vpn(c0, did(10), ["vpn/1"], Nil), did(12), ["vpn/1"], Nil) in
+    let who = fn(i) => coordinator_owner(node_by_did(c1, did(i))) in
+    let ip = (node_by_did(c1, did(11))).ipv4 in
+    let common = join(base(), "acme", "tag:account", 9, "pc", 10) in
+    who(10) == t and who(11) == t and who(12) == "" and who(13) == t and (self_info(c1, did(10))).user == t and (self_info(c1, did(12))).user == "" and (self_info(c1, did(10))).vpn.share_rules == [ip + "|*|rw"] and (self_info(c1, did(12))).vpn.share_rules == Nil and coordinator_owner(node_by_did(common, did(10))) == ""
+
+# 15 (T10): the encrypted DNS of the policy reaches a vpn/1 machine; without a policy there is none.
+fn test_crd_secure_dns() =
+    let p = (policy.policy_parse("{\"secure_dns\":{\"name\":\"dns.google\",\"servers\":[\"8.8.8.8\"]}}")).p in
+    let of_me = fn(c) => let a = enroll(c, enroll_req(tok(1), "laptop"), pub(10), 0) in (self_info(set_vpn(a.c, did(10), ["vpn/1"], Nil), did(10))).vpn.secure_dns in
+    of_me(set_up_policy(base(), true, p)) == "dns.google|/dns-query|8.8.8.8|" and of_me(base()) == ""
+
+fn test_crd_dns_records() =
+    let p = (policy.policy_parse("{\"dns_records\":[{\"name\":\"grafana.lume\",\"address\":\"100.64.0.9\"}]}")).p in
+    let go = fn(c) => let a = enroll(c, enroll_req(tok(1), "laptop"), pub(10), 0) in (self_info(set_vpn(a.c, did(10), ["vpn/1"], Nil), did(10))).vpn.dns_records in
+    go(set_up_policy(base(), true, p)) == ["grafana.lume|100.64.0.9"] and go(base()) == Nil
+
+# A stranger who looked up an ID is a peer for the remote session and for nothing else: the filter of the machine names
+# only its own network, and the stranger gets no VPN and no route of it. With a policy that says nothing, closed.
+fn test_crd_stranger_has_no_vpn() =
+    let k = create_key(base(), "other", "", true, false, ["tag:default"], 0 - 1, oct_repeat(3, 32)) in
+    let a = enroll(k.c, enroll_req(tok(1), "mine"), pub(10), 0) in
+    let b = enroll(a.c, enroll_req(k.token, "stranger"), pub(11), 0) in
+    let a2 = enroll(b.c, enroll_req(tok(1), "friend"), pub(12), 0) in
+    let c = set_vpn(set_vpn(set_vpn(a2.c, did(10), ["vpn/1"], ["10.1.0.0/16"]), did(11), ["vpn/1"], Nil), did(12), ["vpn/1"], Nil) in
+    let g = coordinator_guest_add((routes_approve(c, did(10), "10.1.0.0/16")).c, did(11), did(10), 600) in
+    let ip = fn(d) => (node_by_did(g, d)).ipv4 + "/32" in
+    let srcs = (seq_nth((self_info(g, did(10))).vpn.packet_filter, 0)).srcs in
+    let seen = seq_nth(shown(g, did(11)), 0) in
+    let closed = self_info(set_up_policy(c, true, (policy.policy_parse("{}")).p), did(10)) in
+    k.ok and a.ok and b.ok and a2.ok and has_text(srcs, ip(did(12))) and not has_text(srcs, ip(did(11))) and not has_text(srcs, "198.19.0.0/16") and count(shown(g, did(11))) == 1 and seen.vpn.primary_routes == Nil and not has_text(seen.vpn.capabilities, "vpn/1") and (seq_nth(closed.vpn.packet_filter, 0)).srcs == seq_filter([closed.ipv4 + "/32", closed.ipv6 + "/128"], fn(t) => t != "/128") and (seq_nth((self_info(c, did(10))).vpn.packet_filter, 0)).srcs != srcs
+
+# 16 §35: the network that borrowed a machine opens the ports lent and nothing else of the other network; the machine
+# lent opens nothing there; without the capability, or once it ends, nobody sees anybody.
+fn test_crd_loans() =
+    let k = create_key(base(), "other", "", true, false, ["tag:default"], 0 - 1, oct_repeat(3, 32)) in
+    let a = enroll(k.c, enroll_req(tok(1), "nas"), pub(10), 0) in
+    let b = enroll(a.c, enroll_req(k.token, "nas"), pub(11), 0) in
+    let f = enroll(b.c, enroll_req(tok(1), "friend"), pub(12), 0) in
+    let caps = ["vpn/1", "lend/1"] in
+    let c = set_vpn(set_vpn(set_vpn(f.c, did(10), caps, ["10.1.0.0/16"]), did(11), caps, Nil), did(12), caps, Nil) in
+    let o = coordinator_lend_offer(c, "acme", "nas", "443", "0123456789", 100) in
+    let same = coordinator_lend_accept(o.c, "acme", o.text, 200) in
+    let l = coordinator_lend_accept(o.c, "other", o.text, 200) in
+    let g = l.c in
+    let ip = fn(d) => (node_by_did(g, d)).ipv4 + "/32" in
+    let seen = seq_nth(shown(g, did(11)), 0) in
+    let back = seq_filter(shown(g, did(10)), fn(i) => i.tenant == "other") in
+    let into = fn(d, from) => seq_filter((self_info(g, d)).vpn.packet_filter, fn(r) => has_text(r.srcs, ip(from))) in
+    let door = into(did(10), did(11)) in
+    let gone = coordinator_lend_remove(g, "other", 1) in
+    o.ok and not same.ok and l.ok and not (coordinator_lend_accept(g, "other", o.text, 201)).ok and count(shown(g, did(11))) == 1 and seen.vpn.lent == 1 and slice(seen.fqdn, 0, 4) == "nas-" and seen.vpn.primary_routes == Nil and count(back) == 1 and (seq_nth(back, 0)).vpn.lent == 2 and (seq_nth(back, 0)).has_session and not (seq_nth(back, 0)).session_grant.allowed
+        and count(door) == 1 and (seq_nth((seq_nth(door, 0)).dsts, 0)).first == 443 and (seq_nth((seq_nth(door, 0)).dsts, 0)).last == 443 and into(did(11), did(10)) == Nil and count(shown(g, did(12))) == 1 and into(did(12), did(11)) == Nil
+        and not (coordinator_lend_remove(g, "third", 1)).ok and gone.ok and shown(gone.c, did(11)) == Nil and not (coordinator_lend_offer(set_vpn(c, did(10), ["vpn/1"], Nil), "acme", "nas", "", "0123456789", 1)).ok and not (coordinator_lend_offer(c, "other", "friend", "", "0123456789", 1)).ok
+
+priv fn has_text(xs, t) = seq_any(xs, fn(x) => x == t) == 1
 
 # A node without vpn/1 (Rust) gets no own NodeInfo in its netmap and no filter.
 fn test_crd_vpn_rust_node() =
@@ -814,6 +1026,26 @@ fn test_crd_presence() =
     let p = coordinator_presence(c, "d1") in
     count(p) == crd_presence_max() and (seq_nth(p, 0)).at == 139 and not (seq_nth(p, 0)).online and coordinator_presence(c, "zz") == Nil
 
+# An expired key does not become valid by enrolling again, marked before or not; a rotation brings the device back.
+fn test_crd_expired_key_enrolls() =
+    let key = (pub(10)).exchange in
+    let stale = machine.mark_as_key_stale(key) in
+    let a = enroll(base(), enroll_req(tok(1), "srv"), pub(10), 0) in
+    let crd_rekeyed = fn(shown, ends) => coordinator_set_node_key(a.c, did(10), shown, 3, ends) in
+    let again = fn(c, at_ms) => (node_by_did((enroll(c, enroll_req(tok(1), "srv"), pub(10), at_ms)).c, did(10))).exchange in
+    let kept = (coordinator_key_keep(crd_rekeyed(key, 5), did(10), true)).c in
+    again(crd_rekeyed(stale, 5), 9000) == stale and again(crd_rekeyed(key, 5), 9000) == stale and again(crd_rekeyed(key, 5), 4000) == key and again(kept, 9000) == key and again(a.c, 9000) == key and oct_take(stale, 6) != oct_take(key, 6)
+
+# T12: the mark survives a rotation and a new enrollment, hides only the expiry, and goes away with the machine.
+fn test_crd_key_keep() =
+    let a = enroll(base(), enroll_req(tok(1), "srv"), pub(10), 0) in
+    let k = coordinator_key_keep(coordinator_set_node_key(a.c, did(10), oct_repeat(77, 32), 3, 5000), did(10), true) in
+    let turned = coordinator_set_node_key(k.c, did(10), oct_repeat(78, 32), 4, 6000) in
+    let again = enroll(k.c, enroll_req(tok(1), "srv"), pub(10), 0) in
+    let off = coordinator_key_keep(k.c, did(10), false) in
+    let gone = {k.c with nodes: map_remove(k.c.nodes, did(10))} in
+    k.ok and coordinator_expired_keys(k.c, 9000) == Nil and coordinator_key_kept(turned, did(10)) and again.ok and coordinator_key_kept(again.c, did(10)) and coordinator_expired_keys(off.c, 9000) == [did(10)] and not coordinator_key_kept(gone, did(10)) and not (coordinator_key_keep(base(), "zz", true)).ok
+
 law maint_window_bounded(d: int) = if d > 2592000 then d > crd_maint_max_s() else 1 == 1
 
 fn test_crd_maint() =
@@ -833,3 +1065,13 @@ fn test_crd_help() =
     let later = coordinator_help_add(h1.c, did(10), "still", 1000 + crd_help_every_ms()) in
     let ghost = coordinator_help_add(a.c, "nobody", "x", 0) in
     h1.ok and not again.ok and later.ok and not ghost.ok and count(coordinator_help_list(later.c)) == 1 and (seq_nth(coordinator_help_list(later.c), 0)).text == "still" and coordinator_help_list(coordinator_help_clear(later.c, did(10))) == Nil
+
+# A machine that joins or comes back is announced once and whole; with nothing new, the others hear nothing.
+fn test_crd_enrollment_announced_whole() =
+    let extra = {caps: ["vpn/1"], advertised: ["192.168.1.0/24"], pq_key: "", proof: oct_repeat(4, 64), proof_seq: 2} in
+    let a = enroll(base(), enroll_req(tok(1), "a"), pub(10), 0) in
+    let b = enroll((output(a.c, did(10))).c, {(enroll_req(tok(1), "b")) with extra: extra}, pub(11), 0) in
+    let o = output(b.c, did(10)) in
+    let again = enroll(o.c, {(enroll_req(tok(1), "b")) with extra: extra}, pub(11), 0) in
+    let p = (seq_nth(shown(b.c, did(10)), 0)).vpn in
+    count(o.batches) == 1 and p.proof == oct_repeat(4, 64) and p.proof_seq == 2 and p.capabilities == ["vpn/1"] and (node_by_did(b.c, did(11))).advertised == ["192.168.1.0/24"] and (output(again.c, did(10))).batches == Nil

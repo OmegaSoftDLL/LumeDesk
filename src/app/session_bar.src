@@ -7,14 +7,16 @@
 #   sbar_tick(st, now) -> st
 #
 # info = {name, displays: [{index, name, ..}], active, mode: "fit" | "fill" | "real" | "zoom", maxed, zoom (percent),
-# keys: "always" | "full" | "off", minimap}. It opens at the top of the
+# keys: "always" | "full" | "off", minimap, sound, voice (a call is on or was asked), mute_remote, swap, inv, draw, rel, watch (only watching), known (the
+# agent said what the session may do), blocked, can_block, perms, granted}. It opens at the top of the
 # picture, in the middle, closes by itself when the mouse leaves it (unless pinned) and then stays as a small tab; no
 # room is taken from the picture. act: "pin" | "mon<index>" | "fit" | "fill" | "real" | "sas" | "refresh" | "keys" | "type_clip" |
 # "max" | "close". The icons are letters of Windows' own icon font.
 
-use seq
+use std/seq
 use ui_render
 use lang
+use ../quicksupport/permissions
 
 fn sbar_icons() = "Segoe MDL2 Assets"
 
@@ -30,7 +32,12 @@ priv fn line() = 6251368
 
 priv fn red() = 14233637
 
-fn sbar_new(now) = {color: dark(), open: true, pin: false, menu: "", hover: "", pressed: "", out_at: now + sbar_first_ms(), ui: uir_new()}
+fn sbar_new(now) = {color: dark(), open: true, pin: false, menu: "", hover: "", pressed: "", out_at: now + sbar_first_ms(), ui: uir_new(), note: {text: "", until: 0}}
+
+# A short message under the bar for sbar_note_ms(): what an action of the menu did. It never takes the mouse.
+fn sbar_note(st, text, now) = {st with note: {text: text, until: now + sbar_note_ms()}}
+
+fn sbar_note_ms() = 7000
 
 # How long the open bar stays after the mouse leaves it, and at the beginning of a session.
 # Item 12 (frame colour by environment): frame-colors.txt in the user's LumeDesk folder, one rule a line,
@@ -93,7 +100,8 @@ fn sbar_out_ms() = 1500
 
 fn sbar_first_ms() = 4000
 
-fn sbar_tick(st, now) =
+fn sbar_tick(st0, now) =
+    let st = if st0.note.text != "" and now >= st0.note.until then {st0 with note: {text: "", until: 0}} else st0 in
     if st.open and not st.pin and st.out_at > 0 and now >= st.out_at + sbar_out_ms() then
         {st with open: false, menu: "", hover: ""}
     else
@@ -107,6 +115,8 @@ priv fn icon(id, cp, on) = it(id, "icon", utf8_encode_cp(cp), "", 38, on)
 
 priv fn sep() = it("", "sep", "", "", 13, false)
 
+priv fn is_cam(d) = d.index >= 1100 and d.index < 1200
+
 priv fn is_win(d) = d.index >= 2000
 
 # Item 36: the windows of the other computer go in their own menu, the monitors stay as buttons.
@@ -118,10 +128,10 @@ priv fn monitors(info0) =
     if n < 2 then
         Nil
     else
-        seq_concat(seq_map(seq_range(0, n), fn(i) => let d = seq_nth(info.displays, i) in let all = d.name == "All monitors" in it("mon" + str(d.index), if all then "word" else "mon", utf8_encode_cp(59380), if all then lang.lng_t("All") else str(i + 1), if all then 58 else 38, d.index == info.active)), [sep()])
+        seq_concat(seq_map(seq_range(0, n), fn(i) => let d = seq_nth(info.displays, i) in let all = d.name == "All monitors" in if is_cam(d) then it("mon" + str(d.index), "word", utf8_encode_cp(59156), lang.lng_t("Camera"), 84, d.index == info.active) else it("mon" + str(d.index), if all then "word" else "mon", utf8_encode_cp(59380), if all then lang.lng_t("All") else str(i + 1), if all then 58 else 38, d.index == info.active)), [sep()])
 
 priv fn bar_items(st, info) =
-    seq_concat([icon("pin", if st.pin then 59458 else 59160, st.pin), sep()], seq_concat(monitors(info), seq_concat([icon("menu:view", 59814, st.menu == "view"), icon("menu:actions", 59717, st.menu == "actions")], seq_concat(if wins(info) == Nil then Nil else [icon("menu:windows", 59188, st.menu == "windows")], [icon("max", if info.maxed then 59199 else 59200, false), sep(), icon("collapse", 59150, false), it("close", "icon_red", utf8_encode_cp(59579), "", 38, false)]))))
+    seq_concat([icon("pin", if st.pin then 59458 else 59160, st.pin), sep()], seq_concat(monitors(info), seq_concat([icon("menu:view", 59814, st.menu == "view"), icon("menu:actions", 59717, st.menu == "actions"), icon("menu:input", 59749, st.menu == "input"), icon("menu:perms", 59182, st.menu == "perms")], seq_concat(if wins(info) == Nil then Nil else [icon("menu:windows", 59188, st.menu == "windows")], [icon("max", if info.maxed then 59199 else 59200, false), sep(), icon("collapse", 59150, false), it("close", "icon_red", utf8_encode_cp(59579), "", 38, false)]))))
 
 priv fn menu_items(st, info) =
     if st.menu == "view" then
@@ -129,9 +139,16 @@ priv fn menu_items(st, info) =
     else if st.menu == "windows" then
         (let ws = wins(info) in if ws == Nil then [it("", "row", "", lang.lng_t("No window to show"), 0, false)] else seq_map(ws, fn(d) => it("mon" + str(d.index), "row", "", if count(d.name) > 8 and slice(d.name, 0, 8) == "Window: " then slice(d.name, 8, count(d.name)) else d.name, 0, d.index == info.active)))
     else if st.menu == "actions" then
-        [it("sound", "row", "", lang.lng_t("Sound of the other computer"), 0, info.sound), it("mute_remote", "row", "", lang.lng_t("Silence the other computer"), 0, info.mute_remote), it("speed", "row", "", lang.lng_t("Test the speed"), 0, false), it("sas", "row", "", "Ctrl+Alt+Del", 0, false), it("tool:taskmgr", "row", "", lang.lng_t("Open Task Manager"), 0, false), it("tool:run", "row", "", lang.lng_t("Open Run (Win+R)"), 0, false), it("tool:explorer", "row", "", lang.lng_t("Open File Explorer"), 0, false), it("tool:settings", "row", "", lang.lng_t("Open Windows Settings"), 0, false), it("tool:lock", "row", "", lang.lng_t("Lock the remote computer"), 0, false), it("keys", "row", "", lang.lng_t("Release stuck keys"), 0, false), it("type_clip", "row", "", lang.lng_t("Type the clipboard text"), 0, false), it("login_type", "row", "", lang.lng_t("Type the saved Windows password"), 0, false), it("login_save", "row", "", lang.lng_t("Save the clipboard as this computer's Windows password"), 0, false), it("keys_always", "row", "", lang.lng_t("Windows keys go to the other computer"), 0, info.keys == "always"), it("keys_full", "row", "", lang.lng_t("Windows keys only in full screen"), 0, info.keys == "full"), it("keys_off", "row", "", lang.lng_t("Windows keys stay on this computer"), 0, info.keys == "off"), it("help", "row", "", lang.lng_t("Keyboard shortcuts"), 0, false), it("share_view", "row", "", lang.lng_t("Invite a guest to watch"), 0, false), it("share_control", "row", "", lang.lng_t("Invite a guest who may control"), 0, false), it("switch", "row", "", lang.lng_t("Switch sides"), 0, false), it("close", "row", "", lang.lng_t("Disconnect"), 0, false)]
+        [it("voice", "row", "", lang.lng_t("Talk by voice with the person there"), 0, info.voice), it("sound", "row", "", lang.lng_t("Sound of the other computer"), 0, info.sound), it("mute_remote", "row", "", lang.lng_t("Silence the other computer"), 0, info.mute_remote), it("shot", "row", "", lang.lng_t("Save a picture of the screen"), 0, false), it("speed", "row", "", lang.lng_t("Test the speed"), 0, false), it("sas", "row", "", "Ctrl+Alt+Del", 0, false), it("tool:taskmgr", "row", "", lang.lng_t("Open Task Manager"), 0, false), it("tool:run", "row", "", lang.lng_t("Open Run (Win+R)"), 0, false), it("tool:explorer", "row", "", lang.lng_t("Open File Explorer"), 0, false), it("tool:settings", "row", "", lang.lng_t("Open Windows Settings"), 0, false), it("tool:lock", "row", "", lang.lng_t("Lock the remote computer"), 0, false), it("login_type", "row", "", lang.lng_t("Type the saved Windows password"), 0, false), it("login_save", "row", "", lang.lng_t("Save the clipboard as this computer's Windows password"), 0, false), it("help", "row", "", lang.lng_t("Keyboard shortcuts"), 0, false), it("share_view", "row", "", lang.lng_t("Invite a guest to watch"), 0, false), it("share_control", "row", "", lang.lng_t("Invite a guest who may control"), 0, false), it("switch", "row", "", lang.lng_t("Switch sides"), 0, false), it("close", "row", "", lang.lng_t("Disconnect"), 0, false)]
+    else if st.menu == "input" then
+        seq_concat([it("swap", "row", "", lang.lng_t("Swap the left and right buttons"), 0, info.swap), it("inv", "row", "", lang.lng_t("Turn the wheel around"), 0, info.inv), it("relmouse", "row", "", lang.lng_t("Mouse for games"), 0, info.rel), it("draw", "row", "", lang.lng_t("Draw on the screen"), 0, info.draw), it("type_clip", "row", "", lang.lng_t("Type the clipboard text"), 0, false), it("keys", "row", "", lang.lng_t("Release stuck keys"), 0, false), it("keys_always", "row", "", lang.lng_t("Windows keys go to the other computer"), 0, info.keys == "always"), it("keys_full", "row", "", lang.lng_t("Windows keys only in full screen"), 0, info.keys == "full"), it("keys_off", "row", "", lang.lng_t("Windows keys stay on this computer"), 0, info.keys == "off")], if info.can_block and not info.watch then [it("block", "row", "", lang.lng_t("Block the mouse and keyboard there"), 0, info.blocked)] else Nil)
+    else if st.menu == "perms" then
+        Cons(it("watch", "row", "", lang.lng_t("Only watch, without controlling"), 0, info.watch), seq_map(seq_filter(sbar_perms(), fn(p) => info.known and bit_and(info.granted, p.bits) != 0), fn(p) => it("perm:" + p.id, "row", "", lang.lng_t(p.text), 0, bit_and(info.perms, p.bits) != 0)))
     else
         Nil
+
+# What the viewer can give up and take back during the session; only what the agent granted is shown (16 §21).
+fn sbar_perms() = [{id: "clip_set", text: "Clipboard: from here to there", bits: permissions.clipboard_set()}, {id: "clip_read", text: "Clipboard: from there to here", bits: permissions.clipboard_read()}, {id: "files", text: "Send files there", bits: permissions.file_upload()}, {id: "terminal", text: "Open the terminal there", bits: permissions.server_cmd()}]
 
 fn sbar_tip(id) =
     if id == "pin" then
@@ -140,6 +157,10 @@ fn sbar_tip(id) =
         "Size of the picture"
     else if id == "menu:actions" then
         "Actions"
+    else if id == "menu:input" then
+        "Mouse and keyboard"
+    else if id == "menu:perms" then
+        "What this session may do"
     else if id == "menu:windows" then
         "Show only one program"
     else if id == "max" then
@@ -167,6 +188,15 @@ priv fn total(cells, pad) = seq_fold(cells, pad, fn(acc, c) => if c.x + c.w + pa
 priv fn place(w, pw) = if pw >= w then 0 else (w - pw) / 2
 
 fn sbar_panels(st, info, w, s) =
+    let ps = bar_panels(st, info, w, s) in
+    if st.note.text == "" or st.menu != "" then
+        ps
+    else
+        let nw0 = px(utf8_len(st.note.text) * 7 + 32, s) in
+        let nw = if nw0 > w then w else nw0 in
+        seq_concat(seq_filter(ps, fn(p) => p.id != "tip"), [{id: "note", x: place(w, nw), y: px(if st.open then 56 else 34, s), w: nw, h: px(34, s), top: false, cells: [{i: it("", "tip", "", st.note.text, 0, false), x: 0, y: 0, w: nw, h: px(34, s)}]}])
+
+priv fn bar_panels(st, info, w, s) =
     let pad = px(6, s) in
     if not st.open then
         let c = [{i: it("open", "tab", utf8_encode_cp(59149), info.name, 0, false), x: 0, y: 0, w: px(190, s), h: px(26, s)}] in
@@ -201,7 +231,7 @@ fn sbar_panels(st, info, w, s) =
 
 # What is under a point: {on: over a panel that takes the mouse, id: of the item, "" when none}.
 fn sbar_hit(panels, x, y) =
-    seq_fold(panels, {on: false, id: ""}, fn(acc, p) => if p.id == "tip" or x < p.x or x >= p.x + p.w or y < p.y or y >= p.y + p.h then acc else {on: true, id: seq_fold(p.cells, "", fn(a, c) => if x - p.x >= c.x and x - p.x < c.x + c.w and y - p.y >= c.y and y - p.y < c.y + c.h then c.i.id else a)})
+    seq_fold(panels, {on: false, id: ""}, fn(acc, p) => if p.id == "tip" or p.id == "note" or x < p.x or x >= p.x + p.w or y < p.y or y >= p.y + p.h then acc else {on: true, id: seq_fold(p.cells, "", fn(a, c) => if x - p.x >= c.x and x - p.x < c.x + c.w and y - p.y >= c.y and y - p.y < c.y + c.h then c.i.id else a)})
 
 priv fn menu_of(id) = if count(id) > 5 and slice(id, 0, 5) == "menu:" then slice(id, 5, count(id)) else ""
 
@@ -269,13 +299,13 @@ fn sbar_draw(st, panels, s, render) =
     {st: {st with ui: r.ui}, pics: r.pics}
 
 # What the panels depend on: while it does not change, the pictures made before are still right.
-fn sbar_key(st, info, w) = seq_fold(info.displays, (if st.open then "o" else "c") + (if st.pin then "p" else "") + (if info.maxed then "m" else "") + "|" + st.menu + "|" + st.hover + "|" + info.name + "|" + str(info.active) + "|" + info.mode + "|" + str(info.zoom) + "|" + info.keys + "|" + (if info.minimap then "mm" else "") + "|" + str(w), fn(acc, d) => acc + "|" + str(d.index))
+fn sbar_key(st, info, w) = seq_fold(info.displays, (if st.open then "o" else "c") + (if st.pin then "p" else "") + (if info.maxed then "m" else "") + "|" + st.menu + "|" + st.hover + "|" + info.name + "|" + str(info.active) + "|" + info.mode + "|" + str(info.zoom) + "|" + info.keys + "|" + (if info.minimap then "mm" else "") + "|" + seq_fold([info.voice, info.sound, info.mute_remote, info.swap, info.inv, info.draw, info.rel, info.watch, info.known, info.blocked, info.can_block], "", fn(acc, b) => acc + (if b then "1" else "0")) + "|" + str(info.perms) + "|" + str(info.granted) + "|" + st.note.text + "|" + str(w), fn(acc, d) => acc + "|" + str(d.index))
 
 law sbar_scale_whole(v: int) = if v >= 0 and v <= 1000 then (v * 100 + 50) / 100 == v else 1 == 1
 
 # ---- Tests
 
-priv fn info_t() = {name: "DELL", displays: [{index: 0, name: "a"}, {index: 1, name: "b"}, {index: 1000, name: "All monitors"}], active: 1, mode: "fit", maxed: false, zoom: 100, keys: "always", minimap: false, sound: true, mute_remote: false}
+priv fn info_t() = {voice: false, name: "DELL", displays: [{index: 0, name: "a"}, {index: 1, name: "b"}, {index: 1000, name: "All monitors"}], active: 1, mode: "fit", maxed: false, zoom: 100, keys: "always", minimap: false, sound: true, mute_remote: false, swap: false, inv: false, draw: false, rel: false, watch: false, known: true, blocked: false, can_block: true, perms: permissions.everything(), granted: permissions.everything()}
 
 priv fn at_item(st, id) =
     seq_fold(sbar_panels(st, info_t(), 1280, 100), {x: 0 - 1, y: 0 - 1}, fn(acc, p) => seq_fold(p.cells, acc, fn(a, c) => if c.i.id == id then {x: p.x + c.x + c.w / 2, y: p.y + c.y + c.h / 2} else a))
@@ -308,7 +338,17 @@ fn test_sbar_places() =
     let st = sbar_new(0) in
     let ok = fn(x, s) => seq_all(sbar_panels(x, info_t(), 1280, s), fn(p) => p.x >= 0 and p.y >= 0 and p.x + p.w <= 1280 and seq_all(p.cells, fn(c) => c.x >= 0 and c.y >= 0 and c.x + c.w <= p.w and c.y + c.h <= p.h) == 1) == 1 in
     let shut = {st with open: false} in
-    ok(st, 100) and ok(st, 150) and ok({st with menu: "view"}, 125) and ok({st with menu: "actions"}, 100) and ok({st with hover: "close"}, 150) and ok(shut, 200) and (sbar_hit(sbar_panels(shut, info_t(), 1280, 100), 640, 5)).id == "open" and not (sbar_hit(sbar_panels(shut, info_t(), 1280, 100), 100, 5)).on
+    ok(st, 100) and ok(st, 150) and ok({st with menu: "view"}, 125) and ok({st with menu: "actions"}, 100) and ok({st with menu: "input"}, 150) and ok({st with menu: "perms"}, 150) and ok(sbar_note(st, "a message", 0), 150) and ok({st with hover: "close"}, 150) and ok(shut, 200) and (sbar_hit(sbar_panels(shut, info_t(), 1280, 100), 640, 5)).id == "open" and not (sbar_hit(sbar_panels(shut, info_t(), 1280, 100), 100, 5)).on
+
+# The permissions menu shows only what was granted, and nothing but "only watch" for an older agent; the block of the
+# input there needs the agent's word. The message goes away by itself and never takes a click.
+fn test_sbar_permissions() =
+    let ids = fn(m, i) => seq_map(menu_items({(sbar_new(0)) with menu: m}, i), fn(r) => r.id) in
+    let i = info_t() in
+    let some = {i with granted: permissions.clipboard_set(), perms: 0} in
+    let n = sbar_note(sbar_new(0), "saved", 100) in
+    let p = seq_filter(sbar_panels(n, i, 1280, 100), fn(q) => q.id == "note") in
+    ids("perms", i) == ["watch", "perm:clip_set", "perm:clip_read", "perm:files", "perm:terminal"] and ids("perms", some) == ["watch", "perm:clip_set"] and ids("perms", {i with known: false}) == ["watch"] and seq_any(ids("input", i), fn(x) => x == "block") == 1 and seq_any(ids("input", {i with can_block: false}), fn(x) => x == "block") == 0 and count(p) == 1 and not (sbar_hit(p, (seq_nth(p, 0)).x + 2, (seq_nth(p, 0)).y + 2)).on and (sbar_tick(n, 100 + sbar_note_ms())).note.text == "" and (sbar_tick(n, 101)).note.text == "saved" and sbar_key(n, i, 9) != sbar_key(sbar_new(0), i, 9) and sbar_key(n, i, 9) != sbar_key(n, {i with blocked: true}, 9)
 
 fn test_sbar_draw() =
     let fake = fn(text, font, pt, color) => {w: 4, h: 4, bgra: buf_new(64)} in
@@ -317,7 +357,7 @@ fn test_sbar_draw() =
     count(d.pics) == 2 and seq_all(d.pics, fn(p) => buf_len(p.buf) == 4 * p.w * p.h) == 1 and count(sbar_corners(20, 20, 4, false)) == 2 * count(sbar_corners(20, 20, 4, true)) and sbar_key(st, info_t(), 9) != sbar_key({st with hover: "pin"}, info_t(), 9)
 
 # Every text of the bar has its Portuguese.
-fn test_sbar_texts() = seq_all(["Type the saved Windows password", "Save the clipboard as this computer's Windows password", "Invite a guest to watch", "Invite a guest who may control", "Guest invitation copied — valid for 15 minutes", "All", "Fit to window", "Stretch", "Real size", "Refresh the picture", "Release stuck keys", "Type the clipboard text", "Disconnect", "Keep the bar open", "Size of the picture", "Actions", "Enlarge or restore the window", "Hide the bar", "All monitors side by side", "Show this monitor", "Zoom in", "Zoom out", "Mini map", "Full screen", "Windows keys go to the other computer", "Windows keys only in full screen", "Windows keys stay on this computer", "Keyboard shortcuts"], fn(t) => lang.lng_pt(t) != t) == 1
+fn test_sbar_texts() = seq_all(["Type the saved Windows password", "Save the clipboard as this computer's Windows password", "Invite a guest to watch", "Invite a guest who may control", "Guest invitation copied — valid for 15 minutes", "All", "Fit to window", "Stretch", "Real size", "Refresh the picture", "Release stuck keys", "Type the clipboard text", "Disconnect", "Keep the bar open", "Size of the picture", "Actions", "Enlarge or restore the window", "Hide the bar", "All monitors side by side", "Show this monitor", "Zoom in", "Zoom out", "Mini map", "Full screen", "Windows keys go to the other computer", "Windows keys only in full screen", "Windows keys stay on this computer", "Keyboard shortcuts", "Save a picture of the screen", "Swap the left and right buttons", "Turn the wheel around", "Mouse for games", "Draw on the screen", "Block the mouse and keyboard there", "Only watch, without controlling", "Clipboard: from here to there", "Clipboard: from there to here", "Send files there", "Open the terminal there", "Mouse and keyboard", "What this session may do", "Picture saved:", "The picture could not be saved.", "There is no picture yet.", "The mouse and keyboard there are blocked. Ctrl+Alt+Del there frees them.", "The mouse and keyboard there are free again.", "The other computer did not allow it."], fn(t) => lang.lng_pt(t) != t) == 1
 
 # Request 51: the remote monitor's resolution, from the View menu; "Original resolution" undoes it (the agent also
 # undoes it by itself when the last session ends).

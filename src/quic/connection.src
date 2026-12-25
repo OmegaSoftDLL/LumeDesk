@@ -21,7 +21,7 @@
 # Pacotes Initial com AES-128-GCM e máscara AES-128 (RFC 9001 §5.2, §5.4.3);
 # Handshake e 1-RTT com ChaCha20-Poly1305 (a única suíte que o LumeDesk oferece).
 
-use seq
+use std/seq
 use ../codec/octets
 use ../codec/address
 use ../crypto/crypto
@@ -86,7 +86,7 @@ fn handshake_overdue(c, now) = not c.ready and now - c.created >= deadline_hands
 
 # ---- Contratos
 
-fn anti_amplification(received)
+fn anti_amplification(received: int)
   requires received >= 0
   ensures result >= 0
 = 3 * received
@@ -148,7 +148,7 @@ fn tp_local_r(scid, odcid, server, rscid) =
 
 fn connection_ev(type_tag) = {type_tag: type_tag, id: 0, error_info: 0, ratio: "", application: false}
 
-fn connection_new(role, cfg, dcid, scid, odcid, now) = {role: role, cfg: cfg, dcid: dcid, scid: scid, odcid: odcid, dcid_swapped: false, tls: tls.tls_est_empty(), e0: space_new(), e1: space_new(), e2: space_new(), tp_peer: codec.tp_default(), has_tp_peer: false, rtt: recovery.rtt_new(), cc: recovery.cc_new(mtu()), pto_n: 0, streams: Nil, next_bidi: if role == "cliente" then 0 else 1, next_uni: if role == "cliente" then 2 else 3, max_data_tx: 0, sent_data: 0, max_data_rx: window_conn(), received_data: 0, read_done_data: 0, ready: false, confirmed: false, closing: false, draining: false, close_frame: codec.fr(0), close_pending: false, drain_until: 0 - 1, closed: false, event_list: Nil, last_rx: now, last_tx: now, bytes_rx: 0, bytes_tx: 0, validated: role == "cliente", control: Nil, ping: false, token: "", retry_done: false, retry_scid: "", crypto0: "", lim_bidi_tx: 0, lim_uni_tx: 0, lim_bidi_rx: max_streams(), lim_uni_rx: max_streams(), seen_bidi: 0, seen_uni: 0, closed_bidi: 0, closed_uni: 0, phase_tx: 0, phase_rx: 0, rx_prev: no_keys(), has_rx_prev: false, pn_phase_rx: 0, pn_phase_tx: 0, rx_next: no_keys(), has_rx_next: false, failures_aead: 0, remote: address.sock_empty(), has_remote: false, remote_prev: address.sock_empty(), pth_validated: true, pth_rx: 0, pth_tx: 0, challenge: "", deadline_path: 0 - 1, probe: false, migrations: 0, created: now}
+fn connection_new(role, cfg, dcid, scid, odcid, now) = {role: role, cfg: cfg, dcid: dcid, scid: scid, odcid: odcid, dcid_swapped: false, tls: tls.tls_est_empty(), e0: space_new(), e1: space_new(), e2: space_new(), tp_peer: codec.tp_default(), has_tp_peer: false, rtt: recovery.quic_rtt_new(), cc: recovery.cc_new(mtu()), pto_n: 0, streams: Nil, next_bidi: if role == "cliente" then 0 else 1, next_uni: if role == "cliente" then 2 else 3, max_data_tx: 0, sent_data: 0, max_data_rx: window_conn(), received_data: 0, read_done_data: 0, ready: false, confirmed: false, closing: false, draining: false, close_frame: codec.fr(0), close_pending: false, drain_until: 0 - 1, closed: false, event_list: Nil, last_rx: now, last_tx: now, bytes_rx: 0, bytes_tx: 0, validated: role == "cliente", control: Nil, ping: false, token: "", retry_done: false, retry_scid: "", crypto0: "", lim_bidi_tx: 0, lim_uni_tx: 0, lim_bidi_rx: max_streams(), lim_uni_rx: max_streams(), seen_bidi: 0, seen_uni: 0, closed_bidi: 0, closed_uni: 0, phase_tx: 0, phase_rx: 0, rx_prev: no_keys(), has_rx_prev: false, pn_phase_rx: 0, pn_phase_tx: 0, rx_next: no_keys(), has_rx_next: false, failures_aead: 0, remote: address.sock_empty(), has_remote: false, remote_prev: address.sock_empty(), pth_validated: true, pth_rx: 0, pth_tx: 0, challenge: "", deadline_path: 0 - 1, probe: false, migrations: 0, created: now}
 
 # ---- Eventos
 
@@ -494,7 +494,7 @@ fn frame_crypto(c, k, f) =
 # processo (achado crítico da auditoria de 16/11/2026). exp ≤ 20 e max_ack_delay < 16384 vêm dos TPs.
 # p = 2^ack_delay_exponent (até 2^20). Provado (produtos limitados, 17/11/2026): sem overflow e
 # resultado entre 0 e o max_ack_delay do par.
-fn delay_ack_ms(delay, p, lim)
+fn delay_ack_ms(delay: int, p: int, lim: int)
   requires delay >= 0 and p >= 1 and p <= 1048576 and lim >= 0 and lim <= 16383
   ensures result >= 0 and result <= lim
 = let v = if delay >= 4398046511104 then lim else delay * p / 1000 in if v > lim then lim else v
@@ -721,7 +721,7 @@ fn migrate(c, origin, n, now) =
         c
     else
         let changed_ip = origin.ip != c.remote.ip in
-        {c with remote_prev: if c.pth_validated then c.remote else c.remote_prev, remote: origin, pth_validated: false, pth_rx: n, pth_tx: 0, challenge: r.data_bytes, deadline_path: now + deadline_validation(), control: snoc(seq_filter(c.control, fn(f) => f.type_tag != codec.f_path_challenge()), codec.path_challenge(r.data_bytes)), cc: if changed_ip then recovery.cc_new(mtu()) else c.cc, rtt: if changed_ip then recovery.rtt_new() else c.rtt, migrations: c.migrations + 1}
+        {c with remote_prev: if c.pth_validated then c.remote else c.remote_prev, remote: origin, pth_validated: false, pth_rx: n, pth_tx: 0, challenge: r.data_bytes, deadline_path: now + deadline_validation(), control: snoc(seq_filter(c.control, fn(f) => f.type_tag != codec.f_path_challenge()), codec.path_challenge(r.data_bytes)), cc: if changed_ip then recovery.cc_new(mtu()) else c.cc, rtt: if changed_ip then recovery.quic_rtt_new() else c.rtt, migrations: c.migrations + 1}
 
 # ---- Montagem de pacotes
 

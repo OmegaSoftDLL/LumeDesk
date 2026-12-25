@@ -14,7 +14,7 @@
 # at most max_line() bytes, text of at most max_text() characters, coordinates 0..65535, buttons left/right/middle,
 # keys from a fixed list. Requests before "initialize" are refused.
 
-use seq
+use std/seq
 use ../codec/json
 
 fn max_line() = 1048576
