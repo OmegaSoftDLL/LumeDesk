@@ -135,7 +135,7 @@ priv fn bar_items(st, info) =
 
 priv fn menu_items(st, info) =
     if st.menu == "view" then
-        seq_concat([it("fit", "row", "", lang.lng_t("Fit to window"), 0, info.mode == "fit"), it("fill", "row", "", lang.lng_t("Stretch"), 0, info.mode == "fill"), it("real", "row", "", lang.lng_t("Real size"), 0, info.mode == "real"), it("zoom_in", "row", "", lang.lng_t("Zoom in") + (if info.mode == "zoom" then " (" + str(info.zoom) + "%)" else ""), 0, info.mode == "zoom"), it("zoom_out", "row", "", lang.lng_t("Zoom out"), 0, false), it("minimap", "row", "", lang.lng_t("Mini map"), 0, info.minimap), it("full", "row", "", lang.lng_t("Full screen"), 0, info.maxed), it("refresh", "row", "", lang.lng_t("Refresh the picture"), 0, false), it("prof:text", "row", "", lang.lng_t("Picture for text (sharper)"), 0, false), it("prof:motion", "row", "", lang.lng_t("Picture for video and games (more fluid)"), 0, false), it("prof:saver", "row", "", lang.lng_t("Save data (fewer frames)"), 0, false), it("prof:auto", "row", "", lang.lng_t("Picture automatic"), 0, false)], res_items())
+        seq_concat([it("fit", "row", "", lang.lng_t("Fit to window"), 0, info.mode == "fit"), it("fill", "row", "", lang.lng_t("Stretch"), 0, info.mode == "fill"), it("real", "row", "", lang.lng_t("Real size"), 0, info.mode == "real"), it("zoom_in", "row", "", lang.lng_t("Zoom in") + (if info.mode == "zoom" then " (" + str(info.zoom) + "%)" else ""), 0, info.mode == "zoom"), it("zoom_out", "row", "", lang.lng_t("Zoom out"), 0, false), it("minimap", "row", "", lang.lng_t("Mini map"), 0, info.minimap), it("full", "row", "", lang.lng_t("Full screen"), 0, info.maxed), it("refresh", "row", "", lang.lng_t("Refresh the picture"), 0, false), it("prof:text", "row", "", lang.lng_t("Picture for text (sharper)"), 0, false), it("prof:motion", "row", "", lang.lng_t("Picture for video and games (more fluid)"), 0, false), it("prof:saver", "row", "", lang.lng_t("Save data (fewer frames)"), 0, false), it("prof:auto", "row", "", lang.lng_t("Picture automatic"), 0, false)], seq_concat(res_items(), if info.video == "" then Nil else [it("", "row", "", info.video, 0, false)]))
     else if st.menu == "windows" then
         (let ws = wins(info) in if ws == Nil then [it("", "row", "", lang.lng_t("No window to show"), 0, false)] else seq_map(ws, fn(d) => it("mon" + str(d.index), "row", "", if count(d.name) > 8 and slice(d.name, 0, 8) == "Window: " then slice(d.name, 8, count(d.name)) else d.name, 0, d.index == info.active)))
     else if st.menu == "actions" then
@@ -305,7 +305,7 @@ law sbar_scale_whole(v: int) = if v >= 0 and v <= 1000 then (v * 100 + 50) / 100
 
 # ---- Tests
 
-priv fn info_t() = {voice: false, name: "DELL", displays: [{index: 0, name: "a"}, {index: 1, name: "b"}, {index: 1000, name: "All monitors"}], active: 1, mode: "fit", maxed: false, zoom: 100, keys: "always", minimap: false, sound: true, mute_remote: false, swap: false, inv: false, draw: false, rel: false, watch: false, known: true, blocked: false, can_block: true, perms: permissions.everything(), granted: permissions.everything()}
+priv fn info_t() = {voice: false, name: "DELL", displays: [{index: 0, name: "a"}, {index: 1, name: "b"}, {index: 1000, name: "All monitors"}], active: 1, mode: "fit", maxed: false, zoom: 100, keys: "always", minimap: false, sound: true, mute_remote: false, swap: false, inv: false, draw: false, rel: false, watch: false, known: true, blocked: false, can_block: true, perms: permissions.everything(), granted: permissions.everything(), video: ""}
 
 priv fn at_item(st, id) =
     seq_fold(sbar_panels(st, info_t(), 1280, 100), {x: 0 - 1, y: 0 - 1}, fn(acc, p) => seq_fold(p.cells, acc, fn(a, c) => if c.i.id == id then {x: p.x + c.x + c.w / 2, y: p.y + c.y + c.h / 2} else a))
@@ -364,3 +364,9 @@ fn test_sbar_texts() = seq_all(["Type the saved Windows password", "Save the cli
 fn sbar_sizes() = ["1920x1080", "1600x900", "1366x768", "1280x720"]
 
 priv fn res_items() = seq_concat(seq_map(sbar_sizes(), fn(s) => it("res:" + s, "row", "", lang.lng_t("Remote resolution") + " " + s, 0, false)), [it("res:restore", "row", "", lang.lng_t("Original resolution"), 0, false)])
+
+# Issue 16: the View menu ends with the codec in use, once a picture came.
+fn test_sbar_video_row() =
+    let st = {(sbar_new(0)) with menu: "view"} in
+    let rows = fn(i) => seq_map(menu_items(st, i), fn(x) => x.text) in
+    seq_any(rows({info_t() with video: "Video: H.265, 1920x1080"}), fn(t) => t == "Video: H.265, 1920x1080") == 1 and seq_any(rows(info_t()), fn(t) => t == "") == 0

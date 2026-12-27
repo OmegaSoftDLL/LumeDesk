@@ -18,6 +18,7 @@
 use std/seq
 use ../codec/version
 use ../codec/proxy
+use ../codec/strings
 use known_pcs
 use std/utf8
 
@@ -111,7 +112,7 @@ fn uim_net_none() = {joined: false, name: "", ip: "", vpn: false, coordinator: f
 # opts: the settings page {autostart, clipboard, files, record, consent ("none" | "notify" | "ask"), paused}.
 fn uim_opts_default() = {autostart: true, clipboard: true, files: true, record: false, consent: "none", paused: false, terminal: false, shields: false, lock: false, oneway: false, findable: false, forward: false, proxy: "", term_admin: false, camera: false, drop: false, map_port: false}
 
-fn uim_main_new(name, id, password, status) = {term_admin: false, acct: uim_acct_none(), groups: Nil, group_sel: "", group_typed: "", hello_connect: false, brand: "LumeDesk", managed: Nil, nets: Nil, net_sel: 0 - 1, resources: Nil, res_sel: 0 - 1, page: "home", name: name, id: id, password: password, shown: true, status: status, target: "", remote_pw: "", ports: "", invite: "", peers: Nil, selected: 0 - 1, net: uim_net_none(), opts: uim_opts_default(), exit: {name: "", up: false}, exits: Nil, pw_len: 16, version: version.ver_text(), device: "", found: {asked: false, busy: false, xs: Nil}, lang: "en", theme: "auto", log: Nil, events: Nil, rows: Nil, now: Nil, people: Nil, log_from: 0, saved: Nil, pinned: Nil, lock: uim_lock_none(), pin_new: "", card_page: 0, info: 0 - 1, key_warn: "", viewers: Nil, vpn_ask: false, vpn_why: ""}
+fn uim_main_new(name, id, password, status) = {codec: "auto", term_admin: false, acct: uim_acct_none(), groups: Nil, group_sel: "", group_typed: "", hello_connect: false, brand: "LumeDesk", managed: Nil, nets: Nil, net_sel: 0 - 1, resources: Nil, res_sel: 0 - 1, page: "home", name: name, id: id, password: password, shown: true, status: status, target: "", remote_pw: "", ports: "", invite: "", peers: Nil, selected: 0 - 1, net: uim_net_none(), opts: uim_opts_default(), exit: {name: "", up: false}, exits: Nil, pw_len: 16, version: version.ver_text(), device: "", found: {asked: false, busy: false, xs: Nil}, lang: "en", theme: "auto", log: Nil, events: Nil, rows: Nil, now: Nil, people: Nil, log_from: 0, saved: Nil, pinned: Nil, lock: uim_lock_none(), pin_new: "", card_page: 0, info: 0 - 1, key_warn: "", viewers: Nil, vpn_ask: false, vpn_why: ""}
 
 fn uim_main_status(m, status) = {m with status: status}
 
@@ -186,7 +187,7 @@ priv fn page_network(m) =
 
 priv fn page_settings(m) =
     let o = m.opts in
-    seq_concat(if m.managed == Nil then Nil else [ctl("s_managed", "muted", "Some settings are set by your administrator: " + seq_fold(m.managed, "", fn(acc, k) => if acc == "" then k else acc + ", " + k), 224, 46, 652, 18)], [ctl("s_title", "title", "Settings", 224, 20, 652, 32), ctl("card_s", "card", "", 224, 64, 652, 318), on(ctl("opt_autostart", "check", "Start with Windows (unattended access)", 244, 76, 316, 24), o.autostart), en(on(ctl("opt_oneway", "check", "Clipboard only into this computer", 564, 80, 300, 28), o.oneway), o.clipboard), on(ctl("opt_clipboard", "check", "Allow clipboard sharing in sessions", 244, 102, 300, 24), o.clipboard), on(ctl("opt_files", "check", "Allow file transfer", 244, 128, 300, 24), o.files), en(on(ctl("opt_drop", "check", "Take files from my other computers", 244, 154, 316, 24), o.drop and o.files), o.files), on(ctl("opt_shields", "check", "Block incoming connections (VPN)", 564, 152, 300, 28), o.shields), on(ctl("opt_record", "check", "Record every session", 244, 180, 300, 24), o.record), on(ctl("opt_lock", "check", "Lock Windows when a session ends", 564, 116, 300, 28), o.lock), on(ctl("opt_terminal", "check", "Allow the remote terminal", 564, 188, 300, 28), o.terminal), ctl("consent_label", "label", "When someone connects:", 244, 238, 300, 22), on(ctl("opt_camera", "check", "Allow the cameras of this computer", 244, 206, 300, 24), o.camera), en(on(ctl("opt_term_admin", "check", "Also a terminal as administrator", 564, 224, 300, 28), o.term_admin and o.terminal), o.terminal), on(ctl("consent_none", "check", "Let them in", 244, 260, 180, 28), o.consent == "none"), on(ctl("consent_notify", "check", "Let them in and tell me", 434, 260, 220, 28), o.consent == "notify"), on(ctl("consent_ask", "check", "Ask me first", 664, 260, 190, 28), o.consent == "ask" or o.consent == "ask_allow"), en(on(ctl("consent_timeout_allow", "check", "If nobody answers in 30 seconds, allow the session", 244, 288, 612, 22), o.consent == "ask_allow"), o.consent == "ask" or o.consent == "ask_allow"), on(ctl("opt_paused", "check", "Pause remote access to this computer", 244, 312, 310, 28), o.paused), on(ctl("opt_findable", "check", "Be found on the local network", 564, 312, 300, 28), o.findable), on(ctl("opt_forward", "check", "Sessions may reach its network ports", 244, 342, 300, 28), o.forward), ctl("proxy_label", "label", "Proxy:", 564, 345, 56, 22), ctl("opt_proxy", "edit", o.proxy, 622, 342, 236, 28), ctl("save_settings", "default_button", "Save", 224, 389, 140, 34), ctl("s_note", "muted", "Saving asks for administrator rights and restarts the service.", 380, 395, 496, 22), ctl("card_lang", "card", "", 224, 430, 652, 64), ctl("lang_label", "label", "Language:", 244, 450, 120, 24), on(ctl("lang_pt", "check", "Português", 326, 448, 100, 28), m.lang == "pt"), on(ctl("lang_en", "check", "English", 428, 448, 88, 28), m.lang == "en"), ctl("theme_label", "label", "Colors:", 530, 450, 60, 24), on(ctl("theme_auto", "check", "Automatic", 592, 448, 106, 28), m.theme == "auto"), on(ctl("theme_light", "check", "Light", 700, 448, 72, 28), m.theme == "light"), on(ctl("theme_dark", "check", "Dark", 776, 448, 92, 28), m.theme == "dark"), ctl("card_pin", "card", "", 224, 506, 652, 92), ctl("pin_label", "label", "PIN to open:", 244, 524, 120, 24), ctl("pin_new", "password", m.pin_new, 374, 520, 240, 28), ctl("pin_set", "button", "Set PIN", 624, 519, 120, 30), ctl("pin_clear", "button", "Remove", 754, 519, 100, 30), on(ctl("hello_connect", "check", "Ask for Windows Hello before connecting", 244, 562, 400, 28), m.hello_connect)])
+    seq_concat(if m.managed == Nil then Nil else [ctl("s_managed", "muted", "Some settings are set by your administrator: " + seq_fold(m.managed, "", fn(acc, k) => if acc == "" then k else acc + ", " + k), 224, 46, 652, 18)], [ctl("s_title", "title", "Settings", 224, 20, 652, 32), ctl("card_s", "card", "", 224, 64, 652, 318), on(ctl("opt_autostart", "check", "Start with Windows (unattended access)", 244, 76, 316, 24), o.autostart), en(on(ctl("opt_oneway", "check", "Clipboard only into this computer", 564, 80, 300, 28), o.oneway), o.clipboard), on(ctl("opt_clipboard", "check", "Allow clipboard sharing in sessions", 244, 102, 300, 24), o.clipboard), on(ctl("opt_files", "check", "Allow file transfer", 244, 128, 300, 24), o.files), en(on(ctl("opt_drop", "check", "Take files from my other computers", 244, 154, 316, 24), o.drop and o.files), o.files), on(ctl("opt_shields", "check", "Block incoming connections (VPN)", 564, 152, 300, 28), o.shields), on(ctl("opt_record", "check", "Record every session", 244, 180, 300, 24), o.record), on(ctl("opt_lock", "check", "Lock Windows when a session ends", 564, 116, 300, 28), o.lock), on(ctl("opt_terminal", "check", "Allow the remote terminal", 564, 188, 300, 28), o.terminal), ctl("consent_label", "label", "When someone connects:", 244, 238, 300, 22), on(ctl("opt_camera", "check", "Allow the cameras of this computer", 244, 206, 300, 24), o.camera), en(on(ctl("opt_term_admin", "check", "Also a terminal as administrator", 564, 224, 300, 28), o.term_admin and o.terminal), o.terminal), on(ctl("consent_none", "check", "Let them in", 244, 260, 180, 28), o.consent == "none"), on(ctl("consent_notify", "check", "Let them in and tell me", 434, 260, 220, 28), o.consent == "notify"), on(ctl("consent_ask", "check", "Ask me first", 664, 260, 190, 28), o.consent == "ask" or o.consent == "ask_allow"), en(on(ctl("consent_timeout_allow", "check", "If nobody answers in 30 seconds, allow the session", 244, 288, 612, 22), o.consent == "ask_allow"), o.consent == "ask" or o.consent == "ask_allow"), on(ctl("opt_paused", "check", "Pause remote access to this computer", 244, 312, 310, 28), o.paused), on(ctl("opt_findable", "check", "Be found on the local network", 564, 312, 300, 28), o.findable), on(ctl("opt_forward", "check", "Sessions may reach its network ports", 244, 342, 300, 28), o.forward), ctl("proxy_label", "label", "Proxy:", 564, 345, 56, 22), ctl("opt_proxy", "edit", o.proxy, 622, 342, 236, 28), ctl("save_settings", "default_button", "Save", 224, 389, 140, 34), ctl("s_note", "muted", "Saving asks for administrator rights and restarts the service.", 380, 395, 496, 22), ctl("card_lang", "card", "", 224, 430, 652, 64), ctl("lang_label", "label", "Language:", 244, 450, 120, 24), on(ctl("lang_pt", "check", "Português", 326, 448, 100, 28), m.lang == "pt"), on(ctl("lang_en", "check", "English", 428, 448, 88, 28), m.lang == "en"), ctl("theme_label", "label", "Colors:", 530, 450, 60, 24), on(ctl("theme_auto", "check", "Automatic", 592, 448, 106, 28), m.theme == "auto"), on(ctl("theme_light", "check", "Light", 700, 448, 72, 28), m.theme == "light"), on(ctl("theme_dark", "check", "Dark", 776, 448, 92, 28), m.theme == "dark"), ctl("card_pin", "card", "", 224, 506, 652, 92), ctl("pin_label", "label", "PIN to open:", 244, 524, 120, 24), ctl("pin_new", "password", m.pin_new, 374, 520, 240, 28), ctl("pin_set", "button", "Set PIN", 624, 519, 120, 30), ctl("pin_clear", "button", "Remove", 754, 519, 100, 30), on(ctl("hello_connect", "check", "Ask for Windows Hello before connecting", 244, 562, 400, 28), m.hello_connect), ctl("codec_next", "button", uim_codec_label(m.codec), 654, 560, 200, 30)])
 
 # Everything that happened, the newest first: connections of both sides, computers that come and go, errors.
 fn uim_log_rows() = 18
@@ -628,6 +629,8 @@ fn uim_main_event(m, ev) =
         (let t = slice(ev.id, 6, count(ev.id)) in {m: {m with theme: t}, action: act("theme", t)})
     else if ev.kind == "click" and ev.id == "save_settings" then
         {m: m, action: act("options", "")}
+    else if ev.kind == "click" and ev.id == "codec_next" then
+        (let k = uim_codec_next(m.codec) in {m: {m with codec: k}, action: act("codec", k)})
     else if ev.kind == "check" and (starts(ev.id, "opt_") or starts(ev.id, "consent_")) then
         set_opt(m, ev.id, ev.on)
     else
@@ -886,3 +889,25 @@ fn test_uim_rdp_button() =
     let m0 = uim_main_peers(uim_main_new("pc", "111 111 111", "pw", "online"), [p("pc.lume", "111 111 111"), p("dell.lume", "222 222 222")]) in
     let r = uim_main_event(m0, {kind: "click", id: "pcgo_rdp_0", text: "", on: false, index: 0}) in
     r.action.kind == "open_resource" and r.action.arg == "100.64.0.7|3389" and uim_rdp_host({ip: "", target: "server1"}) == "server1"
+
+# Issue 16: the video codec of the sessions started from this window; the button goes round the three choices and the
+# choice is kept for this user (codec.txt), like the language.
+fn uim_codec_next(k) = if k == "auto" then "h264" else if k == "h264" then "h265" else "auto"
+
+fn uim_codec_label(k) =
+    if k == "h264" then
+        "Video: H.264"
+    else if k == "h265" then
+        "Video: H.265"
+    else
+        "Video: automatic"
+
+fn uim_codec_saved(t) = let k = strings.trim(t) in if k == "h264" or k == "h265" then k else "auto"
+
+fn test_uim_codec() =
+    let m = {(uim_main_new("pc", "x", "pw", "online")) with page: "settings"} in
+    let click = fn(m0) => uim_main_event(m0, {kind: "click", id: "codec_next", text: "", on: false, index: 0}) in
+    let a = click(m) in
+    let b = click(a.m) in
+    let c = click(b.m) in
+    (uim_control(uim_main(m), "codec_next")).text == "Video: automatic" and a.action.kind == "codec" and a.action.arg == "h264" and (uim_control(uim_main(b.m), "codec_next")).text == "Video: H.265" and c.m.codec == "auto" and uim_codec_saved("h265\n") == "h265" and uim_codec_saved("av1") == "auto" and uim_codec_saved("") == "auto"

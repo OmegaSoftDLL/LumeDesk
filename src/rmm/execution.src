@@ -178,7 +178,11 @@ fn test_exe_timeout_kills_tree() =
     let p = launch(disp(2, 3, "(sleep 2; echo vivo > " + m + ") & echo inicio; sleep 30; echo never", 1)) in
     let t1 = os_monotonic_ns() / 1000000 in
     let w = os_sleep_ms(2500) in
-    p.res.timed_out and p.res.exit_code == 0 - 1 and p.res.error == "killed after 1s" and p.res.stdout == "inicio\n" and t1 - t0 < 10000 and fs_read_file(m) == ""
+    let left = fs_read_file(m) in
+    let ok = p.res.timed_out and p.res.exit_code == 0 - 1 and p.res.error == "killed after 1s" and p.res.stdout == "inicio\n" and t1 - t0 < 10000 and left == "" in
+    let say = if ok then 0 else emit("timeout test: timed_out=" + str(p.res.timed_out) + " exit=" + str(p.res.exit_code) + " error=" + p.res.error + " stdout=" + p.res.stdout + " ms=" + str(t1 - t0) + " marker=" + left) in
+    let rm = fs_remove(m) in
+    ok
 
 # 8: shell sem intérprete ou programa fora do PATH -> failed_to_start com o programa no erro.
 fn test_exe_fail_to_start() =

@@ -874,7 +874,7 @@ priv fn spawn_hidden(xs) =
 
 # A client started from the window; its stderr is read when it ends, to show why it failed.
 priv fn start_client(target, pw, extra) =
-    let k = spawn_hidden(seq_concat(["connect", target, "--password", pw, "--gui"], extra)) in
+    let k = spawn_hidden(seq_concat(["connect", target, "--password", pw, "--gui", "--codec", uim_codec_saved(installer.ins_user_read("codec.txt"))], extra)) in
     {ok: k.ok, pid: k.pid, out_fd: k.out_fd, err_fd: k.err_fd, target: target, name: "", part: "", pw: pw, sending: false}
 
 # 16 §28: the files chosen go to the other computer with no session; `lumedesk send` does it and says how it ended.
@@ -1037,6 +1037,8 @@ priv fn act(win, m, a) =
         (let z = lang.lng_set(a.arg) in let w = installer.ins_user_write("language.txt", a.arg) in {msg: "", kid: Nil})
     else if a.kind == "bad_proxy" then
         {msg: "The proxy is like http://host:3128 or socks5://host:1080. One with a user name and password goes in the node's options (--proxy), not here.", kid: Nil}
+    else if a.kind == "codec" then
+        (let w = installer.ins_user_write("codec.txt", a.arg) in {msg: "", kid: Nil})
     else if a.kind == "theme" then
         (let w = installer.ins_user_write(theme.thm_file(), a.arg) in let t = theme.thm_start(a.arg) in let z = theme.thm_title(win) in {msg: "", kid: Nil})
     else if a.kind == "test_invite" then
@@ -1274,7 +1276,7 @@ priv fn main_loop(win, m, ui, s, kids, dirty, next_status, tr) =
 priv fn open_window(password, target, as_icon) =
     let l = gui_lang() in
     let s = gui_scale() in
-    let m = {(uim_main_new(host(), first_ip() + ":7070", if password != "" then password else installer.ins_load_access(), service_status())) with acct: {(uim_acct_none()) with who: account_app.acct_who()}, opts: netsetup.net_settings_load(), hello_connect: installer.ins_user_read(gui_hello_name()) == "1", lang: lang.lng_now(), theme: theme.thm_saved(installer.ins_user_read(theme.thm_file())), log: gui_log_parse(installer.ins_user_read(log_name())), saved: kpc_parse(installer.ins_user_read(pcs_name())), pinned: uim_pins_parse(installer.ins_user_read(gui_pins_name())), groups: uim_groups_parse(installer.ins_user_read(gui_groups_name())), lock: if gui_pin_set() then uim_lock_on() else uim_lock_none(), target: target, page: if target != "" then "connect" else "home"} in
+    let m = {(uim_main_new(host(), first_ip() + ":7070", if password != "" then password else installer.ins_load_access(), service_status())) with acct: {(uim_acct_none()) with who: account_app.acct_who()}, opts: netsetup.net_settings_load(), hello_connect: installer.ins_user_read(gui_hello_name()) == "1", lang: lang.lng_now(), theme: theme.thm_saved(installer.ins_user_read(theme.thm_file())), codec: uim_codec_saved(installer.ins_user_read("codec.txt")), log: gui_log_parse(installer.ins_user_read(log_name())), saved: kpc_parse(installer.ins_user_read(pcs_name())), pinned: uim_pins_parse(installer.ins_user_read(gui_pins_name())), groups: uim_groups_parse(installer.ins_user_read(gui_groups_name())), lock: if gui_pin_set() then uim_lock_on() else uim_lock_none(), target: target, page: if target != "" then "connect" else "home"} in
     let sc0 = uim_main(m) in
     let win = wui_open(netsetup.net_brand_name(), sc(sc0.w, s), sc(sc0.h, s)) in
     if win == 0 then

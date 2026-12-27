@@ -19,9 +19,9 @@ use files
 use port_forward
 use ../codec/proxy
 
-priv fn defaults() = {lock_key: "", security_key: false, forward: "", proxy: "", admin: false, tabs: false, color444: false, h265: false, audio: true, audio_channels: 2, mute_remote: false, on_connect: "", target: "", words: Nil, fingerprint: "", join: "", share: "", server: "", server_key: "", preauth: "", relay_only: false, key_file: "", password: "", has_password: false, totp: "", view_only: false, gui: false, no_clipboard: false, receive_dir: "", send_files: Nil, mesh: false, help: false, srp: false, only: "", ident: ""}
+priv fn defaults() = {lock_key: "", security_key: false, forward: "", proxy: "", admin: false, tabs: false, color444: false, codec: "auto", audio: true, audio_channels: 2, mute_remote: false, on_connect: "", target: "", words: Nil, fingerprint: "", join: "", share: "", server: "", server_key: "", preauth: "", relay_only: false, key_file: "", password: "", has_password: false, totp: "", view_only: false, gui: false, no_clipboard: false, receive_dir: "", send_files: Nil, mesh: false, help: false, srp: false, only: "", ident: ""}
 
-priv fn asks_value(n) = n == "--on-connect" or n == "--join" or n == "--share" or n == "--fingerprint" or n == "--server" or n == "--server-key" or n == "--preauth-key" or n == "--key-file" or n == "--password" or n == "--totp" or n == "--receive-dir" or n == "--send-file" or n == "--forward" or n == "--proxy"
+priv fn asks_value(n) = n == "--on-connect" or n == "--join" or n == "--share" or n == "--fingerprint" or n == "--server" or n == "--server-key" or n == "--preauth-key" or n == "--key-file" or n == "--password" or n == "--totp" or n == "--receive-dir" or n == "--send-file" or n == "--forward" or n == "--codec" or n == "--proxy"
 
 priv fn with_value(c, n, v) =
     if n == "--join" then {c with join: v}
@@ -37,6 +37,7 @@ priv fn with_value(c, n, v) =
     else if n == "--receive-dir" then {c with receive_dir: v}
     else if n == "--forward" then {c with forward: v}
     else if n == "--proxy" then {c with proxy: v}
+    else if n == "--codec" then {c with codec: v}
     else {c with send_files: seq_concat(c.send_files, [v])}
 
 priv fn fail(e) = {ok: false, err: e, c: defaults()}
@@ -64,7 +65,7 @@ priv fn read_go(xs, c) = match xs
         else if a == "--no-clipboard" then read_go(t, {c with no_clipboard: true})
         else if a == "--no-audio" then read_go(t, {c with audio: false})
         else if a == "--full-color" then read_go(t, {c with color444: true})
-        else if a == "--h265" then read_go(t, {c with h265: true})
+        else if a == "--h265" then read_go(t, {c with codec: "h265"})
         else if a == "--security-key" then read_go(t, {c with security_key: true})
         else if a == "--tabs" then read_go(t, {c with tabs: true})
         else if a == "--surround" then read_go(t, {c with audio_channels: 6})
@@ -95,6 +96,8 @@ fn read_client_args(args, env) =
         let c = {c1 with server: j.server, server_key: j.server_key, preauth: j.preauth, lock_key: j.lock_key} in
         if not j.ok then
             fail(j.err)
+        else if not client_codec_valid(c.codec) then
+            fail("invalid value '" + c.codec + "' for '--codec': auto, h264 or h265")
         else if c.help then
             {ok: true, err: "", c: c}
         else if not (proxy.prx_parse(c.proxy)).ok then
@@ -133,7 +136,7 @@ fn enroll_hostname(env) =
     else
         n + "-client"
 
-fn client_help() = "LumeDesk remote desktop client" + chr(10) + chr(10) + "Usage: lumedesk-client [OPTIONS] --password <PASSWORD> <TARGET>..." + chr(10) + chr(10) + "Arguments:" + chr(10) + "  <TARGET>...  LAN: ip:port of the agent. Mesh: mesh name, mesh address or a nine-digit QuickSupport ID" + chr(10) + chr(10) + "Options:" + chr(10) + "      --fingerprint <FINGERPRINT>  SHA-256 of the agent certificate (LAN; without it the first connection asks you to trust it)" + chr(10) + "      --on-connect <PROGRAM>       run PROGRAM TARGET PEER when the session opens" + chr(10) + "      --server <SERVER>            [env: LUMEDESK_SERVER=]" + chr(10) + "      --server-key <SERVER_KEY>    [env: LUMEDESK_SERVER_KEY=]" + chr(10) + "      --preauth-key <PREAUTH_KEY>  [env: LUMEDESK_PREAUTH_KEY=]" + chr(10) + "      --relay-only" + chr(10) + "      --admin-terminal             only a terminal, with the administrator rights of the person logged in there (that computer must allow it)" + chr(10) + "      --proxy <URL>                reach the network through http://[user:password@]host:port or socks5://... [env: LUMEDESK_PROXY=]" + chr(10) + "      --key-file <KEY_FILE>        [env: LUMEDESK_CLIENT_KEY_FILE=]" + chr(10) + "      --password <PASSWORD>        [env: LUMEDESK_PASSWORD=]" + chr(10) + "      --share <ID:CODE>            join a live session someone shared (instead of the password)" + chr(10) + "      --totp <TOTP>" + chr(10) + "      --view-only" + chr(10) + "      --srp                        password exchange that never sends the password (LumeDesk agents; automatic on the mesh)" + chr(10) + "      --no-clipboard" + chr(10) + "      --no-audio                 do not play the sound of the other computer" + chr(10) + "      --full-color               ask for full colour (4:4:4): sharp coloured text, more bandwidth and CPU" + chr(10) + "      --h265                     ask for H.265 when both computers can (Windows decodes it; less bandwidth)" + chr(10) + "  --security-key             let the remote computer use the security key plugged in here (asks each time; run as administrator)" + chr(10) + "      --tabs                     open as a tab of the LumeDesk window already open with --tabs (drag tabs between windows; # shows every computer as a preview)" + chr(10) + "      --surround                 ask for 5.1 sound" + chr(10) + "      --mute-remote              silence the speakers of the other computer during the session" + chr(10) + "      --receive-dir <RECEIVE_DIR>" + chr(10) + "      --send-file <SEND_FILE>" + chr(10) + "      --forward <PORT=HOST:PORT,...> ports of this computer (127.0.0.1) that lead to ports of the other one, or to what it reaches (it must allow it)" + chr(10) + "      --terminal                   only a terminal of that computer, without its screen" + chr(10) + "      --files                      only a window that sends the files dropped on it" + chr(10) + "      --chat                       only a chat window (files dropped on it are sent too)" + chr(10) + "  -h, --help"
+fn client_help() = "LumeDesk remote desktop client" + chr(10) + chr(10) + "Usage: lumedesk-client [OPTIONS] --password <PASSWORD> <TARGET>..." + chr(10) + chr(10) + "Arguments:" + chr(10) + "  <TARGET>...  LAN: ip:port of the agent. Mesh: mesh name, mesh address or a nine-digit QuickSupport ID" + chr(10) + chr(10) + "Options:" + chr(10) + "      --fingerprint <FINGERPRINT>  SHA-256 of the agent certificate (LAN; without it the first connection asks you to trust it)" + chr(10) + "      --on-connect <PROGRAM>       run PROGRAM TARGET PEER when the session opens" + chr(10) + "      --server <SERVER>            [env: LUMEDESK_SERVER=]" + chr(10) + "      --server-key <SERVER_KEY>    [env: LUMEDESK_SERVER_KEY=]" + chr(10) + "      --preauth-key <PREAUTH_KEY>  [env: LUMEDESK_PREAUTH_KEY=]" + chr(10) + "      --relay-only" + chr(10) + "      --admin-terminal             only a terminal, with the administrator rights of the person logged in there (that computer must allow it)" + chr(10) + "      --proxy <URL>                reach the network through http://[user:password@]host:port or socks5://... [env: LUMEDESK_PROXY=]" + chr(10) + "      --key-file <KEY_FILE>        [env: LUMEDESK_CLIENT_KEY_FILE=]" + chr(10) + "      --password <PASSWORD>        [env: LUMEDESK_PASSWORD=]" + chr(10) + "      --share <ID:CODE>            join a live session someone shared (instead of the password)" + chr(10) + "      --totp <TOTP>" + chr(10) + "      --view-only" + chr(10) + "      --srp                        password exchange that never sends the password (LumeDesk agents; automatic on the mesh)" + chr(10) + "      --no-clipboard" + chr(10) + "      --no-audio                 do not play the sound of the other computer" + chr(10) + "      --full-color               ask for full colour (4:4:4): sharp coloured text, more bandwidth and CPU" + chr(10) + "      --codec <CODEC>            video codec: auto (default: H.265 when both computers can, else H.264), h264, or h265 (as auto, and says why when H.265 is not used)" + chr(10) + "      --h265                     the same as --codec h265" + chr(10) + "  --security-key             let the remote computer use the security key plugged in here (asks each time; run as administrator)" + chr(10) + "      --tabs                     open as a tab of the LumeDesk window already open with --tabs (drag tabs between windows; # shows every computer as a preview)" + chr(10) + "      --surround                 ask for 5.1 sound" + chr(10) + "      --mute-remote              silence the speakers of the other computer during the session" + chr(10) + "      --receive-dir <RECEIVE_DIR>" + chr(10) + "      --send-file <SEND_FILE>" + chr(10) + "      --forward <PORT=HOST:PORT,...> ports of this computer (127.0.0.1) that lead to ports of the other one, or to what it reaches (it must allow it)" + chr(10) + "      --terminal                   only a terminal of that computer, without its screen" + chr(10) + "      --files                      only a window that sends the files dropped on it" + chr(10) + "      --chat                       only a chat window (files dropped on it are sent too)" + chr(10) + "  -h, --help"
 
 law exit_code_usage(x: int) = 2 > 0
 
@@ -204,4 +207,11 @@ fn test_cargs_full_color() =
     let c = read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--tabs"], no_env) in
     let d = read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--security-key"], no_env) in
     let fw = read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--forward", "8080=80"], no_env) in
-    fw.ok and fw.c.forward == "8080=80" and not (read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--forward=80"], no_env)).ok and a.ok and a.c.color444 and b.ok and not b.c.color444 and hv.ok and hv.c.h265 and not a.c.h265 and not b.c.tabs and c.ok and c.c.tabs and d.ok and d.c.security_key and not b.c.security_key
+    fw.ok and fw.c.forward == "8080=80" and not (read_client_args(["192.168.0.10:7070", "--password=s3cret12", "--forward=80"], no_env)).ok and a.ok and a.c.color444 and b.ok and not b.c.color444 and hv.ok and hv.c.codec == "h265" and a.c.codec == "auto" and not b.c.tabs and c.ok and c.c.tabs and d.ok and d.c.security_key and not b.c.security_key
+
+# Issue 16: the codec the viewer asks for, from the window's settings or --codec.
+fn client_codec_valid(v) = v == "auto" or v == "h264" or v == "h265"
+
+fn test_cargs_codec() =
+    let go = fn(xs) => read_client_args(seq_concat(["192.168.0.10:7070", "--password=s3cret12"], xs), no_env) in
+    (go(["--codec", "h264"])).c.codec == "h264" and (go(["--codec=h265"])).c.codec == "h265" and (go(["--codec", "auto"])).c.codec == "auto" and not (go(["--codec", "av1"])).ok and not (go(["--codec"])).ok

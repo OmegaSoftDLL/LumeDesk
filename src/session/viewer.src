@@ -272,7 +272,15 @@ priv fn first_pending(xs) = match xs
 
 # Decodes the oldest queued frame. clock_us() reads the monotonic clock (decode time in the FrameAck).
 # The line the client logs at the first picture of each codec, so one can see what the two computers agreed on.
-fn viewer_codec_text(codec, w, h) = "video: " + (if codec == ses_codec_h265() then "H.265" else if codec == ses_codec_h264_444() then "H.264 4:4:4" else "H.264") + ", " + str(w) + "x" + str(h)
+fn viewer_codec_text(codec, w, h) = "video: " + viewer_codec_name(codec) + ", " + str(w) + "x" + str(h)
+
+fn viewer_codec_name(codec) =
+    if codec == ses_codec_h265() then
+        "H.265"
+    else if codec == ses_codec_h264_444() then
+        "H.264 4:4:4"
+    else
+        "H.264"
 
 fn viewer_decode(st, now_ms, clock_us) =
     if st.pending == Nil or st.ended then
