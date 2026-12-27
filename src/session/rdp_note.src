@@ -1,0 +1,48 @@
+# rdp_note.src — why a Windows session may give no picture, told to the viewer
+#
+#   rdn_code(me, sessions) -> 0 | rdn_disconnected() | rdn_remote()   sessions = wts_sessions() rows {id, state, name}
+#   rdn_now() -> the code of the agent's own session (0 off Windows)
+#   rdn_poll_ms()                                                   how often the agent looks again
+#
+# The agent runs in the person's Windows session. When that session is a Remote Desktop one, Windows stops drawing it
+# while the Remote Desktop window is minimized, and gives nothing at all once it is disconnected: the viewer would show
+# a black or frozen screen without a word. The agent sends the code in a SessionControl of kind 4
+# (ses_sctl_picture); the viewer shows what to do. Viewers that do not know kind 4 ignore it.
+
+use std/seq
+use std/winsys
+
+fn rdn_none() = 0
+
+fn rdn_disconnected() = 1
+
+fn rdn_remote() = 2
+
+fn rdn_poll_ms() = 2000
+
+# "RDP-Tcp#3": a person's Remote Desktop session; "RDP-Tcp" alone is the listener.
+priv fn rdp_name(n) = count(n) > 8 and slice(n, 0, 8) == "RDP-Tcp#"
+
+fn rdn_code(me, sessions) =
+    let m = seq_filter(sessions, fn(s) => s.id == me) in
+    if m == Nil then
+        rdn_none()
+    else
+        let s = seq_nth(m, 0) in
+        if s.state == "disconnected" and me != 0 then rdn_disconnected() else if s.state == "active" and rdp_name(s.name) then rdn_remote() else rdn_none()
+
+fn rdn_now() =
+    if os_platform() != "windows" then
+        rdn_none()
+    else
+        rdn_code(process_session_id(os_getpid()), wts_sessions())
+
+law rdn_codes_small(x: int) = rdn_none() < rdn_disconnected() and rdn_disconnected() < rdn_remote() and rdn_remote() <= 2
+
+fn test_rdn_code() =
+    let s = fn(id, state, name) => {id: id, state: state, name: name} in
+    let here = [s(0, "disconnected", "Services"), s(2, "active", "Console"), s(3, "active", "RDP-Tcp#4"), s(4, "disconnected", ""), s(65536, "listen", "RDP-Tcp")] in
+    rdn_code(2, here) == rdn_none() and rdn_code(3, here) == rdn_remote() and rdn_code(4, here) == rdn_disconnected()
+        and rdn_code(0, here) == rdn_none() and rdn_code(65536, here) == rdn_none() and rdn_code(9, here) == rdn_none() and rdn_code(3, Nil) == rdn_none()
+
+fn test_rdn_now() = if os_platform() == "windows" then rdn_now() >= 0 and rdn_now() <= 2 else rdn_now() == rdn_none()

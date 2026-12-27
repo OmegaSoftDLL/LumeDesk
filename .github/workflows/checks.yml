@@ -131,3 +131,8 @@ jobs:
           Get-Item lumedesk.exe | Format-List Name, Length
           $fv = (Get-Item lumedesk.exe).VersionInfo.FileVersion
           if ($fv -ne "$v.0") { throw "the file version is $fv, not $v.0" }
+      - name: Test the mesh node on Windows
+        shell: pwsh
+        run: |
+          lume.exe test src/mesh/node.src
+          if ($LASTEXITCODE -ne 0) { throw "the mesh node tests failed on Windows" }

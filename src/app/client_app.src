@@ -133,13 +133,26 @@ priv fn show_page(win, page) =
         let z = seq_fold(viewer_window.vw_margins(at_px, win.top, size.width, size.height), 0, fn(acc, m) => acc + wui_draw_rect(win.hwnd, b.buf, 2, 2, 8, m.x, m.y, m.w, m.h)) in
         wui_draw_rect(win.hwnd, r.buf, r.w, r.h, 4 * r.w, (size.width - r.w) / 2, (size.height - r.h) / 2, r.w, r.h)
 
-fn client_wait_text(ms) =
-    if ms < 6000 then
+fn client_wait_text(ms, rpic) =
+    if rpic == 1 then
+        client_picture_note(rpic)
+    else if ms < 6000 then
         "Waiting for the picture of its screen..."
+    else if rpic == 2 then
+        client_picture_note(rpic)
     else
         "It has not sent its screen yet: it may be locked, or its display may be off."
 
-fn test_client_wait_text() = client_wait_text(0) != client_wait_text(6000) and client_wait_text(5999) == client_wait_text(0)
+# What the agent said about its Windows session (rdp_note.src): 1 disconnected Remote Desktop, 2 Remote Desktop in use.
+fn client_picture_note(code) =
+    if code == 1 then
+        "The Remote Desktop session there is disconnected, so Windows gives no picture. Ask the person to sign in at that computer, or to reconnect with Remote Desktop."
+    else if code == 2 then
+        "The person there is using Remote Desktop: while its window is minimized, Windows gives no picture. Ask them to restore that window."
+    else
+        ""
+
+fn test_client_wait_text() = client_wait_text(0, 0) != client_wait_text(6000, 0) and client_wait_text(5999, 0) == client_wait_text(0, 0) and client_wait_text(0, 1) == client_picture_note(1) and client_wait_text(0, 2) == client_wait_text(0, 0) and client_wait_text(6000, 2) == client_picture_note(2) and client_picture_note(0) == ""
 
 # ---- The bar over the picture (session_bar.src). bar = {st, drawn: what its pictures show, scale, maxed}.
 
@@ -367,7 +380,7 @@ priv fn bar_turn(st, ops, evs, now) =
 # Every 500 ms: the message while there is no picture, and the last picture again when nothing changed.
 priv fn keep_shown(st, now) =
     if st.w == 0 then
-        let z = waiting(st.win, if st.status == "" then "Opening the session..." else "Connected to " + st.s.vw.peer, if st.status == "" then "" else client_wait_text(now - st.began)) in
+        let z = waiting(st.win, if st.status == "" then "Opening the session..." else "Connected to " + st.s.vw.peer, if st.status == "" then "" else client_wait_text(now - st.began, st.rpic)) in
         replace_picture(st)
     else if st.frames == 0 then
         replace_picture({st with win: {st.win with shown: ""}})
@@ -416,6 +429,10 @@ priv fn on_event(st, e, ops) =
         let s0 = if st.snd.on or st.snd.mute then viewer_io.io_input(st.s, ops, viewer.viewer_audio(st.s.vw, st.snd.on, st.snd.ch, st.snd.mute)) else st.s in
         let s1 = if st.sk.on then viewer_io.io_input(s0, ops, viewer.viewer_seckey(s0.vw, seckey.skey_offer_msg())) else s0 in
         {st with s: s1, status: "connected to " + e.text, began: now_ms()}
+    else if e.type_tag == "control" and slice(e.text, 0, 8) == "picture:" then
+        let code = toint(slice(e.text, 8, count(e.text))) in
+        let t = client_picture_note(code) in
+        if t == "" then {st with rpic: code} else note({st with rpic: code}, lang.lng_t(t))
     else if e.type_tag == "control" then
         note(st, lang.lng_t(control_note(e.text)))
     else if e.type_tag == "seckey" then
@@ -841,7 +858,7 @@ priv fn receive_dir(d) =
         (let w = log("WARN", "cannot create " + d + "; incoming files are refused") in "")
 
 # The state of one session just opened (s from viewer_io.io_start) in the window win.
-priv fn new_state(s, win, c) = {camw: client_cam_none(), vc: voice_call.vcl_off(), term_admin: c.admin, sk: if c.security_key then seckey.skey_client_on() else seckey.skey_client_none(), s: viewer_io.io_forward(viewer_io.io_files(s, receive_dir(c.receive_dir), c.send_files), c.forward), win: if c.only == "" then {(viewer_window.vw_mouse_load(win, installer.ins_user_read(viewer_window.vw_mouse_file()))) with sc: client_sc(installer.ins_user_read(shortcuts.sck_file()))} else viewer_window.vw_unhook(win), status: "", ended: false, failed: false, reason: "", closed_by_user: false, w: 0, h: 0, fps: 0, frames: 0, next_title: 0, rtt_us: 0 - 1, typed: "", stdin_on: true, clip_at: 0, clip_seq: 0 - 1, term: 0, began: now_ms(), on_connect: c.on_connect, target: c.target, bar: {(bar_new(now_ms())) with st: session_bar.sbar_with_env((bar_new(now_ms())).st, installer.ins_user_read(session_bar.sbar_colors_file()), c.target)}, only: c.only, tw: twin_new(), tid: 1, tabs: Nil, next_tid: 2, bc: term_bcast.tbc_off(), told: Nil, sent: "", sent_at: 0, heard: false, paint_at: 0, ident: c.ident, paste: Nil, paste_at: 0, au: audio_link.alk_viewer_new(), snd: {on: c.audio and c.only == "", ch: c.audio_channels, mute: c.mute_remote}, spd: {step: 0, t0: 0, rtt: 0, up: 0}, pic: {w: 0, h: 0, y: "", u: "", v: ""}, pic_new: false, budget: {bps: 0 - 1, fps: 0 - 1}}
+priv fn new_state(s, win, c) = {rpic: 0, camw: client_cam_none(), vc: voice_call.vcl_off(), term_admin: c.admin, sk: if c.security_key then seckey.skey_client_on() else seckey.skey_client_none(), s: viewer_io.io_forward(viewer_io.io_files(s, receive_dir(c.receive_dir), c.send_files), c.forward), win: if c.only == "" then {(viewer_window.vw_mouse_load(win, installer.ins_user_read(viewer_window.vw_mouse_file()))) with sc: client_sc(installer.ins_user_read(shortcuts.sck_file()))} else viewer_window.vw_unhook(win), status: "", ended: false, failed: false, reason: "", closed_by_user: false, w: 0, h: 0, fps: 0, frames: 0, next_title: 0, rtt_us: 0 - 1, typed: "", stdin_on: true, clip_at: 0, clip_seq: 0 - 1, term: 0, began: now_ms(), on_connect: c.on_connect, target: c.target, bar: {(bar_new(now_ms())) with st: session_bar.sbar_with_env((bar_new(now_ms())).st, installer.ins_user_read(session_bar.sbar_colors_file()), c.target)}, only: c.only, tw: twin_new(), tid: 1, tabs: Nil, next_tid: 2, bc: term_bcast.tbc_off(), told: Nil, sent: "", sent_at: 0, heard: false, paint_at: 0, ident: c.ident, paste: Nil, paste_at: 0, au: audio_link.alk_viewer_new(), snd: {on: c.audio and c.only == "", ch: c.audio_channels, mute: c.mute_remote}, spd: {step: 0, t0: 0, rtt: 0, up: 0}, pic: {w: 0, h: 0, y: "", u: "", v: ""}, pic_new: false, budget: {bps: 0 - 1, fps: 0 - 1}}
 
 priv fn start_viewer(o_t, ops, cfg, c) = viewer_io.io_start(o_t, ops, viewer.viewer_with_h264(viewer.viewer_with_hevc(viewer.viewer_with_444(viewer.viewer_new(cfg, now_ms()), c.color444), hevc_decoder(c)), h264_decoder(c)))
 

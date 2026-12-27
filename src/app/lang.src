@@ -64,6 +64,8 @@ priv fn screens() = [
     p("Voice call on, but there is no microphone there", "Chamada ligada, mas não há microfone do outro lado"),
     p("Voice call on, but this computer has no microphone", "Chamada ligada, mas este computador não tem microfone"),
     p("The other computer did not answer the call", "O outro computador não respondeu à chamada"),
+    p("The Remote Desktop session there is disconnected, so Windows gives no picture. Ask the person to sign in at that computer, or to reconnect with Remote Desktop.", "A sessão de Área de Trabalho Remota de lá está desconectada, e o Windows não dá imagem. Peça para a pessoa entrar no próprio computador ou reconectar pela Área de Trabalho Remota."),
+    p("The person there is using Remote Desktop: while its window is minimized, Windows gives no picture. Ask them to restore that window.", "A pessoa de lá está usando a Área de Trabalho Remota: com a janela dela minimizada, o Windows não dá imagem. Peça para ela restaurar essa janela."),
     p("The camera there gave no picture: it may be in use or blocked", "A câmera de lá não deu imagem: pode estar em uso ou bloqueada"),
     p("the person there did not accept the call", "a pessoa de lá não aceitou a chamada"),
     p("voice calls are not allowed in this session", "chamada de voz não é permitida nesta sessão"),

@@ -34,6 +34,7 @@ use utcp
 use socks5
 use ../crypto/crypto
 use ../codec/wire
+use ../codec/name_pin
 use tq_bridge
 use doh
 use dns_policy
@@ -828,7 +829,10 @@ fn vio_exit_routes(exit_key) =
 fn vio_with_exit(io, key) = if key == io.exit_key then io else {io with exit_key: key, exit_due: 0, v: {io.v with exit_key: key}}
 
 # The address of a host, asked again only now and then: the question may have to go through a tunnel that is down.
-priv fn name_ip(names, host, now) =
+priv fn name_ip(names, host, now) = name_ip_pin("", names, host, now)
+
+# pin: the dialer's file of the last addresses that answered (name_pin.src): used when the name does not resolve now.
+priv fn name_ip_pin(pin, names, host, now) =
     let old = seq_fold(names, {found: false, ip: "", at: 0}, fn(acc, e) => if e.h == host then {found: true, ip: e.ip, at: e.at} else acc) in
     if (address.read_ipv4(host)).ok then
         {names: names, ip: host}
@@ -836,7 +840,7 @@ priv fn name_ip(names, host, now) =
         {names: names, ip: old.ip}
     else
         let fresh = ipv4_or_dns(host) in
-        let ip = if fresh == "" then old.ip else fresh in
+        let ip = if fresh != "" then fresh else if old.ip != "" or pin == "" then old.ip else (let p = name_pin.npn_lookup(pin, host) in if (address.read_ipv4(p)).ok then p else "") in
         {names: Cons({h: host, ip: ip, at: now}, seq_filter(names, fn(e) => e.h != host)), ip: ip}
 
 # A public IPv4 address (never the local network, this computer or the shared range of providers).
@@ -859,7 +863,7 @@ priv fn ipv4_or_dns(host) =
 # chosen exit node itself, so a direct path to it can be found (no duplicates, no mesh range). {ips, names}
 fn vio_underlay(n, names0, exit_key, now) =
     let hosts = Cons(n.ctl.address, seq_map(n.relays, fn(r) => r.grant.host_port)) in
-    let got = seq_fold(hosts, {names: names0, ips: Nil}, fn(acc, t) => let s = address.split_host_port(t) in if not s.ok then acc else (let r = name_ip(acc.names, s.host, now) in {names: r.names, ips: seq_concat(acc.ips, [r.ip])})) in
+    let got = seq_fold(hosts, {names: names0, ips: Nil}, fn(acc, t) => let s = address.split_host_port(t) in if not s.ok then acc else (let r = name_ip_pin(n.ctl.sup.cfg.pin_file, acc.names, s.host, now) in {names: r.names, ips: seq_concat(acc.ips, [r.ip])})) in
     let mine = seq_fold(n.ms.mesh_peers, Nil, fn(acc, p) => if address.ip_text(p.ipv4) != exit_key then acc else seq_concat(acc, seq_filter(seq_map(p.endpoints, fn(e) => address.ip_text(e.ip)), fn(t) => vio_public_ip(t)))) in
     let direct = seq_map(seq_filter(n.ms.mesh_peers, fn(p) => (socket.path(n.ms, p.id)).direct), fn(p) => address.ip_text((socket.path(n.ms, p.id)).remote.ip)) in
     {names: got.names, ips: seq_fold(seq_concat(seq_concat(got.ips, seq_take(mine, 8)), direct), Nil, fn(acc, ip) => let r = address.read_ipv4(ip) in if not r.ok or routes.cidr_contains(routes.mesh_v4(), r.ip) or seq_any(acc, fn(x) => x == ip) == 1 then acc else seq_concat(acc, [ip]))}

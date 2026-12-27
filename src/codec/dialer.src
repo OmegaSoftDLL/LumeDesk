@@ -19,13 +19,27 @@ use std/netctl
 use address
 use resolver
 use proxy
+use name_pin
 
 # With a proxy (16 §25): the same states, plus "proxy" between "conectando" and "conectado" (wait for epoll_in, then
 # dialer.finish again); the fd is that of the proxy all along, and the proxy looks the server's name up.
 
-fn dialer_fail(err) = {phase: "falhou", err: err, rs: resolver.resolver_empty(""), fd: 0 - 1, port: 0, deadline_tcp: 0, deadline: 0 - 1, px: proxy.prx_none(), ps: proxy.prx_idle(), goal: "", goal_port: 0}
+fn dialer_fail(err) = {pin: "", host: "", ip: "", phase: "falhou", err: err, rs: resolver.resolver_empty(""), fd: 0 - 1, port: 0, deadline_tcp: 0, deadline: 0 - 1, px: proxy.prx_none(), ps: proxy.prx_idle(), goal: "", goal_port: 0}
 
 fn dialer_open(addr_txt, deadline_tcp_ms, now) = dialer_open_by("", addr_txt, deadline_tcp_ms, now)
+
+# VPN-16: as dialer_open_by, and pin = the file of the last addresses that answered (name_pin.src; "" = off). When the
+# name does not resolve (an exit node that fails closed, a DNS server out of reach) the last address of that name is
+# tried; a connection that opens keeps its address there. Without a proxy only: through one, the proxy resolves.
+fn dialer_open_pin(by, pin, addr_txt, deadline_tcp_ms, now) =
+    let s = address.split_host_port(addr_txt) in
+    let px = proxy.prx_parse(by) in
+    let on = pin != "" and s.ok and px.ok and not (px.on and not proxy.prx_bypass(s.host)) in
+    if not on then
+        dialer_open_by(by, addr_txt, deadline_tcp_ms, now)
+    else
+        let ab = resolved({(dialer_fail("")) with pin: pin, host: s.host, phase: "resolvendo", rs: resolver.resolver_new(s.host, now), port: s.port, deadline_tcp: deadline_tcp_ms, goal: s.host, goal_port: s.port}, now) in
+        ab
 
 priv fn proxy_ms() = 8000
 
@@ -51,9 +65,14 @@ fn resolved(ab, now) =
     else if ab.rs.phase == "pronto" then
         connect(ab, first(ab.rs.ips), now)
     else if ab.rs.phase == "falhou" then
-        dialer_fail("dns: " + ab.rs.err)
+        pinned(ab, "dns: " + ab.rs.err, now)
     else
         ab
+
+# The name did not resolve: the last address that answered for it, if the dialer keeps them (dialer_open_pin).
+priv fn pinned(ab, err, now) =
+    let ip = if ab.pin == "" then "" else name_pin.npn_lookup(ab.pin, ab.host) in
+    if ip == "" then dialer_fail(err) else connect(ab, ip, now)
 
 # connect que volta na hora (O_NONBLOCK, EINPROGRESS); o resultado chega pelo epoll_out.
 priv fn connect(ab, ip, now) =
@@ -61,7 +80,7 @@ priv fn connect(ab, ip, now) =
     if fd < 0 then
         dialer_fail("conexao_recusada")
     else
-        {ab with phase: "conectando", fd: fd, deadline: now + ab.deadline_tcp}
+        {ab with phase: "conectando", fd: fd, deadline: now + ab.deadline_tcp, ip: ip}
 
 fn read_dns(ab, now) =
     if ab.phase != "resolvendo" then
@@ -94,7 +113,7 @@ fn finish(ab) =
     else
         let r = net_tcp_connect_result(ab.fd) in
         if r == 0 then
-            (let nd = net_tcp_nodelay(ab.fd, 1) in if ab.px.on then proxy_say({ab with deadline: now_ms() + proxy_ms()}, proxy.prx_begin(ab.px, ab.goal, ab.goal_port)) else {ab with phase: "conectado", deadline: 0 - 1})
+            (let nd = net_tcp_nodelay(ab.fd, 1) in let kept = if ab.pin != "" and not ab.px.on then name_pin.npn_remember(ab.pin, ab.host, ab.ip) else 0 in if ab.px.on then proxy_say({ab with deadline: now_ms() + proxy_ms()}, proxy.prx_begin(ab.px, ab.goal, ab.goal_port)) else {ab with phase: "conectado", deadline: 0 - 1})
         else
             (let z = net_close(ab.fd) in dialer_fail("conexao_falhou: " + str(r)))
 
@@ -212,3 +231,32 @@ fn test_ab_name_via_hosts_e_invalid() =
     let ab = dialer_open("localhost:" + str(p), 1000, now_ms()) in
     let z = dialer_shut(ab) + net_close(l) in
     (ab.phase == "conectando" or ab.phase == "conectado") and (dialer_open("sem-porta", 1000, 0)).phase == "falhou"
+
+# VPN-16: a name that does not resolve (".invalid" never does) is reached at the last address that answered for it,
+# and a connection that opens keeps its address; without a kept address the name still fails. Literal addresses are
+# never kept.
+priv fn drive_dns(ab, n) =
+    if ab.phase != "resolvendo" or n <= 0 then
+        ab
+    else if wait_in(ab.rs.fd, 2000) then
+        drive_dns(read_dns(ab, now_ms()), n - 1)
+    else
+        drive_dns(dialer_tick(ab, now_ms() + 60000), n - 1)
+
+fn test_ab_pinned_name() =
+    let dir = ".tmp/t_pin_" + str(os_getpid()) in
+    let m = fs_mkdir(dir) in
+    let pin = dir + "/names.txt" in
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let p = net_local_port(l) in
+    let name = "coordinator.lumedesk-pin-test.invalid" in
+    let none = drive_dns(dialer_open_pin("", pin, name + ":" + str(p), 1000, now_ms()), 8) in
+    let w = fs_write_sync(pin, name + " 127.0.0.1\n") in
+    let ab = drive_dns(dialer_open_pin("", pin, name + ":" + str(p), 1000, now_ms()), 8) in
+    let ok = ab.phase == "conectando" and wait_out(ab.fd, 1000) in
+    let c = if ok then finish(ab) else ab in
+    let lit = dialer_open_pin("", pin, "127.0.0.1:" + str(p), 1000, now_ms()) in
+    let lo = if lit.phase == "conectando" and wait_out(lit.fd, 1000) then finish(lit) else lit in
+    let kept = name_pin.npn_parse(fs_read_file(pin)) in
+    let z = dialer_shut(c) + dialer_shut(lo) + net_close(l) + fs_remove(pin) + fs_rmdir(dir) in
+    none.phase == "falhou" and slice(none.err, 0, 4) == "dns:" and c.phase == "conectado" and c.ip == "127.0.0.1" and lo.phase == "conectado" and kept == [{h: name, ip: "127.0.0.1"}]

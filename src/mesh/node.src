@@ -100,10 +100,10 @@ fn ctl_none() = {pq: false, pqdk: "", ab: dialer.dialer_fail(""), phase: "nenhum
 
 # A conexão ao relay abre sem bloquear o laço (codec/abertura): o slot fica "abrindo" até o connect
 # concluir pelo epoll (auditoria de 16/11/2026: o connect bloqueante congelava o nó por até 10 s).
-fn slot_relay(g, i, now) = slot_relay_by("", g, i, now)
+fn slot_relay(g, i, now) = slot_relay_by("", "", g, i, now)
 
-priv fn slot_relay_by(by, g, i, now) =
-    let ab = dialer.dialer_open_by(by, g.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
+priv fn slot_relay_by(by, pin, g, i, now) =
+    let ab = dialer.dialer_open_pin(by, pin, g.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
     {i: i, grant: g, ok: false, cr: relay_connection.cr_empty(), out: false, following: if ab.phase == "falhou" then now + relay_client.backoff_min_ms() else 0 - 1, backoff: relay_client.backoff_min_ms(), start: now, waiting: false, opening: ab.phase != "falhou", ab: ab}
 
 # Registra no epoll o fd da fase atual da abertura.
@@ -207,7 +207,7 @@ priv fn read_relay(node, r, now) =
         node2
 
 fn reconnect(node, r, now) =
-    let ab = dialer.dialer_open_by(node.ctl.sup.cfg.proxy, r.grant.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
+    let ab = dialer.dialer_open_pin(node.ctl.sup.cfg.proxy, node.ctl.sup.cfg.pin_file, r.grant.host_port, relay_client.relay_client_deadline_conn_ms(), now) in
     if ab.phase == "falhou" then
         swap_relay(node, {r with following: now + r.backoff, backoff: relay_client.next_backoff(r.backoff)})
     else
@@ -406,7 +406,7 @@ fn ctl_schedule(node, cause, now) =
 # começa o handshake Noise (ctl_conectado).
 fn ctl_start(node, now) =
     let c = node.ctl in
-    let ab = dialer.dialer_open_by(c.sup.cfg.proxy, c.address, 1500, now) in
+    let ab = dialer.dialer_open_pin(c.sup.cfg.proxy, c.sup.cfg.pin_file, c.address, 1500, now) in
     if ab.phase == "falhou" then
         ctl_schedule(node, ab.err, now)
     else
@@ -503,7 +503,7 @@ priv fn first_one(node0, enr, now) =
     let adm = node_lock_admit_all(node0, enr.peers) in
     let node = adm.node in
     let gs = seq_map(enr.relays, fn(g) => grant_of_ctl(g)) in
-    let rs = seq_map(seq_range(0, seq_len(gs)), fn(i) => slot_relay_by(node.ctl.sup.cfg.proxy, node_nth(gs, i), i, now)) in
+    let rs = seq_map(seq_range(0, seq_len(gs)), fn(i) => slot_relay_by(node.ctl.sup.cfg.proxy, node.ctl.sup.cfg.pin_file, node_nth(gs, i), i, now)) in
     # Each slot is still opening: its descriptor must be in the epoll now, or nobody notices that it connected and the
     # relay only comes up at the second attempt, 10 s later (the session gave up first; 09/12/2026).
     let rs2 = seq_map(rs, fn(r) => if r.opening then (let z = register_ab(node.ep, r.i, r.ab) in r) else r) in

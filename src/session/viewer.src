@@ -155,7 +155,9 @@ priv fn active_frame(st, f, now_ms) =
 # is sent that the agent would throw away. text: "blocked" | "released" | "refused" when that is news, else "".
 priv fn sctl_state(st, body) =
     let d = ses_d_sctl(pb_open(body)) in
-    if d.kind != ses_sctl_state() then
+    if d.kind == ses_sctl_picture() and d.value >= 0 and d.value <= 2 then
+        {st: st, text: "picture:" + str(d.value)}
+    else if d.kind != ses_sctl_state() then
         {st: st, text: ""}
     else
         let was = bit_and(st.sctl.value, 1) != 0 in
@@ -893,3 +895,14 @@ fn viewer_type_text(st, text) =
 fn test_viewer_code_points() = viewer_code_points("aé€😀") == [97, 233, 8364, 128512] and viewer_code_points("a\xffb") == [97, 65533, 98] and viewer_code_points("\xc3") == [65533]
 
 fn test_viewer_codec_text() = viewer_codec_text(2, 1920, 1080) == "video: H.265, 1920x1080" and viewer_codec_text(1, 64, 48) == "video: H.264, 64x48" and viewer_codec_text(200, 64, 48) == "video: H.264 4:4:4, 64x48"
+
+# Kind 4: the agent tells why there may be no picture; the session state is not touched, and a value out of range is
+# dropped.
+fn test_viewer_picture_note() =
+    let pic = fn(v) => agent_frame(ses_session_control(), ses_e_sctl({kind: ses_sctl_picture(), value: v, perms: 0, granted: 0})) in
+    let s0 = connected(cfg_t(false, "")) in
+    let r1 = viewer_control(s0, pic(1), 0) in
+    let r0 = viewer_control(s0, pic(0), 0) in
+    let bad = viewer_control(s0, pic(7), 0) in
+    let text = fn(r) => if r.ev == Nil then "" else (seq_nth(r.ev, 0)).text in
+    text(r1) == "picture:1" and (seq_nth(r1.ev, 0)).type_tag == "control" and text(r0) == "picture:0" and bad.ev == Nil and r1.st.sctl == s0.sctl

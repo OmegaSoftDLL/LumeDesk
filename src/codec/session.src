@@ -126,6 +126,10 @@ fn ses_sctl_wish() = 2
 
 fn ses_sctl_state() = 3
 
+# Agent -> viewer: why there may be no picture (rdp_note.src): value 0 none, 1 the Remote Desktop session there is
+# disconnected, 2 the person there uses Remote Desktop (a minimized window stops the picture). Older viewers ignore it.
+fn ses_sctl_picture() = 4
+
 fn ses_sctl_none() = {kind: 0, value: 0, perms: 0, granted: 0}
 
 fn ses_e_sctl(s) = pb_msg_of([pb_e_u32(1, s.kind), pb_e_u32(2, s.value), pb_e_u32(3, s.perms), pb_e_u32(4, s.granted)])

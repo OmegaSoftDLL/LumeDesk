@@ -1,0 +1,90 @@
+# x11_layout_e2e.src — text typed by the agent arrives the same on a keyboard layout that is not the US one
+#
+# The test starts its own X server (Xvfb, display :93), sets the Brazilian ABNT2 layout on it, opens a window of this
+# program there, types text with the agent's typing (x11_text) and reads the characters the window received. Without
+# Xvfb or setxkbmap (a machine without X) it says so and passes, as the other X tests do on a machine without X.
+
+use std/seq
+use std/process
+use x11
+use x11_win
+
+priv fn display() = ":93"
+
+priv fn xvfb() = "/usr/bin/Xvfb"
+
+priv fn xkb() = "/usr/bin/setxkbmap"
+
+# Symbols that sit on other keys in ABNT2 than in the US layout, accented letters, a dead-key letter, the euro and an
+# emoji (no key has it: it goes through a borrowed keycode).
+fn xle_points() = [97, 64, 35, 47, 45, 95, 63, 59, 58, 231, 199, 233, 227, 245, 8364, 128512]
+
+priv fn utf8(cp) =
+    if cp < 128 then
+        chr(cp)
+    else if cp < 2048 then
+        chr(192 + cp / 64) + chr(128 + cp % 64)
+    else if cp < 65536 then
+        chr(224 + cp / 4096) + chr(128 + cp / 64 % 64) + chr(128 + cp % 64)
+    else
+        chr(240 + cp / 262144) + chr(128 + cp / 4096 % 64) + chr(128 + cp / 64 % 64) + chr(128 + cp % 64)
+
+priv fn wait_ready(n) =
+    if n <= 0 then
+        false
+    else
+        let c = x11_open() in
+        let z = x11_close(c) in
+        if c.ok then
+            true
+        else
+            let w = os_sleep_ms(100) in
+            wait_ready(n - 1)
+
+priv fn collect(h, n, acc) =
+    if n <= 0 then
+        acc
+    else
+        let es = xw_events(h) in
+        let t = seq_fold(es, "", fn(a, e) => if e.kind == "char" then a + utf8(e.key) else a) in
+        let w = if es == Nil then os_sleep_ms(20) else 0 in
+        collect(h, n - 1, acc + t)
+
+priv fn type_all(c, cps) = seq_fold(cps, c, fn(acc, cp) => x11_text(acc, cp))
+
+priv fn run_typed(cps) =
+    # Typing goes through XTEST, as the agent does. Without a window manager the keys go to the window under the pointer.
+    let c = x11_open_input() in
+    let h = xw_open("lumedesk layout test", 200, 100) in
+    let pl = xw_place(h, 0, 0) in
+    let a = xw_activate(h) in
+    let mv = x11_motion(c, 50, 40) in
+    let warm = collect(h, 25, "") in
+    let c2 = type_all(mv, cps) in
+    let got = collect(h, 150, "") in
+    let c3 = x11_untype(c2) in
+    let z = xw_destroy(h) + x11_close(c3) in
+    got
+
+fn xle_type_on_abnt2(cps) =
+    if os_platform() != "linux" or fs_path_exists(xvfb()) != 1 or fs_path_exists(xkb()) != 1 then
+        {ran: false, got: ""}
+    else
+        let old = os_getenv("DISPLAY") in
+        let srv = os_spawn_capture(xvfb(), [display(), "-nolisten", "tcp", "-screen", "0", "640x480x24"], "/dev/null", "/dev/null") in
+        let e = os_setenv("DISPLAY", display()) in
+        let ok = srv > 0 and wait_ready(50) in
+        let lay = if ok then os_spawn_capture(xkb(), ["-display", display(), "-layout", "br", "-model", "abnt2"], "/dev/null", "/dev/null") else 0 - 1 in
+        let lw = if lay > 0 then os_waitpid_status(lay) else 0 in
+        let got = if ok and lay > 0 then run_typed(cps) else "" in
+        let k = if srv > 0 then os_kill(srv, 15) + os_waitpid_status(srv) else 0 in
+        let back = os_setenv("DISPLAY", old) in
+        {ran: ok and lay > 0, got: got}
+
+fn test_xle_abnt2_typing() =
+    let want = seq_fold(xle_points(), "", fn(acc, cp) => acc + utf8(cp)) in
+    let r = xle_type_on_abnt2(xle_points()) in
+    let say = if r.ran then emit("typed on ABNT2: " + r.got) else emit("no Xvfb or setxkbmap here: the ABNT2 typing was not tried") in
+    not r.ran or r.got == want
+
+law xle_display_number(x: int) = 93 > 0
