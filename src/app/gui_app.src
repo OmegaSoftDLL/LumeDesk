@@ -547,11 +547,13 @@ priv fn gui_call_take() =
 
 fn test_gui_call_of() = gui_call_of("LDCALL|DELL|123456789|printer") == {has: true, who: "DELL", target: "123456789", text: "printer"} and not (gui_call_of("hello")).has and not (gui_call_of("LDCALL|x||y")).has
 
-priv fn net_status() =
-    if fs_path_exists(status_file()) == 0 then
-        {me: "", ip: "", qs: "", key_expires: 0, health: "", peers: Nil, people: Nil, events: Nil}
-    else
-        gui_status_parse(fs_read_file(status_file()))
+# No status file (the service is starting again, after an update for example) is an empty status with every field,
+# the same shape gui_status_parse gives, so the window and its icon never read a field that is not there.
+priv fn net_status() = gui_status_parse(if fs_path_exists(status_file()) == 0 then "" else fs_read_file(status_file()))
+
+fn test_gui_status_missing_file() =
+    let e = gui_status_parse("") in
+    e.me == "" and e.peers == Nil and e.exit.name == "" and not e.exit.up and e.exits == Nil and e.resources == Nil
 
 fn test_gui_status_parse() =
     let s = gui_status_parse("me|pc.lume|100.64.0.1\npeer|acer.lume|100.64.0.2|1\npeer|dell.lume|100.64.0.3|0\njunk\n") in

@@ -695,7 +695,7 @@ priv fn wg_turn(io0, n, now, k) =
         if d == "" then {io: io, node: n}
         else
             let ep = {ip: net_last_peer_ip(), port: net_last_peer_port()} in
-            let rnd = if count(d) == 148 and ord(at(d, 0)) == 1 then (let r = crypto.random(36) in if r.ok then r.data_bytes else "") else "" in
+            let rnd = if count(d) == 148 and ord(at(d, 0)) == 1 then (let r = crypto.random(wireguard.wg_rnd_initiation()) in if r.ok then r.data_bytes else "") else "" in
             let r = wireguard.wg_receive(io.wg.st, d, ep, now, rnd) in
             let z = if r.reply != "" then net_udp_send_to(io.wg.fd, ep.ip, ep.port, r.reply) else 0 in
             let out = seq_fold(r.packets, {io: {io with wg: {io.wg with st: r.st}}, node: n, bad: 0}, fn(acc, pkt) => from_phone(acc, pkt, now)) in

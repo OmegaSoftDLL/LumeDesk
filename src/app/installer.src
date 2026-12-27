@@ -36,6 +36,7 @@ use ../vpn/doh
 use ../service/linux_seat
 use ../service/linux_service
 use ../service/linux_desktop
+use ../service/linux_admin
 use ../session/agent_args
 use ../codec/strings
 
@@ -386,13 +387,34 @@ fn ins_linux_apply(opts, autostart, told) =
 # that is still open answers the new one, which then leaves (tray.tray_claim), so there is never a second icon.
 fn ins_linux_tray_line(exe, n) = "DISPLAY=:" + str(n) + " XAUTHORITY=\"$HOME/.Xauthority\" /usr/bin/setsid -f " + exe + " tray >/dev/null 2>&1 </dev/null"
 
+# A process is that person's icon when it is LumeDesk started as `lumedesk tray` and runs as their user number.
+fn ins_linux_is_tray(comm, cmdline, status, uid) =
+    let a = split(cmdline, "\0") in
+    slice(comm, 0, 8) == "lumedesk" and count(a) >= 2 and seq_nth(a, 1) == "tray" and linux_admin.lad_uid(status) == str(uid)
+
+priv fn tray_pids(uid) =
+    seq_filter(split(fs_read_dir("/proc"), chr(10)), fn(d) =>
+        d != "" and seq_all(seq_range(0, count(d)), fn(i) => ord(at(d, i)) >= 48 and ord(at(d, i)) <= 57) == 1 and
+        ins_linux_is_tray(fs_read_file("/proc/" + d + "/comm"), fs_read_file("/proc/" + d + "/cmdline"), fs_read_file("/proc/" + d + "/status"), uid))
+
+priv fn trays_gone(uid, n) =
+    if tray_pids(uid) == Nil then true else if n <= 0 then false else (let z = os_sleep_ms(100) in trays_gone(uid, n - 1))
+
+# The icon of the old version is closed first (an icon of 0.4.11 or older stops when the service starts again, and
+# while it is still there the new one would leave at once), then the new one is opened.
 fn ins_linux_tray_now(exe) =
     let p = linux_seat.lst_person() in
     let x = linux_seat.lst_xserver() in
     if not linux_seat.lst_root() or not p.ok or p.uid <= 0 or not x.ok then
         false
     else
+        let k = seq_fold(tray_pids(p.uid), 0, fn(acc, d) => acc + os_kill(toint(d), 15)) in
+        let g = trays_gone(p.uid, 30) in
         (os_run_capture_limit("/usr/sbin/runuser", ["-u", p.user, "--", "/bin/sh", "-c", linux_seat.lst_command({p with shell: "/bin/sh"}, ins_linux_tray_line(exe, x.n))], 4096, 10000)).exit_code == 0
+
+fn test_ins_linux_is_tray() =
+    let st = "Name:\tlumedesk\nUid:\t1000\t1000\t1000\t1000\n" in
+    ins_linux_is_tray("lumedesk\n", "/opt/lumedesk/lumedesk\0tray\0", st, 1000) and not ins_linux_is_tray("lumedesk\n", "/opt/lumedesk/lumedesk\0service\0run\0", st, 1000) and not ins_linux_is_tray("lumedesk\n", "/opt/lumedesk/lumedesk\0tray\0", st, 1001) and not ins_linux_is_tray("bash\n", "bash\0tray\0", st, 1000)
 
 fn test_ins_linux_tray_line() = ins_linux_tray_line("/opt/lumedesk/lumedesk", 0) == "DISPLAY=:0 XAUTHORITY=\"$HOME/.Xauthority\" /usr/bin/setsid -f /opt/lumedesk/lumedesk tray >/dev/null 2>&1 </dev/null"
 

@@ -226,7 +226,9 @@ fn slow(p) =
     let z = relay_connection_shut(a2.cr) + relay_connection_shut(b2.cr) + relay_connection_shut(s.cr) in
     s.ok and a.ok and b.ok and a1.cr.pend == "" and seq_any(b2.event_list, fn(x) => x.type_tag == "pacote" and x.packet == "depois") == 1 and dt < 1500
 
-fn test_rel_client_slow_non_freezes() = with_relay(port_test(2), 4500, slow)
+# The relay of the test lives 8 s: logging in three clients and the flood of 300 large packets take about 3 s, and
+# the relay must outlive them; what is checked is that the other client still gets its packet within 1.5 s.
+fn test_rel_client_slow_non_freezes() = with_relay(port_test(2), 8000, slow)
 
 fn stun_udp(p) =
     let u = net_udp_bind_addr("127.0.0.1", p + 1) in

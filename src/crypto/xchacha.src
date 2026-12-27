@@ -1,0 +1,77 @@
+# xchacha.src — HChaCha20 and XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha-03), for WireGuard's cookie reply
+#
+#   xch_hchacha20(key, nonce16) -> 32-byte subkey (key = 32 bytes, nonce16 = 16 bytes)
+#   xch_seal(key, nonce24, aad, text) -> {ok, data_bytes}   text sealed with a 24-byte nonce
+#   xch_open(key, nonce24, aad, sealed) -> {ok, text}
+#
+# XChaCha20-Poly1305 is ChaCha20-Poly1305 (RFC 8439) under the subkey HChaCha20(key, nonce[0..16]) with the nonce
+# 0x00000000 || nonce[16..24]; the AEAD itself is the one of crypto.src. Words are 32-bit little-endian kept in
+# 0..2^32-1, as in blake2s.src. Sizes are checked before any work: a wrong key or nonce length is refused.
+
+use std/seq
+use ../codec/octets
+use crypto
+
+priv fn m32(x) = bit_and(x, 4294967295)
+
+priv fn rotl(x, n) = m32(bit_or(bit_shl(x, n), bit_shr(x, 32 - n)))
+
+priv fn vset(v, i, x) = seq_map(seq_range(0, 16), fn(k) => if k == i then x else seq_nth(v, k))
+
+priv fn qr(v0, a, b, c, d) =
+    let va = m32(seq_nth(v0, a) + seq_nth(v0, b)) in
+    let vd = rotl(bit_xor(seq_nth(v0, d), va), 16) in
+    let vc = m32(seq_nth(v0, c) + vd) in
+    let vb = rotl(bit_xor(seq_nth(v0, b), vc), 12) in
+    let va2 = m32(va + vb) in
+    let vd2 = rotl(bit_xor(vd, va2), 8) in
+    let vc2 = m32(vc + vd2) in
+    let vb2 = rotl(bit_xor(vb, vc2), 7) in
+    vset(vset(vset(vset(v0, a, va2), b, vb2), c, vc2), d, vd2)
+
+# One double round: four column rounds, then four diagonal rounds.
+priv fn double_round(v) =
+    let c = qr(qr(qr(qr(v, 0, 4, 8, 12), 1, 5, 9, 13), 2, 6, 10, 14), 3, 7, 11, 15) in
+    qr(qr(qr(qr(c, 0, 5, 10, 15), 1, 6, 11, 12), 2, 7, 8, 13), 3, 4, 9, 14)
+
+priv fn words(s, n) = seq_map(seq_range(0, n), fn(i) => oct_read_le(s, 4 * i, 4))
+
+fn xch_hchacha20(key, nonce16)
+  requires count(key) == 32 and count(nonce16) == 16
+= let v0 = seq_concat([1634760805, 857760878, 2036477234, 1797285236], seq_concat(words(key, 8), words(nonce16, 4))) in
+  let v = seq_fold(seq_range(0, 10), v0, fn(acc, i) => double_round(acc)) in
+  seq_fold(seq_concat(seq_range(0, 4), seq_range(12, 16)), "", fn(acc, i) => acc + oct_u32le(seq_nth(v, i)))
+
+priv fn sizes_ok(key, nonce24) = count(key) == 32 and count(nonce24) == 24
+
+fn xch_seal(key, nonce24, aad, text) =
+    if not sizes_ok(key, nonce24) then
+        {ok: false, data_bytes: ""}
+    else
+        crypto.aead_seal(xch_hchacha20(key, slice(nonce24, 0, 16)), "\0\0\0\0" + slice(nonce24, 16, 24), aad, text)
+
+fn xch_open(key, nonce24, aad, sealed) =
+    if not sizes_ok(key, nonce24) then
+        {ok: false, text: ""}
+    else
+        crypto.aead_open(xch_hchacha20(key, slice(nonce24, 0, 16)), "\0\0\0\0" + slice(nonce24, 16, 24), aad, sealed)
+
+law xch_subkey_size(n: int) = if n == 8 then 4 * n == 32 else 1 == 1
+
+# draft-irtf-cfrg-xchacha-03 §2.2.1: the HChaCha20 test vector.
+fn test_xch_hchacha20_vector() =
+    let k = oct_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") in
+    let n = oct_hex("000000090000004a0000000031415927") in
+    xch_hchacha20(k, n) == oct_hex("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
+
+# draft-irtf-cfrg-xchacha-03 §A.3.1: the XChaCha20-Poly1305 AEAD test vector, sealed and opened back.
+fn test_xch_aead_vector() =
+    let pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it." in
+    let aad = oct_hex("50515253c0c1c2c3c4c5c6c7") in
+    let key = oct_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f") in
+    let iv = oct_hex("404142434445464748494a4b4c4d4e4f5051525354555657") in
+    let ct = oct_hex("bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e") in
+    let tag = oct_hex("c0875924c1c7987947deafd8780acf49") in
+    let s = xch_seal(key, iv, aad, pt) in
+    let o = xch_open(key, iv, aad, ct + tag) in
+    s.ok and s.data_bytes == ct + tag and o.ok and o.text == pt and not (xch_open(key, iv, aad + "x", ct + tag)).ok and not (xch_seal(key, slice(iv, 0, 23), aad, pt)).ok

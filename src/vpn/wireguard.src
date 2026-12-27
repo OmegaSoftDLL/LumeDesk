@@ -11,7 +11,7 @@
 # the gateway needs no endpoint of its own for it. Checked before any work: sizes and types of every message, mac1
 # (the keyed hash over the responder's public key, in constant time), the TAI64N timestamp of each initiation
 # strictly greater than the last one of that phone (no replay of a handshake), at most wg_hs_per_second()
-# initiations per second (the cookie reply of §5.4.7 is not sent: past the limit initiations are dropped), the
+# initiations per second, the cookie reply of §5.4.7 under load (see below), the
 # transport counter inside a 64-message anti-replay window and below 2^60, sessions rejected after 180 s
 # (REJECT_AFTER_TIME) and a session used for sending only after the phone's first transport message (key
 # confirmation). A decrypted packet whose source is not the phone's own address is dropped (cryptokey routing).
@@ -23,6 +23,7 @@ use ../codec/base64
 use ../codec/address
 use ../crypto/crypto
 use ../crypto/blake2s
+use ../crypto/xchacha
 use std/text
 
 fn wg_construction() = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
@@ -34,6 +35,19 @@ fn wg_reject_after_ms() = 180000
 fn wg_reject_after_messages() = 1152921504606846976
 
 fn wg_hs_per_second() = 50
+
+# Under load (from wg_under_load() initiations in the same second) an initiation must carry a valid mac2: the
+# keyed hash of the message under a cookie that only a sender who really receives at its address can know. One
+# without it gets a cookie reply (type 3, 64 bytes, smaller than the 148 of the initiation, so it amplifies
+# nothing) and is not processed. Initiations with a valid mac2 have their own budget of wg_hs_per_second() a
+# second, which an attacker with forged source addresses cannot spend. The cookie secret changes every
+# wg_cookie_secret_ms(); the cookie is sealed with XChaCha20-Poly1305 under HASH("cookie--" || gateway key), with
+# the initiation's mac1 as additional data, as the WireGuard paper says.
+fn wg_under_load() = 10
+
+fn wg_cookie_secret_ms() = 120000
+
+fn wg_rnd_initiation() = 92
 
 fn wg_max_peers() = 1024
 
@@ -84,10 +98,10 @@ fn wg_peers_parse(text) =
 
 fn wg_new(sk, peers) =
     let p = crypto.x25519_public(sk) in
-    {sk: sk, pub: p.key, peers: peers, sess: map_new(), cur: map_new(), sec: 0, hs: 0, mac1_key: hsh("mac1----" + p.key)}
+    {sk: sk, pub: p.key, peers: peers, sess: map_new(), cur: map_new(), sec: 0, hs: 0, hs_ok: 0, mac1_key: hsh("mac1----" + p.key), cookie_key: hsh("cookie--" + p.key), secret: "", secret_at: 0}
 
 # The gateway switched off (no key, no phones): every message is refused as unknown.
-fn wg_off() = {sk: "", pub: "", peers: Nil, sess: map_new(), cur: map_new(), sec: 0, hs: 0, mac1_key: ""}
+fn wg_off() = {sk: "", pub: "", peers: Nil, sess: map_new(), cur: map_new(), sec: 0, hs: 0, hs_ok: 0, mac1_key: "", cookie_key: "", secret: "", secret_at: 0}
 
 # New list of phones (the file changed): a phone kept keeps its last handshake time; the sessions of a phone that
 # left (or whose key or address changed) are dropped at once.
@@ -134,14 +148,42 @@ priv fn ts_newer(p, ts) =
     let n = oct_read_be(ts, 8, 4) in
     s > p.ts_s or s == p.ts_s and n > p.ts_n
 
-# Handshake initiation (type 1, 148 bytes) -> response (type 2, 92 bytes) and a new, unconfirmed session.
+# The cookie of an address: the keyed hash of where the datagram came from, under the current secret.
+fn wg_cookie(secret, ep) = mac16(secret, ep.ip + ":" + str(ep.port))
+
+# The secret in use at now: a new one from rnd once the old one is older than wg_cookie_secret_ms().
+priv fn with_secret(st, now, rnd) =
+    if st.secret != "" and now - st.secret_at < wg_cookie_secret_ms() then st
+    else if count(rnd) >= wg_rnd_initiation() then {st with secret: slice(rnd, 60, 92), secret_at: now}
+    else st
+
+priv fn cookie_reply(st, m, ep, rnd) =
+    if count(rnd) < wg_rnd_initiation() or st.secret == "" then none(st, "no_randomness")
+    else
+        let nonce = slice(rnd, 36, 60) in
+        let c = xchacha.xch_seal(st.cookie_key, nonce, slice(m, 116, 132), wg_cookie(st.secret, ep)) in
+        if not c.ok then none(st, "no_randomness")
+        else {st: st, reply: "\x03\0\0\0" + slice(m, 4, 8) + nonce + c.data_bytes, packets: Nil, why: "cookie"}
+
+# Handshake initiation (type 1, 148 bytes) -> response (type 2, 92 bytes) and a new, unconfirmed session; under load
+# a cookie reply instead, unless mac2 proves the address.
 priv fn initiation(st0, m, ep, now, rnd) =
     let sec = now / 1000 in
-    let st = if sec != st0.sec then {st0 with sec: sec, hs: 0} else st0 in
-    if st.hs >= wg_hs_per_second() then none(st, "handshake_rate")
-    else if not oct_equal_ct(mac16(st.mac1_key, slice(m, 0, 116)), slice(m, 116, 132)) then none({st with hs: st.hs + 1}, "mac1")
+    let st = if sec != st0.sec then {st0 with sec: sec, hs: 0, hs_ok: 0} else st0 in
+    if not oct_equal_ct(mac16(st.mac1_key, slice(m, 0, 116)), slice(m, 116, 132)) then none({st with hs: st.hs + 1}, "mac1")
+    else if st.hs < wg_under_load() then handshake({st with hs: st.hs + 1}, m, ep, now, rnd)
     else
-        let st1 = {st with hs: st.hs + 1} in
+        let sc = with_secret(st, now, rnd) in
+        let proved = sc.secret != "" and oct_equal_ct(mac16(wg_cookie(sc.secret, ep), slice(m, 0, 132)), slice(m, 132, 148)) in
+        if proved then
+            (if sc.hs_ok >= wg_hs_per_second() then none(sc, "handshake_rate") else handshake({sc with hs_ok: sc.hs_ok + 1}, m, ep, now, rnd))
+        else if sc.hs >= wg_hs_per_second() then none(sc, "handshake_rate")
+        else cookie_reply({sc with hs: sc.hs + 1}, m, ep, rnd)
+
+priv fn handshake(st1, m, ep, now, rnd) =
+    let st = st1 in
+    if count(m) != 148 then none(st1, "malformed")
+    else
         let sender = le32(m, 4) in
         let ei = slice(m, 8, 40) in
         let k0 = kdf(c0(), ei) in
@@ -306,3 +348,33 @@ fn test_wg_refusals() =
     let stranger = wg_test_initiate(oct_repeat(6, 32), st.pub, oct_repeat(9, 32), oct_repeat(1, 12), 1) in
     let badmac = "\x01\0\0\0" + oct_repeat(0, 144) in
     (wg_receive(st, stranger.msg, {ip: "", port: 0}, 0, oct_repeat(1, 36))).why == "unknown_peer" and (wg_receive(st, badmac, {ip: "", port: 0}, 0, "")).why == "mac1" and (wg_receive(st, "junk", {ip: "", port: 0}, 0, "")).why == "malformed" and wg_peers_parse("x|notbase64|10.0.0.1\nbad name|" + b64_encode(oct_repeat(1, 32)) + "|10.0.0.2") == Nil
+
+# What the phone does with a cookie reply: open the cookie (aad = the mac1 of its initiation) and send the same
+# initiation again with mac2 = keyed hash of its first 132 bytes under that cookie.
+fn wg_test_with_cookie(msg, reply, rpub) =
+    let c = xchacha.xch_open(hsh("cookie--" + rpub), slice(reply, 8, 32), slice(msg, 116, 132), slice(reply, 32, 64)) in
+    {ok: c.ok and count(c.text) == 16, msg: slice(msg, 0, 132) + (if c.ok then mac16(c.text, slice(msg, 0, 132)) else oct_repeat(0, 16))}
+
+fn test_wg_cookie_under_load() =
+    let ipriv = oct_repeat(5, 32) in
+    let st0 = wg_new(oct_repeat(3, 32), wg_peers_parse("ana|" + b64_encode((crypto.x25519_public(ipriv)).key) + "|10.77.0.2\n")) in
+    let busy = {st0 with sec: 1, hs: wg_under_load()} in
+    let ep = {ip: "203.0.113.5", port: 51000} in
+    let rnd = fn(b) => oct_repeat(b, 32) + oct_u32le(70 + b) + oct_repeat(b + 1, 24) + oct_repeat(b + 2, 32) in
+    let i = wg_test_initiate(ipriv, st0.pub, oct_repeat(9, 32), oct_u64be(4611686018427387914) + oct_u32be(7), 1234) in
+    let r1 = wg_receive(busy, i.msg, ep, 1100, rnd(20)) in
+    let w = wg_test_with_cookie(i.msg, r1.reply, st0.pub) in
+    let r2 = wg_receive(r1.st, w.msg, ep, 1200, rnd(30)) in
+    let f = wg_test_finish(i, r2.reply, oct_repeat(0, 32)) in
+    let elsewhere = wg_receive(r1.st, w.msg, {ip: "198.51.100.7", port: 51000}, 1200, rnd(40)) in
+    let quiet = wg_receive(st0, i.msg, ep, 1100, rnd(50)) in
+    let flooded = wg_receive({busy with hs: wg_hs_per_second()}, i.msg, ep, 1100, rnd(60)) in
+    r1.why == "cookie" and count(r1.reply) == 64 and ord(at(r1.reply, 0)) == 3 and slice(r1.reply, 4, 8) == oct_u32le(1234) and r1.packets == Nil and
+    w.ok and count(r2.reply) == 92 and f.ok and r2.st.hs_ok == 1 and
+    elsewhere.why == "cookie" and quiet.why == "" and count(quiet.reply) == 92 and flooded.why == "handshake_rate" and flooded.reply == ""
+
+# The secret behind the cookies changes after wg_cookie_secret_ms(), so a cookie from before no longer opens the door.
+fn test_wg_cookie_secret_rotates() =
+    let st = {(wg_new(oct_repeat(3, 32), Nil)) with secret: oct_repeat(1, 32), secret_at: 0} in
+    let r = oct_repeat(7, 60) + oct_repeat(8, 32) in
+    (with_secret(st, wg_cookie_secret_ms() - 1, r)).secret == oct_repeat(1, 32) and (with_secret(st, wg_cookie_secret_ms(), r)).secret == oct_repeat(8, 32) and wg_cookie(oct_repeat(1, 32), {ip: "a", port: 1}) != wg_cookie(oct_repeat(8, 32), {ip: "a", port: 1}) and count(wg_cookie(oct_repeat(1, 32), {ip: "a", port: 1})) == 16
