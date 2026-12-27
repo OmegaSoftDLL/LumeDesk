@@ -47,3 +47,50 @@ jobs:
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' lume.toml)
           grep -q "^fn ver_text() = \"$v\"" src/codec/version.src || { echo "::error::lume.toml says $v, src/codec/version.src does not"; exit 1; }
+
+  build:
+    name: Build and test with Lume
+    needs: rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      LUME_TAG: v1.3.0
+      # The package is pinned by its SHA-256 here, not by the SHA256SUMS of the same release.
+      LUME_SHA256: b26d61319a4b96b4533b50baadfa0144ba319775164f43a911b035639a6db5e3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Lume
+        run: |
+          pkg="lume-${LUME_TAG}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/OmegaSoftDLL/Lume/releases/download/${LUME_TAG}/${pkg}" -o "$RUNNER_TEMP/$pkg"
+          echo "${LUME_SHA256}  $RUNNER_TEMP/$pkg" | sha256sum -c -
+          mkdir -p "$HOME/.lume"
+          tar -xzf "$RUNNER_TEMP/$pkg" -C "$HOME/.lume" --strip-components=1
+          echo "$HOME/.lume/bin" >> "$GITHUB_PATH"
+      - name: Toolchain version
+        run: lume --version
+      - name: Build the app
+        run: |
+          lume build --build-timeout-ms 3600000 src/bin/lumedesk.src -o lumedesk
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' lume.toml)
+          ./lumedesk version | grep -qx "lumedesk $v" || { ./lumedesk version; echo "::error::the binary does not say version $v"; exit 1; }
+          ./lumedesk --help > /dev/null
+          ls -l lumedesk
+      - name: Test the changed modules
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          files=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" -- 'src/*.src' 'src/**/*.src' 2>/dev/null | sort -u || true)
+          if [ -z "$files" ]; then echo "no module changed"; exit 0; fi
+          bad=0
+          for f in $files; do
+            echo "::group::lume test $f"
+            # No display for the tests: a window test must find no X server, never open one.
+            if ! DISPLAY=:97 timeout 3600 lume test "$f"; then echo "::error file=$f::tests failed"; bad=1; fi
+            echo "::endgroup::"
+          done
+          exit $bad
