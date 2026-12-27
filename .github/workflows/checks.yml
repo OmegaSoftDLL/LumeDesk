@@ -94,3 +94,40 @@ jobs:
             echo "::endgroup::"
           done
           exit $bad
+
+  build-windows:
+    name: Build for Windows
+    needs: rules
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      LUME_TAG: v1.3.0
+      LUME_SHA256: 1f80ecd6bfe7030ebefd410aa860a4d23f1f26e8a8a8db5f665e47903e71ad12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Lume
+        shell: pwsh
+        run: |
+          $pkg = "lume-$env:LUME_TAG-windows-x86_64.tar.gz"
+          $file = Join-Path $env:RUNNER_TEMP $pkg
+          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/OmegaSoftDLL/Lume/releases/download/$env:LUME_TAG/$pkg" -OutFile $file
+          $have = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+          if ($have -ne $env:LUME_SHA256) { throw "the SHA-256 of $pkg is $have, not the pinned one" }
+          $prefix = Join-Path $env:USERPROFILE ".lume"
+          New-Item -ItemType Directory -Force -Path $prefix | Out-Null
+          # the tar of Windows: the one of Git takes C: for the name of a machine
+          & (Join-Path $env:SystemRoot "System32\tar.exe") -xzf $file -C $prefix --strip-components=1
+          if ($LASTEXITCODE -ne 0) { throw "the package could not be unpacked" }
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix "bin")
+      - name: Build the app
+        shell: pwsh
+        run: |
+          lume.exe --version
+          $v = (Select-String -Path lume.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          lume.exe build --build-timeout-ms 3600000 --profile release --subsystem windows --manifest assets/lumedesk.manifest --icon assets/lumedesk.ico --version-info "file=$v.0,product=LumeDesk" src/bin/lumedesk.src -o lumedesk.exe
+          if ($LASTEXITCODE -ne 0) { throw "the build failed" }
+          Get-Item lumedesk.exe | Format-List Name, Length
+          $fv = (Get-Item lumedesk.exe).VersionInfo.FileVersion
+          if ($fv -ne "$v.0") { throw "the file version is $fv, not $v.0" }

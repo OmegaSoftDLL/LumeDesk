@@ -62,7 +62,7 @@ Confira os arquivos com `sha256sum -c SHA256SUMS`. Os computadores que já estã
 
 ## Compilando
 
-Você precisa do toolchain da Lume (Lume 1.2.0, edição 2026, entrega 2026.51.30 ou mais nova). Rode o `lume` pelo PowerShell ou cmd no Windows, ou por um shell Linux. Os pacotes da 0.4.11 foram compilados com a Lume 2026.51.33, perfil `release`.
+Você precisa do toolchain da Lume 1.3.0 ou mais nova (edição 2026), dos [releases](https://github.com/OmegaSoftDLL/Lume/releases/latest): no Linux ou macOS `curl -fsSL https://github.com/OmegaSoftDLL/Lume/releases/latest/download/install.sh | sh`, no Windows pelo PowerShell `irm https://github.com/OmegaSoftDLL/Lume/releases/latest/download/install.ps1 | iex` (os dois conferem o SHA-256 do pacote). Rode o `lume` pelo PowerShell ou cmd no Windows, ou por um shell Linux. A CI compila todo pull request com a Lume 1.3.0 pública, fixada pelo SHA-256. Os pacotes da 0.4.11 foram compilados com a Lume 2026.51.33 (anterior à 1.3.0), perfil `release`.
 
 Checar, testar, provar e conferir a formatação de todos os módulos:
 

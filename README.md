@@ -62,7 +62,7 @@ Check the files with `sha256sum -c SHA256SUMS`. Computers already in your networ
 
 ## Building
 
-You need the Lume toolchain (Lume 1.2.0, edition 2026, delivery 2026.51.30 or later). Run `lume` from PowerShell or cmd on Windows, or from a Linux shell. The 0.4.11 packages were built with Lume 2026.51.33, profile `release`.
+You need the Lume toolchain 1.3.0 or later (edition 2026), from its [releases](https://github.com/OmegaSoftDLL/Lume/releases/latest): on Linux or macOS `curl -fsSL https://github.com/OmegaSoftDLL/Lume/releases/latest/download/install.sh | sh`, on Windows in PowerShell `irm https://github.com/OmegaSoftDLL/Lume/releases/latest/download/install.ps1 | iex` (both check the SHA-256 of the package). Run `lume` from PowerShell or cmd on Windows, or from a Linux shell. The CI builds every pull request with the public Lume 1.3.0, pinned by its SHA-256. The 0.4.11 packages were built with Lume 2026.51.33 (before 1.3.0), profile `release`.
 
 Check, test, prove and format every module:
 
