@@ -100,7 +100,7 @@ fn trf_try(chain, key, host, k) =
 # The authority goes to a private file that SSL_CERT_FILE names only while the tests run.
 priv fn with_authority(f) =
     let d = ".tmp/t_trf_" + str(os_getpid()) in
-    let a = fs_mkdir_private(d) in
+    let a = fs_mkdir_private(".tmp") + fs_mkdir_private(d) in
     let path = d + "/ca.pem" in
     let w = fs_write_sync(path, certificate.pem("CERTIFICATE", trf_ca(ca_key(), now_s()))) in
     let old = os_getenv("SSL_CERT_FILE") in

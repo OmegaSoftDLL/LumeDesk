@@ -669,7 +669,8 @@ fn ses_negotiate_codec(host, client) = match host
     Nil        => 0
     Cons(h, t) => if h != 0 and ses_contains(client, h) then h else ses_negotiate_codec(t, client)
 
-law negotiation_never_unspecified(h: int) = if h != 0 then h != 0 else 1 == 1
+# The kinds of SessionControl are distinct and in the order of the wire (16 §21; kind 4 since 27/12/2026).
+law sctl_kinds_distinct(x: int) = ses_sctl_block() < ses_sctl_wish() and ses_sctl_wish() < ses_sctl_state() and ses_sctl_state() < ses_sctl_picture() and ses_sctl_picture() == 4
 
 # ---- Vetores derivados à mão da session.proto e da codificação protobuf (varint, tag = campo << 3 | tipo)
 # Cada hex abaixo foi montado campo a campo a partir da especificação; campos com valor padrão não vão ao fio.

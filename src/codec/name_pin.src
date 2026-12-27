@@ -83,7 +83,7 @@ fn test_npn_parse_limits() =
 
 fn test_npn_remember() =
     let dir = ".tmp/t_npn_" + str(os_getpid()) in
-    let m = fs_mkdir(dir) in
+    let m = fs_mkdir(".tmp") + fs_mkdir(dir) in
     let p = dir + "/names.txt" in
     let a = npn_remember(p, "Coord.Example.com", "203.0.113.9") in
     let b = npn_remember(p, "coord.example.com", "203.0.113.9") in

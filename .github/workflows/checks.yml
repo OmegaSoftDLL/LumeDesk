@@ -86,6 +86,8 @@ jobs:
         run: |
           files=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" -- 'src/*.src' 'src/**/*.src' 2>/dev/null | sort -u || true)
           if [ -z "$files" ]; then echo "no module changed"; exit 0; fi
+          # The tests keep their scratch files in .tmp (ignored by git), as on a developer's machine.
+          mkdir -p .tmp
           bad=0
           for f in $files; do
             echo "::group::lume test $f"
@@ -134,5 +136,6 @@ jobs:
       - name: Test the mesh node on Windows
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path .tmp | Out-Null
           lume.exe test src/mesh/node.src
           if ($LASTEXITCODE -ne 0) { throw "the mesh node tests failed on Windows" }

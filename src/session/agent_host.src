@@ -897,14 +897,18 @@ fn agent_gdi_half(bgra, stride_px, w, h) =
         let bits = if n > 0 then (unsafe ws_copyx(ws_u64(ppv, 0), 4 * w2 * h2)) else buf_new(0) in
 let keep = buf_len(dst_info) + buf_len(src_info) + buf_len(src) + buf_len(ppv) in let z = if old != 0 then (unsafe ws_callq("gdi32.dll", "SelectObject", ws_l2(dc, old))) else 0 in let y = (if hbm != 0 then (unsafe ws_callq("gdi32.dll", "DeleteObject", ws_l1(hbm))) else 0) + (if dc != 0 then (unsafe ws_callq("gdi32.dll", "DeleteDC", ws_l1(dc))) else 0) in if n <= 0 then {ok: false, bgra: "", w: 0, h: 0} else {ok: true, bgra: buf_to_str(bits, 0, 4 * w2 * h2), w: w2, h: h2}
 
-# A living viewer is heard at least every 2 s (the keep-alive of quic/connection.src).
-fn agent_silent_ms() = 6000
+# A living viewer pings every 500 ms in a session (loop.cl_tick: the native client and the MCP client; the
+# browser's gateway, web_session.ping_ms), and QUIC keeps the connection alive every 2 s besides. Four pings missed
+# in a row: the viewer is gone, and capture and encoding stop within 2 s (#90; it was 6 s, and before 21/12/2026 the
+# full 30 s of the QUIC idle timeout). The session itself waits for the timeout, and the first packet heard again
+# resumes the picture.
+fn agent_silent_ms() = 2000
 
-law agent_silent_after_keepalive() = agent_silent_ms() >= 3 * 2000
+law agent_silent_after_pings() = agent_silent_ms() >= 4 * 500 and agent_silent_ms() <= 2000
 
 fn agent_peer_silent(last_rx, now) = last_rx > 0 and now - last_rx > agent_silent_ms()
 
-fn test_agent_peer_silent() = agent_peer_silent(1000, 7001) and not agent_peer_silent(1000, 7000) and not agent_peer_silent(0, 99999)
+fn test_agent_peer_silent() = agent_peer_silent(1000, 3001) and not agent_peer_silent(1000, 3000) and not agent_peer_silent(0, 99999)
 
 priv fn video(h, x, now) =
     if now < x.next_frame then

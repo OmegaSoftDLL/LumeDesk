@@ -245,7 +245,7 @@ priv fn drive_dns(ab, n) =
 
 fn test_ab_pinned_name() =
     let dir = ".tmp/t_pin_" + str(os_getpid()) in
-    let m = fs_mkdir(dir) in
+    let m = fs_mkdir(".tmp") + fs_mkdir(dir) in
     let pin = dir + "/names.txt" in
     let l = net_tcp_listen_addr("127.0.0.1", 0) in
     let p = net_local_port(l) in
