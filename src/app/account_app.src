@@ -364,7 +364,7 @@ priv fn login_cmd(xs) =
         let second = secret_line("Code of the authenticator app (Enter if the account has none):") in
         done(acct_login(xs, email, pw, second), "Logged in as " + email + " (saved for 30 days on this computer).")
 
-priv fn join_cmd(xs) = done(acct_join(flag(xs, "--remote-only")), "Adding this computer to the account (accept the Windows prompt). Mode: " + (if flag(xs, "--remote-only") then "remote access only" else "remote access and network"))
+priv fn join_cmd(xs) = done(acct_join(flag(xs, "--remote-only")), "Adding this computer to the account (" + (if os_platform() == "linux" then "type your password if the system asks for it" else "accept the Windows prompt") + "). Mode: " + (if flag(xs, "--remote-only") then "remote access only" else "remote access and network"))
 
 priv fn find_cmd(xs) =
     let w = words(xs) in

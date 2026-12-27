@@ -1058,7 +1058,7 @@ priv fn act(win, m, a) =
     else if a.kind == "vpn_off" then
         (let e = elevate("network vpn off " + netsetup.net_vpn_off_words(a.arg, netsetup.net_user())) in {msg: if e.ok == 1 then "Turning the VPN off. Your administrator sees the reason, and the VPN comes back by itself later." else "The VPN was not changed (administrator rights are needed).", kid: Nil})
     else if a.kind == "exit_node" then
-        (let ok = netsetup.net_exit_name_ok(a.arg) in let e = if ok then elevate("network exit " + a.arg) else {ok: 0} in {msg: if e.ok != 1 then "The internet path was not changed (administrator rights are needed)." else if a.arg == "off" then "The internet goes straight out again in a few seconds." else "The internet of this computer goes through the other one in a few seconds. If that one goes off, the internet here stops until you click \"Stop using\".", kid: Nil})
+        (let name_ok = netsetup.net_exit_name_ok(a.arg) in let e = if name_ok then elevate("network exit " + a.arg) else {ok: 0} in {msg: if e.ok != 1 then "The internet path was not changed (administrator rights are needed)." else if a.arg == "off" then "The internet goes straight out again in a few seconds." else "The internet of this computer goes through the other one in a few seconds. If that one goes off, the internet here stops until you click \"Stop using\".", kid: Nil})
     else if a.kind == "options" then
         (let e = elevate("network settings " + seq_fold(netsetup.net_settings_words(m.opts), "", fn(acc, w) => if acc == "" then w else acc + " " + w)) in {msg: if e.ok == 1 then "Settings saved. The service restarts with them in a few seconds." else "The settings were not saved (administrator rights are needed).", kid: Nil})
     else

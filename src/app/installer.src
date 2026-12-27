@@ -375,10 +375,26 @@ fn ins_linux_apply(opts, autostart, told) =
         let w = if i.ok then lin_firewall(true) else "" in
         let t5 = told(5, "Starting the LumeDesk service") in
         let b = if i.ok then linux_service.lsv_begin() else i in
+        let tr = if b.ok and autostart then ins_linux_tray_now(exe) else false in
         let p = if b.ok and password_of(opts) != "" then ins_save_access(password_of(opts)) else true in
         let n = if b.ok then lin_save_network(opt_of(opts, "--join")) else true in
         let t6 = told(6, "Finishing") in
         {ok: b.ok, err: b.err, warn: seq_concat(if k then Nil else ["the menu entry could not be created"], if w == "" then Nil else [w])}
+
+# The icon next to the clock of the person logged in now: an update closes the old one, and the autostart entry only
+# runs at the next login. It runs as that person, with their clean environment, on the active X display; an icon
+# that is still open answers the new one, which then leaves (tray.tray_claim), so there is never a second icon.
+fn ins_linux_tray_line(exe, n) = "DISPLAY=:" + str(n) + " XAUTHORITY=\"$HOME/.Xauthority\" /usr/bin/setsid -f " + exe + " tray >/dev/null 2>&1 </dev/null"
+
+fn ins_linux_tray_now(exe) =
+    let p = linux_seat.lst_person() in
+    let x = linux_seat.lst_xserver() in
+    if not linux_seat.lst_root() or not p.ok or p.uid <= 0 or not x.ok then
+        false
+    else
+        (os_run_capture_limit("/usr/sbin/runuser", ["-u", p.user, "--", "/bin/sh", "-c", linux_seat.lst_command({p with shell: "/bin/sh"}, ins_linux_tray_line(exe, x.n))], 4096, 10000)).exit_code == 0
+
+fn test_ins_linux_tray_line() = ins_linux_tray_line("/opt/lumedesk/lumedesk", 0) == "DISPLAY=:0 XAUTHORITY=\"$HOME/.Xauthority\" /usr/bin/setsid -f /opt/lumedesk/lumedesk tray >/dev/null 2>&1 </dev/null"
 
 # The network of the options, for the window (netsetup.net_info_load); what the window already knows of it stays.
 priv fn lin_save_network(inv) =
@@ -779,7 +795,7 @@ priv fn read_line(acc) =
     else
         read_line(if r.data == chr(13) then acc else acc + r.data)
 
-fn ins_menu_text() = "LumeDesk - remote access, mesh VPN and RMM" + chr(10) + chr(10) + "  1) Install on this computer (starts with Windows; needs administrator)" + chr(10) + "  2) Just run it now (nothing is installed)" + chr(10) + "  3) Quit" + chr(10) + chr(10) + "Choose 1, 2 or 3: "
+fn ins_menu_text() = "LumeDesk - remote access, mesh VPN and RMM" + chr(10) + chr(10) + "  1) Install on this computer (starts with " + (if os_platform() == "windows" then "Windows; needs administrator)" else "the computer; needs sudo)") + chr(10) + "  2) Just run it now (nothing is installed)" + chr(10) + "  3) Quit" + chr(10) + chr(10) + "Choose 1, 2 or 3: "
 
 # The answer to the menu: "install", "run" or "quit" (anything else, or the end of input, quits).
 fn ins_choice(line) =

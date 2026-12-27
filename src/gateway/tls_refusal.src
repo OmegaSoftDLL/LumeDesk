@@ -1,0 +1,146 @@
+# tls_refusal.src — proof that the TLS client of the standard library refuses a bad server certificate
+#
+# Every HTTPS call of LumeDesk (OIDC discovery, webhooks, mail, encrypted DNS) goes through `std/tls`, which checks the
+# server certificate against the system roots (or SSL_CERT_FILE) and the host name. These tests make a private test
+# authority, point SSL_CERT_FILE at it, and serve four certificates from a local TLS 1.3 server (the gateway's own
+# web_tls state machine):
+#   - signed by the authority for "localhost", valid now: accepted (the control: without it a refusal proves nothing);
+#   - signed by the authority, expired a year ago: refused;
+#   - signed by the authority for another host name: refused;
+#   - self-signed for "localhost", not under the authority: refused.
+#
+#   trf_ca(k, now) -> DER of the test authority (CA:TRUE, keyCertSign)
+#   trf_leaf(ca_k, leaf_k, names, from, until) -> DER of a server certificate signed by the authority
+#   trf_try(chain, key, host) -> {ok, err} of a TLS client handshake against a local server that shows that chain
+
+use std/sysinfo
+use std/seq
+use std/fs
+use std/netctl
+use std/tls
+use ../codec/octets
+use ../codec/base64
+use ../codec/test_ports
+use ../crypto/crypto
+use ../quic/x509
+use certificate
+use web_tls
+
+priv fn trf_day() = 86400
+
+priv fn ca_name() = certificate.subj("LumeDesk test authority")
+
+priv fn ext(oid, value) = x509.seq_der(oid + "\x01\x01\xff" + x509.tlv(4, value))
+
+# basicConstraints CA:TRUE and keyUsage keyCertSign + cRLSign, both critical.
+priv fn ca_extensions() = x509.tlv(163, x509.seq_der(ext("\x06\x03\x55\x1d\x13", x509.seq_der("\x01\x01\xff")) + ext("\x06\x03\x55\x1d\x0f", "\x03\x02\x01\x06")))
+
+priv fn spki(k) = x509.seq_der(x509.alg_ec_p256() + x509.tlv(3, "\x00" + crypto.p256_public(k)))
+
+priv fn signed(k, t) = x509.seq_der(t + x509.alg_ecdsa_sha256() + x509.tlv(3, "\x00" + crypto.p256_sign(k, t)))
+
+priv fn validity(from, until) = x509.seq_der(certificate.time(from) + certificate.time(until))
+
+fn trf_ca(k, now) =
+    let t = x509.seq_der(x509.tlv(160, "\x02\x01\x02") + x509.serial(oct_repeat(3, 16)) + x509.alg_ecdsa_sha256() + ca_name() + validity(now - trf_day(), now + 30 * trf_day()) + ca_name() + spki(k) + ca_extensions()) in
+    signed(k, t)
+
+fn trf_leaf(ca_k, leaf_k, names, from, until) =
+    let t = x509.seq_der(x509.tlv(160, "\x02\x01\x02") + x509.serial(crypto.crypto_sha256(seq_nth(names, 0) + str(from))) + x509.alg_ecdsa_sha256() + ca_name() + validity(from, until) + certificate.subj(seq_nth(names, 0)) + spki(leaf_k) + certificate.extensions(names)) in
+    signed(ca_k, t)
+
+priv fn ca_key() = crypto.crypto_sha256("test authority of tls_refusal")
+
+priv fn leaf_key() = crypto.crypto_sha256("test server of tls_refusal")
+
+priv fn now_s() = os_unix_time()
+
+# One connection: read, hand the bytes to the server state machine, send what it answers, until the client leaves.
+priv fn serve(fd, st, n) =
+    if n <= 0 then
+        0
+    else
+        let d = net_recv_str(fd, 16384) in
+        if d == "" then
+            0
+        else
+            let r = web_tls.web_tls_recv(st, d) in
+            let s = if r.output != "" then net_send_str(fd, r.output) else 0 in
+            serve(fd, r.st, n - 1)
+
+priv fn server(lfd, chain, key) =
+    let fd = net_tcp_accept(lfd) in
+    if fd < 0 then 1 else let z = serve(fd, web_tls.web_tls_new(chain, key, crypto.crypto_sha256("rnd"), oct_repeat(8, 32)), 64) in let c = net_close(fd) in 0
+
+priv fn client(p, host) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in
+    if fd < 0 then
+        {ok: false, err: "no connection to the test server"}
+    else
+        let c = tls_upgrade(fd, host, 3000) in
+        let z = if c.ok == 1 then tls_close(c.conn) else net_close(fd) in
+        {ok: c.ok == 1, err: c.err}
+
+fn trf_try(chain, key, host, k) =
+    let p = test_ports.range(3) + k in
+    let lfd = net_tcp_listen_addr("127.0.0.1", p) in
+    if lfd < 0 then
+        {ok: false, err: "cannot listen"}
+    else
+        let pid = (unsafe os_fork()) in
+        if pid == 0 then
+            os_exit(test_ports.guarded(fn() => server(lfd, chain, key)))
+        else
+            let r = client(p, host) in
+            let c = net_close(lfd) in
+            let kl = os_kill(pid, 15) in
+            let w = os_waitpid_status(pid) in
+            r
+
+# The authority goes to a private file that SSL_CERT_FILE names only while the tests run.
+priv fn with_authority(f) =
+    let d = ".tmp/t_trf_" + str(os_getpid()) in
+    let a = fs_mkdir_private(d) in
+    let path = d + "/ca.pem" in
+    let w = fs_write_sync(path, certificate.pem("CERTIFICATE", trf_ca(ca_key(), now_s()))) in
+    let old = os_getenv("SSL_CERT_FILE") in
+    let s = os_setenv("SSL_CERT_FILE", path) in
+    let r = f() in
+    let b = os_setenv("SSL_CERT_FILE", old) in
+    let x = fs_remove(path) in
+    let y = fs_rmdir(d) in
+    r
+
+law trf_day_positive(n: int) = trf_day() > 0
+
+fn test_trf_ca_shape() =
+    let c = trf_ca(ca_key(), 1800000000) in
+    let l = trf_leaf(ca_key(), leaf_key(), ["localhost"], 1800000000, 1800086400) in
+    oct_on(c, 0) == 48 and oct_on(l, 0) == 48 and count(c) > 200 and count(l) > 200 and c != l
+
+fn test_trf_refusals() =
+    os_platform() != "linux" or with_authority(fn() =>
+        let now = now_s() in
+        let good = client_case([trf_leaf(ca_key(), leaf_key(), ["localhost"], now - trf_day(), now + 30 * trf_day())], "localhost", 0) in
+        let expired = client_case([trf_leaf(ca_key(), leaf_key(), ["localhost"], now - 400 * trf_day(), now - 365 * trf_day())], "localhost", 1) in
+        let other = client_case([trf_leaf(ca_key(), leaf_key(), ["other.example"], now - trf_day(), now + 30 * trf_day())], "localhost", 2) in
+        let selfs = client_case([certificate.self_signed(leaf_key(), oct_repeat(5, 16), ["localhost"], now)], "localhost", 3) in
+        good.ok and not expired.ok and not other.ok and not selfs.ok)
+
+priv fn client_case(chain, host, k) = trf_try(chain, leaf_key(), host, k)
+
+# A connection the other side resets (RST) ends the read with an error at once: it never spins until the time limit
+# (a defect of the TLS library up to Lume 2026.51.18, fixed by 2026.51.35).
+fn test_trf_reset_ends_read() =
+    let p = test_ports.range(3) + 8 in
+    let l = net_tcp_listen_addr("127.0.0.1", p) in
+    let c = net_tcp_connect_addr("127.0.0.1", p) in
+    let a = net_tcp_accept(l) in
+    let ep = epoll_create_fd() in
+    let x = epoll_add(ep, c, 1, epoll_in()) in
+    let t0 = os_monotonic_ns() in
+    let z = net_tcp_abort(a) in
+    let r = tl_fill({fd: c, ep: ep, ms: 3000, max: 0 - 1, id: tl_noid(), buf: ""}, 5) in
+    let ms = (os_monotonic_ns() - t0) / 1000000 in
+    let k = net_close(c) + net_close(l) in
+    r.ok == 0 and ms < 2000

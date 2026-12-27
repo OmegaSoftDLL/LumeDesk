@@ -51,10 +51,28 @@ fn app_send_args(xs, invite) = Cons("--drop", if invite == "" or seq_any(xs, fn(
 
 fn test_app_send_args() = app_send_args(["pc", "a"], "i") == ["--drop", "--join", "i", "pc", "a"] and app_send_args(["pc", "a", "--join", "j"], "i") == ["--drop", "pc", "a", "--join", "j"] and app_send_args(["--server=x", "pc"], "i") == ["--drop", "--server=x", "pc"] and (app_route(["send", "pc", "a"])).role == "send" and app_send_args(["pc", "a"], "") == ["--drop", "pc", "a"]
 
+# The help of a command that would otherwise not get as far as its own: admin asks for a token first, service and
+# network take a subcommand, status would print the status.
+fn app_cmd_help(c) =
+    let n = chr(10) in
+    if c == "admin" then
+        "Usage: lumedesk admin [--addr HOST:PORT] (--token T | --token-file FILE) <command>" + n + n + "Talks to the coordinator's admin API (127.0.0.1:8081 by default)." + n + n + "Commands:" + n + "  devices | device <id>             computers of the network" + n + "  sessions | end-session <id>       open sessions" + n + "  preauth create|list|revoke        keys to join the network" + n + "  requests                          access requests waiting for approval" + n + "  routes | links | lend             subnet routes, links between networks, lent computers" + n + "  scripts | templates | run         scripts and running them on computers" + n + "  schedules | results | checks | alerts   scheduled tasks, results and monitoring" + n + "  update                            publish a signed update to the computers"
+    else if c == "service" then
+        "Usage: lumedesk service (install|uninstall|start|stop|run)" + n + n + "The system service that keeps LumeDesk running (Windows service or systemd unit)." + n + "`lumedesk install` sets it up for you; `run` is what the service itself starts."
+    else if c == "network" then
+        "Usage: lumedesk network <command>" + n + n + "Commands:" + n + "  setup                       questions, then the same as create" + n + "  create [--domain D] [--host H] [--password P]   make this computer the server of a new network" + n + "  restore [YYYY-MM-DD|latest]  put back the server's daily backup" + n + "  export-two <file> | import-two <file>   the server key in two shares" + n + "  vpn on|off [--reason TEXT]  the private network of this computer" + n + "  exit <computer>|off         send the internet of this computer through another one" + n + "  settings ...                the options of this computer (needs administrator rights)"
+    else if c == "status" then
+        "Usage: lumedesk status" + n + n + "The computers of the network: address, name, and whether they are reached directly, through a relay or are offline."
+    else
+        ""
+
+priv fn asks_help(xs) = seq_any(xs, fn(a) => a == "--help" or a == "-h") == 1
+
 fn app_route(xs) =
     let first = if xs == Nil then "" else seq_nth(xs, 0) in
     let rest = seq_drop(xs, 1) in
     if first == "--help" or first == "-h" or first == "help" then {role: "help", args: Nil}
+    else if app_cmd_help(first) != "" and (asks_help(rest) or (first == "network" and rest == Nil)) then {role: "cmd-help", args: [first]}
     else if first == "--version" or first == "-V" or first == "version" then {role: "version", args: Nil}
     else if first == "--help-node" then {role: "node", args: ["--help"]}
     else if first == "connect" then {role: "client", args: rest}
@@ -114,6 +132,7 @@ priv fn app_main_open(xs0) =
 fn app_dispatch(xs) =
     let r = app_route(xs) in
     if r.role == "help" then (let o = con_out(app_help() + chr(10)) in 0)
+    else if r.role == "cmd-help" then (let o = con_out(app_cmd_help(seq_nth(r.args, 0)) + chr(10)) in 0)
     else if r.role == "version" then (let o = con_out("lumedesk " + version.ver_text() + chr(10)) in 0)
     else if r.role == "client" then client_app.client_app_main(r.args)
     else if r.role == "send" then client_app.client_app_main(app_send_args(r.args, (netsetup.net_info_load()).invite))
@@ -188,3 +207,8 @@ fn app_wol(xs) =
         (let e = emit("error: the magic packet could not be sent" + chr(10)) in 1)
 
 priv fn app_ends_255(t) = count(t) > 4 and slice(t, count(t) - 4, count(t)) == ".255"
+
+# `--help` reaches every command, before a token, a subcommand or the status is needed.
+fn test_app_cmd_help() =
+    let h = fn(xs) => app_route(xs) in
+    (h(["admin", "--help"])).role == "cmd-help" and (h(["service", "-h"])).args == ["service"] and (h(["network"])).role == "cmd-help" and (h(["status", "--help"])).role == "cmd-help" and (h(["status"])).role == "status" and (h(["network", "vpn", "on"])).role == "network" and (h(["admin", "devices"])).role == "coordinator" and app_cmd_help("connect") == ""

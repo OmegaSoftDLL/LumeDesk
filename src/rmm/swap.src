@@ -101,7 +101,19 @@ priv fn tdir(tag) =
     let b = fs_mkdir_private(d) in
     d + "/app"
 
-fn test_swp_commit() =
+# The folders of the tests go away with everything in them, so a test run leaves nothing behind.
+priv fn tidy(tags, r) =
+    let z = seq_fold(tags, 0, fn(acc, tag) =>
+        let d = ".tmp/t_swap_" + tag + "_" + str(os_getpid()) in
+        let k = seq_fold(split(fs_read_dir(d), chr(10)), 0, fn(n, f) => if f == "" then n else n + fs_remove(d + "/" + f)) in
+        acc + fs_rmdir(d)) in
+    r
+
+fn test_swp_commit() = tidy(["c"], commit_case())
+
+fn test_swp_undo() = tidy(["u", "r"], undo_case())
+
+priv fn commit_case() =
     let x = tdir("c") in
     let w = fs_write_sync(x, "one") + fs_write_sync(x + ".update", "two") in
     let a = swp_apply(x, "1.2.3", 1000) in
@@ -110,7 +122,7 @@ fn test_swp_commit() =
     let c = swp_commit(x) in
     a and mid and same and c and not swp_pending(x) and not swp_mismatch(x, "1.2.2") and fs_path_exists(x + ".old") == 0 and swp_held(x, 1001) == "" and not swp_apply(x, "1.2.4", 1) and fs_read_file(x) == "two" and not swp_pending(x)
 
-fn test_swp_undo() =
+priv fn undo_case() =
     let x = tdir("u") in
     let w = fs_write_sync(x, "one") + fs_write_sync(x + ".update", "two") in
     let a = swp_apply(x, "1.2.3", 1000) in

@@ -311,7 +311,7 @@ fn trm_pty_ops() =
 # ---- Tests
 
 priv fn fake_ops(log_file) =
-    {spawn_admin: fn(cmd, cols, rows) => {ok: true, err: "", p: {cmd: "admin"}}, spawn: fn(cmd, cols, rows) => {ok: cmd != "fail", err: "spawn failed", p: {cmd: cmd}}, write: fn(p, d) => fs_append_sync(log_file, d), read: fn(p, mx) => "out:" + p.cmd, resize: fn(p, c, r) => 1, close: fn(p) => fs_append_sync(log_file, "|closed"), alive: fn(p) => if p.cmd == "exits" then 0 else 1}
+    {spawn_admin: fn(c, cols, rows) => {ok: true, err: "", p: {cmd: "admin"}}, spawn: fn(c, cols, rows) => {ok: c != "fail", err: "spawn failed", p: {cmd: c}}, write: fn(p, d) => fs_append_sync(log_file, d), read: fn(p, mx) => "out:" + p.cmd, resize: fn(p, c, r) => 1, close: fn(p) => fs_append_sync(log_file, "|closed"), alive: fn(p) => if p.cmd == "exits" then 0 else 1}
 
 # A shell that ended is closed and dropped after its last output was sent.
 fn test_trm_shell_ends() =
