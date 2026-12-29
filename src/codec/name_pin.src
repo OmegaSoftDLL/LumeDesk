@@ -1,0 +1,97 @@
+# name_pin.src — the last address that worked for each server name (coordinator, relays, proxy)
+#
+#   npn_lookup(path, host) -> ip text or ""        npn_remember(path, host, ip) -> 1 written / 0 unchanged or refused
+#   npn_parse(text) -> [{h, ip}]                   npn_render(xs) -> text
+#
+# With an exit node that fails closed, the internet is blocked while it is away; a DNS server outside the local
+# network is then out of reach, and the node could not find its own coordinator again by name (VPN-16). The dialer
+# uses the last address that answered for that name when the name does not resolve. This is safe: the coordinator is
+# reached with Noise IK against its pinned key and the relays prove theirs, so a wrong address only fails, it is never
+# trusted. path "" = off (tests and one-shot commands write nothing).
+#
+# The file is small and checked before it is read: at most npn_max_bytes(), npn_max_names() lines of "host ip", host a
+# DNS name of at most 253 bytes, ip an IPv4 or IPv6 address; any other line is skipped.
+
+use std/seq
+use std/sysinfo
+use address
+
+fn npn_max_bytes() = 16384
+
+fn npn_max_names() = 64
+
+priv fn name_ok(h) =
+    count(h) >= 1 and count(h) <= 253 and not (address.read_ip(h)).ok and seq_all(seq_range(0, count(h)), fn(i) => let c = ord(at(h, i)) in c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 45 or c == 46 or c == 95) == 1
+
+priv fn ip_ok(t) = count(t) >= 2 and count(t) <= 45 and (address.read_ip(t)).ok
+
+priv fn row(line) =
+    let sp = seq_filter(seq_range(0, count(line)), fn(i) => at(line, i) == " ") in
+    if count(sp) != 1 then
+        {ok: false, h: "", ip: ""}
+    else
+        let k = seq_nth(sp, 0) in
+        let h = slice(line, 0, k) in
+        let ip = slice(line, k + 1, count(line)) in
+        {ok: name_ok(h) and ip_ok(ip), h: h, ip: ip}
+
+priv fn lines(text) = seq_fold(seq_range(0, count(text)), {cur: "", xs: Nil}, fn(acc, i) => if at(text, i) == "\n" then {cur: "", xs: Cons(acc.cur, acc.xs)} else {cur: acc.cur + at(text, i), xs: acc.xs})
+
+fn npn_parse(text) =
+    if count(text) > npn_max_bytes() then
+        Nil
+    else
+        let l = lines(text) in
+        let all = seq_rev(if l.cur == "" then l.xs else Cons(l.cur, l.xs)) in
+        seq_take(seq_map(seq_filter(seq_map(all, fn(t) => row(t)), fn(r) => r.ok), fn(r) => {h: strings_low(r.h), ip: r.ip}), npn_max_names())
+
+priv fn strings_low(h) = seq_fold(seq_range(0, count(h)), "", fn(acc, i) => let c = ord(at(h, i)) in acc + (if c >= 65 and c <= 90 then chr(c + 32) else at(h, i)))
+
+fn npn_render(xs) = seq_fold(xs, "", fn(acc, e) => acc + e.h + " " + e.ip + "\n")
+
+priv fn read(path) =
+    if path == "" or fs_path_exists(path) != 1 or fs_size(path) > npn_max_bytes() then
+        Nil
+    else
+        npn_parse(fs_read_file(path))
+
+fn npn_lookup(path, host) =
+    let h = strings_low(host) in
+    seq_fold(read(path), "", fn(acc, e) => if acc == "" and e.h == h then e.ip else acc)
+
+# The newest first; the oldest go when there are more than npn_max_names().
+fn npn_remember(path, host, ip) =
+    let h = strings_low(host) in
+    if path == "" or not name_ok(h) or not ip_ok(ip) then
+        0
+    else
+        let xs = read(path) in
+        if seq_any(xs, fn(e) => e.h == h and e.ip == ip) == 1 then 0 else (if fs_write_sync(path, npn_render(seq_take(Cons({h: h, ip: ip}, seq_filter(xs, fn(e) => e.h != h)), npn_max_names()))) == 1 then 1 else 0)
+
+law npn_limits(x: int) = npn_max_names() * 300 > npn_max_bytes() and npn_max_names() <= 64
+
+fn test_npn_parse() =
+    let t = "coord.example.com 203.0.113.9\nRelay-1.Example.com 2001:db8::5\nbad line here\n10.0.0.1 10.0.0.2\nx.example notanip\n" + "y.example 198.51.100.7" in
+    let xs = npn_parse(t) in
+    xs == [{h: "coord.example.com", ip: "203.0.113.9"}, {h: "relay-1.example.com", ip: "2001:db8::5"}, {h: "y.example", ip: "198.51.100.7"}] and npn_parse(slice(t, 0, 0)) == Nil
+
+fn test_npn_parse_limits() =
+    let one = "a.example 192.0.2.1\n" in
+    let big = seq_fold(seq_range(0, 900), "", fn(acc, i) => acc + one) in
+    let many = seq_fold(seq_range(0, 100), "", fn(acc, i) => acc + "h" + str(i) + ".example 192.0.2.1\n") in
+    npn_parse(big) == Nil and count(npn_parse(many)) == npn_max_names() and npn_parse("a" + seq_fold(seq_range(0, 254), "", fn(acc, i) => acc + "a") + " 192.0.2.1") == Nil
+
+fn test_npn_remember() =
+    let dir = ".tmp/t_npn_" + str(os_getpid()) in
+    let m = fs_mkdir(".tmp") + fs_mkdir(dir) in
+    let p = dir + "/names.txt" in
+    let a = npn_remember(p, "Coord.Example.com", "203.0.113.9") in
+    let b = npn_remember(p, "coord.example.com", "203.0.113.9") in
+    let c = npn_remember(p, "relay.example.com", "198.51.100.2") in
+    let d = npn_remember(p, "coord.example.com", "203.0.113.10") in
+    let bad = npn_remember(p, "203.0.113.1", "203.0.113.1") + npn_remember(p, "x.example", "nope") + npn_remember("", "x.example", "192.0.2.1") in
+    let got = npn_lookup(p, "COORD.example.com") in
+    let order = npn_parse(fs_read_file(p)) in
+    let none = npn_lookup(p, "other.example") in
+    let z = fs_remove(p) + fs_rmdir(dir) in
+    a == 1 and b == 0 and c == 1 and d == 1 and bad == 0 and got == "203.0.113.10" and none == "" and (seq_nth(order, 0)).h == "coord.example.com" and count(order) == 2

@@ -1,0 +1,72 @@
+# awake.src — keeps the computer awake while a remote session is open
+#
+#   awk_none() -> st                      nothing held
+#   awk_want(st, on) -> st                on = a session is open; changes only when the wish changes
+#   awk_flags(on) -> the execution state for Windows' SetThreadExecutionState
+#   awk_inhibit_args() -> the arguments of systemd-inhibit on Linux
+#
+# Windows: SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) on the agent's thread,
+# so neither the system nor the screen sleeps; ES_CONTINUOUS alone gives it back. Linux: a systemd-inhibit lock on
+# sleep and idle, held by a child process for as long as a session is open and ended when the last one leaves; the
+# child also checks every 5 s that the agent is alive and ends with it, so a crash of the agent never leaves the
+# computer awake for good. Nothing is held
+# on other systems or when the tool is missing: the session goes on as before.
+
+use std/seq
+use std/winsys
+use std/process
+
+fn awk_none() = {on: false, pid: 0}
+
+priv fn es_continuous() = 2147483648
+
+priv fn es_system_required() = 1
+
+priv fn es_display_required() = 2
+
+fn awk_flags(on) = if on then es_continuous() + es_system_required() + es_display_required() else es_continuous()
+
+priv fn inhibit_tool() = "/usr/bin/systemd-inhibit"
+
+fn awk_inhibit_args(agent) = ["--what=sleep:idle", "--who=LumeDesk", "--why=A remote session is open", "--mode=block", "/bin/sh", "-c", "while kill -0 " + str(agent) + " 2>/dev/null; do sleep 5; done"]
+
+priv fn windows_set(on) = (unsafe ws_call("kernel32.dll", "SetThreadExecutionState", [awk_flags(on)])) != 0
+
+priv fn linux_hold() =
+    if fs_path_exists(inhibit_tool()) != 1 then
+        0
+    else
+        let p = os_spawn_capture(inhibit_tool(), awk_inhibit_args(os_getpid()), "/dev/null", "/dev/null") in
+        if p > 0 then
+            p
+        else
+            0
+
+priv fn linux_release(pid) = if pid <= 0 then 0 else let k = os_kill(pid, 15) in let w = os_waitpid_status(pid) in 0
+
+fn awk_want(st, on) =
+    if on == st.on then
+        st
+    else if os_platform() == "windows" then
+        let r = windows_set(on) in
+        {on: on, pid: 0}
+    else if os_platform() == "linux" then
+        (if on then {on: true, pid: linux_hold()} else let z = linux_release(st.pid) in awk_none())
+    else
+        {on: on, pid: 0}
+
+# ES_CONTINUOUS is bit 31 alone, and the two requests are the low bits: on and off differ only by them.
+law awk_flag_bits(x: int) = es_continuous() == 2147483648 and es_system_required() + es_display_required() == 3
+
+fn test_awk_flags() = awk_flags(true) == 2147483651 and awk_flags(false) == 2147483648
+
+fn test_awk_args() = seq_nth(awk_inhibit_args(42), 0) == "--what=sleep:idle" and seq_nth(awk_inhibit_args(42), count(awk_inhibit_args(42)) - 1) == "while kill -0 42 2>/dev/null; do sleep 5; done"
+
+# The same wish twice changes nothing; on a system with the tool, the lock is a living process until released.
+fn test_awk_want() =
+    let a = awk_want(awk_none(), false) in
+    let b = awk_want(awk_none(), true) in
+    let same = awk_want(b, true) in
+    let held = os_platform() != "linux" or fs_path_exists("/usr/bin/systemd-inhibit") != 1 or b.pid > 0 in
+    let c = awk_want(b, false) in
+    a == awk_none() and b.on and same == b and held and c == awk_none()

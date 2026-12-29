@@ -133,13 +133,26 @@ priv fn show_page(win, page) =
         let z = seq_fold(viewer_window.vw_margins(at_px, win.top, size.width, size.height), 0, fn(acc, m) => acc + wui_draw_rect(win.hwnd, b.buf, 2, 2, 8, m.x, m.y, m.w, m.h)) in
         wui_draw_rect(win.hwnd, r.buf, r.w, r.h, 4 * r.w, (size.width - r.w) / 2, (size.height - r.h) / 2, r.w, r.h)
 
-fn client_wait_text(ms) =
-    if ms < 6000 then
+fn client_wait_text(ms, rpic) =
+    if rpic == 1 then
+        client_picture_note(rpic)
+    else if ms < 6000 then
         "Waiting for the picture of its screen..."
+    else if rpic == 2 then
+        client_picture_note(rpic)
     else
         "It has not sent its screen yet: it may be locked, or its display may be off."
 
-fn test_client_wait_text() = client_wait_text(0) != client_wait_text(6000) and client_wait_text(5999) == client_wait_text(0)
+# What the agent said about its Windows session (rdp_note.src): 1 disconnected Remote Desktop, 2 Remote Desktop in use.
+fn client_picture_note(code) =
+    if code == 1 then
+        "The Remote Desktop session there is disconnected, so Windows gives no picture. Ask the person to sign in at that computer, or to reconnect with Remote Desktop."
+    else if code == 2 then
+        "The person there is using Remote Desktop: while its window is minimized, Windows gives no picture. Ask them to restore that window."
+    else
+        ""
+
+fn test_client_wait_text() = client_wait_text(0, 0) != client_wait_text(6000, 0) and client_wait_text(5999, 0) == client_wait_text(0, 0) and client_wait_text(0, 1) == client_picture_note(1) and client_wait_text(0, 2) == client_wait_text(0, 0) and client_wait_text(6000, 2) == client_picture_note(2) and client_picture_note(0) == ""
 
 # ---- The bar over the picture (session_bar.src). bar = {st, drawn: what its pictures show, scale, maxed}.
 
@@ -149,7 +162,7 @@ priv fn bar_scale() =
     let ds = if os_platform() == "linux" then [{primary: 1, scale: wui_scale()}] else win_displays() in
     seq_fold(ds, if ds == Nil then 100 else (seq_nth(ds, 0)).scale, fn(acc, d) => if d.primary == 1 then d.scale else acc)
 
-priv fn bar_info(st) = {voice: st.vc.phase != "off", name: st.s.vw.peer, displays: st.s.vw.cl.mon.displays, active: st.s.vw.cl.mon.active, mode: st.win.mode, maxed: st.bar.maxed, zoom: st.win.zoom, keys: st.win.keys, minimap: st.win.minimap, sound: st.snd.on, mute_remote: st.snd.mute, swap: st.win.swap, inv: st.win.inv, draw: st.win.draw, rel: st.win.rel, watch: st.s.vw.cfg.view_only, known: st.s.vw.sctl.kind != 0, blocked: bit_and(st.s.vw.sctl.value, 1) != 0, can_block: bit_and(st.s.vw.sctl.value, 2) != 0, perms: st.s.vw.sctl.perms, granted: st.s.vw.sctl.granted}
+priv fn bar_info(st) = {video: client_video_text(st.s.vw.shown_codec, st.w, st.h), voice: st.vc.phase != "off", name: st.s.vw.peer, displays: st.s.vw.cl.mon.displays, active: st.s.vw.cl.mon.active, mode: st.win.mode, maxed: st.bar.maxed, zoom: st.win.zoom, keys: st.win.keys, minimap: st.win.minimap, sound: st.snd.on, mute_remote: st.snd.mute, swap: st.win.swap, inv: st.win.inv, draw: st.win.draw, rel: st.win.rel, watch: st.s.vw.cfg.view_only, known: st.s.vw.sctl.kind != 0, blocked: bit_and(st.s.vw.sctl.value, 1) != 0, can_block: bit_and(st.s.vw.sctl.value, 2) != 0, perms: st.s.vw.sctl.perms, granted: st.s.vw.sctl.granted}
 
 # A short message under the bar (session_bar.sbar_note).
 priv fn note(st, text) = {st with bar: {st.bar with st: session_bar.sbar_note(st.bar.st, text, now_ms())}}
@@ -367,7 +380,7 @@ priv fn bar_turn(st, ops, evs, now) =
 # Every 500 ms: the message while there is no picture, and the last picture again when nothing changed.
 priv fn keep_shown(st, now) =
     if st.w == 0 then
-        let z = waiting(st.win, if st.status == "" then "Opening the session..." else "Connected to " + st.s.vw.peer, if st.status == "" then "" else client_wait_text(now - st.began)) in
+        let z = waiting(st.win, if st.status == "" then "Opening the session..." else "Connected to " + st.s.vw.peer, if st.status == "" then "" else client_wait_text(now - st.began, st.rpic)) in
         replace_picture(st)
     else if st.frames == 0 then
         replace_picture({st with win: {st.win with shown: ""}})
@@ -416,6 +429,10 @@ priv fn on_event(st, e, ops) =
         let s0 = if st.snd.on or st.snd.mute then viewer_io.io_input(st.s, ops, viewer.viewer_audio(st.s.vw, st.snd.on, st.snd.ch, st.snd.mute)) else st.s in
         let s1 = if st.sk.on then viewer_io.io_input(s0, ops, viewer.viewer_seckey(s0.vw, seckey.skey_offer_msg())) else s0 in
         {st with s: s1, status: "connected to " + e.text, began: now_ms()}
+    else if e.type_tag == "control" and slice(e.text, 0, 8) == "picture:" then
+        let code = toint(slice(e.text, 8, count(e.text))) in
+        let t = client_picture_note(code) in
+        if t == "" then {st with rpic: code} else note({st with rpic: code}, lang.lng_t(t))
     else if e.type_tag == "control" then
         note(st, lang.lng_t(control_note(e.text)))
     else if e.type_tag == "seckey" then
@@ -437,7 +454,7 @@ priv fn on_event(st, e, ops) =
         # Items 16 and 56: a tab without the window (hidden, or a preview the tab host draws).
         {st with w: e.frame.w, h: e.frame.h, frames: st.frames + 1, pic: e.frame, pic_new: true}
     else if e.type_tag == "picture" then
-        {st with win: viewer_window.vw_draw(st.win, e.frame), w: e.frame.w, h: e.frame.h, frames: st.frames + 1, pic: e.frame}
+        codec_note({st with win: viewer_window.vw_draw(st.win, e.frame), w: e.frame.w, h: e.frame.h, frames: st.frames + 1, pic: e.frame})
     else if e.type_tag == "log" then
         let z = log("INFO", e.text) in
         let left = client_paste_left(st.paste, e.text) in
@@ -841,13 +858,14 @@ priv fn receive_dir(d) =
         (let w = log("WARN", "cannot create " + d + "; incoming files are refused") in "")
 
 # The state of one session just opened (s from viewer_io.io_start) in the window win.
-priv fn new_state(s, win, c) = {camw: client_cam_none(), vc: voice_call.vcl_off(), term_admin: c.admin, sk: if c.security_key then seckey.skey_client_on() else seckey.skey_client_none(), s: viewer_io.io_forward(viewer_io.io_files(s, receive_dir(c.receive_dir), c.send_files), c.forward), win: if c.only == "" then {(viewer_window.vw_mouse_load(win, installer.ins_user_read(viewer_window.vw_mouse_file()))) with sc: client_sc(installer.ins_user_read(shortcuts.sck_file()))} else viewer_window.vw_unhook(win), status: "", ended: false, failed: false, reason: "", closed_by_user: false, w: 0, h: 0, fps: 0, frames: 0, next_title: 0, rtt_us: 0 - 1, typed: "", stdin_on: true, clip_at: 0, clip_seq: 0 - 1, term: 0, began: now_ms(), on_connect: c.on_connect, target: c.target, bar: {(bar_new(now_ms())) with st: session_bar.sbar_with_env((bar_new(now_ms())).st, installer.ins_user_read(session_bar.sbar_colors_file()), c.target)}, only: c.only, tw: twin_new(), tid: 1, tabs: Nil, next_tid: 2, bc: term_bcast.tbc_off(), told: Nil, sent: "", sent_at: 0, heard: false, paint_at: 0, ident: c.ident, paste: Nil, paste_at: 0, au: audio_link.alk_viewer_new(), snd: {on: c.audio and c.only == "", ch: c.audio_channels, mute: c.mute_remote}, spd: {step: 0, t0: 0, rtt: 0, up: 0}, pic: {w: 0, h: 0, y: "", u: "", v: ""}, pic_new: false, budget: {bps: 0 - 1, fps: 0 - 1}}
+priv fn new_state(s, win, c) = {codec_ask: c.codec, codec_told: false, rpic: 0, camw: client_cam_none(), vc: voice_call.vcl_off(), term_admin: c.admin, sk: if c.security_key then seckey.skey_client_on() else seckey.skey_client_none(), s: viewer_io.io_forward(viewer_io.io_files(s, receive_dir(c.receive_dir), c.send_files), c.forward), win: if c.only == "" then {(viewer_window.vw_mouse_load(win, installer.ins_user_read(viewer_window.vw_mouse_file()))) with sc: client_sc(installer.ins_user_read(shortcuts.sck_file()))} else viewer_window.vw_unhook(win), status: "", ended: false, failed: false, reason: "", closed_by_user: false, w: 0, h: 0, fps: 0, frames: 0, next_title: 0, rtt_us: 0 - 1, typed: "", stdin_on: true, clip_at: 0, clip_seq: 0 - 1, term: 0, began: now_ms(), on_connect: c.on_connect, target: c.target, bar: {(bar_new(now_ms())) with st: session_bar.sbar_with_env((bar_new(now_ms())).st, installer.ins_user_read(session_bar.sbar_colors_file()), c.target)}, only: c.only, tw: twin_new(), tid: 1, tabs: Nil, next_tid: 2, bc: term_bcast.tbc_off(), told: Nil, sent: "", sent_at: 0, heard: false, paint_at: 0, ident: c.ident, paste: Nil, paste_at: 0, au: audio_link.alk_viewer_new(), snd: {on: c.audio and c.only == "", ch: c.audio_channels, mute: c.mute_remote}, spd: {step: 0, t0: 0, rtt: 0, up: 0}, pic: {w: 0, h: 0, y: "", u: "", v: ""}, pic_new: false, budget: {bps: 0 - 1, fps: 0 - 1}}
 
 priv fn start_viewer(o_t, ops, cfg, c) = viewer_io.io_start(o_t, ops, viewer.viewer_with_h264(viewer.viewer_with_hevc(viewer.viewer_with_444(viewer.viewer_new(cfg, now_ms()), c.color444), hevc_decoder(c)), h264_decoder(c)))
 
-# --h265: the Media Foundation H.265 decoder of Windows (mf_decoder.src), offered to the agent only when it opened.
+# --codec (issue 16): the Media Foundation H.265 decoder of Windows (mf_decoder.src), offered to the agent only when
+# it opened; never with --codec h264.
 priv fn hevc_decoder(c) =
-    if not c.h265 then
+    if c.codec == "h264" then
         mf_decoder.mfd_none()
     else
         let d = mf_decoder.mfd_open(mf_decoder.mfd_max_side(), mf_decoder.mfd_max_side()) in
@@ -1320,3 +1338,27 @@ fn test_client_share_text() = client_share_text("acer.lume", "a1:K7") == "lumede
 
 # Request 41: the image on this computer's clipboard as bytes ("" when there is none).
 priv fn client_image() = wui_clip_image()
+
+# Issue 16: the codec in use, in the View menu of the bar ("" before the first picture).
+fn client_video_text(codec, w, h) =
+    if codec == 0 then
+        ""
+    else
+        lang.lng_t("Video:") + " " + viewer.viewer_codec_name(codec) + ", " + str(w) + "x" + str(h)
+
+# With --codec h265, the first picture in another codec says why, once.
+fn client_codec_why(hevc_here) =
+    if hevc_here then
+        "H.265 is not in use: the other computer has no working H.265 encoder, so the session uses H.264."
+    else
+        "H.265 is not in use: this computer has no H.265 decoder, so the session uses H.264."
+
+priv fn codec_note(st) =
+    if st.codec_told or st.codec_ask != "h265" or st.s.vw.shown_codec == 0 then
+        st
+    else if viewer.viewer_codec_name(st.s.vw.shown_codec) == "H.265" then
+        {st with codec_told: true}
+    else
+        note({st with codec_told: true}, lang.lng_t(client_codec_why(st.s.vw.hd.ok)))
+
+fn test_client_video_text() = client_video_text(0, 1920, 1080) == "" and client_video_text(2, 1920, 1080) == lang.lng_t("Video:") + " H.265, 1920x1080" and client_codec_why(true) != client_codec_why(false)

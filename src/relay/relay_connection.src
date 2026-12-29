@@ -230,14 +230,26 @@ fn slow(p) =
 # the relay must outlive them; what is checked is that the other client still gets its packet within 1.5 s.
 fn test_rel_client_slow_non_freezes() = with_relay(port_test(2), 8000, slow)
 
+# As a STUN client does (RFC 8489 §6.2.1), the request goes again every 250 ms: the relay of the test may bind its
+# UDP port a little after the 200 ms the harness waits (seen once on native Windows, 27/12/2026), and one lost
+# datagram must not fail the test.
+priv fn stun_ask(u, ep, p, req, n) =
+    if n <= 0 then
+        ""
+    else
+        let s = net_udp_send_to(u, "127.0.0.1", p, req) in
+        let w = epoll_wait_ev(ep, 250) in
+        if w.tag >= 0 then
+            net_udp_recv_from(u, 1500)
+        else
+            stun_ask(u, ep, p, req, n - 1)
+
 fn stun_udp(p) =
     let u = net_udp_bind_addr("127.0.0.1", p + 1) in
     let tx = oct_repeat(3, 12) in
-    let s = net_udp_send_to(u, "127.0.0.1", p, stun.request(tx)) in
     let ep = epoll_create_fd() in
     let a = epoll_add(ep, u, 1, epoll_in()) in
-    let w = epoll_wait_ev(ep, 1000) in
-    let d = if w.tag >= 0 then net_udp_recv_from(u, 1500) else "" in
+    let d = stun_ask(u, ep, p, stun.request(tx), 5) in
     let r = stun.read_reply(d) in
     let z = net_close(u) + net_close(ep) in
     r.ok and r.tx == tx and address.socket_text(r.sock) == "127.0.0.1:" + str(p + 1)

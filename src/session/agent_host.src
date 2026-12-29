@@ -62,6 +62,8 @@ use ../media/mf_encoder
 use ../coordinator/session_log
 use ../app/netdiag
 use ../service/dbus
+use awake
+use rdp_note
 
 priv fn tick_qos_ms() = 1000
 
@@ -178,7 +180,7 @@ fn ops_mesh() = {me: fn(t) => t.node.ms.me.user, mode: "mesh", step: fn(t, wait)
 
 # ---- State
 
-fn agent_new(cfg, t, ops, id, now) = {xclip: xclip_none(), evd: evd_none(), voice_off: false, epoch_us: qos.qos_epoch_us(os_unix_time(), os_monotonic_ns() / 1000), wall: {hidden: false, saved: ""}, cfg: cfg, t: t, ops: ops, id: id, amb: {g: mfa.keeps_agent(), v: mfa.verifier(), srp_lim: srp_limit.srp_limit_new(), trust: map_new()}, conns: Nil, xs: Nil, inputs: Nil, source: cfg.source.st, last: Nil, hevc: false, encs: encoders.enc_pool(), sessions: 0, live: live_share.ls_new(""), live_owner: "", sev: Nil, clip_at: 0, clip_seq: 0 - 1, res_saved: Nil, trm: terminal.trm_pty_ops(), trm_acc: terminal.trm_account_here(), parked: terminal.trm_parked_new(), limit: permissions.everything(), block: {on: false, key: ""}}
+fn agent_new(cfg, t, ops, id, now) = {rdn: {code: 0, at: 0}, awk: awake.awk_none(), xclip: xclip_none(), evd: evd_none(), voice_off: false, epoch_us: qos.qos_epoch_us(os_unix_time(), os_monotonic_ns() / 1000), wall: {hidden: false, saved: ""}, cfg: cfg, t: t, ops: ops, id: id, amb: {g: mfa.keeps_agent(), v: mfa.verifier(), srp_lim: srp_limit.srp_limit_new(), trust: map_new()}, conns: Nil, xs: Nil, inputs: Nil, source: cfg.source.st, last: Nil, hevc: false, encs: encoders.enc_pool(), sessions: 0, live: live_share.ls_new(""), live_owner: "", sev: Nil, clip_at: 0, clip_seq: 0 - 1, res_saved: Nil, trm: terminal.trm_pty_ops(), trm_acc: terminal.trm_account_here(), parked: terminal.trm_parked_new(), limit: permissions.everything(), block: {on: false, key: ""}}
 
 fn agent_output(h) = {xs: h.xs, inputs: h.inputs, h: {h with xs: Nil, inputs: Nil}}
 
@@ -456,7 +458,7 @@ priv fn session_opens(h, x, now) =
         let h2 = {h1 with t: (h1.ops.authenticated)(h1.t, x.key), sessions: h1.sessions + 1, clip_seq: 0 - 1, live: if x.guest then h1.live else live_share.ls_new(x.session_id), live_owner: if x.guest then h1.live_owner else x.key} in
         let h3 = audit_all(wall_hide(h2), x1, seq_concat(o.audit, rec.audit)) in
         let h3e = if x.guest then sev_push(h3, x1, slog_guest_joined(), h3.live.session, "") else sev_push(h3, x1, slog_started(), x1.session_id, "") in
-        let h4a = write_ctrl(swap_conn(h3e, x1), x1, [(fra_encode(loop.agt_start(x1.lac))).frame, (fra_encode(sctl_env(h3e, x1))).frame]) in
+        let h4a = write_ctrl(swap_conn(h3e, x1), x1, seq_concat([(fra_encode(loop.agt_start(x1.lac))).frame, (fra_encode(sctl_env(h3e, x1))).frame], if h3e.rdn.code != 0 then [(fra_encode(rdn_env(h3e.rdn.code))).frame] else Nil)) in
         let un = term_unpark(h4a, x1) in
         let h4 = if not un.found then un.h else say(envelopes(swap_conn(un.h, un.x), un.x, un.send), "terminal: the shells of the dropped session were given back") in
         say(h4, "client connected: " + (if x1.label != "" then x1.label + " (" + x1.remote_txt + ")" else x1.remote_txt))
@@ -464,6 +466,18 @@ priv fn session_opens(h, x, now) =
 # ---- Active session (02 §4.5)
 
 priv fn envelopes(h, x, es) = write_ctrl(h, x, seq_map(es, fn(e) => (fra_encode(e)).frame))
+
+# Why the session may give no picture (rdp_note.src), in a SessionControl of kind 4.
+priv fn rdn_env(code) = ses_e_envelope(ses_session_control(), ses_e_sctl({kind: ses_sctl_picture(), value: code, perms: 0, granted: 0}))
+
+# Every 2 s the agent looks at its own Windows session again; a change goes to every open session.
+priv fn rdn_poll(h, now) =
+    if now < h.rdn.at then
+        h
+    else
+        let c = rdp_note.rdn_now() in
+        let h1 = {h with rdn: {code: c, at: now + rdp_note.rdn_poll_ms()}} in
+        if c == h.rdn.code then h1 else seq_fold(seq_map(h1.conns, fn(x) => x.key), h1, fn(acc, k) => let w = find_conn(acc, k) in if w.found and w.x.phase == "session" then envelopes(acc, w.x, [rdn_env(c)]) else acc)
 
 # Input actions reach the injector only with input enabled and the input permission of the grant (16 §2); every key /
 # pointer event goes to the recording either way.
@@ -883,14 +897,18 @@ fn agent_gdi_half(bgra, stride_px, w, h) =
         let bits = if n > 0 then (unsafe ws_copyx(ws_u64(ppv, 0), 4 * w2 * h2)) else buf_new(0) in
 let keep = buf_len(dst_info) + buf_len(src_info) + buf_len(src) + buf_len(ppv) in let z = if old != 0 then (unsafe ws_callq("gdi32.dll", "SelectObject", ws_l2(dc, old))) else 0 in let y = (if hbm != 0 then (unsafe ws_callq("gdi32.dll", "DeleteObject", ws_l1(hbm))) else 0) + (if dc != 0 then (unsafe ws_callq("gdi32.dll", "DeleteDC", ws_l1(dc))) else 0) in if n <= 0 then {ok: false, bgra: "", w: 0, h: 0} else {ok: true, bgra: buf_to_str(bits, 0, 4 * w2 * h2), w: w2, h: h2}
 
-# A living viewer is heard at least every 2 s (the keep-alive of quic/connection.src).
-fn agent_silent_ms() = 6000
+# A living viewer pings every 500 ms in a session (loop.cl_tick: the native client and the MCP client; the
+# browser's gateway, web_session.ping_ms), and QUIC keeps the connection alive every 2 s besides. Four pings missed
+# in a row: the viewer is gone, and capture and encoding stop within 2 s (#90; it was 6 s, and before 21/12/2026 the
+# full 30 s of the QUIC idle timeout). The session itself waits for the timeout, and the first packet heard again
+# resumes the picture.
+fn agent_silent_ms() = 2000
 
-law agent_silent_after_keepalive() = agent_silent_ms() >= 3 * 2000
+law agent_silent_after_pings() = agent_silent_ms() >= 4 * 500 and agent_silent_ms() <= 2000
 
 fn agent_peer_silent(last_rx, now) = last_rx > 0 and now - last_rx > agent_silent_ms()
 
-fn test_agent_peer_silent() = agent_peer_silent(1000, 7001) and not agent_peer_silent(1000, 7000) and not agent_peer_silent(0, 99999)
+fn test_agent_peer_silent() = agent_peer_silent(1000, 3001) and not agent_peer_silent(1000, 3000) and not agent_peer_silent(0, 99999)
 
 priv fn video(h, x, now) =
     if now < x.next_frame then
@@ -1266,9 +1284,14 @@ fn agent_step(h, wait) =
     let h1 = events_server({h with t: t1}, now) in
     let h2p = ask_pump(term_pump(clip_pump(seq_fold(seq_map(h1.conns, fn(x) => x.key), h1, fn(acc, k) => single_conn(acc, k, now)), now), now), now) in
     let h2 = if map_size(h2p.parked) == 0 then h2p else {h2p with parked: terminal.trm_parked_pump(h2p.parked, h2p.trm, unix_ms())} in
-    block_guard(gone({h2 with t: (h2.ops.transmit)(h2.t, now)}, now))
+    let h3 = rdn_poll(block_guard(gone({h2 with t: (h2.ops.transmit)(h2.t, now)}, now)), now) in
+    # The computer stays awake while a session is open (awake.src).
+    {h3 with awk: awake.awk_want(h3.awk, session_active(h3))}
 
-fn agent_close(h) = let z = if h.block.on then block_input(h, false) else {h: h, ok: true} in (h.ops.shut)(h.t)
+fn agent_close(h) =
+    let z = if h.block.on then block_input(h, false) else {h: h, ok: true} in
+    let a = awake.awk_want(h.awk, false) in
+    (h.ops.shut)(h.t)
 
 # ---- Tests
 

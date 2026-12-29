@@ -365,7 +365,8 @@ fn test_con_closed_port() = (connect(client.cli_id(), pub_srv(), "127.0.0.1:" + 
 fn test_con_split() = split("coord.example:8080") == {ok: true, host: "coord.example", port: 8080} and split("[::1]:8080") == {ok: true, host: "::1", port: 8080} and split("10.0.0.1:443") == {ok: true, host: "10.0.0.1", port: 443} and not (split("coord")).ok and not (split(":80")).ok and not (split("h:0")).ok and not (split("h:70000")).ok and not (split("[::1]")).ok and not (split("[zz]:80")).ok and not (split("")).ok
 
 # A coordinator that accepts and never reads: the write gives up at its deadline instead of blocking
-# forever.
+# forever. In 64 KiB pieces, as the node writes: Winsock takes one non-blocking send of 8 MiB whole into the kernel
+# (native Windows 11, 27/12/2026), so a single big write never reached the deadline on Windows; the pieces stop at about 448 KiB.
 fn test_con_write_stalled_peer() =
     let p = port_test(5) in
     let pid = (unsafe os_fork()) in
@@ -375,9 +376,9 @@ fn test_con_write_stalled_peer() =
         let s = os_sleep_ms(150) in
         let fd = connect_tcp("127.0.0.1", p, 1000) in
         let nb = net_set_nonblocking(fd, 1) in
-        let data = doubled("0123456789abcdef", 19) in
+        let piece = doubled("0123456789abcdef", 12) in
         let t0 = now_ms() in
-        let ok = dialer.write_until(fd, data, t0 + 400) in
+        let ok = seq_fold(seq_range(0, 128), true, fn(acc, i) => acc and dialer.write_until(fd, piece, t0 + 400)) in
         let dt = now_ms() - t0 in
         let c = net_close(fd) in
         let w = os_waitpid(pid) in

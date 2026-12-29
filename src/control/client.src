@@ -118,8 +118,9 @@ fn credential(c) =
 # cfg = {credencial, hostname, endpoints (sockets), tem_qs, qs}
 # caps and routes go in the vpn/1 extension of the EnrollRequest (15 §5.1); empty for the remote-access nodes.
 # pq_key: this node's ML-KEM-768 encapsulation key for tunnel-pq/1 ("" = none), EnrollRequest field 202.
-# proxy: how this node reaches the coordinator and the relays (16 §25, "" = directly).
-fn config(cred, host, eps) = {credential: cred, hostname: host, endpoints: eps, has_qs: false, qs: 0, caps: Nil, routes: Nil, pq_key: "", proxy: "", proof: "", key_seq: 0, lock_path: "", lock_pin: ""}
+# proxy: how this node reaches the coordinator and the relays (16 §25, "" = directly). pin_file: the last addresses of
+# their names that answered (codec/name_pin.src, VPN-16; "" = none kept).
+fn config(cred, host, eps) = {pin_file: "", credential: cred, hostname: host, endpoints: eps, has_qs: false, qs: 0, caps: Nil, routes: Nil, pq_key: "", proxy: "", proof: "", key_seq: 0, lock_path: "", lock_pin: ""}
 
 fn request_enroll(cfg) =
     let k = credential(cfg.credential) in
