@@ -216,8 +216,10 @@ fn inside_update_dir(dir, path) =
 
 priv fn has_dots(p) = seq_any(seq_range(0, count(p) - 1), fn(i) => slice(p, i, i + 2) == "..") == 1
 
-# After an admin request: when the published version changed, the file is read once and kept only if its size and
+# After an admin request: when the published offer changed, the file is read once and kept only if its size and
 # SHA-256 match the manifest; then every enrolled agent gets the offer. A mismatch is audited and nothing is offered.
+# The whole offer is compared, not only the version: a version published again with the right signature or file (after
+# a wrong one) must reach the agents, which refused the first offer and would otherwise never see the fixed one.
 fn release_load(srv) = release_load_as(srv, "update_published")
 
 # At start the version published before comes from the coordinator state and is checked the same way; the journal says
@@ -226,7 +228,7 @@ fn release_boot(srv) = release_load_as(srv, "update_loaded")
 
 priv fn release_load_as(srv, kind) =
     let r = srv.c.release in
-    if not r.has or r.offer.version == srv.rel.version then
+    if not r.has or r.offer == srv.rel.offer then
         srv
     else
         if not inside_update_dir(srv.cfg.update_dir, r.path) then
@@ -990,10 +992,12 @@ fn test_srv_release_load() =
     let boot = release_boot({s0 with c: coordinator.release_set(s0.c, good, path)}) in
     let b = release_load({s0 with c: coordinator.release_set(s0.c, {good with sha256: oct_repeat(0, 32)}, path)}) in
     let c = release_load({s0 with c: coordinator.release_set(s0.c, {good with size: 16}, path)}) in
+    let fixed = release_load({b with c: coordinator.release_set(b.c, good, path)}) in
+    let resigned = release_load({a with c: coordinator.release_set(a.c, {good with signature: oct_repeat(2, 64)}, path)}) in
     let z = fs_remove(path) in
     let out = release_load({e0 with c: coordinator.release_set(e0.c, good, path)}) in
     let dots = release_load({s0 with c: coordinator.release_set(s0.c, good, ".tmp/../" + path)}) in
-    a.rel.version == "2.0.0" and a.rel.bytes == "agent-binary-v2" and boot.rel.bytes == "agent-binary-v2" and b.rel.bytes == "" and c.rel.bytes == "" and (release_load(a)).rel.version == "2.0.0" and out.rel.bytes == "" and dots.rel.bytes == "" and inside_update_dir("/srv/up/", "/srv/up/a.exe") and not inside_update_dir("/srv/up", "/srv/upx/a.exe") and not inside_update_dir("", "/a")
+    a.rel.version == "2.0.0" and a.rel.bytes == "agent-binary-v2" and boot.rel.bytes == "agent-binary-v2" and b.rel.bytes == "" and c.rel.bytes == "" and (release_load(a)).rel.version == "2.0.0" and (release_load(a)).rel.bytes == "agent-binary-v2" and fixed.rel.bytes == "agent-binary-v2" and resigned.rel.offer.signature == oct_repeat(2, 64) and resigned.rel.bytes == "agent-binary-v2" and out.rel.bytes == "" and dots.rel.bytes == "" and inside_update_dir("/srv/up/", "/srv/up/a.exe") and not inside_update_dir("/srv/up", "/srv/upx/a.exe") and not inside_update_dir("", "/a")
 
 # ---- Request 85: a machine that sweeps QuickSupport IDs is blocked. Per machine, in windows of lookup_window_ms():
 # more than lookup_misses() lookups that find nothing, or more than lookup_max() in all, blocks its lookups for

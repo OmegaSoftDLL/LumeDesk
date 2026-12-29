@@ -586,10 +586,11 @@ fn test_vwin_hook_keys() =
     count(vw_hook_keys(evs, true)) == 2 and vw_hook_keys(evs, false) == Nil and (seq_nth(vw_hook_keys(evs, true), 1)).vk == 9
 
 # Off Windows the window cannot open and every call answers safely.
-# Without a desktop to draw on the window is refused. The test points DISPLAY at :97, where no X server listens, so it
-# never opens a window on the screen of whoever runs it (an empty DISPLAY means :0, the person's own screen).
+# Without a desktop to draw on the window is refused. The test points DISPLAY at :4979, where no X server listens, so it
+# never opens a window on the screen of whoever runs it (an empty DISPLAY means :0, the person's own screen). Not :97:
+# the other tests run under a virtual screen there, and the window would open on it.
 fn test_vwin_off_windows() =
-    os_platform() == "windows" or (let old = os_getenv("DISPLAY") in let s = os_setenv("DISPLAY", ":97") in let o = vw_open("x", 10, 10) in let r = os_setenv("DISPLAY", old) in not o.ok and o.err == "failed to create the viewer window")
+    os_platform() == "windows" or (let old = os_getenv("DISPLAY") in let s = os_setenv("DISPLAY", ":4979") in let o = vw_open("x", 10, 10) in let r = os_setenv("DISPLAY", old) in not o.ok and o.err == "failed to create the viewer window")
 
 # The picture keeps clear of the bar in every mode, and the mouse points at the same place of the remote screen.
 fn test_vwin_view() =
